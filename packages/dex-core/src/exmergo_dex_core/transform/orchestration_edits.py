@@ -44,6 +44,7 @@ import yaml
 from ..dbt_project import write_project_file
 from ..diffs import file_diff
 from ..edits import ApplyResult, Conflict, EditOp, content_hash
+from .orchestration_load_check import _is_link
 from .plans import EditKind, PlanError
 
 __all__ = [
@@ -91,6 +92,12 @@ def _aliased_part(root: Path, parts: tuple[str, ...]) -> int | None:
     listing tells the two names apart there. A part that does not exist yet
     is a name of its own on every disk, and nothing below it exists.
 
+    A part that is a symbolic link or a junction ends the walk unlisted,
+    and None is returned: it may lead out of the repository, and the
+    caller's link check refuses it whatever the folder there holds (#1970).
+    One that loops, or cannot be read, is refused as a folder that cannot
+    be listed.
+
     A folder that exists and cannot be listed is refused: what it holds
     cannot be told apart from an alias. On a Mac OS Extended (HFS+) volume,
     which stores every name decomposed, a part written with a composed
@@ -100,10 +107,15 @@ def _aliased_part(root: Path, parts: tuple[str, ...]) -> int | None:
     folder = root
     for index, part in enumerate(parts):
         try:
+            if index and _is_link(folder):
+                # Followed only to find it loops or cannot be read; a link
+                # that leads anywhere is the caller's to refuse.
+                folder.stat()
+                return None
             listed = {entry.name for entry in folder.iterdir()}
         except (FileNotFoundError, NotADirectoryError):
-            # Not a folder: what it holds is refused by the caller's reader,
-            # and there is no name below it to alias.
+            # Not a folder, or a link to nothing: what it holds is refused by
+            # the caller, and there is no name below it to alias.
             return None
         except OSError:
             raise PlanError(
@@ -200,8 +212,17 @@ class OrchestrationSurface:
         # backstop now: Windows' resolve() still spells an existing folder as
         # it is on disk, should one appear between the listing and here.
         lexical = self.base.joinpath(*parts[len(prefix) :])
-        base = self.base.resolve()
-        repo = self.repo_root.resolve()
+        try:
+            base = self.base.resolve()
+            repo = self.repo_root.resolve()
+            resolved = lexical.resolve()
+        except (OSError, RuntimeError):
+            # A link loop: RuntimeError on Python 3.11, OSError after it.
+            raise PlanError(
+                f"'{rel_path}' cannot be resolved: a symbolic link or a junction "
+                "on the way loops or cannot be read. An orchestration_yml edit "
+                "writes through no link"
+            ) from None
         spelled = repo.joinpath(*PurePosixPath(self.path).parts)
         # Compared by parts, which compare case-sensitively everywhere: a
         # Windows `Path` compares without case, and there `resolve()` spells
@@ -219,7 +240,6 @@ class OrchestrationSurface:
                 "repository, through a symbolic link or a junction; an "
                 "orchestration_yml edit writes inside the repository only"
             )
-        resolved = lexical.resolve()
         try:
             reached = resolved.relative_to(base).as_posix()
         except ValueError:

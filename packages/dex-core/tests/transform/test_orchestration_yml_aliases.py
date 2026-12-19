@@ -456,3 +456,156 @@ def test_a_folder_that_cannot_be_listed_is_refused(tmp_path):
     finally:
         defs.chmod(0o755)
     assert surface.contained(DEFS) == tmp_path / DEFS
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0,
+    reason="a folder only an owner other than root can make unsearchable: POSIX",
+)
+def test_a_folder_that_can_be_listed_and_not_searched_is_refused(tmp_path):
+    """A folder that lists its names and lets none of them be read: the
+    name below it is refused as one that cannot be listed, never raised as
+    the permission error its link check meets reading it."""
+
+    defs = tmp_path / ORCH / "src/x/defs"
+    (defs / "y").mkdir(parents=True)
+    surface = OrchestrationSurface(repo_root=tmp_path, path=ORCH)
+    defs.chmod(0o644)
+    try:
+        with pytest.raises(
+            PlanError, match=r"^'orchestration/src/x/defs/y' cannot be listed"
+        ):
+            surface.contained(DEFS)
+    finally:
+        defs.chmod(0o755)
+    assert surface.contained(DEFS) == tmp_path / DEFS
+
+
+# --- a link on the way is refused as a link, before anything is listed (#1970) ------
+
+
+def _link_out(link: Path, target: Path, kind: str) -> None:
+    if kind == "junction":
+        if os.name != "nt":
+            pytest.skip("a junction is a Windows folder link")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+        return
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        pytest.skip("a symbolic link needs the symlink privilege on Windows")
+
+
+#: Where the link sits, and the start of the refusal the link check gives
+#: there, unchanged by #1970.
+LINKS = {
+    "defs_folder": (
+        f"{ORCH}/src/x/defs",
+        f"^'{ALIAS}' does not resolve to its own path, out of orchestration.path: "
+        "a symbolic link or a junction on the way",
+    ),
+    "orchestration_root": (
+        ORCH,
+        r"^orchestration\.path \('orchestration'\) resolves outside the repository, "
+        "through a symbolic link or a junction",
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+@pytest.mark.parametrize("held", ["alias", "no_match", "unlistable"])
+@pytest.mark.parametrize("where", sorted(LINKS))
+def test_a_path_through_a_link_out_is_refused_as_a_link_whatever_is_there(
+    tmp_path, monkeypatch, kind, held, where
+):
+    """Every disk: the folder a link leads to is never listed, so the path is
+    refused by the link check, with its own message, whatever that folder
+    holds: `y` on a disk that opens `Y` as `y` (listed, the alias refusal),
+    nothing `Y` names, or no permission to list it (listed, "cannot be
+    listed"). A symbolic link on every platform, a junction on Windows."""
+
+    if held == "unlistable" and (os.name == "nt" or os.geteuid() == 0):
+        pytest.skip("a folder only an owner other than root can make unlistable")
+    at, refusal = LINKS[where]
+    repo = tmp_path / "repo"
+    (repo / at).parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    if where == "orchestration_root":
+        # The edit's path below the root, so the outside folder holding
+        # `src/x/defs/y` is the one an alias check would reach.
+        (outside / "src/x/defs").mkdir(parents=True)
+        listed = outside / "src/x/defs"
+    else:
+        outside.mkdir()
+        listed = outside
+    if held != "no_match":
+        (listed / "y").mkdir()
+    _link_out(repo / at, outside, kind)
+    if held == "alias":
+        # The disk macOS has, on any runner, as in
+        # test_a_disk_that_aliases_and_keeps_the_spelling_is_refused.
+        real = os.path.lexists
+
+        def lexists(candidate) -> bool:
+            candidate = Path(candidate)
+            if real(candidate):
+                return True
+            try:
+                names = [entry.name for entry in candidate.parent.iterdir()]
+            except OSError:
+                return False
+            return any(_fold(name) == _fold(candidate.name) for name in names)
+
+        monkeypatch.setattr(os.path, "lexists", lexists)
+    surface = OrchestrationSurface(repo_root=repo, path=ORCH)
+    if held == "unlistable":
+        listed.chmod(0o311)
+    try:
+        with pytest.raises(PlanError, match=refusal):
+            surface.contained(ALIAS)
+    finally:
+        listed.chmod(0o755)
+    assert not list(outside.rglob("defs.yaml"))
+
+
+# --- a link that loops, or a resolve that fails, is refused (#1970) -----------------
+
+
+@pytest.mark.parametrize(
+    ("at", "path"), [(ORCH, SCHEDULE), (f"{ORCH}/src/x/defs", DEFS)]
+)
+def test_a_link_that_loops_on_the_way_is_refused(tmp_path, at, path):
+    """A link to itself: the walk stops at it without listing behind it,
+    and the path is refused rather than admitted (Python 3.13 resolves a
+    loop as far as it can) or raised (3.11's resolve() raises RuntimeError)."""
+
+    link = tmp_path / at
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(link.name, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        pytest.skip("a symbolic link needs the symlink privilege on Windows")
+    surface = OrchestrationSurface(repo_root=tmp_path, path=ORCH)
+    with pytest.raises(PlanError, match=f"^'{at}' cannot be listed"):
+        surface.contained(path)
+
+
+def test_a_path_that_cannot_be_resolved_is_refused(tmp_path, monkeypatch):
+    """Python 3.11's resolve() raises RuntimeError on a link loop, where
+    later ones raise OSError: either is a refusal, never raised."""
+
+    (tmp_path / DEFS).parent.mkdir(parents=True)
+    surface = OrchestrationSurface(repo_root=tmp_path, path=ORCH)
+
+    def loops(self, strict=False):
+        raise RuntimeError(f"Symlink loop from '{self}'")
+
+    monkeypatch.setattr(Path, "resolve", loops)
+    with pytest.raises(PlanError, match=f"^'{DEFS}' cannot be resolved"):
+        surface.contained(DEFS)
