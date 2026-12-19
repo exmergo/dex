@@ -1589,8 +1589,12 @@ and materializes nothing (#1887). The other tests such a name reaches still run
 naming `model` alone runs no test and still lets a model through. A job that
 reaches no held-out check is not built, nor its schedule, and the load logs it.
 A cron naming no day that
-exists (`0 3 31 2 *`, `0 3 31 4,6 *`) is refused by the reader, naming the job,
-since Dagster refuses a schedule on the 30th or 31st of February; one naming a
+exists (`0 3 31 2 *`, `0 3 31 4,6 *`) is refused by the reader, naming the job:
+one whose month is February alone and whose day is the 30th or the 31st alone
+(`0 3 31 2 MON`) because Dagster refuses that schedule when the code location
+loads, whatever the day of the week says, and one naming no day that exists
+with a bare `*` day of the week because it never fires, which Dagster itself
+accepts; one naming a
 day that exists with no tick in the coming year (`0 3 29 2 *`) is built and
 logged as never firing, which the load reads by whether the coming year
 holds a first tick, never by counting the year's ticks. A name Dagster
