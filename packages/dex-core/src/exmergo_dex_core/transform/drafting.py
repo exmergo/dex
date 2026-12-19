@@ -27,6 +27,7 @@ not drafted as non-null.
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -588,9 +589,33 @@ def read_declared(files: Mapping[str, str], model: str) -> dict[str, Any]:
         if versioned is None or item is None:
             return {}
         return _declared_from(mv.effective_entry(versioned.entry, item.item))
-    for path in sorted(files):
-        if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
-            continue
+    entry = _model_entries(files).get(model)
+    # The index is shared between calls: hand back a copy the caller may edit.
+    return copy.deepcopy(_declared_from(entry)) if entry is not None else {}
+
+
+_ENTRIES_CACHE: dict[tuple[tuple[str, int], ...], dict[str, dict[str, Any]]] = {}
+
+
+def _model_entries(files: Mapping[str, str]) -> dict[str, dict[str, Any]]:
+    """The first YAML entry of each model name, by path then position.
+
+    ``read_declared`` runs once per model over the same files; parsing every
+    schema file on each call made a file of N models cost N parses. The index is
+    memoised on the YAML content's hash, so a rewritten file is read afresh.
+    """
+
+    paths = sorted(
+        path
+        for path in files
+        if path.endswith((".yml", ".yaml")) and path != "dbt_project.yml"
+    )
+    key = tuple((path, hash(files[path])) for path in paths)
+    hit = _ENTRIES_CACHE.get(key)
+    if hit is not None:
+        return hit
+    index: dict[str, dict[str, Any]] = {}
+    for path in paths:
         try:
             parsed = yaml.safe_load(files[path])
         except yaml.YAMLError:
@@ -598,9 +623,12 @@ def read_declared(files: Mapping[str, str], model: str) -> dict[str, Any]:
         if not isinstance(parsed, dict):
             continue
         for entry in parsed.get("models") or []:
-            if isinstance(entry, dict) and entry.get("name") == model:
-                return _declared_from(entry)
-    return {}
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                index.setdefault(entry["name"], entry)
+    if len(_ENTRIES_CACHE) > 64:
+        _ENTRIES_CACHE.clear()
+    _ENTRIES_CACHE[key] = index
+    return index
 
 
 def _declared_from(entry: dict[str, Any]) -> dict[str, Any]:
