@@ -830,6 +830,34 @@ def test_a_job_zone_not_written_as_listed_is_refused_wherever_zoneinfo_finds_it(
     assert read.tz == "Europe/Rome"
 
 
+@pytest.mark.parametrize("tz", ["europe/rome", "utc", "america/new_york"])
+def test_a_model_zone_not_written_as_listed_is_refused_like_a_jobs(tz, monkeypatch):
+    # A model entry is held to the listed spelling a job is, wherever
+    # zoneinfo finds the name: the platform's own lookup set aside, as in
+    # the job test above, the rule alone refuses it and names the entry.
+    from exmergo_dex_core import orchestration_schedule
+
+    monkeypatch.setattr(orchestration_schedule, "valid_timezone", lambda value: value)
+    entry = (
+        "version: 1\nentries:\n  - model: orders\n    trigger: on_cron\n"
+        f'    cron: "0 3 * * *"\n    tz: {tz}\n'
+    )
+    with pytest.raises(ScheduleFileError) as raised:
+        load_schedule(entry)
+    assert "model orders" in str(raised.value)
+    assert "as the IANA database lists it" in str(raised.value)
+
+
+@pytest.mark.parametrize("tz", ["Europe/Rome", "UTC", "America/New_York"])
+def test_a_model_zone_written_as_listed_reads(tz):
+    entry = (
+        "version: 1\nentries:\n  - model: orders\n    trigger: on_cron\n"
+        f'    cron: "0 3 * * *"\n    tz: {tz}\n'
+    )
+    (read,) = load_schedule(entry).entries
+    assert read.tz == tz
+
+
 MARKER_ONLY_YML = """\
 version: 2
 models:
