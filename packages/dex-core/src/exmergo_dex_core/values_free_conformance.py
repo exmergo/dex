@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -376,7 +376,10 @@ _COVERAGE_RESOURCE = (
     "[].ephemeral",
     "[].tested",
     "[].own_tests",
-    *(f"[].own_tests.{kind}" for kind in ("generic", "singular", "unit", "freshness")),
+    *(
+        f"[].own_tests.{kind}"
+        for kind in ("generic", "singular", "unit", "freshness", "monitor")
+    ),
     "[].severity",
     "[].severity.error",
     "[].severity.warn",
@@ -400,6 +403,8 @@ _COVERAGE_RESOURCE = (
     "[].tests[].column",
     "[].tests[].name",
     "[].tests[].is_incremental",
+    # The claim id a rendered test carries (#1498): a hash, never a value.
+    "[].tests[].claim",
     "[].downstream_tests",
     "[].downstream_tests.count",
     "[].downstream_tests.on",
@@ -499,7 +504,7 @@ def _coverage_fields() -> frozenset[str]:
             paths |= _under(f"summary.{section}.{name}", *_RATIO[1:])
         paths |= _under(section, *_COVERAGE_RESOURCE[1:])
     paths.add("summary.models.ephemeral")
-    for kind in ("generic", "singular", "unit", "freshness"):
+    for kind in ("generic", "singular", "unit", "freshness", "monitor"):
         paths.add(f"summary.tests.by_kind.{kind}")
     paths |= {"summary.tests.by_kind", "summary.tests.by_severity"}
     paths |= {"summary.tests.by_severity.error", "summary.tests.by_severity.warn"}
@@ -639,6 +644,17 @@ def _coverage_fields() -> frozenset[str]:
         "[].verify[]",
         "[].also_declared_by",
         "[].also_declared_by[]",
+        "[].matched_by",
+    )
+    # Tests whose claim names no declared fact (#1498): names and claim ids.
+    paths.add("declarations.summary.stale_claims")
+    paths |= _under(
+        "declarations.stale_claims",
+        "[]",
+        "[].model",
+        "[].test",
+        "[].column",
+        "[].claim",
     )
     return _COMMON | frozenset(paths)
 
@@ -867,6 +883,114 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
     | _under("entities", "[]", "[].entity", "[].identifier")
     # The diagram's left-out package tables (#1494): identifiers and counts only.
     | _under("excluded", *_EXCLUDED),
+    # The manifest's graph and a plan's reach (#1765): ids, codes and counts.
+    # A population is its shape (form, filter columns, parent), never its rule
+    # or a filter's values; a test is its name and column, never its arguments.
+    "lineage": _COMMON
+    | frozenset(
+        {
+            "schema",
+            "schema_version",
+            "node_count",
+            "edge_count",
+            "elided_node_count",
+            "elided_edge_count",
+            "elided_test_count",
+            "elided_pii_count",
+            "full",
+        }
+    )
+    | _under(
+        "manifest",
+        ".project",
+        ".dbt_version",
+        ".generated_at",
+        ".stale",
+        ".newer_files",
+    )
+    | _under(
+        "selection",
+        ".selectors",
+        ".selectors[]",
+        ".upstream",
+        ".downstream",
+        ".unmatched",
+        ".unmatched[]",
+        ".selected_count",
+    )
+    | _under("schedule", ".read", ".reason_code")
+    | _under(
+        "nodes",
+        "[]",
+        "[].id",
+        "[].label",
+        "[].kind",
+        "[].package",
+        "[].path",
+        "[].materialization",
+        "[].selected",
+        "[].grain",
+        "[].grain[]",
+        "[].population",
+        "[].population.declared",
+        "[].population.form",
+        "[].population.filter_columns",
+        "[].population.filter_columns[]",
+        "[].population.parent",
+        "[].pii",
+        "[].pii[]",
+        "[].pii[].column",
+        "[].pii[].category",
+        "[].pii[].confidence",
+        "[].pii[].sources",
+        "[].pii[].sources[]",
+        "[].tests",
+        "[].tests.count",
+        "[].tests.items",
+        "[].tests.items[]",
+        "[].tests.items[].kind",
+        "[].tests.items[].test",
+        "[].tests.items[].column",
+        "[].plan",
+        "[].plan.role",
+        "[].plan.evidence",
+        "[].plan.evidence[]",
+        "[].plan.evidence[].check",
+        "[].plan.evidence[].state",
+        "[].plan.evidence[].verdict",
+        "[].plan.evidence[].compared_at",
+        "[].plan.evidence[].reason_code",
+        "[].plan.evidence[].result",
+        "[].plan.evidence[].invocation_id",
+        "[].plan.evidence[].generated_at",
+        "[].plan.evidence[].completed_at",
+        "[].plan.evidence[].verified_for_plan",
+    )
+    | _under("edges", "[]", "[].from", "[].to", "[].kind")
+    | _under(
+        "plan",
+        ".plan_id",
+        ".source",
+        ".applied",
+        ".reach",
+        ".reach.bounded",
+        ".reach.reason_codes",
+        ".reach.reason_codes[]",
+        ".unplaced",
+        ".unplaced[]",
+        ".not_drawn",
+        ".not_drawn[]",
+        ".counts",
+        ".counts.roles",
+        ".counts.roles.edited",
+        ".counts.roles.reached",
+        ".counts.roles.outside",
+        ".counts.evidence",
+        ".counts.evidence.compared",
+        ".counts.evidence.refused",
+        ".counts.evidence.built",
+        ".counts.evidence.unchecked",
+    ),
 }
 
 
@@ -1292,6 +1416,364 @@ class ValuesFreeContract:
         assert any("result_mode" in w for w in unpinned.config.load_warnings)
 
     # --- the tripwire ---------------------------------------------------------
+
+    def test_lineage_names_nodes_and_never_a_value(self) -> None:
+        """``explore lineage`` over a manifest carrying the sentinels (#1765).
+
+        Composed from a manifest rather than the engine, since the command reads
+        a dbt project's manifest and this suite carries none. The sentinels sit
+        wherever a manifest holds a value: a population's rule and filter
+        values, a test's name and arguments, descriptions, ``meta`` and SQL. A
+        plan document marks the model edited, so the evidence half is read too.
+        """
+
+        from types import SimpleNamespace
+
+        from .explore.lineage import PlanInput, compose
+
+        value = SENTINELS[0]
+        model = "model.shop.orders"
+        manifest = {
+            "metadata": {"project_name": "shop"},
+            "nodes": {
+                model: {
+                    "unique_id": model,
+                    "resource_type": "model",
+                    "name": "orders",
+                    "package_name": "shop",
+                    "original_file_path": "models/orders.sql",
+                    "description": f"orders {value}",
+                    "raw_code": f"select '{value}' as status",
+                    "config": {
+                        "materialized": "table",
+                        "meta": {
+                            "x": value,
+                            "dex": {
+                                "grain": ["status"],
+                                "population": {
+                                    "rule": f"only {value}",
+                                    "filters": [
+                                        {"column": "status", "includes": [value]}
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                    "columns": {
+                        "status": {
+                            "name": "status",
+                            "description": value,
+                            "config": {"meta": {"contains_pii": True}},
+                        }
+                    },
+                    "depends_on": {"nodes": ["source.shop.raw.orders"]},
+                },
+                "test.shop.accepted": {
+                    "resource_type": "test",
+                    "name": f"accepted_values_orders_status__{value}",
+                    "attached_node": model,
+                    "column_name": "status",
+                    "test_metadata": {
+                        "name": "accepted_values",
+                        "kwargs": {"values": [value]},
+                    },
+                    "config": {"enabled": True},
+                    "depends_on": {"nodes": [model]},
+                },
+            },
+            "sources": {
+                "source.shop.raw.orders": {
+                    "unique_id": "source.shop.raw.orders",
+                    "resource_type": "source",
+                    "name": "orders",
+                    "source_name": "raw",
+                    "package_name": "shop",
+                    "description": value,
+                    "depends_on": {"nodes": []},
+                }
+            },
+            "semantic_models": {
+                "semantic_model.shop.orders": {
+                    "unique_id": "semantic_model.shop.orders",
+                    "resource_type": "semantic_model",
+                    "name": "orders",
+                    "package_name": "shop",
+                    "description": value,
+                    "depends_on": {"nodes": [model]},
+                }
+            },
+            "metrics": {
+                "metric.shop.paid": {
+                    "unique_id": "metric.shop.paid",
+                    "resource_type": "metric",
+                    "name": "paid",
+                    "package_name": "shop",
+                    "filter": {"where_sql_template": f"status = '{value}'"},
+                    "depends_on": {"nodes": ["semantic_model.shop.orders"]},
+                }
+            },
+        }
+        edit = SimpleNamespace(
+            path="models/orders.sql",
+            kind="model_sql",
+            op="upsert",
+            old_content_hash="h",
+        )
+        result = compose(
+            manifest,
+            plan=PlanInput("p1", [edit]),
+            full=True,
+            result_mode=ResultMode.VALUES_FREE,
+        )
+        envelope = to_envelope(result)
+        self.assert_no_sentinel(envelope.model_dump(mode="json"))
+        assert _unknown_paths("lineage", envelope.data) == []
+        roles = {node["id"]: node["plan"]["role"] for node in envelope.data["nodes"]}
+        assert roles[model] == "edited"
+        assert roles["metric.shop.paid"] == "reached"
+
+    def test_diagnose_codes_names_codes_and_never_a_value(
+        self, warehouse: Path, tmp_path: Path
+    ) -> None:
+        """``DexEngine.diagnose_codes`` over a failing test on the sentinel table
+        (#1730), the one way to diagnose on an engine pinned to the mode.
+
+        A ``unique`` test on ``customers.tier`` fails, since every tier repeats;
+        the incident comes from the caller's own source, as the Dagster sensor
+        hands it, so no Elementary table is needed. The diagnosis reads the
+        source relation itself, and its result, serialized as Dagster gets it,
+        carries no sentinel. ``maintain diagnose`` itself stays refused.
+        """
+
+        from datetime import UTC
+
+        from .maintain.incident_sources import ExtraSource
+        from .maintain.incidents import SourceHistory
+        from .maintain.observations import Observation, RunRef, Subject
+
+        root = tmp_path / "repo"
+        (root / "target").mkdir(parents=True)
+        (root / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+        model = "model.shop.stg_customers"
+        test = "test.shop.unique_stg_customers_tier.0a1b2c"
+        source = "source.shop.raw.customers"
+        manifest = {
+            "metadata": {"project_name": "shop", "adapter_type": "duckdb"},
+            "nodes": {
+                model: {
+                    "unique_id": model,
+                    "resource_type": "model",
+                    "package_name": "shop",
+                    "name": "stg_customers",
+                    "database": "sentinel",
+                    "schema": "main",
+                    "config": {"enabled": True},
+                    "depends_on": {"nodes": [source]},
+                },
+                test: {
+                    "unique_id": test,
+                    "resource_type": "test",
+                    "package_name": "shop",
+                    "name": "unique_stg_customers_tier",
+                    "column_name": "tier",
+                    "config": {"enabled": True, "severity": "ERROR"},
+                    "test_metadata": {
+                        "name": "unique",
+                        "kwargs": {"column_name": "tier"},
+                    },
+                    "depends_on": {"nodes": [model]},
+                    "attached_node": model,
+                },
+            },
+            "sources": {
+                source: {
+                    "unique_id": source,
+                    "resource_type": "source",
+                    "package_name": "shop",
+                    "source_name": "raw",
+                    "name": SENTINEL_TABLE,
+                    "identifier": SENTINEL_TABLE,
+                    "database": "sentinel",
+                    "schema": "main",
+                }
+            },
+            "macros": {},
+            "disabled": {},
+        }
+        (root / "target" / "manifest.json").write_text(json.dumps(manifest))
+        now = datetime.now(UTC).replace(microsecond=0)
+        runs = (
+            RunRef(run="run-1", sequence=1, at=now - timedelta(hours=2)),
+            RunRef(run="run-2", sequence=2, at=now - timedelta(hours=1)),
+        )
+        observations = tuple(
+            Observation(
+                subject=Subject.of(test),
+                test=test,
+                outcome=outcome,  # type: ignore[arg-type]
+                source="dagster",
+                run=run.run,
+                sequence=run.sequence,
+                at=run.at,
+            )
+            for run, outcome in zip(runs, ("good", "bad"), strict=True)
+        )
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        # The host's engine, over a project this test writes: the dbt project
+        # is found from the repository root.
+        engine.repo_root = str(root)
+
+        result = engine.diagnose_codes(
+            extra=[
+                ExtraSource(
+                    "dagster", observations, SourceHistory(name="dagster", runs=runs)
+                )
+            ],
+            exclusive=True,
+        )
+
+        [diagnosis] = result.diagnoses
+        assert [c.kind for c in diagnosis.causes] == ["duplicate_load"]
+        self.assert_no_sentinel(result.model_dump(mode="json", by_alias=True))
+        self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
+        with pytest.raises(ValuesFreeError) as refused:
+            engine.diagnose()
+        assert refused.value.code is ValuesFreeCode.COMMAND_NOT_VALUES_FREE
+
+    def test_observe_codes_reads_counts_and_digests_and_never_a_value(
+        self, warehouse: Path
+    ) -> None:
+        """``DexEngine.observe_codes`` over the sentinel table's timestamp
+        (#1729), the probe the Dagster source observation sensor runs on an
+        engine pinned to the mode: each rung's reading, serialized, carries no
+        sentinel, and neither does any ledger row or cache it wrote."""
+
+        from dataclasses import asdict
+
+        from .orchestration_observe import ObservedSource
+
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        sources = [
+            ObservedSource(
+                unique_id="source.shop.main.customers",
+                database=None,
+                schema="main",
+                name=SENTINEL_TABLE,
+                rung=rung,  # type: ignore[arg-type]
+                column=column,
+                previous_bound=bound,
+            )
+            for rung, column, bound in (
+                # Kept from 1906, so the compared window holds every row and
+                # its seconds sum is computed from every sentinel timestamp.
+                ("scan", "last_seen", -2_000_000_000),
+                ("pruned", "last_seen", None),
+                ("metadata", "last_seen", None),
+                ("scan", "signup_date", None),
+                # A column holding sentinels as text: refused as not temporal,
+                # and the refusal names no value.
+                ("scan", "email", None),
+            )
+        ]
+        readings = engine.observe_codes(
+            sources, now=datetime(2030, 1, 2, 12, tzinfo=UTC)
+        )
+
+        assert [r.status for r in readings[:4]] == ["read"] * 4
+        assert readings[0].previous is not None and readings[0].previous.rows > 0
+        assert readings[4].status == "unchecked"
+        self.assert_no_sentinel([asdict(r) for r in readings])
+        self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
+
+    def test_verify_codes_reads_codes_and_counts_and_never_a_value(
+        self, warehouse: Path, tmp_path: Path
+    ) -> None:
+        """``DexEngine.verify_codes`` over a model built on the sentinel table
+        (#1728), the Dex verify checks the Dagster component runs on an engine
+        pinned to the mode: a unit whose out-of-range extremes are sentinels, a
+        filter listing one, a documented column the table lacks, and a
+        deadline over sentinel timestamps. Each entry, serialized, carries no
+        sentinel, and neither does any ledger row or cache it wrote; the unit
+        claim fails, so the values were read and withheld, not missed."""
+
+        from .verify_claims import Cadence, verify_claims
+
+        project = tmp_path / "project"
+        (project / "target").mkdir(parents=True)
+        (project / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+        relation = f'"sentinel"."main"."{SENTINEL_TABLE}"'
+        parent = f'"sentinel"."main"."{SENTINEL_CHILD_TABLE}"'
+
+        def column(name: str, **dex: Any) -> dict[str, Any]:
+            return {"name": name, "config": {"meta": {"dex": dex}}}
+
+        model = {
+            "name": SENTINEL_TABLE,
+            "resource_type": "model",
+            "package_name": "shop",
+            "relation_name": relation,
+            "compiled_code": f"select * from {parent}",  # noqa: S608
+            "depends_on": {"nodes": ["source.shop.main.orders"]},
+            "config": {
+                "materialized": "table",
+                "meta": {
+                    "dex": {
+                        "grain": ["id"],
+                        "population": {
+                            "filters": [{"column": "tier", "includes": ["ZQ7X_GOLD"]}]
+                        },
+                    }
+                },
+            },
+            "columns": {
+                c["name"]: c
+                for c in (
+                    column("id"),
+                    column("email"),
+                    column("ghost"),
+                    column("tier"),
+                    column("score", unit="fraction"),
+                    column(
+                        "last_seen",
+                        role="time",
+                        freshness={
+                            "deadline": "00:00",
+                            "timezone": "UTC",
+                            "basis": "capture",
+                        },
+                    ),
+                )
+            },
+        }
+        manifest = {
+            "metadata": {"project_name": "shop"},
+            "nodes": {f"model.shop.{SENTINEL_TABLE}": model},
+            "sources": {
+                "source.shop.main.orders": {
+                    "name": SENTINEL_CHILD_TABLE,
+                    "resource_type": "source",
+                    "relation_name": parent,
+                }
+            },
+        }
+        (project / "target" / "manifest.json").write_text(json.dumps(manifest))
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        # The component's engine reads the repository's dbt project.
+        engine.repo_root = str(project)
+        claims = verify_claims(manifest)
+        entries = [
+            entry
+            for cadence in Cadence
+            for entry in engine.verify_codes(claims, cadence=cadence)
+        ]
+
+        codes = {f.code for e in entries for f in e.findings}
+        assert {"unit_out_of_range", "column_missing"} <= codes, codes
+        self.assert_no_sentinel([e.metadata() for e in entries])
+        self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
 
     def test_coverage_names_tests_and_never_their_arguments(self) -> None:
         """``maintain coverage`` over a manifest carrying the sentinels (#1280).

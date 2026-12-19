@@ -43,6 +43,8 @@ from ..connect import _profile_scalar
 from ..dbt_project import (
     PROFILES_FILE,
     duckdb_target_path,
+    is_motherduck_path,
+    motherduck_path_database,
     target_auth_method,
     target_identifiers,
     target_role,
@@ -92,11 +94,21 @@ _DRIFT_FIELDS: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("dev_schema", "trino.dev_schema", "schema"),
     ),
     "duckdb": (("path", "duckdb.path", "path"),),
+    # dbt-duckdb builds on MotherDuck through an `md:<database>` path (#1816);
+    # the path is compared as that spelling, never as a file.
+    "motherduck": (
+        ("database", "motherduck.database", "path"),
+        ("dev", "motherduck.dev", "schema"),
+    ),
 }
+
+# The profile ``type`` a connector's dbt adapter reads, where it is not the
+# connector's own name: MotherDuck builds through dbt-duckdb (#1816).
+_PROFILE_TYPES = {"motherduck": "duckdb"}
 
 # Connectors whose identifiers are case-insensitive, so DBT_DEV and dbt_dev are
 # the same namespace and must not be reported as drift.
-_CASE_FOLDING = {"snowflake", "trino"}
+_CASE_FOLDING = {"snowflake", "trino", "motherduck"}
 
 
 def _resolve_declared_path(declared: str, base_dir: Path) -> Path:
@@ -120,6 +132,7 @@ def check(
     store: ExploreStore | None = None,
     connection: ConnectionSource | None = None,
     env: dict | os._Environ | None = None,
+    writes: bool = True,
 ) -> list[str]:
     """Refuse a dev target that has drifted or does not exist. Returns warnings.
 
@@ -131,7 +144,8 @@ def check(
     ``store`` and ``connection`` reach the probe connection, which is a second one
     alongside any the caller already holds. See :func:`preflight_opener` for why
     each matters; omitting either degrades the whole preflight to a note rather
-    than running it.
+    than running it. ``writes`` is false for a dbt run that only reads (a
+    plan's compile), where a token that cannot write still serves.
     """
 
     from ..connect import assert_deployment_supported
@@ -149,6 +163,8 @@ def check(
     drift_warnings = _assert_no_drift(
         project, target, config, profile, repo_root, env=env
     )
+    if config.connector == "motherduck":
+        _assert_build_token(project, target, env, writes=writes)
     return [
         *drift_warnings,
         *_assert_build_cap_reachable(project, target, config),
@@ -157,6 +173,7 @@ def check(
             target,
             config,
             preflight_opener(repo_root, store, config, connection),
+            repo_root,
         ),
     ]
 
@@ -226,7 +243,16 @@ def target_output(project: Path, target: str) -> dict:
         profiles = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except Exception:
         return {}
-    for profile in profiles.values():
+    if not isinstance(profiles, dict):
+        return {}
+    from ..motherduck_token import project_profile_name
+
+    # The project's own profile, as dbt reads it; another profile's output of
+    # the same name answers only where the project names none Dex can read.
+    name = project_profile_name(project)
+    own = profiles.get(name) if name is not None else None
+    candidates = [own] if isinstance(own, dict) else list(profiles.values())
+    for profile in candidates:
         if not isinstance(profile, dict):
             continue
         output = (profile.get("outputs") or {}).get(target)
@@ -320,10 +346,14 @@ def _assert_no_drift(
     config_rel = f"{DEX_DIR}/{CONFIG_FILE}"
     profile_rel = _relative(project / PROFILES_FILE, repo_root)
 
+    if config.connector != "motherduck":
+        _refuse_motherduck_output(profile, target, profile_rel, env, config_rel)
     profile_type = profile.get("type")
     if profile_type:
         profile_type_resolved = _profile_scalar(profile_type, env) or profile_type
-        if profile_type_resolved != config.connector:
+        if profile_type_resolved != _PROFILE_TYPES.get(
+            config.connector, config.connector
+        ):
             raise DevTargetError(
                 f"{config_rel} and {profile_rel} disagree about the connector: "
                 f"config.yml says connector: {config.connector}, {PROFILES_FILE} "
@@ -361,6 +391,9 @@ def _assert_no_drift(
             continue
         want = getattr(target_config, attribute, None)
         raw_got = profile.get(profile_key)
+        if config.connector == "motherduck" and profile_key == "schema":
+            # dbt-duckdb builds into `main` when the output names no schema.
+            raw_got = "main" if raw_got is None else raw_got
         if want is None or raw_got is None:
             continue
         if "{{" in str(raw_got):
@@ -376,6 +409,20 @@ def _assert_no_drift(
         else:
             got = str(raw_got)
 
+        if config.connector == "motherduck" and attribute == "database":
+            database = motherduck_path_database(got)
+            if database is not None and database.lower() == str(want).lower():
+                continue
+            what = (
+                "a MotherDuck database"
+                if is_motherduck_path(got)
+                else "a local file, not MotherDuck"
+            )
+            divergent.append(
+                f"  {config_key}: {want} (the profile's path should be md:{want})\n"
+                f"  {PROFILES_FILE} {target}.{profile_key}: {got} ({what})"
+            )
+            continue
         if config.connector == "duckdb" and attribute == "path":
             want_resolved = _resolve_declared_path(str(want), config_base)
             got_resolved = _resolve_declared_path(str(got), profile_base)
@@ -398,8 +445,97 @@ def _assert_no_drift(
             + "\n".join(divergent)
             + "\nedit one to match the other, then re-run (dex never rewrites a "
             "profile you may have hand-edited)"
+            + _motherduck_output_hint(config, target)
         )
     return warnings
+
+
+def _refuse_motherduck_output(
+    profile: dict[str, str],
+    target: str,
+    profile_rel: str,
+    env: dict | os._Environ,
+    config_rel: str,
+) -> None:
+    """dbt builds on MotherDuck only under ``connector: motherduck`` (#1816),
+    where the build is priced against it. Any other connector's profile output
+    whose path is an ``md:`` or ``motherduck:`` target is refused by name: dbt
+    would open it writable, and nothing would price what it runs there."""
+
+    raw = profile.get("path")
+    if raw is None:
+        return
+    path = (_profile_scalar(raw, env) or str(raw)) if "{{" in str(raw) else str(raw)
+    if is_motherduck_path(path):
+        raise DevTargetError(
+            f"{profile_rel} target '{target}' names MotherDuck as its path, but "
+            f"{config_rel} does not say connector: motherduck, so nothing would "
+            "price a build there. Set connector: motherduck and "
+            "motherduck.database, then run `transform init` again, or point the "
+            "output at a local file"
+        )
+
+
+def _assert_build_token(
+    project: Path,
+    target: str,
+    env: dict | os._Environ | None,
+    *,
+    writes: bool,
+) -> None:
+    """The token dbt will build with exists and can write (#1818), checked
+    before dbt starts. With none, dbt-duckdb would start the extension's
+    interactive browser login; with a read-scaling one, every write fails
+    inside dbt on a replica that rejects it."""
+
+    from ..connect import MotherDuckTokenMissingError
+    from ..motherduck_pricing import TOKEN_VARIABLES
+    from ..motherduck_token import build_token, declared_token_variable
+
+    output = target_output(project, target)
+    token = build_token(output, env, target=target)
+    if token is None:
+        variable = declared_token_variable(output)
+        wanted = (
+            f"{variable}, which the output reads with env_var"
+            if variable is not None
+            else f"{' or '.join(TOKEN_VARIABLES)}"
+        )
+        raise MotherDuckTokenMissingError(
+            f"no MotherDuck token for dbt's '{target}' output: set {wanted} "
+            "(a read/write token). Dex never starts dbt without one, because "
+            "the extension would start an interactive browser login instead"
+        )
+    if writes and token.kind == "read_scaling":
+        raise DevTargetError(
+            f"the MotherDuck token dbt would build with ({token.origin}) is a "
+            "read-scaling token, which reads a replica and cannot write: a "
+            "build with it fails inside dbt. Use a read/write token for builds; "
+            "a read-scaling one still serves Dex's reads"
+        )
+
+
+def _motherduck_output_hint(config: DexConfig, target: str) -> str:
+    """The dev output ``transform init`` renders for MotherDuck (#1816), for a
+    profile that drifted from it. A profile written before then points at the
+    local mirror, and init never touches an existing project, so the output is
+    spelled out: by hand, or as a ``profiles_yml`` edit through ``transform
+    plan``. It names the token's variable, never a token, and states the token
+    line in words: written as ``key: value`` the envelope masks it."""
+
+    md = config.motherduck
+    if config.connector != "motherduck" or md is None:
+        return ""
+    return (
+        f". Under connector: motherduck dbt builds on MotherDuck itself; the "
+        f"{target} output transform init renders is:\n"
+        f"    type: duckdb\n"
+        f'    path: "md:{md.database}"\n'
+        f"    schema: {md.dev or 'dbt_dev'}\n"
+        "with motherduck_token under its settings set to "
+        "`{{ env_var('MOTHERDUCK_TOKEN') }}`, quoted. Write it by hand, or as a "
+        "profiles_yml edit through `transform plan`"
+    )
 
 
 def _assert_namespace_exists(
@@ -407,6 +543,7 @@ def _assert_namespace_exists(
     target: str,
     config: DexConfig,
     open_probe: Callable[[str], tuple[object | None, str | None]],
+    repo_root: Path | str = ".",
 ) -> list[str]:
     """What dbt cannot create for itself is fatal; what it can create is not.
 
@@ -422,7 +559,7 @@ def _assert_namespace_exists(
     """
 
     if config.connector == "duckdb":
-        return _duckdb_namespace(project, target)
+        return _duckdb_namespace(project, target, config, repo_root)
     if config.connector == "snowflake":
         return _snowflake_namespace(project, config, open_probe)
     if config.connector == "databricks":
@@ -437,6 +574,8 @@ def _assert_namespace_exists(
         return _clickhouse_namespace(project, target, config, open_probe)
     if config.connector == "trino":
         return _trino_namespace(project, config, open_probe)
+    if config.connector == "motherduck":
+        return _motherduck_namespace(project, config, open_probe)
     return []
 
 
@@ -558,7 +697,12 @@ def seed_relation_columns(
     return read
 
 
-def _duckdb_namespace(project: Path, target: str) -> list[str]:
+def _duckdb_namespace(
+    project: Path,
+    target: str,
+    config: DexConfig | None = None,
+    repo_root: Path | str = ".",
+) -> list[str]:
     """A duckdb target whose file does not exist yet is legitimate when the
     project builds everything from models, but a project reading from ``sources:``
     would get a fresh empty database and then fail every source relation with a
@@ -566,7 +710,23 @@ def _duckdb_namespace(project: Path, target: str) -> list[str]:
     out; the source-less case only warns."""
 
     db_path = duckdb_target_path(project, target)
-    if db_path is None or db_path.exists():
+    if db_path is None:
+        return []
+    mirror = config.motherduck if config is not None else None
+    if mirror is not None and _resolve_declared_path(
+        str(db_path), project
+    ) == _resolve_declared_path(mirror.mirror_relative, Path(repo_root)):
+        # The mirror is a copy `dex mirror` replaces whole on every refresh,
+        # and dbt builds on MotherDuck (#1816): a build in it would be lost to
+        # the next refresh, or leave a file `dex mirror` refuses as not its own.
+        raise DevTargetError(
+            f"the dev target database {db_path} is the local mirror of "
+            f"MotherDuck database '{mirror.database}', which `dex mirror` "
+            "replaces on every refresh. dbt builds on MotherDuck: set "
+            "connector: motherduck and point the profile's path at "
+            f"md:{mirror.database}"
+        )
+    if db_path.exists():
         return []
     if _declares_sources(project):
         raise DevTargetError(
@@ -844,6 +1004,56 @@ def _trino_namespace(
             "in .dex/config.yml (and the profile's database) at a writable catalog"
         )
     return list(warnings)
+
+
+def _motherduck_namespace(
+    project: Path,
+    config: DexConfig,
+    open_probe: Callable[[str], tuple[object | None, str | None]],
+) -> list[str]:
+    """Free: catalog metadata MotherDuck serves without an instance query.
+
+    dbt-duckdb creates the dev schema but never the database (#1819), so a
+    database the token cannot open is refused with its name, and a missing dev
+    schema is a note: dbt creates it on the first build.
+    """
+
+    md = config.motherduck
+    if md is None:
+        return []
+    dev = md.dev or "dbt_dev"
+    opened, note = open_probe("motherduck")
+    if opened is None:
+        if note and "MotherDuckConnectionError" in note:
+            # MotherDuck refused the database itself, with the token dbt builds
+            # with too: dbt would fail the same way, after it started.
+            raise DevTargetError(
+                f"could not open MotherDuck database '{md.database}' with the "
+                "token Dex found. dbt creates the dev schema but never the "
+                f"database, so create MotherDuck database {md.database} "
+                f"(CREATE DATABASE {md.database}) or point motherduck.database, "
+                "and the "
+                "profile's path, at one the token can read"
+            )
+        return [note] if note else []
+    adapter: Any = opened
+    try:
+        exists = adapter.dev_schema_exists(dev)
+    except Exception as exc:
+        raise DevTargetError(
+            f"{exc}. dbt creates the dev schema but never the database, so "
+            f"create MotherDuck database {md.database} (CREATE DATABASE "
+            f"{md.database}) or point motherduck.database, and the profile's "
+            "path, at one the token can read"
+        ) from exc
+    finally:
+        adapter.close()
+    if not exists:
+        return [
+            f"dev schema {dev} does not exist in MotherDuck database "
+            f"{md.database}; dbt will create it on the first build"
+        ]
+    return []
 
 
 def _identity_refusal(

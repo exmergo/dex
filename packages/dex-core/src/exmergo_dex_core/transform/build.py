@@ -26,12 +26,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
 from pydantic import BaseModel
@@ -51,6 +52,7 @@ from ..dbt_project import load as load_project
 from ..envelope import Cost, EstimateQuality, Paradigm, redact
 from ..errors import DexError, PrerequisiteError
 from ..guards.cost_guard import UPTIME_LINE, preflight
+from ..manifest_paths import posix
 from ..value_mask import mask_values
 from .artifact_runtime import (
     DEFAULT_ARTIFACT_POLICY,
@@ -106,6 +108,57 @@ class ProdTargetRefusedError(DexError):
 
 class DbtRunError(DexError):
     pass
+
+
+class DbtStoppedAtBudgetError(DbtRunError):
+    """dbt ran for all the confirmed budget left for it and Dex stopped it
+    (#1817). ``seconds`` is how long it ran, on the wall clock: what the
+    connector settles the stopped run at, since no artifact says more."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        seconds: float,
+        stop: Any = None,
+        finished: Sequence[float] = (),
+    ) -> None:
+        super().__init__(message)
+        self.seconds = seconds
+        #: What the connector's ``on_deadline`` hook reported, where it has one.
+        self.stop = stop
+        #: The execution time of each node dbt reported finished before it was
+        #: stopped, read from its output: a stopped run writes no run results.
+        self.finished = tuple(finished)
+
+
+#: The dbt log events that report one finished node with its execution time.
+_NODE_RESULT_EVENTS = frozenset(
+    {"LogModelResult", "LogTestResult", "LogSeedResult", "LogSnapshotResult"}
+)
+
+
+def finished_execution_times(stdout: str | None) -> list[float]:
+    """The execution time of each node a ``--log-format json`` dbt output
+    reports finished, in the order it printed them. Lines that are not such an
+    event are skipped, so a run cut off mid-line still reads."""
+
+    times: list[float] = []
+    for line in (stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        info, data = event.get("info"), event.get("data")
+        if not isinstance(info, dict) or not isinstance(data, dict):
+            continue
+        if info.get("name") not in _NODE_RESULT_EVENTS:
+            continue
+        with contextlib.suppress(TypeError, ValueError):
+            times.append(float(data.get("execution_time") or 0.0))
+    return times
 
 
 def assert_dev_target(
@@ -166,6 +219,8 @@ def build(
     full_refresh: bool = False,
     run_cwd: Path | None = None,
     seed_history_directory: Path | None = None,
+    budget_seconds: float | None = None,
+    on_deadline: Callable[[], Any] | None = None,
 ) -> tuple[dict[str, Any], Cost]:
     """Run ``dbt build`` against a dev target, gated. Returns (summary, cost).
 
@@ -211,6 +266,12 @@ def build(
     ``dbt seed --full-refresh`` right before the build, and the summary says so
     under ``full_refresh``. Injected like ``dev_target_check``, and for the same
     reason; without it the build runs as it always has.
+
+    ``budget_seconds`` is what is left of the confirmed budget for a connector
+    whose dbt adapter Dex cannot hand a server-side cap (#1817): dbt is held to
+    it on the wall clock and stopped there, raising
+    :class:`DbtStoppedAtBudgetError`, after ``on_deadline`` has had its chance
+    to stop dbt's statement on the warehouse. Ignored where ``runner`` is given.
     """
 
     assert_dev_target(target, configured_target, prod=prod_target)
@@ -329,8 +390,19 @@ def build(
     # against whatever directory the caller happened to launch from.
     # A cold checkout builds a copy and keeps cwd at the real project, for the
     # relative DuckDB path the comment above is about (see `ShadowRun`).
-    run = runner or _default_runner(
-        timeout, run_cwd or project, env=_build_env(connector, paradigm, ceiling)
+    # Where no server-side cap carries the budget (#1817), the runner holds
+    # dbt to what is left of it and stops it there.
+    run = runner or (
+        watched_runner(
+            min(timeout, budget_seconds),
+            run_cwd or project,
+            env=_build_env(connector, paradigm, ceiling),
+            on_deadline=on_deadline,
+        )
+        if budget_seconds is not None
+        else _default_runner(
+            timeout, run_cwd or project, env=_build_env(connector, paradigm, ceiling)
+        )
     )
     stale: list[dict[str, Any]] = []
     # A requested full refresh rebuilds every seed the build selects, stale or
@@ -602,17 +674,23 @@ def _seeds_to_refresh(
     return [stale[unique_id] for unique_id in sorted(stale) if unique_id in listed]
 
 
-def _exact_seed(node: dict[str, Any]) -> str:
-    """A dbt selection matching this one seed and nothing else.
+def exact_node_selector(node: Mapping[str, Any]) -> str:
+    """A dbt selection matching this one manifest node and nothing else.
 
     dbt's fqn method also matches an fqn without its package and as a prefix,
-    which reaches a same-named seed in another package or the seeds in a
+    which reaches a same-named node in another package or the nodes in a
     directory of the same name, so the package and the file name pin it.
     """
 
     fqn = [str(part) for part in node["fqn"]]
-    name = Path(node["original_file_path"]).name
+    name = Path(str(node["original_file_path"])).name
     return f"package:{fqn[0]},fqn:{'.'.join(fqn)},file:{name}"
+
+
+def _exact_seed(node: dict[str, Any]) -> str:
+    """A dbt selection matching this one seed and nothing else."""
+
+    return exact_node_selector(node)
 
 
 @contextlib.contextmanager
@@ -822,6 +900,10 @@ _CHILD_ENV_WITHHELD = (
     "DEX_TEST_CH_CLOUD_API_SECRET",
     # The hosted Semantic Layer token belongs to dex's own GraphQL client.
     "DBT_SL_TOKEN",
+    # The test suite's MotherDuck token. `MOTHERDUCK_TOKEN` and
+    # `motherduck_token` reach dbt, which builds on MotherDuck (#1816), as
+    # every other connector's credential does.
+    "DEX_TEST_MOTHERDUCK_TOKEN",
     # Source-forge and agent-host tokens.
     "GITHUB_TOKEN",
     "GH_TOKEN",
@@ -1900,6 +1982,27 @@ def _is_templated(value: Any) -> bool:
     return isinstance(value, str) and ("{{" in value or "{%" in value)
 
 
+def _link_directory(place: Path, real: Path) -> None:
+    """Make ``place`` resolve to the directory ``real``.
+
+    A symbolic link where the platform makes one. Windows refuses one to a
+    process without the symlink privilege unless Developer Mode is on (WinError
+    1314), so there it falls back to a directory junction, which needs no
+    privilege and resolves the same path. Removing the copy removes the junction
+    and leaves the package it points to: ``shutil.rmtree`` does not descend into
+    a junction (Python 3.8 and later).
+    """
+
+    try:
+        place.symlink_to(real, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi  # Windows only, and only reached there
+
+        _winapi.CreateJunction(str(real), str(place))
+
+
 def _keep_local_packages_reachable(shadow: Path, project: Path) -> bool:
     """Make each relative ``local:`` package resolve from the copy. True if the
     lockfile had to go.
@@ -1932,7 +2035,7 @@ def _keep_local_packages_reachable(shadow: Path, project: Path) -> bool:
                 continue
             if place.is_relative_to(boundary):
                 place.parent.mkdir(parents=True, exist_ok=True)
-                place.symlink_to(real, target_is_directory=True)
+                _link_directory(place, real)
             else:
                 entry["local"] = str(real)
                 changed = True
@@ -2003,7 +2106,15 @@ def _compare_installed(project: Path, shadow: Path) -> dict[str, Any]:
 
     installed = packages_dir(project)
     fresh = packages_dir(shadow)
-    linked = _linked_packages(installed, fresh)
+    # dbt links a `local:` package where the platform makes a link and copies it
+    # where it does not (Windows without the symlink privilege), and a copy looks
+    # like any installed package: the lockfile says which ones are local.
+    local = {
+        str(entry["name"])
+        for entry in _locked_packages(shadow)
+        if entry["source"] == "local" and entry["name"]
+    }
+    linked = sorted(set(_linked_packages(installed, fresh)) | local)
     if not installed.is_dir():
         return {
             "compared": False,
@@ -2163,6 +2274,33 @@ _COMPILE_TIMEOUT_SECONDS = 300.0
 _PRICED_RESOURCE_TYPES = {"model", "snapshot", "test"}
 
 
+#: The ``cost.unpriced`` codes a build's own pricing names (#1099), beside the
+#: Elementary package's (#1309). ``build_nodes``: compiled nodes the connector
+#: could not price, usually because a cold dev target does not hold their
+#: inputs yet, or every node where the connector exposes no estimator.
+#: ``verification``: ``--verify`` statements that could not be priced upfront,
+#: which the build prices again after it runs and offers if they do not fit.
+UNPRICED_BUILD_NODES = "build_nodes"
+UNPRICED_VERIFICATION = "verification"
+
+
+class BuildEstimate(NamedTuple):
+    """What :func:`compile_estimate` priced, and what it could not.
+
+    ``total``, ``per_node`` and ``notes`` are what they always were.
+    ``complete`` is false where any node the build runs is missing from
+    ``total``, and ``excluded`` names each node the connector could not price,
+    so a caller learns the estimate is a floor without reading the note that
+    says so (#1099).
+    """
+
+    total: float
+    per_node: dict[str, float]
+    notes: list[str]
+    complete: bool = True
+    excluded: tuple[str, ...] = ()
+
+
 def compile_estimate(
     project_dir: Path | str,
     adapter: Any,
@@ -2176,7 +2314,7 @@ def compile_estimate(
     overhead: float = 0.0,
     artifact_directory: Path | str | None = None,
     full_refresh: bool = False,
-) -> tuple[float, dict[str, float], list[str]]:
+) -> BuildEstimate:
     """Price a ``dbt build`` upfront, for free, by dry-running its compiled SQL.
 
     ``dbt compile`` renders every node's fully-compiled SQL against the dev
@@ -2187,16 +2325,18 @@ def compile_estimate(
     heuristic on the compute-time connectors). The per-node estimates are summed
     into a whole-build total in the connector's paradigm unit.
 
-    Returns ``(total, per_node, notes)``. ``per_node`` maps each priced node's
+    Returns a :class:`BuildEstimate`. ``per_node`` maps each priced node's
     short name to its estimate (the breakdown the confirm handshake surfaces);
-    ``notes`` explains anything left out, so nothing is silently dropped.
+    ``notes`` explains anything left out, so nothing is silently dropped, and
+    ``complete`` and ``excluded`` say the same in structured form.
 
     Degrades rather than fabricates: a node whose compiled SQL cannot be priced
     (a downstream model referencing a dev relation an earlier layer has not built
     yet, an unparseable statement) is skipped and summarized in ``notes``, so on
     a cold dev target the total is an honest partial floor rather than a failure.
     ``query_estimate`` is a duck-typed convention, not part of the ``Adapter``
-    protocol, so an adapter that does not expose it yields ``(0.0, {}, [note])``.
+    protocol, so an adapter that does not expose it yields a zero total with a
+    note, and ``complete`` false.
 
     ``overhead`` is what the warehouse bills the build as a whole rather than
     any node (Snowflake's resume minimum and idle tail), quoted by the caller
@@ -2225,11 +2365,7 @@ def compile_estimate(
     )
     estimator = getattr(adapter, "query_estimate", None)
     if estimator is None and not approved_functions:
-        return (
-            0.0,
-            {},
-            ["connector exposes no estimator; build cost not priced upfront"],
-        )
+        return _unestimated()
 
     _compile_project(
         project,
@@ -2244,13 +2380,20 @@ def compile_estimate(
             artifacts, dialect=adapter.dialect, approved_functions=approved_functions
         )
     if estimator is None:
-        return (
-            0.0,
-            {},
-            ["connector exposes no estimator; build cost not priced upfront"],
-        )
+        return _unestimated()
 
     compiled = _compiled_nodes(artifacts)
+    if compiled is None:
+        lines = {UPTIME_LINE: overhead} if overhead > 0 else {}
+        return BuildEstimate(
+            max(overhead, 0.0),
+            lines,
+            [
+                "dbt compile left no run_results.json or manifest.json to price "
+                "the build from; build cost not priced upfront"
+            ],
+            complete=False,
+        )
     total = 0.0
     per_node: dict[str, float] = {}
     skipped: list[str] = []
@@ -2289,7 +2432,20 @@ def compile_estimate(
     if overhead > 0:
         per_node[UPTIME_LINE] = overhead
         total += overhead
-    return total, per_node, notes
+    return BuildEstimate(
+        total, per_node, notes, complete=not skipped, excluded=tuple(skipped)
+    )
+
+
+def _unestimated() -> BuildEstimate:
+    """A connector with no estimator: nothing is priced, so nothing is complete."""
+
+    return BuildEstimate(
+        0.0,
+        {},
+        ["connector exposes no estimator; build cost not priced upfront"],
+        complete=False,
+    )
 
 
 def unpriced_elementary_work(
@@ -2562,10 +2718,22 @@ def dynamic_bound_nodes(
     return bounded
 
 
-def _compiled_nodes(artifacts: Path) -> list[tuple[str, str]]:
-    """The (label, compiled SQL) of each priced node dbt just compiled."""
+def _compiled_nodes(artifacts: Path) -> list[tuple[str, str]] | None:
+    """The (label, compiled SQL) of each priced node dbt just compiled.
 
+    ``None`` where the compile left no ``run_results.json`` or
+    ``manifest.json`` to read, so a caller cannot take "nothing to price" for
+    "everything priced" (#1099).
+    """
+
+    if not _compile_artifacts_present(artifacts):
+        return None
     return [(label, code) for label, _node, code in _priced_manifest_nodes(artifacts)]
+
+
+def _compile_artifacts_present(artifacts: Path) -> bool:
+    paths = artifact_paths(artifacts)
+    return paths.run_results.is_file() and paths.manifest.is_file()
 
 
 def _priced_manifest_nodes(artifacts: Path) -> list[tuple[str, dict[str, Any], str]]:
@@ -2725,6 +2893,114 @@ def _build_env(
     return {**_child_environ(), **overrides}
 
 
+def _stop_tree(process: subprocess.Popen) -> None:
+    """Stop a dbt process and everything beneath it. On Windows the venv's
+    ``dbt.exe`` is a launcher that runs Python as its own child, which a plain
+    kill leaves running, still holding its connection; ``taskkill /T`` ends the
+    tree. Elsewhere dbt runs in a session of its own, ended as a group."""
+
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
+                [str(system / "taskkill.exe"), "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+    else:
+        import signal
+
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        process.kill()
+
+
+def watched_runner(
+    budget_seconds: float,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    *,
+    on_deadline: Callable[[], Any] | None = None,
+) -> Runner:
+    """A runner that holds every dbt invocation it runs to one deadline,
+    ``budget_seconds`` of wall clock from now, and stops dbt there (#1817).
+
+    For a connector whose dbt adapter carries no server-side cap Dex can set
+    per build (MotherDuck: dbt-duckdb has no statement timeout), this is the
+    cap. Wall clock bounds compute from above on a connector that bills
+    statement time, except where a minimum per statement makes many short
+    statements bill more than they ran, which the settlement accounts for and
+    the cap cannot. The deadline spans the invocations, so a seed reload
+    before the build draws on the same budget the build does.
+
+    ``on_deadline`` runs at the deadline while dbt is still alive, before it is
+    stopped: the connector's chance to stop dbt's statement on the warehouse,
+    which ending the client does not do (MotherDuck runs it on until it
+    notices the disconnect). What it returns rides on the error as ``stop``."""
+
+    deadline = time.monotonic() + budget_seconds
+
+    def stopped(stop: Any = None, out: str | None = None) -> DbtStoppedAtBudgetError:
+        return DbtStoppedAtBudgetError(
+            f"dbt ran for {budget_seconds:g}s, all the confirmed budget left for "
+            "it, and Dex stopped it. Nothing on the warehouse caps a statement "
+            "this dbt adapter runs, so stopping dbt is the cap",
+            seconds=budget_seconds,
+            stop=stop,
+            finished=finished_execution_times(out),
+        )
+
+    def run(argv: list[str]) -> subprocess.CompletedProcess:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise stopped()
+        options: dict[str, Any] = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+            if sys.platform == "win32"
+            else {"start_new_session": True}
+        )
+        # The argv is engine-built (dbt executable + validated target/paths),
+        # never raw user input, and shell=False.
+        process = subprocess.Popen(  # noqa: S603
+            argv,
+            cwd=str(cwd),
+            env=env if env is not None else _child_environ(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **options,
+        )
+        try:
+            stdout, stderr = process.communicate(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            stop = None
+            out: str | None = None
+            try:
+                if on_deadline is not None:
+                    with contextlib.suppress(Exception):
+                        stop = on_deadline()
+            finally:
+                # Even a Ctrl-C while the hook waits on the warehouse ends dbt:
+                # it runs in its own process group, out of the terminal's reach.
+                _stop_tree(process)
+                with contextlib.suppress(
+                    subprocess.TimeoutExpired, OSError, ValueError
+                ):
+                    out, _ = process.communicate(timeout=30)
+            raise stopped(stop, out) from None
+        except BaseException:
+            _stop_tree(process)
+            raise
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+    return run
+
+
 def _default_runner(
     timeout: float, cwd: Path, env: dict[str, str] | None = None
 ) -> Runner:
@@ -2828,7 +3104,10 @@ def _failed_node(completed: subprocess.CompletedProcess) -> tuple[str, str] | No
         tail = mask_values(clean[found.end() :])
         rest = [part.strip() for part in tail.splitlines() if part.strip()]
         reason = rest[0] if rest else found.group(0)
-        return found.group(1).strip(), redact(mask_values(reason))[:300]
+        # dbt names the file with the platform's separator (``models\x.sql`` on
+        # Windows); the manifest's ``original_file_path`` it is matched to, and
+        # the ``path:`` selector it is excluded by, both read POSIX.
+        return posix(found.group(1).strip()), redact(mask_values(reason))[:300]
     return None
 
 

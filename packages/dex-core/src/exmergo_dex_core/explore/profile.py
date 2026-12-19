@@ -40,7 +40,7 @@ from ..config import PIIOverrideMatcher
 from ..errors import WarehouseQueryError
 from ..guards import elementary_values
 from ..progress import ProgressReporter
-from ..semantic_types import list_element
+from ..semantic_types import UNPLACEABLE, list_element, spelled
 
 # approx_count_distinct error observed in practice reaches ~14% in both
 # directions at tens of thousands of rows (27,044 approx on 26,599 unique;
@@ -363,15 +363,37 @@ def _is_string_type(data_type: str) -> bool:
     return _base_is_string_type(data_type)
 
 
+def _is_composite_type(data_type: str) -> bool:
+    """Whether the type spells a container, not a scalar: a list (``ARRAY<T>``,
+    ``T[]``), a struct (``STRUCT<...>``, ``RECORD``), a map (``MAP<...>``), or
+    any other spelling in ``semantic_types.UNPLACEABLE``. The element spelling
+    can carry a numeric hint (``ARRAY<INT64>``), so this is checked before any
+    hint match, never after it. The list check runs on the raw spelling
+    through ``list_element``, which already matches every ``T[]`` and ``T[N]``
+    spelling first: ``spelled`` strips parameters, so a parameterized array
+    (``DECIMAL(10,2)[]``) or a fixed-size one (``INTEGER[3]``) never ends
+    with ``[]`` after it, and no separate suffix check is needed.
+    """
+
+    if list_element(data_type) is not None:
+        return True
+    name = spelled(data_type)
+    return name.startswith(UNPLACEABLE)
+
+
 def is_numeric_type(data_type: str) -> bool:
     """Whether a connector's raw column type is numeric (integer, decimal, or
     float). Substring-matched against ``_NUMERIC_HINTS`` so it holds across
     dialects (DuckDB BIGINT/HUGEINT, BigQuery INT64/FLOAT64/NUMERIC, Snowflake
     NUMBER, Postgres double precision). Booleans and temporals are excluded
     first, because ``INTERVAL`` and ``BOOL`` would otherwise match the ``INT``
-    hint. Shared so numeric-feature selection for `explore cluster` and min/max
-    safety stay single-sourced on one hint set."""
+    hint, and composite spellings before that, because ``ARRAY<INT64>`` or
+    ``STRUCT<x INT64>`` would otherwise match it through the element. Shared
+    so numeric-feature selection for `explore cluster` and min/max safety stay
+    single-sourced on one hint set."""
 
+    if _is_composite_type(data_type):
+        return False
     upper = data_type.upper()
     if any(h in upper for h in _BOOLEAN_HINTS + _TEMPORAL_HINTS):
         return False
@@ -570,9 +592,11 @@ def is_min_max_safe(data_type: str, pii: PIIFlag | None) -> bool:
 
     if pii is not None:
         return False
+    if _is_composite_type(data_type):
+        return False
     upper = data_type.upper()
     return (
-        any(h in upper for h in _NUMERIC_HINTS)
+        is_numeric_type(data_type)
         or any(h in upper for h in _TEMPORAL_HINTS)
         or any(h in upper for h in _BOOLEAN_HINTS)
     )
@@ -1210,7 +1234,7 @@ def profile(
             composite_keys=composite_keys,
             key_evidence=composite_probe.evidence,
             data_quality=data_quality,
-            profiled_at=datetime.now(UTC).isoformat(),
+            profiled_at=_profiled_at(adapter),
         )
         if progress is not None:
             progress.advance()
@@ -1802,3 +1826,28 @@ def _is_closed_enumeration(aggregate: ColumnAggregate, row_count: int | None) ->
     if not non_null:
         return False
     return (distinct / non_null) <= _ENUM_MAX_DISTINCT_FRACTION
+
+
+def _profiled_at(adapter: object) -> str:
+    """When the data a profile describes was read from its source.
+
+    Now, on a warehouse. An adapter reading a copy says how old the copy is
+    with ``data_as_of`` (the local mirror of a MotherDuck database is as old as
+    its last refresh), and the profile takes that date where it is earlier: its
+    evidence, a PII flag's confidence included, is that old however recently
+    the scan ran, and every freshness and newer-profile comparison downstream
+    then reads the data's age and not the scan's.
+    """
+
+    now = datetime.now(UTC)
+    as_of = getattr(adapter, "data_as_of", None)
+    if as_of:
+        try:
+            stamp = datetime.fromisoformat(str(as_of))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            if stamp < now:
+                return stamp.isoformat()
+        except ValueError:
+            pass
+    return now.isoformat()

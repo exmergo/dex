@@ -60,7 +60,14 @@ from .session_cap import (
     moot_write_warning,
     parse_session_ceiling_cap,
 )
-from .storage import ExploreStore, MemoryStore, Store, StoreContext, build_store
+from .storage import (
+    ExploreStore,
+    MemoryStore,
+    Store,
+    StoreContext,
+    build_store,
+    lock_scope_of,
+)
 from .values_free import (
     ResultMode,
     ValuesFreeCode,
@@ -70,6 +77,8 @@ from .values_free import (
 )
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from .adapters.base import Adapter
     from .adapters.project import (
         EditableProject,
@@ -81,6 +90,7 @@ if TYPE_CHECKING:
         ClusterResult,
         DiagramResult,
         InventoryResult,
+        LineageResult,
         MapResult,
         ProfileResult,
         QueryBatchResult,
@@ -90,6 +100,9 @@ if TYPE_CHECKING:
         SemanticQueryResult,
         SemanticValuesResult,
     )
+    from .graph_check import GraphCheckResult
+    from .maintain.diagnosis_codes import DiagnoseCodesResult
+    from .maintain.incident_sources import ExtraSource
     from .maintain.results import (
         CoverageResult,
         DiagnoseResult,
@@ -99,9 +112,12 @@ if TYPE_CHECKING:
         SnapshotResult,
         VerifyResult,
     )
+    from .maintain.verify_codes import VerifyCheckCodes
     from .onboarding import SetupResult
+    from .orchestration_observe import ObservedSource, ProbeReading
     from .references import ReferencesResult
     from .semantic_source import SemanticCatalogSource
+    from .transform.orchestration_eject import EjectResult
     from .transform.plans import PlanEdit
     from .transform.results import (
         ApplyResult,
@@ -125,6 +141,7 @@ if TYPE_CHECKING:
         RepairResult,
     )
     from .transform.semantic import DefinitionEdit
+    from .verify_claims import Cadence, VerifyClaim
 
 
 class DexEngine:
@@ -200,6 +217,12 @@ class DexEngine:
     ``decline_session_ceiling`` answer, and no config write lifts spend above
     it. Like ``result_mode`` it is never read from ``config``, and every result
     reports it as ``session_ceiling_cap``.
+
+    Neither is read from the environment either: the engine never reads
+    ``DEX_RESULT_MODE`` or ``DEX_SESSION_CEILING_CAP``. Those two variables are
+    the ``dex`` CLI's, which passes them in here. A library caller pins both by
+    passing them, as a Dagster code location's component does for its own
+    engine (:mod:`.dagster.component`).
     """
 
     def __init__(
@@ -459,6 +482,10 @@ class DexEngine:
                 connection=self.connection,
             )
             adapter = self._adapter_instance
+            if getattr(self, "_mirror_of", None):
+                # The mirror holds the data as of its last refresh; a profile
+                # taken on it is dated so (explore/profile.py).
+                adapter.data_as_of = self._mirror_as_of
         else:
             adapter = self._adapter_instance
             outgoing = command_args.cost_gate(adapter)
@@ -672,6 +699,7 @@ class DexEngine:
             ),
             "clickhouse": lambda t: bool(t and (t.host or t.database)),
             "trino": lambda t: bool(t and t.host),
+            "motherduck": lambda t: bool(t and t.database),
         }
         target = getattr(self.config, connector, None)
         if configured.get(connector, lambda _t: False)(target):
@@ -725,9 +753,13 @@ class DexEngine:
                     if raw.is_absolute() or self.repo_root is None
                     else Path(self.repo_root) / raw
                 )
-            if path is not None:
+            if path is not None and not str(path).strip().lower().startswith(
+                ("md:", "motherduck:")
+            ):
+                # A MotherDuck spelling is refused before it opens (#822); shown
+                # as typed rather than resolved into a local path it never was.
                 path = str(Path(path).resolve())
-            return compact(path=path)
+            return compact(path=path, mirror_of=getattr(self, "_mirror_of", None))
         if connector == "bigquery":
             return compact(
                 project=getattr(adapter, "project", None)
@@ -776,6 +808,14 @@ class DexEngine:
                 host=getattr(adapter, "host", None)
                 or getattr(configured, "host", None),
                 catalogs=shown(self.scopes or getattr(configured, "catalogs", None)),
+            )
+        if connector == "motherduck":
+            # The database and schemas only, never the md: connection string,
+            # which is where a token would sit if one were ever put there.
+            return compact(
+                database=getattr(configured, "database", None),
+                schemas=shown(self.scopes or getattr(configured, "schemas", None)),
+                instance=getattr(configured, "instance", None),
             )
         return {}
 
@@ -1068,13 +1108,88 @@ class DexEngine:
 
         def run() -> ConnectResult:
             adapter = self._adapter("connect test")
+            scope = lock_scope_of(self.store)
             return ConnectResult(
                 capabilities=adapter.capabilities(),
                 cost=command_args.preflight_cost(adapter),
                 result_mode=mode,
+                lock_scope=scope.value if scope is not None else None,
             )
 
         return call_withholding(mode, run)
+
+    def mirror(self, *, attach_target: str | None = None) -> Any:
+        """Create or refresh the local DuckDB mirror of the configured
+        MotherDuck database (#1793). Priced and confirmed like any billed
+        command; refused in values-free mode, which it was not reviewed for.
+        ``attach_target`` replaces ``md:<database>`` and exists for tests."""
+
+        from .mirror.commands import run_mirror
+        from .values_free import require_allowed
+
+        # A held connection may be reading the mirror this replaces; closing it
+        # first lets the rename land (Windows refuses a file held open) and the
+        # next command reopen the refreshed file rather than the old one. Done
+        # before any refusal, so neither a refusal nor a failure here can report
+        # an earlier command's spend as its own.
+        self.close()
+        self._last_spend = None
+        require_allowed(self.result_mode, "mirror")
+        return run_mirror(self, attach_target=attach_target)
+
+    def serve_from_mirror(self, *, required: bool = True) -> None:
+        """Switch this engine onto the local mirror of the configured MotherDuck
+        database (#822), for an ``explore`` or ``maintain`` read that
+        ``motherduck.read_from: mirror`` sends there.
+
+        The config becomes :func:`connect.mirror_view`, a DuckDB view of the
+        same project, so the read runs unchanged and free. ``--scope`` is
+        refused by name rather than dropped: it narrows a billed read, and the
+        mirror is a local file holding only the allowlisted schemas. With
+        ``required``, a mirror that has not been written yet is refused naming
+        `dex mirror`.
+        """
+
+        from .errors import PrerequisiteError, RequestError
+
+        target = self.config.motherduck
+        if target is None:
+            return
+        if self.scopes:
+            raise RequestError(
+                "--scope does not apply here: this command runs on the local "
+                f"mirror of MotherDuck database '{target.database}' "
+                f"({target.mirror_relative}), which is free and holds only the "
+                "allowlisted schemas. Drop --scope"
+            )
+        if self.path is not None:
+            raise RequestError(
+                "--path does not apply to the motherduck connector; the mirror "
+                "is motherduck.mirror.path in .dex/config.yml"
+            )
+        path = connect.mirror_path(self.config, self.repo_root or ".")
+        if required and (path is None or not path.is_file()):
+            raise PrerequisiteError(
+                f"this command runs on the local mirror of MotherDuck database "
+                f"'{target.database}' ({target.mirror_relative}), which does not "
+                "exist yet. Run `dex mirror` to see what the copy costs, then "
+                "`dex mirror --confirm` to write it, or unset "
+                "motherduck.read_from to read MotherDuck live"
+            )
+        self.close()
+        self._last_spend = None
+        refreshed_at = connect.mirror_refreshed_at(self.config, self.repo_root or ".")
+        view = connect.mirror_view(self.config)
+        self.config = view
+        self._declared = view
+        self.connector = None
+        self._mirror_of = target.database
+        # One cache for both reads of the same database: the mirror's profiles
+        # are the live database's, under the same identifiers.
+        from .storage.mirror_view import mirror_cache_view
+
+        self._mirror_as_of = refreshed_at
+        self.store = mirror_cache_view(self.store, live="motherduck")
 
     # --- explore --------------------------------------------------------------
     #
@@ -1318,6 +1433,47 @@ class DexEngine:
             result_mode=mode,
         )
 
+    def lineage(
+        self,
+        select: Sequence[str] | str | None = None,
+        *,
+        upstream: int | bool | None = None,
+        downstream: int | bool | None = None,
+        for_plan: str | None = None,
+        for_plan_document: Any = None,
+        full: bool = False,
+        result_mode: ResultMode | str | None = None,
+    ) -> LineageResult:
+        """The project graph from the dbt manifest, and what a plan reached (#1765).
+
+        Free and connectionless: it reads the manifest on disk, the exploration
+        cache (PII flags) and, with a plan, the plan store and the run artifacts.
+        ``select`` takes dbt selection syntax (a string or a list); ``upstream``
+        and ``downstream`` add the selection's ancestors or descendants, all of
+        them with ``True`` or within that many hops. ``for_plan`` (a stored plan
+        id) or ``for_plan_document`` (an exported plan document) marks each node
+        edited, reached or outside, with its evidence. Returns the envelope the
+        CLI prints; its payload validates against
+        :func:`~.explore.lineage.schema`.
+        """
+
+        from .explore import lineage as lineage_mod
+
+        mode = self.resolve_result_mode(result_mode)
+        selection = [select] if isinstance(select, str) else list(select or [])
+        return call_withholding(
+            mode,
+            lineage_mod.lineage,
+            self,
+            selection,
+            upstream=upstream,
+            downstream=downstream,
+            for_plan=for_plan,
+            for_plan_document=for_plan_document,
+            full=full,
+            result_mode=mode,
+        )
+
     # The two semantic methods import from `explore.semantic.commands`, not from
     # `explore.commands`: on the hosted backend dbt Cloud renders and executes the
     # SQL, so this is the one guarded surface that needs no dialect engine and no
@@ -1400,25 +1556,51 @@ class DexEngine:
 
         return maintain.snapshot(self, project_only=project_only)
 
-    def check(self, objects: list[str] | None = None) -> DriftResult:
+    def check(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.check(self, objects)
+        return maintain.check(self, objects, include_elementary=include_elementary)
 
-    def schema_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def schema_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.schema_drift(self, objects)
+        return maintain.schema_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
-    def volume_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def volume_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.volume_drift(self, objects)
+        return maintain.volume_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
-    def grain_drift(self, objects: list[str] | None = None) -> DriftResult:
+    def grain_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        include_elementary: bool = False,
+    ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.grain_drift(self, objects)
+        return maintain.grain_drift(
+            self, objects, include_elementary=include_elementary
+        )
 
     def semantic_drift(self, objects: list[str] | None = None) -> DriftResult:
         from .maintain import commands as maintain
@@ -1497,6 +1679,9 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         invocations: int | None = None,
+        extra: Sequence[ExtraSource] = (),
+        exclusive: bool = False,
+        manifest: Mapping[str, Any] | None = None,
     ) -> DiagnoseResult:
         """Each open incident on the selected models' tests, diagnosed (#1475).
 
@@ -1507,11 +1692,95 @@ class DexEngine:
         what was ruled out and the window no recorded state covers. On a billed
         connector the incident read and then the checks each raise
         :class:`~.guards.cost_guard.ConfirmationRequiredError` before they scan.
+
+        ``extra`` folds incident sources the caller read itself (the Dagster
+        sensor's check history), alone with ``exclusive``, and ``manifest`` is
+        a manifest the caller holds: the route that rebuilds, in full, a
+        diagnosis :meth:`diagnose_codes` made from the same history.
         """
 
         from .maintain import diagnose
 
-        return diagnose.diagnose(self, objects, invocations=invocations)
+        return diagnose.diagnose(
+            self,
+            objects,
+            invocations=invocations,
+            extra=extra,
+            exclusive=exclusive,
+            manifest=manifest,
+        )
+
+    def diagnose_codes(
+        self,
+        objects: list[str] | None = None,
+        *,
+        extra: Sequence[ExtraSource] = (),
+        exclusive: bool = False,
+        manifest: Mapping[str, Any] | None = None,
+    ) -> DiagnoseCodesResult:
+        """:meth:`diagnose`, reduced to codes, counts and manifest identifiers
+        (#1730): the ``dex_diagnosis`` entries the Dagster diagnosis sensor
+        writes, versioned as ``dex.dagster.diagnosis`` 1.
+
+        The one way to diagnose on an engine pinned to values-free mode, where
+        :meth:`diagnose` is refused. ``extra`` folds sources the caller read
+        itself (the sensor's Dagster check history), alone with ``exclusive``;
+        ``manifest`` is the manifest the caller holds. On a billed connector it
+        runs only with a committed ``budget.ceiling``. A refusal is a
+        :class:`~.maintain.diagnosis_codes.DiagnoseCodesError` carrying a code
+        and nothing else.
+        """
+
+        from .maintain import diagnose
+
+        return diagnose.diagnose_codes(
+            self, objects, extra=extra, exclusive=exclusive, manifest=manifest
+        )
+
+    def observe_codes(
+        self,
+        sources: Sequence[ObservedSource],
+        *,
+        now: datetime | None = None,
+    ) -> list[ProbeReading]:
+        """Each observed source's probe, reduced to counts and digests (#1729):
+        what the Dagster source observation sensor decides new data by.
+
+        Runs on an engine pinned to values-free mode, inside its reduced
+        scope. Every statement goes through the query firewall and the cost
+        gate; on a billed connector it runs only with a committed
+        ``budget.ceiling``. A source that could not be read is returned
+        ``unchecked`` with a reason code, never as no new data. See
+        :mod:`.orchestration_observe`.
+        """
+
+        from .orchestration_observe import observe
+
+        return observe(self, sources, now=now)
+
+    def verify_codes(
+        self,
+        claims: Sequence[VerifyClaim],
+        *,
+        cadence: Cadence,
+        artifacts: str | Path | None = None,
+    ) -> list[VerifyCheckCodes]:
+        """:meth:`verify`, one entry of codes and counts per claim (#1728): the
+        ``dex_verify`` entries the Dex Dagster component's asset checks write,
+        versioned as ``dex.dagster.verify`` 1.
+
+        Runs the classes ``cadence`` holds for ``claims``' models: the free
+        ones read only metadata and free counts; the paid ones run on a billed
+        connector only with a committed ``budget.ceiling``, else every claim is
+        ``unchecked`` with ``no_committed_budget``. ``artifacts`` is the dbt
+        artifact directory whose manifest is judged. A claim verify did not
+        measure is ``unchecked`` with a reason code, never a pass. See
+        :mod:`.maintain.verify_codes`.
+        """
+
+        from .maintain.verify_codes import verify_codes
+
+        return verify_codes(self, claims, cadence=cadence, artifacts=artifacts)
 
     # --- transform --------------------------------------------------------
     #
@@ -1561,6 +1830,7 @@ class DexEngine:
         path: str | None = None,
         layered_schemas: bool = False,
         in_place: bool = False,
+        orchestrator: str | None = None,
     ) -> InitResult:
         from .transform import commands as transform
 
@@ -1571,6 +1841,7 @@ class DexEngine:
             path=path,
             layered_schemas=layered_schemas,
             in_place=in_place,
+            orchestrator=orchestrator,
         )
 
     def plan(
@@ -1737,6 +2008,36 @@ class DexEngine:
         from . import references as references_mod
 
         return references_mod.run(self, names, kind=kind, full=full, usage=usage)
+
+    def graph_check(
+        self, graph_file: str | None = None, *, full: bool = False
+    ) -> GraphCheckResult:
+        """The reference index compared with the graph that runs (#1714): the
+        dbt manifest on disk, or ``graph_file``, a graph an orchestrator wrote
+        (:mod:`.graph_check`). Each edge on one side only, as identifiers and
+        codes. Repo-only and free on every connector: no connection, no dbt."""
+
+        from . import graph_check as graph_check_mod
+
+        return graph_check_mod.run(self, graph_file, full=full)
+
+    def orchestration(
+        self, action: str = "eject", *, component: str | None = None
+    ) -> EjectResult:
+        """``transform orchestration eject`` (#1751): one stored plan that
+        replaces the Dex component's ``defs.yaml`` with Python ``@dbt_assets``
+        the team owns, and marks the orchestration project ejected. ``component``
+        names the component's folder where the project holds more than one.
+        Repo-only and free: no Dagster import, no dbt, no connection."""
+
+        from .transform import orchestration_eject
+
+        if action not in orchestration_eject.EJECT_ACTIONS:
+            raise ValueError(
+                "transform orchestration takes an action: "
+                + ", ".join(orchestration_eject.EJECT_ACTIONS)
+            )
+        return orchestration_eject.eject(self, component=component)
 
     def rename(
         self,
@@ -2126,11 +2427,24 @@ _VALUES_FREE_METHODS = frozenset(
         "relationships",
         "map",
         "diagram",
+        "lineage",
         "query",
         "query_batch",
         "query_across",
         "semantic_list",
         "coverage",
+        # Returns codes, counts and manifest identifiers by its type alone
+        # (`maintain.diagnosis_codes`, #1730), running `maintain diagnose` inside
+        # `values_free.reduced_scope`; the command itself stays refused.
+        "diagnose_codes",
+        # Returns counts and digests by its type alone (`orchestration_observe`,
+        # #1729), its statements held to the values-free shape, running inside
+        # `values_free.reduced_scope`.
+        "observe_codes",
+        # Returns one entry of codes, counts and manifest identifiers per claim
+        # by its type alone (`maintain.verify_codes`, #1728), running `maintain
+        # verify` inside `values_free.reduced_scope`.
+        "verify_codes",
         # The engine's own plumbing.
         "resolve_result_mode",
         "connection_provenance",
@@ -2153,6 +2467,11 @@ def _refused_in_values_free(name: str, method: Any) -> Any:
     @functools.wraps(method)
     def guarded(self: DexEngine, *args: Any, **kwargs: Any) -> Any:
         if self.result_mode is ResultMode.VALUES_FREE:
+            # A refused call spends nothing, so it must not report an earlier
+            # command's spend as its own on a reused engine: settle and drop
+            # what the last command held first.
+            self.close()
+            self._last_spend = None
             raise ValuesFreeError(
                 ValuesFreeCode.COMMAND_NOT_VALUES_FREE, command=f"DexEngine.{name}"
             )

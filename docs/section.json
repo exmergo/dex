@@ -48,6 +48,7 @@
               "cli/maintain",
               "cli/config",
               "cli/demo",
+              "cli/mirror",
               "cli/procedure",
               "cli/feedback"
             ]
@@ -62,6 +63,7 @@
               "connectors/redshift",
               "connectors/postgres",
               "connectors/clickhouse",
+              "connectors/motherduck",
               "connectors/trino"
             ]
           },
@@ -96,9 +98,11 @@
             "group": "Integration contracts",
             "pages": [
               "reference/command-contract",
+              "reference/command-reference",
               "reference/project-formats",
               "reference/storage-backends",
-              "reference/host-integration"
+              "reference/host-integration",
+              "reference/orchestration"
             ]
           },
           {

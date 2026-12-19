@@ -89,6 +89,20 @@ when you need more of the cached objects and columns.
 
 </Accordion>
 
+<Accordion title="Show the project's lineage">
+
+```bash
+dex explore lineage --select metric:revenue --upstream
+```
+
+The result lists the dbt project's sources, models, seeds, snapshots, semantic
+models and metrics, with typed edges, read from the manifest. It does not query
+the warehouse. Add `--for-plan <plan-id>` to see which nodes a plan edited and
+reached, and whether each one was compared or built. A node nothing checked is
+marked `unchecked`, with the reason.
+
+</Accordion>
+
 ## Continue
 
 Use the evidence to [transform a model](/dex/guides/transform). For selection

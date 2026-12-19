@@ -874,26 +874,12 @@ def test_parent_materialization_at_the_incident(
         assert held["reason"] == reason
 
 
-@pytest.mark.parametrize(
-    ("materialized", "recorded", "passing", "reason"),
-    [
-        ("table", "table", "table", None),
-        ("view", "table", "table", None),
-        ("view", "view", "view", "child_reads_live"),
-        ("view", "view", None, "child_reads_live"),
-        ("table", "table", "view", "child_materialization_changed"),
-        ("view", None, None, "child_materialization_unknown"),
-        ("ephemeral", None, None, "child_materialization_unknown"),
-        ("ephemeral", "table", "table", "child_materialization_unknown"),
-    ],
-)
-def test_a_late_seed_is_a_cause_only_for_a_stored_child(
+def _late_seed(
     tmp_path: Path,
     materialized: str,
     recorded: str | None,
     passing: str | None,
-    reason: str | None,
-):
+) -> tuple[Path, Path]:
     test = "test.shop.relationships_dim_status_status_code__status_codes.5e6f7a"
     manifest = _manifest()
     manifest["nodes"][DIM]["config"]["materialized"] = materialized
@@ -937,6 +923,30 @@ def test_a_late_seed_is_a_cause_only_for_a_stored_child(
                 [DIM],
             )
         con.execute("DELETE FROM main.status_codes WHERE status_code = 1")
+    return root, warehouse
+
+
+@pytest.mark.parametrize(
+    ("materialized", "recorded", "passing", "reason"),
+    [
+        ("table", "table", "table", None),
+        ("view", "table", "table", None),
+        ("view", "view", "view", "child_reads_live"),
+        ("view", "view", None, "child_reads_live"),
+        ("table", "table", "view", "child_materialization_changed"),
+        ("view", None, None, "child_materialization_unknown"),
+        ("ephemeral", None, None, "child_materialization_unknown"),
+        ("ephemeral", "table", "table", "child_materialization_unknown"),
+    ],
+)
+def test_a_late_seed_is_a_cause_only_for_a_stored_child(
+    tmp_path: Path,
+    materialized: str,
+    recorded: str | None,
+    passing: str | None,
+    reason: str | None,
+):
+    root, warehouse = _late_seed(tmp_path, materialized, recorded, passing)
     diagnosis = _one(_diagnose(root, warehouse))
     if reason:
         [candidate] = _kind(diagnosis, "built_before_parent")
