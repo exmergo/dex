@@ -456,3 +456,94 @@ def test_a_folder_that_cannot_be_listed_is_refused(tmp_path):
     finally:
         defs.chmod(0o755)
     assert surface.contained(DEFS) == tmp_path / DEFS
+
+
+# --- a link on the way is refused as a link, before anything is listed (#1970) ------
+
+
+def _link_out(link: Path, target: Path, kind: str) -> None:
+    if kind == "junction":
+        if os.name != "nt":
+            pytest.skip("a junction is a Windows folder link")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+        return
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        pytest.skip("a symbolic link needs the symlink privilege on Windows")
+
+
+#: Where the link sits, and the start of the refusal the link check gives
+#: there, unchanged by #1970.
+LINKS = {
+    "defs_folder": (
+        f"{ORCH}/src/x/defs",
+        f"^'{ALIAS}' does not resolve to its own path, out of orchestration.path: "
+        "a symbolic link or a junction on the way",
+    ),
+    "orchestration_root": (
+        ORCH,
+        r"^orchestration\.path \('orchestration'\) resolves outside the repository, "
+        "through a symbolic link or a junction",
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+@pytest.mark.parametrize("held", ["alias", "no_match", "unlistable"])
+@pytest.mark.parametrize("where", sorted(LINKS))
+def test_a_path_through_a_link_out_is_refused_as_a_link_whatever_is_there(
+    tmp_path, monkeypatch, kind, held, where
+):
+    """Every disk: the folder a link leads to is never listed, so the path is
+    refused by the link check, with its own message, whatever that folder
+    holds: `y` on a disk that opens `Y` as `y` (listed, the alias refusal),
+    nothing `Y` names, or no permission to list it (listed, "cannot be
+    listed"). A symbolic link on every platform, a junction on Windows."""
+
+    if held == "unlistable" and (os.name == "nt" or os.geteuid() == 0):
+        pytest.skip("a folder only an owner other than root can make unlistable")
+    at, refusal = LINKS[where]
+    repo = tmp_path / "repo"
+    (repo / at).parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    if where == "orchestration_root":
+        # The edit's path below the root, so the outside folder holding
+        # `src/x/defs/y` is the one an alias check would reach.
+        (outside / "src/x/defs").mkdir(parents=True)
+        listed = outside / "src/x/defs"
+    else:
+        outside.mkdir()
+        listed = outside
+    if held != "no_match":
+        (listed / "y").mkdir()
+    _link_out(repo / at, outside, kind)
+    if held == "alias":
+        # The disk macOS has, on any runner, as in
+        # test_a_disk_that_aliases_and_keeps_the_spelling_is_refused.
+        real = os.path.lexists
+
+        def lexists(candidate) -> bool:
+            candidate = Path(candidate)
+            if real(candidate):
+                return True
+            try:
+                names = [entry.name for entry in candidate.parent.iterdir()]
+            except OSError:
+                return False
+            return any(_fold(name) == _fold(candidate.name) for name in names)
+
+        monkeypatch.setattr(os.path, "lexists", lexists)
+    surface = OrchestrationSurface(repo_root=repo, path=ORCH)
+    if held == "unlistable":
+        listed.chmod(0o311)
+    try:
+        with pytest.raises(PlanError, match=refusal):
+            surface.contained(ALIAS)
+    finally:
+        listed.chmod(0o755)
+    assert not list(outside.rglob("defs.yaml"))

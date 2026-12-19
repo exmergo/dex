@@ -44,6 +44,7 @@ import yaml
 from ..dbt_project import write_project_file
 from ..diffs import file_diff
 from ..edits import ApplyResult, Conflict, EditOp, content_hash
+from .orchestration_load_check import _is_link
 from .plans import EditKind, PlanError
 
 __all__ = [
@@ -91,6 +92,10 @@ def _aliased_part(root: Path, parts: tuple[str, ...]) -> int | None:
     listing tells the two names apart there. A part that does not exist yet
     is a name of its own on every disk, and nothing below it exists.
 
+    A part that is a symbolic link or a junction ends the walk unlisted,
+    and None is returned: it may lead out of the repository, and the
+    caller's link check refuses it whatever the folder there holds (#1970).
+
     A folder that exists and cannot be listed is refused: what it holds
     cannot be told apart from an alias. On a Mac OS Extended (HFS+) volume,
     which stores every name decomposed, a part written with a composed
@@ -116,6 +121,8 @@ def _aliased_part(root: Path, parts: tuple[str, ...]) -> int | None:
                 return None
             return index
         folder = folder / part
+        if _is_link(folder):
+            return None
     return None
 
 
