@@ -59,7 +59,7 @@ LOCK_FILE = "package-lock.yml"
 #: The most changed files a candidate's evidence lists.
 _MAX_FILES = 20
 
-#: The most parent pairs one test's schedule is checked for.
+#: Limit stored and live parents separately, even when the child is live.
 MAX_PAIRS = 10
 
 #: The packages every project reads that no project installs: dbt's own
@@ -225,6 +225,7 @@ class Lineage:
     packages: tuple[str, ...] = ()
     pairs: tuple[tuple[str, str], ...] = ()
     live_pairs: tuple[LivePair, ...] = ()
+    live_children: dict[str, str] = field(default_factory=dict)
     code: tuple[str, ...] = ()
     columns: tuple[str, ...] = ()
     #: The code of the models that read each source directly, so a retyped
@@ -241,7 +242,9 @@ class Lineage:
         """Pairs requiring the bounded build-history read."""
 
         for pair in self.pairs:
-            yield pair, None
+            child, parent = pair
+            current = self.live_children.get(child)
+            yield pair, LivePair(child, parent, None, current) if current else None
         for live in self.live_pairs:
             yield (live.child, live.parent), live
 
@@ -394,10 +397,13 @@ def lineage(
     # reads it directly.
     pairs: list[tuple[str, str]] = []
     live_pairs: list[LivePair] = []
+    live_children: dict[str, str] = {}
     if model is not None:
         held = nodes.get(model)
         if isinstance(held, Mapping):
             child_materialized = (held.get("config") or {}).get("materialized")
+            if child_materialized in ("view", "ephemeral"):
+                live_children[model] = child_materialized
             parents = (held.get("depends_on") or {}).get("nodes") or ()
             for dep in parents:
                 parent = str(dep)
@@ -411,13 +417,10 @@ def lineage(
                     and parent.startswith("model.")
                     else None
                 )
-                child_live = (
-                    child_materialized
-                    if child_materialized in ("view", "ephemeral")
-                    else None
-                )
-                if parent_live or child_live:
-                    live_pairs.append(LivePair(model, parent, parent_live, child_live))
+                if parent_live:
+                    live_pairs.append(
+                        LivePair(model, parent, parent_live, live_children.get(model))
+                    )
                 else:
                     pairs.append((model, parent))
 
@@ -433,6 +436,7 @@ def lineage(
         packages=tuple(dict.fromkeys(p for p in packages if p)),
         pairs=tuple(dict.fromkeys(pairs))[:MAX_PAIRS],
         live_pairs=tuple(dict.fromkeys(live_pairs))[:MAX_PAIRS],
+        live_children=live_children,
         code=tuple(code),
         columns=tuple(columns),
         readers={uid: tuple(texts) for uid, texts in readers.items()},

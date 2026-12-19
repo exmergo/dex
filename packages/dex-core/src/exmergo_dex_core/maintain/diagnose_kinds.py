@@ -99,6 +99,7 @@ def merged_lineage(
         live_pairs=tuple(dict.fromkeys(p for f in held for p in f.live_pairs))[
             : ck.MAX_PAIRS
         ],
+        live_children={k: v for f in held for k, v in f.live_children.items()},
         code=tuple(c for f in held for c in f.code),
         columns=tuple(dict.fromkeys(c for f in held for c in f.columns)),
     )

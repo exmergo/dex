@@ -211,12 +211,15 @@ def test_a_test_on_one_model_pairs_it_with_each_parent_model():
     )
 
 
-def test_live_parents_do_not_displace_builds_from_the_incident():
+@pytest.mark.parametrize("child", ["table", "view", "ephemeral"])
+def test_live_parents_do_not_displace_builds_from_the_incident(child):
     from exmergo_dex_core.maintain.diagnose_kinds import merged_lineage
     from exmergo_dex_core.maintain.incidents import Incident
 
     manifest = _manifest()
     nodes = manifest["nodes"]
+    nodes["model.shop.fct"]["config"] = {"materialized": child}
+    nodes["model.shop.dim"]["config"] = {"materialized": "view"}
     live = [f"model.shop.inline_{n}" for n in range(ck.MAX_PAIRS + 1)]
     for uid in live:
         nodes[uid] = {"resource_type": "model", "config": {"materialized": "ephemeral"}}
@@ -235,6 +238,12 @@ def test_live_parents_do_not_displace_builds_from_the_incident():
         ("model.shop.fct", "model.shop.stg"),
         ("model.shop.dim", "seed.shop.codes"),
     )
+    timed = dict(found.timed_pairs())
+    fct, dim = (timed[pair] for pair in found.pairs)
+    assert (fct.child_materialization if fct else None) == (
+        None if child == "table" else child
+    )
+    assert dim and dim.child_materialization == "view"
 
 
 def test_a_changed_version_is_verified_and_matched_by_its_node_id():
