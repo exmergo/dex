@@ -1584,3 +1584,51 @@ def test_without_orchestration_vendor_the_scaffolds_schedule_is_not_derived(
     assert result.paths == ["models/schema.yml"]
     apply(root, result.plan_id)
     assert schedule_text(root) == EMPTY_SCHEDULE
+
+
+# --- the file the derivation writes reads back as it was given (#1828) ------------
+
+
+def _spliced(text: str, entry: od.Entry) -> tuple[str, str | None]:
+    from exmergo_dex_core.transform import orchestration_schedule_plan as osp
+
+    out, _rows, _divergences, why = osp._splice(
+        text, load_schedule(text), {}, od.Derivation(entries=[entry]), record=False
+    )
+    return out, why
+
+
+def test_a_non_bmp_name_is_written_as_itself_and_read_back_whole():
+    name = "loaded_\U0001F600"
+    entry = od.Entry(
+        kind="model", name=name, trigger="capture_deadline", probe=(("column", name),)
+    )
+    written = "\n".join(entry.lines())
+    assert "\U0001F600" in written
+    assert "\\ud83d" not in written
+    import yaml
+
+    assert yaml.safe_load(written)[0]["model"] == name
+    assert yaml.safe_load(written)[0]["probe"] == {"column": name}
+
+
+def test_the_comment_on_an_empty_entries_list_survives_the_first_entry():
+    text = "version: 1\nentries: [] # keep\n"
+    entry = od.Entry(kind="model", name="stg_a", trigger="capture_deadline")
+    out, why = _spliced(text, entry)
+    assert why is None
+    assert "entries: # keep" in out
+    import yaml
+
+    assert [e["model"] for e in yaml.safe_load(out)["entries"]] == ["stg_a"]
+
+
+def test_a_bracket_sequence_on_its_own_line_is_replaced_whole():
+    text = "version: 1\nentries:\n  []\n"
+    entry = od.Entry(kind="model", name="stg_a", trigger="capture_deadline")
+    out, why = _spliced(text, entry)
+    assert why is None
+    assert "[]" not in out
+    import yaml
+
+    assert [e["model"] for e in yaml.safe_load(out)["entries"]] == ["stg_a"]
