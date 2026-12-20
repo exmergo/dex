@@ -757,7 +757,8 @@ Without the variable they collect as skipped with it named in the skip reason.
 With it set, a missing Dagster or dbt fails the test instead of skipping it.
 
 CI sets `DEX_TEST_ORCHESTRATION=1` and installs Dagster through `[all]`.
-Every PR collects the fixture on every supported Python. The
+Every PR collects the fixture on the oldest and the newest supported Python,
+and the merge queue on every supported Python. The
 `orchestration-channels` group skips execution on unrelated PRs. When a new
 module contributes to those checks, include its path in
 `scripts/orchestration_channels.py`. On every release tag the checks run

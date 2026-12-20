@@ -4,7 +4,9 @@
 Usage:
     python scripts/check_test_groups.py matrix [--suite engine|evals]
     python scripts/check_test_groups.py matrix --part engine|orchestration
-    python scripts/check_test_groups.py verify REPORT_DIR [--suite engine|evals]
+    python scripts/check_test_groups.py matrix --pythons [--event EVENT]
+    python scripts/check_test_groups.py verify REPORT_DIR [--event EVENT]
+    python scripts/check_test_groups.py verify REPORT_DIR --suite evals
     python scripts/check_test_groups.py matrix --suite integration
     python scripts/check_test_groups.py verify REPORT_DIR --suite integration
 
@@ -16,11 +18,17 @@ packages/dex-core/tests/integration_groups.py.
 
 ``matrix`` prints the suite's group names as a JSON list, which ci.yml turns
 into its matrix, so a group cannot exist in that file and be missing from CI.
+``matrix --pythons`` prints, as a JSON list, the Pythons the engine's groups run
+on for the GitHub event (``github.event_name``) that started the run: the
+oldest and the newest supported for ``pull_request``, every supported one for
+any other event or none (ci_groups.py's ``pythons_for``).
 
 ``verify`` reads every report a grouped run wrote (``pytest --ci-group NAME
 --ci-group-report PATH``, or ``--eval-group``/``--eval-group-report`` for the
 evals, searched for recursively under REPORT_DIR) and fails
-unless, for every Python version that reported:
+unless, for the engine, every Python the event expects (the same set ``matrix
+--pythons`` prints for it) sent reports, and, for every Python version that
+reported:
 
   - every group reported exactly once, and nothing reported a group that does
     not exist;
@@ -82,6 +90,12 @@ def _groups(suite: str = "engine") -> list[str]:
     return list(_module(suite)["GROUPS"])
 
 
+def _pythons(event: str | None) -> list[str]:
+    """The Pythons the engine's groups run on for ``event``, oldest first."""
+
+    return list(_module("engine")["pythons_for"](event))
+
+
 def _strict_problems(suite: str, where: str, runs: dict, whole: set[str]) -> list[str]:
     problems: list[str] = []
     skipped = set().union(*(set(run.get("skipped", [])) for run in runs.values()))
@@ -106,7 +120,9 @@ def _sample(ids: set[str], limit: int = 10) -> str:
     return "".join(f"\n      {nodeid}" for nodeid in shown) + more
 
 
-def verify(report_dir: Path, suite_name: str = "engine") -> list[str]:
+def verify(
+    report_dir: Path, suite_name: str = "engine", event: str | None = None
+) -> list[str]:
     if suite_name == "integration":
         return _verify_integration(report_dir)
     groups = _groups(suite_name)
@@ -120,6 +136,15 @@ def verify(report_dir: Path, suite_name: str = "engine") -> list[str]:
         by_python[report["python"]][report["group"]].append(report)
 
     problems: list[str] = []
+    if suite_name == "engine":
+        # A Python the matrix dropped sends nothing, so the checks below, which
+        # hold each Python that reported, would never see it.
+        run = f"a {event!r} run" if event else "a run that names no event"
+        problems.extend(
+            f"Python {python}: no group reported, and {run} runs every group on it"
+            for python in _pythons(event)
+            if python not in by_python
+        )
     for python, by_group in sorted(by_python.items()):
         problems.extend(_verify_runs(f"Python {python}", groups, by_group, suite_name))
     return problems
@@ -230,6 +255,13 @@ def main(argv: list[str]) -> int:
     suite = "engine"
     if len(argv) >= 2 and argv[-2] == "--suite" and argv[-1] in SUITES:
         suite, argv = argv[-1], argv[:-2]
+    # The engine's Pythons depend on the event; the other suites name none.
+    event = None
+    if len(argv) >= 2 and argv[-2] == "--event" and suite == "engine":
+        event, argv = argv[-1], argv[:-2]
+    if argv == ["matrix", "--pythons"] and suite == "engine":
+        print(json.dumps(_pythons(event)))
+        return 0
     if argv[:2] == ["matrix", "--part"] and len(argv) == 3 and suite == "engine":
         # One ci.yml job per part: a job's matrix holds at most 256 entries.
         module = _module(suite)
@@ -248,7 +280,7 @@ def main(argv: list[str]) -> int:
         print(json.dumps(_groups(suite)))
         return 0
     if argv[:1] == ["verify"] and len(argv) == 2:
-        problems = verify(Path(argv[1]), suite)
+        problems = verify(Path(argv[1]), suite, event)
         for problem in problems:
             print(f"error: {problem}", file=sys.stderr)
         return 1 if problems else 0

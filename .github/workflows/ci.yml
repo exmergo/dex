@@ -15,16 +15,20 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The test groups, read from packages/dex-core/tests/ci_groups.py rather than
-  # listed here, so a group added there cannot be missing from the matrix below.
+  # The test groups and the Pythons they run on, read from
+  # packages/dex-core/tests/ci_groups.py rather than listed here, so a group
+  # added there cannot be missing from the matrices below.
   test-groups:
     runs-on: ubuntu-latest
     # Two parts, one job each: GitHub expands a job's matrix to at most 256
-    # entries, and every group runs on four Pythons.
+    # entries, and the merge queue runs every group on four Pythons. A push to
+    # a pull request runs every group on the oldest and the newest supported;
+    # the merge queue, and any event ci_groups.py does not know, on all four.
     outputs:
       channels: ${{ steps.channels.outputs.run }}
       groups: ${{ steps.groups.outputs.groups }}
       orchestration: ${{ steps.groups.outputs.orchestration }}
+      pythons: ${{ steps.groups.outputs.pythons }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,9 +40,14 @@ jobs:
           git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/changed"
           python3 scripts/orchestration_channels.py < "$RUNNER_TEMP/changed" >> "$GITHUB_OUTPUT"
       - id: groups
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
-          echo "groups=$(python3 scripts/check_test_groups.py matrix --part engine)" >> "$GITHUB_OUTPUT"
-          echo "orchestration=$(python3 scripts/check_test_groups.py matrix --part orchestration)" >> "$GITHUB_OUTPUT"
+          {
+            echo "groups=$(python3 scripts/check_test_groups.py matrix --part engine)"
+            echo "orchestration=$(python3 scripts/check_test_groups.py matrix --part orchestration)"
+            echo "pythons=$(python3 scripts/check_test_groups.py matrix --pythons --event "$EVENT")"
+          } >> "$GITHUB_OUTPUT"
 
   # Tier 1: engine correctness + the safety-critical assertions. Deterministic,
   # fast, free (DuckDB is the test engine). Split into parallel groups by test
@@ -51,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        python-version: ${{ fromJSON(needs.test-groups.outputs.pythons) }}
         group: ${{ fromJSON(needs.test-groups.outputs.groups) }}
     defaults:
       run:
@@ -86,8 +95,9 @@ jobs:
       # The orchestration fixture (tests/orchestration/, #1719) runs only where
       # this is set: real Dagster (from [all]) and real dbt over the demo
       # warehouse, keyless and offline. It runs in its own groups of
-      # tests/ci_groups.py, on every pull request and every Python, and with
-      # the variable set a missing Dagster or dbt fails rather than skips.
+      # tests/ci_groups.py, on every pull request and on every Python the
+      # matrix takes, and with the variable set a missing Dagster or dbt fails
+      # rather than skips.
       - name: Tier-1 unit tests (${{ matrix.group }})
         env:
           DEX_TEST_ORCHESTRATION: "1"
@@ -120,7 +130,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        python-version: ${{ fromJSON(needs.test-groups.outputs.pythons) }}
         group: ${{ fromJSON(needs.test-groups.outputs.orchestration) }}
     defaults:
       run:
@@ -155,8 +165,9 @@ jobs:
       # The orchestration fixture (tests/orchestration/, #1719) runs only where
       # this is set: real Dagster (from [all]) and real dbt over the demo
       # warehouse, keyless and offline. It runs in its own groups of
-      # tests/ci_groups.py, on every pull request and every Python, and with
-      # the variable set a missing Dagster or dbt fails rather than skips.
+      # tests/ci_groups.py, on every pull request and on every Python the
+      # matrix takes, and with the variable set a missing Dagster or dbt fails
+      # rather than skips.
       - name: Tier-1 unit tests (${{ matrix.group }})
         env:
           DEX_TEST_ORCHESTRATION: "1"
@@ -184,7 +195,9 @@ jobs:
   # Splitting the suite is the one way a test could stop running with nothing
   # failing, so this is checked from what the groups report rather than trusted
   # from how they were cut. always() so a failed or cancelled group fails this
-  # rather than skipping it, since a skipped check reads as passing.
+  # rather than skipping it, since a skipped check reads as passing. The event
+  # tells the check which Pythons the matrices ran, so a Python they dropped
+  # fails it rather than going unseen.
   tests:
     needs: [test, test-orchestration]
     if: always()
@@ -196,7 +209,9 @@ jobs:
           pattern: ci-group-*
           path: ci-group-reports
       - name: Every group ran, and together they ran the whole suite
-        run: python3 scripts/check_test_groups.py verify ci-group-reports
+        env:
+          EVENT: ${{ github.event_name }}
+        run: python3 scripts/check_test_groups.py verify ci-group-reports --event "$EVENT"
       - name: Every group passed
         if: needs.test.result != 'success' || needs.test-orchestration.result != 'success'
         run: |
@@ -257,7 +272,8 @@ jobs:
   # The interpreter is selected explicitly, never inherited from the runner's
   # system Python (ubuntu-latest moved to 3.14 underneath a stack that could not
   # import there). 3.14 is the newest supported, so it is where a regression is
-  # likeliest; the tests job also runs this file on every supported version.
+  # likeliest; the test groups also run this file, on the oldest and the newest
+  # supported per push and on every supported version in the merge queue.
   safety:
     runs-on: ubuntu-latest
     defaults:
