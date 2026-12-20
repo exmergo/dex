@@ -51,6 +51,45 @@ def dbt_capable_connection():
         pytest.skip("dbt needs a durable credential; workload identity not yet in dbt")
 
 
+def assert_uptime_settled(built: dict, ledger: Path) -> None:
+    """Warehouse time is accounted, and as uptime.
+
+    The probe is a table, so dbt's CREATE TABLE AS runs on the warehouse: the
+    build resumes it or finds it running, and either way Snowflake bills
+    uptime. Dex's uptime model then says what that added and books the build's
+    claim on the resume cycle as a `warehouse_claim` row in the spend ledger.
+    The probe used to be dbt's default view, whose DDL Snowflake answers without
+    a warehouse, so a build that found it suspended left it suspended and owed
+    no uptime, and the note came and went with whatever ran before (#2007).
+
+    A missing note or claim is Dex not modelling a build that held the
+    warehouse. The claim is waived only where the note says the warehouse's
+    state afterwards could not be read, the one path that notes without one. A
+    build that left the warehouse idle owes at least its AUTO_SUSPEND tail, and
+    one that resumed it at least the 60-second minimum.
+    """
+
+    seconds = built["data"]["spend"]["seconds_billed"]
+    assert seconds >= 0
+    uptime = [w for w in built["warnings"] if "no statement reported" in w]
+    assert uptime, built["warnings"]
+    rows = [
+        json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()
+    ]
+    claims = [
+        row["warehouse_claim"]
+        for row in rows
+        if row.get("command") == "transform build" and row.get("warehouse_claim")
+    ]
+    if "could not be read" not in uptime[0]:
+        assert claims, (uptime[0], rows)
+    tail = re.search(r"its (\d+)-second AUTO_SUSPEND tail is charged", uptime[0])
+    if tail:
+        assert seconds >= int(tail.group(1))
+    if "This command resumed" in uptime[0]:
+        assert seconds >= 60
+
+
 def test_init_plan_apply_build_into_the_scratch_database(
     tmp_path: Path, capsys, sf_scratch_database, sf_warehouse, sf_connection_name
 ):
@@ -89,7 +128,12 @@ def test_init_plan_apply_build_into_the_scratch_database(
                     {
                         "path": f"models/staging/{MODEL_NAME}.sql",
                         "kind": "model_sql",
-                        "content": "select 1 as id\n",
+                        # A table, not dbt's default view: its CREATE
+                        # TABLE AS needs the warehouse, so the build holds
+                        # it whatever state it finds it in.
+                        "content": (
+                            "{{ config(materialized='table') }}\nselect 1 as id\n"
+                        ),
                     }
                 ]
             }
@@ -130,18 +174,7 @@ def test_init_plan_apply_build_into_the_scratch_database(
     assert built["status"] == "ok"
     statuses = {n["name"]: n["status"] for n in built["data"]["nodes"]}
     assert statuses.get(MODEL_NAME) == "success"
-    # Warehouse time is accounted, and as uptime: a build that left the
-    # warehouse idle owes at least its AUTO_SUSPEND tail, whatever dbt's
-    # statements took, and one that resumed it at least the 60-second minimum.
-    seconds = built["data"]["spend"]["seconds_billed"]
-    assert seconds >= 0
-    uptime = [w for w in built["warnings"] if "no statement reported" in w]
-    assert uptime, built["warnings"]
-    tail = re.search(r"its (\d+)-second AUTO_SUSPEND tail is charged", uptime[0])
-    if tail:
-        assert seconds >= int(tail.group(1))
-    if "This command resumed" in uptime[0]:
-        assert seconds >= 60
+    assert_uptime_settled(built, tmp_path / ".dex" / "spend.jsonl")
 
     # The relation exists exactly where the dev target points, then
     # best-effort cleanup; the transient database is the backstop.
@@ -156,14 +189,14 @@ def test_init_plan_apply_build_into_the_scratch_database(
     conn = snowflake.connector.connect(**params)
     try:
         cursor = conn.cursor()
-        # dbt's default materialization is a view, so match any object kind.
+        # Any object kind, so a probe built as something else still shows.
         cursor.execute(
             f"SHOW OBJECTS LIKE '{MODEL_NAME.upper()}' IN SCHEMA "
             f'"{sf_scratch_database}"."DBT_DEV"'
         )
         assert cursor.fetchall(), "the built model must exist in the dev schema"
         relation = f'"{sf_scratch_database}"."DBT_DEV"."{MODEL_NAME.upper()}"'
-        cursor.execute(f"DROP VIEW IF EXISTS {relation}")
+        cursor.execute(f"DROP TABLE IF EXISTS {relation}")
     finally:
         conn.close()
 
