@@ -22,8 +22,9 @@ What is attributed, and what is not:
 - The run is always dated (``generated_at``, ``age_seconds``) and never called
   recent or current: one run is evidence about the moment it ran.
 
-Files only. Nothing here opens a connection, and nothing from a result row but
-its id and status is read: no message, no compiled SQL, no failing rows.
+Files only. Read the compiled SLA and timing to distinguish a pass before its
+deadline. Only the test id and status leave the reader. No messages or failing
+rows are read.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from ..transform.artifact_runtime import BuildingRun, building_runs, run_is_logged
+from ..transform.elementary import before_deadline
 
 #: The statuses a test result is reported with, in the order counts print them.
 STATUSES: tuple[str, ...] = ("pass", "fail", "warn", "error", "skipped", "not_run")
@@ -57,7 +59,8 @@ class LastRun:
     """Each test's status in the newest building run, and that run's identity."""
 
     #: Test and unit test unique id to ``pass``, ``fail``, ``warn``, ``error`` or
-    #: ``skipped``. A test absent here did not run in that invocation.
+    #: ``skipped``, with an early SLA pass marked ``before_deadline``.
+    #: A test absent here did not run in that invocation.
     statuses: dict[str, str] = field(default_factory=dict)
     #: ``invocation_id``, ``generated_at``, ``age_seconds``, ``command``,
     #: ``artifact`` (``dex`` or ``project``) and ``cold``; ``None`` with no run.
@@ -71,6 +74,8 @@ def counts(statuses_for_resource: Iterable[str]) -> dict[str, int]:
 
     tally = dict.fromkeys(STATUSES, 0)
     for status in statuses_for_resource:
+        if status == "before_deadline":
+            tally.setdefault(status, 0)
         if status in tally:
             tally[status] += 1
     return tally
@@ -179,6 +184,8 @@ def last_run(
         if status is None:
             unrecognized += 1
             continue
+        if status == "pass" and before_deadline(manifest, row, newest.generated_at):
+            status = "before_deadline"
         result.statuses[unique_id] = status
 
     age = run.get("age_seconds")

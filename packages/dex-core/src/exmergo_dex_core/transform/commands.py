@@ -9287,7 +9287,16 @@ def _unchecked_tests(inputs: dict[str, Any]) -> dict[str, str] | None:
     from . import elementary as elementary_mod
 
     with contextlib.suppress(Exception):
-        return dict(elementary_mod.unchecked_tests(inputs["manifest"], runtime)) or None
+        manifest = inputs["manifest"]
+        run = None
+        if inputs.get("run_results_path") and any(
+            "sla_deadline" in str(node.get("compiled_code") or "").lower()
+            for node in manifest.get("nodes", {}).values()
+            if node.get("resource_type") == "test"
+        ):
+            with contextlib.suppress(OSError, ValueError):
+                run = json.loads(inputs["run_results_path"].read_text(encoding="utf-8"))
+        return dict(elementary_mod.unchecked_tests(manifest, runtime, run)) or None
     return None
 
 
@@ -9447,6 +9456,7 @@ def _completion_inputs(
             artifact_paths(directory).manifest.read_text(encoding="utf-8")
         )
         inputs["manifest"] = manifest
+        inputs["run_results_path"] = artifact_paths(directory).run_results
         inputs["graph"] = {
             uid: list((node.get("depends_on") or {}).get("nodes") or [])
             for section in ("nodes", "unit_tests")

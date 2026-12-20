@@ -49,6 +49,7 @@ import contextlib
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1083,6 +1084,7 @@ HISTORY_TESTS = frozenset(
 UncheckedReason = Literal[
     "package_disabled",
     "compiled_to_no_results",
+    "before_deadline",
     "history_unmeasured",
     "elementary_release_untested",
     "elementary_release_unknown",
@@ -1093,6 +1095,10 @@ UNCHECKED_REASONS: Mapping[str, str] = {
         "the Elementary package's models are disabled for this target, and the "
         "test compiled to the package's no-results query, so it passed without "
         "reading the model"
+    ),
+    "before_deadline": (
+        "the Elementary freshness test ran before its SLA deadline, so it "
+        "could not have reported late data"
     ),
     "compiled_to_no_results": (
         "the test compiled to the Elementary package's no-results query, so it "
@@ -1136,8 +1142,55 @@ def reaches_history_test(manifest: Mapping[str, Any], test: Mapping[str, Any]) -
     return bool(_test_macros(manifest, [str(m) for m in depends]) & HISTORY_TESTS)
 
 
+# The first projection is the UTC deadline. Later timestamps in the same
+# CTE bound the target day. Adapters spell the timestamp cast differently.
+_DEADLINE = re.compile(
+    r"\bsla_deadline\s+as\s*\(\s*select\s+[^',]*'([^']+)'[^',]*\bas\s+deadline_utc\b",
+    re.IGNORECASE,
+)
+
+
+def _utc(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+
+
+def before_deadline(
+    manifest: Mapping[str, Any], row: Mapping[str, Any], generated_at: str | None
+) -> bool:
+    """Whether this run recorded a pass while Elementary still allowed late data."""
+
+    sql = row.get("compiled_code")
+    if row.get("status") != "pass" or not isinstance(sql, str):
+        return False
+    match = _DEADLINE.search(sql)
+    if not match:
+        return False
+    node = (manifest.get("nodes") or {}).get(row.get("unique_id")) or {}
+    deps = (node.get("depends_on") or {}).get("macros") or []
+    if "macro.elementary.test_data_freshness_sla" not in _test_macros(manifest, deps):
+        return False
+
+    # The build may finish after the deadline even if this test did not.
+    recorded = None
+    for timing in row.get("timing") or []:
+        if isinstance(timing, Mapping) and timing.get("name") == "execute":
+            recorded = _utc(timing.get("completed_at"))
+            break
+    recorded = recorded or _utc(generated_at)
+    deadline = _utc(match[1])
+    return recorded is not None and deadline is not None and recorded <= deadline
+
+
 def unchecked_tests(
-    manifest: Mapping[str, Any], runtime: ElementaryRuntime
+    manifest: Mapping[str, Any],
+    runtime: ElementaryRuntime,
+    run: Mapping[str, Any] | None = None,
 ) -> dict[str, UncheckedReason]:
     """The Elementary tests whose pass says nothing about the rows (#1308).
 
@@ -1155,7 +1208,8 @@ def unchecked_tests(
        ``package_disabled``: that check is what compiles it to the no-results
        query.
     3. Where the package is enabled, a test that reaches one of
-       :data:`HISTORY_TESTS` is ``history_unmeasured``.
+       :data:`HISTORY_TESTS` is ``history_unmeasured``. A freshness SLA pass
+       recorded no later than its compiled deadline is ``before_deadline``.
 
     Steps 2 and 3, and what a test the rule leaves out checks, are read off the
     releases Dex was run against. Where the installed release is not
@@ -1172,6 +1226,18 @@ def unchecked_tests(
     release_code = runtime.release_reason_code
     macros = manifest.get("macros") or {}
     found: dict[str, UncheckedReason] = {}
+    run = run or {}
+    metadata = run.get("metadata") or {}
+    invocation = metadata.get("invocation_id")
+    rows = {}
+    if invocation and invocation == (manifest.get("metadata") or {}).get(
+        "invocation_id"
+    ):
+        rows = {
+            row.get("unique_id"): row
+            for row in run.get("results") or []
+            if isinstance(row, Mapping)
+        }
     for uid, node in (manifest.get("nodes") or {}).items():
         if not isinstance(node, Mapping) or node.get("resource_type") != "test":
             continue
@@ -1197,6 +1263,12 @@ def unchecked_tests(
                 found[str(uid)] = "package_disabled"
         elif reached & HISTORY_TESTS:
             found[str(uid)] = "history_unmeasured"
+        elif uid in rows and before_deadline(
+            manifest,
+            {**rows[uid], "compiled_code": compiled},
+            metadata.get("generated_at"),
+        ):
+            found[str(uid)] = "before_deadline"
     return found
 
 

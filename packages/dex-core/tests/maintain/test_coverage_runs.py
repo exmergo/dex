@@ -94,6 +94,30 @@ def _dex_dir(project: Path) -> Path:
     return directory
 
 
+def test_last_run_distinguishes_a_pass_before_the_sla_deadline(project: Path):
+    directory = _dex_dir(project)
+    _write_results(directory, {NOT_NULL: "pass", UNIQUE: "pass", SINGULAR: "fail"})
+    path = directory / "run_results.json"
+    document = json.loads(path.read_text())
+    manifest = _manifest()
+    for row in document["results"]:
+        node = manifest["nodes"][row["unique_id"]]
+        node["depends_on"] = {"macros": ["macro.elementary.test_data_freshness_sla"]}
+        deadline = "10:00:00" if row["unique_id"] == UNIQUE else "12:00:00"
+        row["compiled_code"] = (
+            "with sla_deadline as (select timestamp('2026-11-15 12:00:00') "
+            "as deadline_utc) select * from sla_deadline"
+        ).replace("12:00:00", deadline)
+    path.write_text(json.dumps(document))
+    found = coverage_runs.last_run(project, manifest, now=NOW)
+    assert found.statuses == {
+        NOT_NULL: "before_deadline",
+        UNIQUE: "pass",
+        SINGULAR: "fail",
+    }
+    assert coverage_runs.counts(found.statuses.values())["before_deadline"] == 1
+
+
 def test_reads_a_dex_build(project: Path) -> None:
     _write_results(
         _dex_dir(project),

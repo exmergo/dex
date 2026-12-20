@@ -195,7 +195,8 @@ class UncheckedTest(BaseModel):
     ``reason_code`` is ``package_disabled`` (an Elementary test that compiled
     to the package's no-results query because its models are disabled for the
     target), ``compiled_to_no_results`` (the same query with the package
-    enabled), ``history_unmeasured`` (an Elementary test that judges this
+    enabled), ``before_deadline`` (a freshness SLA still in its grace period),
+    ``history_unmeasured`` (an Elementary test that judges this
     run against history earlier runs stored, which dex does not measure), or
     ``elementary_release_untested`` and ``elementary_release_unknown`` (an
     Elementary test run by a release outside the ones dex was run against, or
