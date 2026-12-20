@@ -207,7 +207,7 @@ def downstream(
     it under ``data.completion.impact``. ``None`` when nothing is below.
     """
 
-    from ..references import ReferenceIndex
+    from ..references import BUILT_KINDS, ReferenceIndex
 
     index = ReferenceIndex(view)
     edited = {
@@ -219,7 +219,7 @@ def downstream(
         model = str(entry.get("model") or "")
         below = sorted(
             name
-            for name in index.descendants_of(model)
+            for name in index.descendants_of(model, kinds=BUILT_KINDS)
             if name.lower() not in edited and name.lower() != model.lower()
         )
         if not below:

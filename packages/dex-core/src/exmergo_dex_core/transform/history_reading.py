@@ -26,6 +26,7 @@ import yaml
 
 from .. import generated_tests as gt
 from .. import model_versions as mv
+from ..references import BUILT_KINDS
 
 #: The snapshot config keys the reading needs, and nothing else.
 _KEYS = ("hard_deletes", "snapshot_meta_column_names", "invalidate_hard_deletes")
@@ -117,7 +118,7 @@ def _lineage(
         )
     ancestors: set[str] = set()
     for node in nodes:
-        ancestors |= graph.ancestors_of(node)
+        ancestors |= graph.ancestors_of(node, kinds=BUILT_KINDS)
     lowered = {name.lower() for name in ancestors}
     if snapshot.lower() in lowered:
         return "descends", None, ()
