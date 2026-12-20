@@ -778,6 +778,26 @@ def test_a_run_times_plan_refusal_names_only_the_error_type(
     assert all("DexError" in c["detail"] for c in held)
 
 
+def test_a_run_times_read_refusal_redacts_the_error_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from exmergo_dex_core.errors import DexError
+    from exmergo_dex_core.maintain import run_times
+
+    def refuse(*args, **kwargs):
+        raise DexError("could not read run times: password=hunter2")
+
+    monkeypatch.setattr(run_times, "read", refuse)
+    root, warehouse = _build(tmp_path, Shop())
+    diagnosis = _one(_diagnose(root, warehouse))
+
+    held = _kind(diagnosis, "built_before_parent")
+    assert held and all(c["reason"] == "no_run_times" for c in held)
+    # The refusal goes through failure_text, so its secret is redacted.
+    assert "hunter2" not in json.dumps(diagnosis)
+    assert all("DexError" in c["detail"] for c in held)
+
+
 # --- two candidates in one range, one confirmed ---------------------------------------
 
 
@@ -907,7 +927,9 @@ def test_an_unreadable_history_names_only_the_error_type(
     )
 
     def unreadable(self, *args, **kwargs):
-        raise HistoryUnreadableError("warehouse secret: hunter2 in the log")
+        raise HistoryUnreadableError(
+            "warehouse secret: hunter2 in the log", code="shallow"
+        )
 
     monkeypatch.setattr(GitHistory, "touching", unreadable)
     root, warehouse = _build(tmp_path, Shop())
@@ -915,6 +937,7 @@ def test_an_unreadable_history_names_only_the_error_type(
 
     held = _kind(diagnosis, "project_change")
     assert held and all(c["reason"] == "history_unreadable" for c in held)
-    # Only the error's type is reported, never its text.
+    # Only the error's type and its stable reason code are reported, never
+    # its text.
     assert "hunter2" not in json.dumps(diagnosis)
-    assert all("HistoryUnreadableError" in c["detail"] for c in held)
+    assert all("HistoryUnreadableError, shallow" in c["detail"] for c in held)

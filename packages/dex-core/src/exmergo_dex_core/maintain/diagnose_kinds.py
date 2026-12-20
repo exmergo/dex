@@ -139,6 +139,8 @@ def git_kinds(
     try:
         touched, count = history.touching(bounds.through, bounds.after)
     except (HistoryUnreadableError, ValueError) as exc:
+        code = getattr(exc, "code", None)
+        named = type(exc).__name__ + (f", {code}" if code else "")
         for owner, kind in (
             ("project", "project_change"),
             ("seed", "seed_edited"),
@@ -151,7 +153,7 @@ def git_kinds(
                     status="not_checked",
                     reason="history_unreadable",
                     detail=f"the files the break's range touched could not be "
-                    f"listed ({type(exc).__name__})",
+                    f"listed ({named})",
                 )
             )
         return
@@ -620,7 +622,7 @@ def run_schedule(
         from .incident_sources import _reraise_cost
 
         _reraise_cost(exc)
-        _unread_all(planned, "no_run_times", str(exc))
+        _unread_all(planned, "no_run_times", failure_text(exc))
         return
     for work in planned.works:
         found = work.found
