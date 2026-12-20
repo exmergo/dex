@@ -614,7 +614,7 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
         if tick <= start:
             continue
         if tick - previous > window:
-            if previous + window > end:
+            if previous + window >= end:
                 # The window passes after the coming year: no miss within it.
                 return None
             gap = int((tick - previous).total_seconds())
@@ -636,7 +636,7 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
             "day": _local_day(start, tz).isoformat(),
             "detail": "its cron does not tick in the coming year",
         }
-    if previous + window > end:
+    if previous + window >= end:
         return None
     return {
         "policy": "materialized_within",

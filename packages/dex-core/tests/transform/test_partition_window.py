@@ -916,17 +916,28 @@ def test_a_partitioned_model_reading_min_date_for_itself_is_rewritten_with_a_war
     assert any("already reads var('min_date')" in w for w in result.warnings)
 
 
-def test_window_vars_the_project_sets_are_named_in_a_warning(events_repo: Path):
-    project = events_repo / "proj" / "dbt_project.yml"
-    plain = _plan(events_repo, declarations=[_declaration()])
-    assert not any("dbt_project.yml sets" in w for w in plain.warnings)
+_WINDOW = {"min_date": "2024-01-01", "max_date": "2024-01-02"}
 
+
+@pytest.mark.parametrize(
+    ("project_vars", "warns"),
+    [
+        ({}, False),
+        ({"dependency": _WINDOW}, False),
+        ({"ev": _WINDOW}, True),
+        (_WINDOW, True),
+    ],
+)
+def test_plan_warns_only_about_the_root_projects_window_vars(
+    events_repo: Path, project_vars, warns
+):
+    project = events_repo / "proj" / "dbt_project.yml"
     project.write_text(
-        project.read_text(encoding="utf-8") + "vars:\n  min_date: '2024-01-01'\n",
+        project.read_text(encoding="utf-8") + f"vars: {json.dumps(project_vars)}\n",
         encoding="utf-8",
     )
-    warned = _plan(events_repo, declarations=[_declaration()])
-    assert any("dbt_project.yml sets min_date" in w for w in warned.warnings)
+    result = _plan(events_repo, declarations=[_declaration()])
+    assert any("dbt_project.yml sets" in w for w in result.warnings) is warns
 
 
 def test_a_no_parse_plan_refuses_the_rewrite_and_plans_a_model_reading_the_vars(
@@ -1330,7 +1341,20 @@ def test_a_project_var_is_inherited_by_a_test_that_does_not_override_it():
     assert window_kind(silent, {"min_date"}) == "partial"
 
 
-def test_replay_inputs_read_the_projects_vars(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("project_vars", "kind"),
+    [
+        ({}, "watermark"),
+        (_WINDOW, "window"),
+        ({"ev": _WINDOW}, "window"),
+        ({"dependency": _WINDOW}, "watermark"),
+        ({"dependency": {"min_date": "2024-01-01"}}, "watermark"),
+        ({"ev": {"settings": _WINDOW}}, "watermark"),
+        ({"min_date": "2024-01-01", "ev": {"max_date": "2024-01-02"}}, "window"),
+        ({**_WINDOW, "ev": {"max_date": None}}, "partial"),
+    ],
+)
+def test_replay_inputs_read_the_projects_vars(tmp_path: Path, project_vars, kind):
     from types import SimpleNamespace
 
     from exmergo_dex_core.transform.commands import _incremental_replay_inputs
@@ -1362,15 +1386,11 @@ def test_replay_inputs_read_the_projects_vars(tmp_path: Path):
     }
     result = SimpleNamespace(summary={})
 
-    (tmp_path / "dbt_project.yml").write_text("name: ev\n", encoding="utf-8")
-    plain = _incremental_replay_inputs(result, inputs)
-    assert plain["fct_events"]["kinds"] == {"unit_test.ev.silent": "watermark"}
     (tmp_path / "dbt_project.yml").write_text(
-        "name: ev\nvars:\n  min_date: '2024-01-01'\n  max_date: '2024-01-02'\n",
-        encoding="utf-8",
+        f"name: ev\nvars: {json.dumps(project_vars)}\n", encoding="utf-8"
     )
     inherited = _incremental_replay_inputs(result, inputs)
-    assert inherited["fct_events"]["kinds"] == {"unit_test.ev.silent": "window"}
+    assert inherited["fct_events"]["kinds"] == {"unit_test.ev.silent": kind}
 
 
 def test_a_watermark_on_another_clock_is_refused_and_a_passthrough_rewrites():
