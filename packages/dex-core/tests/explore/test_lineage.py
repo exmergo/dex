@@ -1195,3 +1195,426 @@ def test_a_blank_plan_file_in_values_free_mode_carries_a_stable_code(demo, capsy
     refused = _lineage(demo, capsys, "--for-plan-file", " ", "--values-free")
     assert refused["status"] == "error"
     assert refused["data"].get("code")
+
+
+# --- a metric's type and what it reads in which role (#1995) ---------------
+
+LITERAL = "zz_literal_9f3"
+
+
+def _sm(name: str, measures: list[str], model: str = "model.shop.fct_orders"):
+    uid = f"semantic_model.shop.{name}"
+    return uid, {
+        "unique_id": uid,
+        "resource_type": "semantic_model",
+        "name": name,
+        "package_name": "shop",
+        "description": LITERAL,
+        "measures": [
+            {"name": m, "agg": "sum", "expr": f"case when x = '{LITERAL}' then 1 end"}
+            for m in measures
+        ],
+        "depends_on": {"nodes": [model]},
+    }
+
+
+def _metric(name: str, kind: str, params: dict, parents: list[str], **extra):
+    uid = f"metric.shop.{name}"
+    node = {
+        "unique_id": uid,
+        "resource_type": "metric",
+        "name": name,
+        "package_name": "shop",
+        "label": LITERAL,
+        "description": LITERAL,
+        "type": kind,
+        "type_params": params,
+        "filter": {"where_sql_template": f"{{{{ Dimension('x') }}}} = '{LITERAL}'"},
+        "depends_on": {"nodes": parents},
+    }
+    node.update(extra)
+    return uid, node
+
+
+def _ref(name: str) -> dict:
+    """A metric input as dbt writes it, with a filter and alias carrying a literal."""
+
+    return {
+        "name": name,
+        "filter": {"where_filters": [{"where_sql_template": f"y = '{LITERAL}'"}]},
+        "alias": f"{name}_{LITERAL}",
+        "offset_window": None,
+    }
+
+
+def _metric_manifest(*metrics, semantic_models=None) -> dict:
+    sms = dict(
+        semantic_models
+        or [_sm("orders", ["revenue_amount", "order_count"]), _sm("visits", ["visits"])]
+    )
+    uid, fct = _model("fct_orders", [])
+    return {
+        "metadata": {"project_name": "shop"},
+        "nodes": {uid: fct},
+        "sources": {},
+        "semantic_models": sms,
+        "metrics": dict(metrics),
+    }
+
+
+def _compose_metrics(manifest: dict) -> dict:
+    from exmergo_dex_core.results import to_envelope
+
+    data = to_envelope(lineage_mod.compose(manifest, full=True)).model_dump(mode="json")
+    _validate(data["data"])
+    return data
+
+
+def _by_id(envelope: dict) -> dict:
+    return {node["id"]: node for node in envelope["data"]["nodes"]}
+
+
+def _base_metrics():
+    return [
+        _metric(
+            "revenue",
+            "simple",
+            {"measure": _ref("revenue_amount")},
+            ["semantic_model.shop.orders"],
+        ),
+        _metric(
+            "orders",
+            "simple",
+            {"measure": "order_count"},
+            ["semantic_model.shop.orders"],
+        ),
+    ]
+
+
+def test_a_ratio_tells_numerator_from_denominator_and_each_is_an_edge_source():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            *_base_metrics(),
+            _metric(
+                "aov",
+                "ratio",
+                {"numerator": _ref("revenue"), "denominator": _ref("orders")},
+                ["metric.shop.revenue", "metric.shop.orders"],
+            ),
+        )
+    )
+    metric = _by_id(envelope)["metric.shop.aov"]["metric"]
+    assert metric == {
+        "type": "ratio",
+        "inputs": [
+            {
+                "role": "numerator",
+                "kind": "metric",
+                "name": "revenue",
+                "node": "metric.shop.revenue",
+            },
+            {
+                "role": "denominator",
+                "kind": "metric",
+                "name": "orders",
+                "node": "metric.shop.orders",
+            },
+        ],
+    }
+    edges = {(e["from"], e["to"], e["kind"]) for e in envelope["data"]["edges"]}
+    for item in metric["inputs"]:
+        assert (item["node"], "metric.shop.aov", "metric_input") in edges
+
+
+def test_a_simple_metric_names_its_measure_with_the_semantic_model_holding_it():
+    envelope = _compose_metrics(_metric_manifest(*_base_metrics()))
+    nodes = _by_id(envelope)
+    assert nodes["metric.shop.revenue"]["metric"] == {
+        "type": "simple",
+        "inputs": [
+            {
+                "role": "measure",
+                "kind": "measure",
+                "name": "revenue_amount",
+                "node": "semantic_model.shop.orders",
+            }
+        ],
+    }
+    # A bare-string reference reads the same.
+    assert nodes["metric.shop.orders"]["metric"]["inputs"][0]["name"] == "order_count"
+    # Every other kind carries the field as null.
+    assert nodes["model.shop.fct_orders"]["metric"] is None
+    assert nodes["semantic_model.shop.orders"]["metric"] is None
+
+
+def test_a_measureless_simple_metric_aggregates_over_its_semantic_model():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            _metric(
+                "visit_count",
+                "simple",
+                {
+                    "measure": None,
+                    "expr": f"count(case when v = '{LITERAL}' then 1 end)",
+                    "metric_aggregation_params": {
+                        "semantic_model": "visits",
+                        "agg": "sum",
+                        "agg_time_dimension": "visited_at",
+                    },
+                },
+                ["semantic_model.shop.visits"],
+            )
+        )
+    )
+    assert _by_id(envelope)["metric.shop.visit_count"]["metric"]["inputs"] == [
+        {
+            "role": "aggregation",
+            "kind": "semantic_model",
+            "name": "visits",
+            "node": "semantic_model.shop.visits",
+        }
+    ]
+
+
+def test_cumulative_conversion_and_derived_inputs_keep_their_roles_and_order():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            *_base_metrics(),
+            _metric(
+                "revenue_mtd",
+                "cumulative",
+                {"measure": _ref("revenue_amount"), "cumulative_type_params": {}},
+                ["semantic_model.shop.orders"],
+            ),
+            _metric(
+                "revenue_running",
+                "cumulative",
+                {
+                    "measure": None,
+                    "cumulative_type_params": {"metric": _ref("revenue")},
+                },
+                ["metric.shop.revenue"],
+            ),
+            _metric(
+                "visit_to_order",
+                "conversion",
+                {
+                    "conversion_type_params": {
+                        "entity": "customer",
+                        "base_measure": _ref("visits"),
+                        "conversion_measure": _ref("order_count"),
+                    }
+                },
+                ["semantic_model.shop.visits", "semantic_model.shop.orders"],
+            ),
+            _metric(
+                "visit_to_order_m",
+                "conversion",
+                {
+                    "conversion_type_params": {
+                        "entity": "customer",
+                        "base_metric": _ref("orders"),
+                        "conversion_metric": _ref("revenue"),
+                    }
+                },
+                ["metric.shop.orders", "metric.shop.revenue"],
+            ),
+            _metric(
+                "revenue_growth",
+                "derived",
+                {
+                    "expr": f"revenue - revenue_lag + '{LITERAL}'",
+                    "metrics": [
+                        _ref("revenue"),
+                        _ref("revenue")
+                        | {"offset_window": {"count": 1, "granularity": "month"}},
+                    ],
+                },
+                ["metric.shop.revenue"],
+            ),
+        )
+    )
+    nodes = _by_id(envelope)
+
+    def roles(uid: str) -> list[tuple]:
+        return [
+            (i["role"], i["kind"], i["name"], i["node"])
+            for i in nodes[uid]["metric"]["inputs"]
+        ]
+
+    assert roles("metric.shop.revenue_mtd") == [
+        ("measure", "measure", "revenue_amount", "semantic_model.shop.orders")
+    ]
+    assert roles("metric.shop.revenue_running") == [
+        ("input", "metric", "revenue", "metric.shop.revenue")
+    ]
+    assert roles("metric.shop.visit_to_order") == [
+        ("base", "measure", "visits", "semantic_model.shop.visits"),
+        ("conversion", "measure", "order_count", "semantic_model.shop.orders"),
+    ]
+    assert roles("metric.shop.visit_to_order_m") == [
+        ("base", "metric", "orders", "metric.shop.orders"),
+        ("conversion", "metric", "revenue", "metric.shop.revenue"),
+    ]
+    # Both authored inputs stay, in order, though they name one metric.
+    assert roles("metric.shop.revenue_growth") == [
+        ("input", "metric", "revenue", "metric.shop.revenue"),
+        ("input", "metric", "revenue", "metric.shop.revenue"),
+    ]
+
+
+def test_no_expression_filter_alias_label_or_description_reaches_the_envelope():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            *_base_metrics(),
+            _metric(
+                "growth",
+                "derived",
+                {"expr": f"revenue * '{LITERAL}'", "metrics": [_ref("revenue")]},
+                ["metric.shop.revenue"],
+            ),
+        )
+    )
+    assert LITERAL not in json.dumps(envelope)
+
+
+def test_an_unresolved_input_is_listed_with_its_reason_never_dropped():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            *_base_metrics(),
+            _metric(
+                "broken",
+                "ratio",
+                # `ghost` is in no node; `orders` is a metric, but `broken`
+                # does not depend on it.
+                {"numerator": _ref("ghost"), "denominator": _ref("orders")},
+                [],
+            ),
+            _metric("nameless", "derived", {"metrics": [{"alias": "x"}]}, []),
+            _metric(
+                "stray", "simple", {"measure": "visits"}, ["semantic_model.shop.orders"]
+            ),
+        )
+    )
+    nodes = _by_id(envelope)
+    assert nodes["metric.shop.broken"]["metric"]["inputs"] == [
+        {
+            "role": "numerator",
+            "kind": "metric",
+            "name": "ghost",
+            "node": None,
+            "reason_code": "not_in_manifest",
+        },
+        {
+            "role": "denominator",
+            "kind": "metric",
+            "name": "orders",
+            "node": None,
+            "reason_code": "not_a_parent",
+        },
+    ]
+    assert nodes["metric.shop.nameless"]["metric"]["inputs"] == [
+        {
+            "role": "input",
+            "kind": "metric",
+            "name": None,
+            "node": None,
+            "reason_code": "unreadable",
+        }
+    ]
+    # The measure exists, on a semantic model the metric does not read.
+    assert nodes["metric.shop.stray"]["metric"]["inputs"][0]["reason_code"] == (
+        "not_a_parent"
+    )
+    assert any(
+        w.startswith("4 metric input(s) name no node") for w in envelope["warnings"]
+    )
+
+
+def test_two_parents_holding_one_measure_name_are_ambiguous_not_picked():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            _metric(
+                "amount",
+                "simple",
+                {"measure": "amount"},
+                ["semantic_model.shop.a", "semantic_model.shop.b"],
+            ),
+            semantic_models=[_sm("a", ["amount"]), _sm("b", ["amount"])],
+        )
+    )
+    entry = _by_id(envelope)["metric.shop.amount"]["metric"]["inputs"][0]
+    assert entry["node"] is None and entry["reason_code"] == "ambiguous"
+
+
+def test_a_type_lineage_does_not_read_keeps_its_code_with_no_inputs():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            _metric("future", "percentile", {"measure": "x"}, []),
+            _metric("untyped", "", {}, []),
+        )
+    )
+    nodes = _by_id(envelope)
+    assert nodes["metric.shop.future"]["metric"] == {
+        "type": "percentile",
+        "inputs": [],
+    }
+    assert nodes["metric.shop.untyped"]["metric"] == {"type": None, "inputs": []}
+    assert any("`percentile`" in note for note in envelope["data"]["notes"])
+
+
+def test_the_schema_holds_metric_to_its_kind_and_reason_to_an_unresolved_input():
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = lineage_mod.schema()
+    node_schema = {"$defs": schema["$defs"], "$ref": "#/$defs/node"}
+    validator = jsonschema.Draft202012Validator(node_schema)
+    model = {
+        "id": "model.a.b",
+        "label": "b",
+        "kind": "model",
+        "package": "a",
+        "path": None,
+        "materialization": None,
+        "selected": False,
+        "grain": None,
+        "population": None,
+        "pii": [],
+        "tests": {"count": 0, "items": []},
+    }
+    resolved = {"role": "numerator", "kind": "metric", "name": "x", "node": "m.x"}
+    metric = {"type": "ratio", "inputs": [resolved]}
+    as_metric = model | {"id": "metric.a.b", "kind": "metric"}
+    # The field is optional: a payload from before it still validates.
+    assert validator.is_valid(model)
+    assert validator.is_valid(model | {"metric": None})
+    assert validator.is_valid(as_metric | {"metric": metric})
+    assert not validator.is_valid(model | {"metric": metric})
+    assert not validator.is_valid(as_metric | {"metric": None})
+    # A resolved input carries no reason; an unresolved one must.
+    reasoned = resolved | {"reason_code": "not_in_manifest"}
+    assert not validator.is_valid(
+        as_metric | {"metric": {**metric, "inputs": [reasoned]}}
+    )
+    bare = resolved | {"node": None}
+    assert not validator.is_valid(as_metric | {"metric": {**metric, "inputs": [bare]}})
+    assert validator.is_valid(
+        as_metric | {"metric": {**metric, "inputs": [reasoned | {"node": None}]}}
+    )
+
+
+def test_the_demo_ratio_states_its_numerator_and_denominator(demo, capsys):
+    payload = _lineage(
+        demo, capsys, "--select", "metric:average_order_value", "--upstream"
+    )
+    nodes = {node["id"]: node for node in payload["data"]["nodes"]}
+    metric = nodes["metric.analytics.average_order_value"]["metric"]
+    assert metric["type"] == "ratio"
+    assert [(i["role"], i["node"]) for i in metric["inputs"]] == [
+        ("numerator", "metric.analytics.revenue"),
+        ("denominator", "metric.analytics.orders"),
+    ]
+    revenue = nodes["metric.analytics.revenue"]["metric"]["inputs"]
+    assert [(i["role"], i["kind"], i["node"]) for i in revenue] == [
+        ("measure", "measure", "semantic_model.analytics.orders")
+    ]
+    _validate(payload["data"])

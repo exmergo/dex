@@ -951,6 +951,17 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].tests.items[].kind",
         "[].tests.items[].test",
         "[].tests.items[].column",
+        # A metric's type code and its inputs by role, name and node id (#1995):
+        # never its expression, a filter or an alias.
+        "[].metric",
+        "[].metric.type",
+        "[].metric.inputs",
+        "[].metric.inputs[]",
+        "[].metric.inputs[].role",
+        "[].metric.inputs[].kind",
+        "[].metric.inputs[].name",
+        "[].metric.inputs[].node",
+        "[].metric.inputs[].reason_code",
         "[].plan",
         "[].plan.role",
         "[].plan.evidence",
@@ -1499,6 +1510,9 @@ class ValuesFreeContract:
                     "name": "orders",
                     "package_name": "shop",
                     "description": value,
+                    "measures": [
+                        {"name": "amount", "agg": "sum", "expr": f"'{value}'"}
+                    ],
                     "depends_on": {"nodes": [model]},
                 }
             },
@@ -1508,9 +1522,56 @@ class ValuesFreeContract:
                     "resource_type": "metric",
                     "name": "paid",
                     "package_name": "shop",
+                    "label": value,
+                    "description": value,
+                    "type": "simple",
+                    "type_params": {
+                        "measure": {
+                            "name": "amount",
+                            "filter": {"where_sql_template": f"x = '{value}'"},
+                            "alias": value,
+                        }
+                    },
                     "filter": {"where_sql_template": f"status = '{value}'"},
                     "depends_on": {"nodes": ["semantic_model.shop.orders"]},
-                }
+                },
+                # A ratio and a derived metric whose input filters, alias and
+                # expression carry the sentinel (#1995): only names come out.
+                "metric.shop.paid_share": {
+                    "unique_id": "metric.shop.paid_share",
+                    "resource_type": "metric",
+                    "name": "paid_share",
+                    "package_name": "shop",
+                    "type": "ratio",
+                    "type_params": {
+                        "numerator": {
+                            "name": "paid",
+                            "filter": {"where_sql_template": f"y = '{value}'"},
+                            "alias": value,
+                        },
+                        "denominator": {"name": "paid"},
+                    },
+                    "depends_on": {"nodes": ["metric.shop.paid"]},
+                },
+                "metric.shop.paid_delta": {
+                    "unique_id": "metric.shop.paid_delta",
+                    "resource_type": "metric",
+                    "name": "paid_delta",
+                    "package_name": "shop",
+                    "type": "derived",
+                    "type_params": {
+                        "expr": f"paid - '{value}'",
+                        "metrics": [
+                            {
+                                "name": "paid",
+                                "filter": {"where_sql_template": f"z = '{value}'"},
+                                "alias": value,
+                                "offset_window": {"count": 1, "granularity": value},
+                            }
+                        ],
+                    },
+                    "depends_on": {"nodes": ["metric.shop.paid"]},
+                },
             },
         }
         edit = SimpleNamespace(
@@ -1531,6 +1592,14 @@ class ValuesFreeContract:
         roles = {node["id"]: node["plan"]["role"] for node in envelope.data["nodes"]}
         assert roles[model] == "edited"
         assert roles["metric.shop.paid"] == "reached"
+        inputs = {
+            node["id"]: node["metric"]["inputs"]
+            for node in envelope.data["nodes"]
+            if node["metric"] is not None
+        }
+        assert inputs["metric.shop.paid"][0]["node"] == "semantic_model.shop.orders"
+        assert inputs["metric.shop.paid_share"][0]["role"] == "numerator"
+        assert inputs["metric.shop.paid_delta"][0]["node"] == "metric.shop.paid"
 
     def test_diagnose_codes_names_codes_and_never_a_value(
         self, warehouse: Path, tmp_path: Path
