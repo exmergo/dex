@@ -1257,14 +1257,24 @@ def _splice(
                 prefix = lines[at][: entries_key.start_mark.column]
                 count = 1
                 suffix = ""
-                if isinstance(entries_node, yaml.SequenceNode):
+                # An alias (``entries: *a``) carries the marks of the node it
+                # names, so only a value that starts at or after the key is
+                # this line's own and safe to replace whole.
+                if (
+                    isinstance(entries_node, yaml.SequenceNode)
+                    and entries_node.start_mark.line >= at
+                ):
                     end = entries_node.end_mark.line
                     count = end - at + 1
                     trailing = lines[end][entries_node.end_mark.column :]
                     suffix = trailing if trailing.strip() else ""
-                operations.append(
-                    (at, count, [f"{prefix}entries:{suffix}", *new])
-                )
+                    kept = [
+                        f"{prefix}  {line.strip()}"
+                        for line in lines[at + 1 : end + 1]
+                        if line.strip().startswith("#")
+                    ]
+                    new = [*kept, *new]
+                operations.append((at, count, [f"{prefix}entries:{suffix}", *new]))
             else:
                 at = len(lines) - 1 if lines and lines[-1] == "" else len(lines)
                 operations.append((at, 0, ["entries:", *new]))
