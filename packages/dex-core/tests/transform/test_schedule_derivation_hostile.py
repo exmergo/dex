@@ -1665,3 +1665,24 @@ def test_an_aliased_entries_sequence_replaces_the_alias_not_the_node_it_names():
     data = yaml.safe_load(out)
     assert data["jobs"] == []
     assert [e["model"] for e in data["entries"]] == ["stg_a"]
+
+
+def test_a_noncharacter_or_a_lone_surrogate_is_escaped_too():
+    import yaml
+
+    for character in ("\ufffe", "\uffff", "\ud83d"):
+        name = f"loaded{character}at"
+        quoted = od._scalar(name)
+        assert character not in quoted
+        assert yaml.safe_load("k: " + quoted)["k"] == name
+
+
+def test_a_comment_with_no_space_before_it_still_reads_after_the_splice():
+    import yaml
+
+    text = "version: 1\nentries: []# keep\n"
+    entry = od.Entry(kind="model", name="stg_a", trigger="capture_deadline")
+    out, why = _spliced(text, entry)
+    assert why is None
+    assert "# keep" in out
+    assert yaml.safe_load(out)["entries"]
