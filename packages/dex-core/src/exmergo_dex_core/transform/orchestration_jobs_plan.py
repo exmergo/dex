@@ -500,14 +500,7 @@ def _values(job: Any) -> tuple[str, str, str]:
 
     from ..cron import valid_cron
 
-    try:
-        cron = valid_cron("cron", job.cron)
-    except ValueError:
-        # A recorded job whose cron this version refuses (#1960): its values
-        # are the ones written, so it still compares as itself and as
-        # nothing the settings now give.
-        cron = " ".join(str(job.cron).split())
-    return (cron, job.tz, job.select)
+    return (valid_cron("cron", job.cron), job.tz, job.select)
 
 
 def _reference_values(text: str) -> tuple[str, str, str] | None:
@@ -521,9 +514,10 @@ def _reference_values(text: str) -> tuple[str, str, str] | None:
         lines = [f"- {lines[0]}", *(f"  {line}" for line in lines[1:])]
     indented = "".join(f"  {line}\n" for line in lines)
     try:
-        (job,) = load_schedule(
-            "version: 1\nentries: []\njobs:\n" + indented, recorded=True
-        ).jobs
+        # Strict, not recorded: these values only compare against a live
+        # file's job, which can never hold a cron this version refuses, so
+        # a refused recorded cron reads as no match either way.
+        (job,) = load_schedule("version: 1\nentries: []\njobs:\n" + indented).jobs
     except (ScheduleFileError, ValueError):
         return None
     return _values(job)

@@ -153,7 +153,13 @@ def _field_problem(
             )
         if slash and not dash:
             # `5/15` reads as `5-<max>/15` in some dialects and is refused by
-            # others: write the range.
+            # others: write the range. At the field's maximum that range's
+            # ends are equal and refused above, so suggest the value itself.
+            if numbers[0] == high:
+                return (
+                    "steps from the field's maximum; "
+                    f"write the single value ('{start}')"
+                )
             return (
                 f"steps from a single value; write the range ('{start}-{high}/{step}')"
             )

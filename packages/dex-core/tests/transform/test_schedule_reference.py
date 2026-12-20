@@ -298,7 +298,9 @@ def test_a_recorded_cron_now_refused_still_names_what_dex_wrote():
     holds a cron the live reader now refuses. Read as the reference, it must
     still name the entries and the job Dex wrote, and keep the removals
     recorded beside it, or a hand-removed entry or job reads as never
-    written and is added back. The same text as a live file stays refused."""
+    written and is added back. The job's cron also names February 31st, a
+    day the live reader refuses, so the recorded read must not run that
+    refusal either. The same text as a live file stays refused."""
 
     from datetime import UTC, datetime
     from types import SimpleNamespace
@@ -316,7 +318,7 @@ def test_a_recorded_cron_now_refused_still_names_what_dex_wrote():
         f"    tz: {ROME}\n"
         "jobs:\n"
         "  - name: dex_scheduled_checks\n"
-        '    cron: "0 3-3 * * *"\n'
+        '    cron: "0 3-3 31 2 *"\n'
         "    tz: UTC\n"
         '    select: "tag:dex_scheduled"\n'
     )

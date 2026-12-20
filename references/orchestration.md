@@ -127,10 +127,11 @@ What each refuses, and why:
 - **A cron is five fields:** minute, hour, day of month, month, day of week.
   Each field takes `*`, a number, a range, a list and a step over a range
   (`*/15`, `0-30/10`), and the month and weekday fields take their
-  three-letter names. A macro (`@daily`), a sixth field and the extensions
-  `L`, `W`, `#` and `?` are refused, because cron dialects disagree on them
-  and a schedule has to mean one thing to Dex and the orchestrator alike. A
-  refusal names the setting, the line and the field at fault.
+  three-letter names. A macro (`@daily`), a sixth field, the extensions
+  `L`, `W`, `#` and `?`, and a range whose two ends are equal (`5-5`) are
+  refused, because cron dialects disagree on them and a schedule has to mean
+  one thing to Dex and the orchestrator alike. A refusal names the setting,
+  the line and the field at fault.
 - **A time zone is an IANA name**, read the way a declaration's deadline
   `timezone` is read: `Europe/Rome` loads, and `CET+1` does not.
 - **A duration is the declarations' grammar**, a whole number and one of

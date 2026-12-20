@@ -168,10 +168,28 @@ def test_a_five_field_cron_is_kept_with_single_spaces(written, stored):
         ),
         ("5-5/2 0 * * *", "range whose two ends are equal"),
         ("0 0 5-5,10 * *", "range whose two ends are equal"),
+        (
+            "0 0 * MAR-3 *",
+            "the month field 'MAR-3' has a range whose two ends are equal; "
+            "write the single value ('MAR')",
+        ),
         ("*/0 * * * *", "step that is not a whole number above zero"),
         ("*/\u0665 * * * *", "step that is not a whole number above zero"),
         ("*/\u00b2 * * * *", "step that is not a whole number above zero"),
         ("5/15 * * * *", "write the range ('5-59/15')"),
+        (
+            "59/5 * * * *",
+            "steps from the field's maximum; write the single value ('59')",
+        ),
+        (
+            "0 23/2 * * *",
+            "steps from the field's maximum; write the single value ('23')",
+        ),
+        (
+            "0 0 * DEC/2 *",
+            "steps from the field's maximum; write the single value ('DEC')",
+        ),
+        ("0 0 * * 7/2", "steps from the field's maximum; write the single value ('7')"),
         ("0,,5 * * * *", "empty item"),
         ("", "is a cron expression written as text"),
     ],
