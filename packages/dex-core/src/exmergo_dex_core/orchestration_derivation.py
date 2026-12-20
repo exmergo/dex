@@ -342,11 +342,15 @@ def render_file(entries: Iterable[Entry]) -> str:
 
 def _scalar(value: str) -> str:
     """``value`` as YAML reads it back as the same text: plain where that is
-    safe, else double-quoted (ASCII, escaped)."""
+    safe, else double-quoted and escaped, with the code points themselves kept.
+
+    ``json.dumps``' ASCII escaping writes a non-BMP character as a surrogate
+    pair (``\\ud83d\\ude00``), which YAML double quotes read back as two code
+    points, so the value does not round-trip (#1828)."""
 
     if _PLAIN.fullmatch(value) and yaml.safe_load(value) == value:
         return value
-    return json.dumps(value)
+    return json.dumps(value, ensure_ascii=False)
 
 
 def _flow(pairs: tuple[tuple[str, str], ...]) -> str:
