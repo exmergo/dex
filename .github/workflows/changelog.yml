@@ -4,7 +4,10 @@ name: Changelog
 # release preparation collects the fragments into CHANGELOG.md (CONTRIBUTING.md,
 # "Changelog fragments"). This holds that contract: a pull request adds a fragment
 # and leaves CHANGELOG.md alone unless it carries the `no-changelog` label, every
-# fragment has a name towncrier collects, and the notes render.
+# fragment has a name towncrier collects, and the notes render. On the merge
+# queue's run, the step that reads the pull request's diff and labels is skipped,
+# and the names and the notes are checked on the merged result, which holds the
+# entries ahead of it too (#1967).
 #
 # Separate from ci.yml because applying or removing a label has to re-run this
 # check, and ci.yml re-running its whole test matrix on every label change would
@@ -14,6 +17,9 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
 
 permissions:
   contents: read
@@ -41,7 +47,7 @@ jobs:
             | python3 scripts/check_changelog_fragments.py \
                 --changes - --labels "$PR_LABELS"
       - name: Every fragment is named for towncrier
-        if: github.event_name == 'push'
+        if: github.event_name == 'merge_group'
         run: python3 scripts/check_changelog_fragments.py
       # towncrier builds strictly (towncrier.toml sets `ignore`), so this also
       # fails on any file it would not collect. The rendered notes are in the log.

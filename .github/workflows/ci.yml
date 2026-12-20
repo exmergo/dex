@@ -3,13 +3,19 @@ name: CI
 on:
   pull_request:
     branches: [main]
+  # The merge queue's run on the merged result. Every check main's ruleset
+  # requires has to report here, or the queue waits for it (#1967).
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
 
 permissions:
   contents: read
 
 # A new push supersedes the previous run for the same pull request, so cancel
 # it instead of holding runners for a head the pull request no longer shows.
-# The ref fallback keeps any future non-pull-request trigger in its own group.
+# A merge queue run has no pull request number, so the ref fallback groups it
+# by its own queue branch, and it is never cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -29,8 +35,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      # Compare the PR merge commit to its base. The filter only controls
-      # execution. Collection stays identical across all test groups.
+      # Compare the commit under test to its first parent: a pull request's
+      # merge commit to its base, or a merge queue entry's commit to the one it
+      # was built on, the base or the entry ahead of it. The
+      # filter only controls execution. Collection stays identical across all
+      # test groups.
       - id: channels
         run: |
           git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/changed"
