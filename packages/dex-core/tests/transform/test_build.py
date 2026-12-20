@@ -2861,10 +2861,11 @@ def test_a_redshift_node_is_priced_above_zero_or_named_unpriced(
     dbt_project_dir: Path, monkeypatch, fake_redshift_connection, catalog_answers
 ):
     """The live Redshift build came back with an estimate of 0.0 or none at all
-    (#2007). A node Redshift prices is never zero (one second's floor, plus the
-    Serverless wake), so a zero total has to mean every node was left out, and
-    by name: pricing reads the catalog, and a read the warehouse refuses leaves
-    the node unpriced, never priced at zero."""
+    (#2007). A node Redshift prices costs at least one second on its own, so a
+    zero total has to mean every node was left out, and by name: pricing reads
+    the catalog, and a read the warehouse refuses leaves the node unpriced,
+    never priced at zero. A provisioned cluster, so no Serverless wake is folded
+    into the node's own price to hide a zero."""
 
     from redshift_connector import error as rs_errors
 
@@ -2899,8 +2900,8 @@ def test_a_redshift_node_is_priced_above_zero_or_named_unpriced(
             command="transform build",
         ),
         target=RedshiftTarget(),
-        compute={"kind": "serverless", "workgroup": "dex-wg", "base_capacity_rpus": 8},
-        auth_method="iam_serverless:default_chain",
+        compute={"kind": "provisioned", "workgroup": None, "base_capacity_rpus": None},
+        auth_method="password",
         clock=connection.clock,
     )
     nodes = {
@@ -2919,9 +2920,10 @@ def test_a_redshift_node_is_priced_above_zero_or_named_unpriced(
     )
     estimate = build_mod.compile_estimate(dbt_project_dir, adapter, target="dev")
     if catalog_answers:
-        assert estimate.total > 0
-        assert estimate.complete is True
         assert set(estimate.per_node) == {"stg_customers"}
+        assert estimate.per_node["stg_customers"] >= 1.0
+        assert estimate.total == estimate.per_node["stg_customers"]
+        assert estimate.complete is True
     else:
         assert estimate.total == 0.0
         assert estimate.per_node == {}
@@ -3905,9 +3907,10 @@ def _snowflake_build(
     dbt reports 1.5 seconds of node time spread over a 4-second run, and wakes
     the warehouse the way a real build does. ``others_running`` is other
     sessions' load, still there when the build finishes. ``wakes_warehouse``
-    false is a build whose statements Snowflake answers without the warehouse
-    (a view's DDL runs on the cloud-services layer), so a suspended warehouse
-    stays suspended.
+    false stands for a build whose statements Snowflake answers without the
+    warehouse, as it does a view's DDL, so a suspended warehouse stays
+    suspended; only the warehouse's state is modelled, not the model that
+    makes it so.
     """
 
     pytest.importorskip("snowflake.connector")
@@ -4292,18 +4295,20 @@ def test_a_build_on_a_warehouse_others_keep_busy_charges_no_idle_tail(
 def test_a_build_notes_uptime_exactly_when_it_claims_the_warehouse(
     dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch, wakes: bool
 ):
-    """The live Snowflake build asserts the uptime note whenever the build's own
-    ledger holds its claim on the warehouse (#2007). Here the two move together:
-    a build that woke the warehouse claims it and says what the uptime added,
-    and one Snowflake answered without the warehouse claims nothing, notes
-    nothing and is charged dbt's own statement time alone."""
+    """The note and the ledger's claim move together (#2007): a build that woke
+    the warehouse claims it and says what the uptime added, and one Snowflake
+    answered without the warehouse (the live suite's old view probe on a
+    suspended warehouse) claims nothing, notes nothing and is charged dbt's own
+    statement time alone, because no uptime was billed."""
 
     run = _snowflake_build(
         monkeypatch, dbt_project_dir, tmp_path, built_rows=4, wakes_warehouse=wakes
     )
     rc, envelope = _sf_build(tmp_path, capsys)
     assert rc == 0, envelope
-    rows = [json.loads(line) for line in run.ledger.read_text().splitlines()]
+    rows = [
+        json.loads(line) for line in run.ledger.read_text(encoding="utf-8").splitlines()
+    ]
     claims = [
         r["warehouse_claim"]
         for r in rows

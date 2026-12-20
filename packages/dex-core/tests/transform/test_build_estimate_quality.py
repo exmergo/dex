@@ -212,9 +212,14 @@ def test_a_finished_build_says_why_it_carries_no_estimate(
     bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch, degraded: str
 ):
     """What the live Redshift build reads once it ran (#2007): a total of zero
-    names the nodes it left out, and pricing that could not run says why in a
-    warning. Both stay `unknown`, and the build still runs and settles."""
+    carries `build_nodes` and the warning that names the nodes it left out, and
+    pricing that could not run gives its failure in a warning. Both stay
+    `unknown`, and the build still runs and settles."""
 
+    left_out = (
+        "1 node(s) could not be priced and are excluded from the estimate: "
+        "stg_customers; the total is a partial floor"
+    )
     if degraded == "nodes_left_out":
         _price(
             monkeypatch,
@@ -222,6 +227,7 @@ def test_a_finished_build_says_why_it_carries_no_estimate(
             estimate=0.0,
             per_node={},
             excluded=("stg_customers",),
+            notes=[left_out],
         )
     else:
         _price(monkeypatch, confirmed=True)
@@ -239,10 +245,11 @@ def test_a_finished_build_says_why_it_carries_no_estimate(
     if degraded == "nodes_left_out":
         assert built["cost"]["estimate"] == 0.0
         assert built["cost"]["unpriced"] == ["build_nodes"]
+        assert left_out in built["warnings"], built["warnings"]
     else:
         assert built["cost"]["estimate"] is None
         assert any(
-            "could not price this build upfront" in w and "catalog read" in w
+            "could not price this build upfront (RuntimeError: the catalog read" in w
             for w in built["warnings"]
         ), built["warnings"]
 

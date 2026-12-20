@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -66,17 +67,35 @@ def seed_repo_password_path(
     (root / ".dex" / "config.yml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
 
+# Exceptions that only a bug in Dex's own pricing code raises. A warehouse or
+# driver refusal reaches the warning as its own type; one of these names there
+# is Dex failing to price, not the warehouse declining to answer.
+PROGRAMMING_ERRORS = (
+    "AttributeError",
+    "TypeError",
+    "KeyError",
+    "IndexError",
+    "NameError",
+    "UnboundLocalError",
+    "AssertionError",
+    "ImportError",
+    "ModuleNotFoundError",
+)
+
+
 def assert_priced_or_says_why(envelope: dict) -> None:
     """The build is priced upfront, or its envelope says why it is not.
 
-    A node Redshift prices is never zero: a heuristic compute-seconds estimate
-    floored at one second, plus the Serverless wake once. Pricing reads the
-    catalog, though, and a read the warehouse refuses leaves Dex two documented
-    answers rather than a number (#2007): a node it could not price is left out
-    and named (`build_nodes` under `cost.unpriced`, a total of zero), and
-    pricing that could not run at all is `None` with a warning saying why. Both
-    are `unknown` quality, and the build still runs under the budget and the
-    server-side cap. A zero or a `None` with no stated reason is Dex wrong.
+    Redshift prices a node at no less than one second, plus the Serverless
+    wake once. Pricing reads the catalog, though, and when that read fails
+    Dex gives one of two documented answers instead of a number (#2007). If a
+    node could not be priced, it is left out: the total is zero,
+    `cost.unpriced` holds `build_nodes`, and a warning names the node. If
+    pricing could not run at all, the estimate is `None` and a warning gives
+    the failure as `Type: message`. Both are `unknown` quality, and the build
+    still runs under the budget and the server-side cap. Dex is wrong if it
+    returns a zero or a `None` that gives no reason, or one whose reason is a
+    Python programming error.
     """
 
     cost, warnings = envelope["cost"], envelope["warnings"]
@@ -85,13 +104,17 @@ def assert_priced_or_says_why(envelope: dict) -> None:
         return
     assert cost["estimate_quality"] == "unknown", (cost, warnings)
     if estimate is None:
-        assert any("could not price this build upfront" in w for w in warnings), (
-            cost,
-            warnings,
-        )
+        reasons = [
+            match.group(1)
+            for w in warnings
+            if (match := re.search(r"could not price this build upfront \((\w+)", w))
+        ]
+        assert reasons, (cost, warnings)
+        assert not set(reasons) & set(PROGRAMMING_ERRORS), (cost, warnings)
     else:
         assert estimate == 0, (cost, warnings)
         assert "build_nodes" in (cost.get("unpriced") or []), (cost, warnings)
+        assert any("could not be priced" in w for w in warnings), (cost, warnings)
 
 
 def test_init_and_build_write_only_the_dev_schema(tmp_path: Path, capsys, dev_env):
