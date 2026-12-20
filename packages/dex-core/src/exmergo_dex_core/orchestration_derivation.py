@@ -131,9 +131,9 @@ _YEAR = timedelta(days=366)
 _PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
 
 #: The characters a YAML double quote does not read back as themselves: DEL and
-#: the C1 controls, NEL among them, and the two line separators PyYAML's line
-#: marks do not count.
-_YAML_UNSAFE = re.compile("[\x7f-\x9f\u2028\u2029\ufeff]")
+#: the C1 controls, NEL among them, the two line separators PyYAML's line marks
+#: do not count, the noncharacters, and a lone surrogate.
+_YAML_UNSAFE = re.compile("[\x7f-\x9f\u2028\u2029\ufeff\ud800-\udfff\ufffe\uffff]")
 
 
 # --- inputs -------------------------------------------------------------------------
