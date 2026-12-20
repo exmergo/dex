@@ -94,8 +94,10 @@ def assert_priced_or_says_why(envelope: dict) -> None:
     pricing could not run at all, the estimate is `None` and a warning gives
     the failure as `Type: message`. Both are `unknown` quality, and the build
     still runs under the budget and the server-side cap. Dex is wrong if it
-    returns a zero or a `None` that gives no reason, or one whose reason is a
-    Python programming error.
+    returns a zero or a `None` that gives no reason. A `None`'s reason names
+    the failure's type, so a Python programming error there is wrong too. A
+    zero's warning names only the nodes, so a bug in Dex's pricing code passes
+    this branch as a refused read would.
     """
 
     cost, warnings = envelope["cost"], envelope["warnings"]
