@@ -34,6 +34,7 @@ JSON schema shipped beside the package, :func:`schema`.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -408,6 +409,20 @@ METRIC_INPUT_REASON_CODES = (
 )
 
 
+#: A type code as dbt writes one: anything else in the field is not echoed,
+#: since a malformed artifact could put any text there.
+_TYPE_CODE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
+
+def _type_code(value: Any) -> str | None:
+    """The metric's type code, or ``None`` when the field holds none."""
+
+    if not isinstance(value, str):
+        return None
+    code = value.strip().lower()
+    return code if _TYPE_CODE.fullmatch(code) else None
+
+
 def _named(value: Any) -> str | None:
     """An input's name, from a bare string or a ``{name: ...}`` reference."""
 
@@ -418,7 +433,9 @@ def _named(value: Any) -> str | None:
     return None
 
 
-def _metric_slots(node: LineageNode) -> tuple[str, list[tuple[str, str, Any]]] | None:
+def _metric_slots(
+    node: LineageNode,
+) -> tuple[str | None, list[tuple[str, str, Any]]] | None:
     """The metric's type code and its ``(role, kind, reference)`` input slots.
 
     Only the slot's name is ever read from a reference: its filter, alias and
@@ -426,7 +443,7 @@ def _metric_slots(node: LineageNode) -> tuple[str, list[tuple[str, str, Any]]] |
     not read.
     """
 
-    metric_type = str(node.raw.get("type") or "").lower()
+    metric_type = _type_code(node.raw.get("type"))
     params = node.raw.get("type_params")
     params = params if isinstance(params, Mapping) else {}
 
@@ -461,7 +478,9 @@ def _metric_slots(node: LineageNode) -> tuple[str, list[tuple[str, str, Any]]] |
         # A collection that is not a list is one unreadable input, never
         # iterated: a string would read as one input per character.
         items = params.get("metrics")
-        items = items if isinstance(items, list) else ([None] if items else [])
+        # Absent is no input; anything supplied that is not a list, falsy or
+        # not, is one unreadable input.
+        items = items if isinstance(items, list) else ([] if items is None else [None])
         slots.extend(("input", "metric", item) for item in items)
     elif metric_type == "conversion":
         conversion = params.get("conversion_type_params")
@@ -531,7 +550,7 @@ def _metric(
         return None
     read = _metric_slots(node)
     if read is None:
-        return {"type": str(node.raw.get("type") or "").lower() or None, "inputs": []}
+        return {"type": _type_code(node.raw.get("type")), "inputs": []}
     metric_type, slots = read
     parents = [graph.nodes[uid] for uid in graph.parents.get(node.id, ())]
     inputs: list[dict[str, Any]] = []
@@ -1388,7 +1407,7 @@ def compose(
         if metric is not None:
             unresolved_inputs += sum(1 for i in metric["inputs"] if i["node"] is None)
             if metric["type"] not in METRIC_TYPES:
-                unread_types.add(metric["type"] or "(none)")
+                unread_types.add(f"`{metric['type']}`" if metric["type"] else "none")
         if overlay is not None:
             role = overlay.roles.get(uid, "outside")
             plan_record: dict[str, Any] = {"role": role}
@@ -1423,7 +1442,7 @@ def compose(
     if unread_types:
         notes.append(
             "lineage does not read the inputs of a metric of type "
-            + ", ".join(f"`{t}`" for t in sorted(unread_types))
+            + ", ".join(sorted(unread_types))
             + ", so its metric.inputs is empty; its edges are still drawn"
         )
     notes.append(

@@ -1620,7 +1620,9 @@ def test_the_demo_ratio_states_its_numerator_and_denominator(demo, capsys):
     _validate(payload["data"])
 
 
-@pytest.mark.parametrize("collection", [42, "revenue", {"name": "revenue"}])
+@pytest.mark.parametrize(
+    "collection", [42, "revenue", {"name": "revenue"}, 0, False, "", {}]
+)
 def test_a_derived_collection_that_is_not_a_list_is_one_unreadable_input(collection):
     envelope = _compose_metrics(
         _metric_manifest(
@@ -1791,3 +1793,29 @@ def test_binding_checks_exact_bytes_and_case_rename(demo):
         assert _document_binding(engine, document, project) == document.digest
         path.write_bytes(b"select 1 as id\n")
         assert _document_binding(engine, document, project) is None
+
+
+def test_a_derived_metric_with_no_or_an_empty_collection_reads_no_input():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            _metric("absent", "derived", {"metrics": None}, []),
+            _metric("empty", "derived", {"metrics": []}, []),
+        )
+    )
+    nodes = _by_id(envelope)
+    assert nodes["metric.shop.absent"]["metric"]["inputs"] == []
+    assert nodes["metric.shop.empty"]["metric"]["inputs"] == []
+    assert not any("metric input" in w for w in envelope["warnings"])
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [{"x": LITERAL}, [LITERAL], f"status = '{LITERAL}'", LITERAL.upper() + " x"],
+)
+def test_a_type_that_is_no_code_is_never_echoed(malformed):
+    manifest = _metric_manifest(_metric("odd", "simple", {}, []))
+    manifest["metrics"]["metric.shop.odd"]["type"] = malformed
+    envelope = _compose_metrics(manifest)
+    assert _by_id(envelope)["metric.shop.odd"]["metric"] == {"type": None, "inputs": []}
+    assert LITERAL not in json.dumps(envelope)
+    assert LITERAL.upper() not in json.dumps(envelope)
