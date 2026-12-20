@@ -292,6 +292,28 @@ model version), `kind`, `package`, `path`, `materialization`, the declared
 `parent`), its `pii` flags and its `tests` (kind, test, column). Nothing in it is
 a value: no population rule, no filter value, no test argument.
 
+Every node also carries `metric`: `null` unless the node is a metric, and on a
+metric `{type, inputs}`. `type` is dbt's code (`simple`, `ratio`, `derived`,
+`cumulative`, `conversion`); `inputs` lists what the metric reads, one
+`{role, kind, name, node}` per authored input, in order:
+
+| Metric | `role` | `kind` | `node` |
+|---|---|---|---|
+| simple, cumulative | `measure` | `measure` | the semantic model holding the measure |
+| simple with no measure (dbt 1.12 YAML) | `aggregation` | `semantic_model` | that semantic model |
+| cumulative over a metric | `input` | `metric` | the metric |
+| ratio | `numerator`, `denominator` | `metric` | each metric |
+| derived | `input` (repeats kept) | `metric` | each metric |
+| conversion | `base`, `conversion` | `measure` or `metric` | the semantic model or the metric |
+
+`node` is resolved among the metric's own parents only, so it is always the
+source of a `metric_input` edge in the manifest's graph. The payload draws that
+edge only when the selection and the edge cap keep both ends; without
+`--upstream`, a selected metric names parents the payload leaves out. An input that does not resolve keeps its entry
+with `node: null` and a `reason_code`: `not_in_manifest`, `not_a_parent`,
+`ambiguous` or `unreadable`. The metric's expression, filters, aliases, label
+and description never appear.
+
 `--select` reads dbt selection syntax in-process: names with `*` globs (a source
 as `source_name.table`), `source:`, `metric:`, `semantic_model:`, `tag:`,
 `path:`, `package:`, `resource_type:`, `fqn:`, the operators `+x`, `x+`, `N+x`,
@@ -343,8 +365,9 @@ The caps are 200 nodes, 400 edges, 12 tests and 12 PII flags per node, and 12
 entries per list per semantic model. Each cut is counted in `elided_*` and
 `notes`. Use `--full` to lift all caps.
 The payload validates against the JSON schema
-`exmergo_dex_core/schemas/explore-lineage.v1.json` (`schema`,
-`schema_version`). `data.schedule` stays `read: false` until orchestration
+`exmergo_dex_core/schemas/explore-lineage.v2.json` (`schema`,
+`schema_version: 2`). Version 2 only grows by addition, so ignore a key you do
+not know and treat a code you do not know as unknown. `data.schedule` stays `read: false` until orchestration
 derives a schedule.
 
 ## `explore query`

@@ -250,7 +250,7 @@ dex explore lineage               -> the project graph from the dbt manifest on 
                                      model entities, dimensions and measures by name and
                                      type or aggregation code; identifiers, codes
    --for-plan-file <f>]              and counts only, versioned (schema dex.explore.lineage,
-  [--full]                           schema_version 1) against a shipped JSON schema; free
+  [--full]                           schema_version 2) against a shipped JSON schema; free
                                      and connectionless (no parse, no warehouse); --select
                                      is dbt syntax evaluated in-process, and a method only
                                      dbt evaluates is refused by name; --for-plan marks each
@@ -3694,6 +3694,28 @@ Rules the envelope enforces, all of them Tier-2 eval targets:
   is, so a `config` diff withholds its own: any value under a credential-like
   name, including one on a context line, reads `<withheld>`. This is a
   release-blocking safety guarantee.
+
+### Versioned payloads
+
+A payload Dex publishes a JSON schema for (`explore lineage`'s `data`, and the
+Dagster entries `dex_diagnosis`, `dex_observation` and `dex_verify`) names its
+contract with `schema` and `schema_version`, and the schema ships in the package
+under `exmergo_dex_core/schemas/`. A version grows only by addition: a new
+optional field at any level, or a new value of any code. Its schema therefore
+accepts keys it does not list, and each code lists its known values without
+refusing others, so a consumer holding the schema from an earlier release keeps
+validating what later releases add. A consumer ignores a key it does not know
+and treats a code it does not know as unknown. A removal, a rename, a change of
+type or a change of meaning moves the version, and the old schema keeps shipping
+as released.
+
+`explore lineage` follows this from version 2. Its version 1 and the Dagster
+schemas at version 1 were written closed (every object refuses unlisted keys,
+every code refuses unlisted values), so an added field fails a copy of them;
+each moves to an open version at its next change. Dex's own tests hold its
+output to a closed variant of the current schema
+(`exmergo_dex_core.explore.lineage.strict_schema()`), which catches a misspelt
+field or an unlisted code in Dex's output and is no consumer's contract.
 
 ## Why this is the first artifact
 

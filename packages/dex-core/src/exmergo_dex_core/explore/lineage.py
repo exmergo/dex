@@ -10,7 +10,11 @@ Each node carries what Dex knows about it, as identifiers, codes and counts:
 its declared grain and the shape of its declared population (never the rule's
 words or a filter's values), its PII flags (column, category, confidence), and
 the tests dbt attaches to it (the test and the column, never its arguments,
-which can carry values).
+which can carry values). A metric also carries its type code and what it reads
+in which role (a ratio's numerator and denominator, a simple metric's measure
+and the semantic model holding it), by name and node id only: never its
+expression, a filter, an alias, its label or its description, each of which can
+hold a literal.
 
 With a plan, each node is ``edited``, ``reached`` or ``outside``, and each
 edited and reached node carries one evidence entry per check that applies to
@@ -30,6 +34,7 @@ JSON schema shipped beside the package, :func:`schema`.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -49,11 +54,15 @@ if TYPE_CHECKING:
     from ..values_free import ResultMode
     from .results import LineageResult
 
-#: The envelope's name and version. A change to a field's meaning moves the
-#: version; an added optional field does not.
+#: The envelope's name and version. Version 2 grows only by addition: a new
+#: optional field at any level, or a new value of any code, so its schema
+#: accepts keys and codes it does not list and a consumer ignores them. A
+#: removal, a rename or a change of meaning moves the version. Version 1 was
+#: closed, so an added field broke a consumer holding its schema; its file stays
+#: shipped, as released, for payloads from before version 2.
 SCHEMA = "dex.explore.lineage"
-SCHEMA_VERSION = 1
-SCHEMA_RESOURCE = "explore-lineage.v1.json"
+SCHEMA_VERSION = 2
+SCHEMA_RESOURCE = "explore-lineage.v{version}.json"
 
 #: The node kinds lineage draws, in the order they are listed.
 KINDS = ("source", "seed", "snapshot", "model", "semantic_model", "metric")
@@ -126,11 +135,53 @@ class LineageGraph:
     dangling: int = 0
 
 
-def schema() -> dict[str, Any]:
-    """The published JSON schema of the ``explore lineage`` payload (``data``)."""
+def schema(version: int = SCHEMA_VERSION) -> dict[str, Any]:
+    """The published JSON schema of the ``explore lineage`` payload (``data``).
 
-    text = resources.files("exmergo_dex_core.schemas").joinpath(SCHEMA_RESOURCE)
+    ``version`` 1 is the closed schema releases before version 2 validated
+    against, kept as released.
+    """
+
+    if version not in (1, SCHEMA_VERSION):
+        raise ValueError(f"no explore lineage schema version {version!r}")
+    resource = SCHEMA_RESOURCE.format(version=version)
+    text = resources.files("exmergo_dex_core.schemas").joinpath(resource)
     return json.loads(text.read_text(encoding="utf-8"))
+
+
+def strict_schema() -> dict[str, Any]:
+    """The current schema closed at every level, for Dex's own tests.
+
+    The published schema accepts keys and codes it does not list, so it cannot
+    catch a misspelt field or an unlisted code in Dex's own output. This one
+    can: every object that lists its properties accepts no other, and every
+    code takes only its known values. Not published, and never a consumer's
+    contract.
+    """
+
+    def close(node: Any) -> Any:
+        if isinstance(node, list):
+            return [close(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        closed = {key: close(value) for key, value in node.items()}
+        kinds = closed.get("type")
+        is_object = kinds == "object" or (isinstance(kinds, list) and "object" in kinds)
+        if is_object and "properties" in closed:
+            closed.setdefault("additionalProperties", False)
+        known = closed.get("anyOf")
+        if (
+            isinstance(known, list)
+            and len(known) == 2
+            and isinstance(known[0], dict)
+            and set(known[0]) == {"enum"}
+            and known[1] == {"type": "string"}
+        ):
+            del closed["anyOf"]
+            closed["enum"] = known[0]["enum"]
+        return closed
+
+    return close(schema())
 
 
 def _kind(resource_type: Any) -> str | None:
@@ -378,6 +429,205 @@ def _pii(node: LineageNode, cache: DexCache | None) -> list[dict[str, Any]]:
         else:
             merged[key] = flag
     return [merged[key] for key in sorted(merged)]
+
+
+# --- metric composition ----------------------------------------------------
+
+#: The metric types whose inputs lineage reads, as dbt spells them.
+METRIC_TYPES = ("simple", "ratio", "derived", "cumulative", "conversion")
+#: What an input is to its metric.
+METRIC_INPUT_ROLES = (
+    "measure",
+    "numerator",
+    "denominator",
+    "input",
+    "base",
+    "conversion",
+    "aggregation",
+)
+#: What an input names: a measure (held by a semantic model), a metric, or the
+#: semantic model a measure-less (dbt 1.12 YAML) simple metric aggregates over.
+METRIC_INPUT_KINDS = ("measure", "metric", "semantic_model")
+#: Why an input's ``node`` is ``null``.
+METRIC_INPUT_REASON_CODES = (
+    "not_in_manifest",
+    "not_a_parent",
+    "ambiguous",
+    "unreadable",
+)
+
+
+#: A type code as dbt writes one: anything else in the field is not echoed,
+#: since a malformed artifact could put any text there.
+_TYPE_CODE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
+
+def _type_code(value: Any) -> str | None:
+    """The metric's type code, or ``None`` when the field holds none."""
+
+    if not isinstance(value, str):
+        return None
+    code = value.strip().lower()
+    return code if _TYPE_CODE.fullmatch(code) else None
+
+
+def _named(value: Any) -> str | None:
+    """An input's name, from a bare string or a ``{name: ...}`` reference."""
+
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, Mapping) and isinstance(value.get("name"), str):
+        return value["name"] or None
+    return None
+
+
+def _metric_slots(
+    node: LineageNode,
+) -> tuple[str | None, list[tuple[str, str, Any]]] | None:
+    """The metric's type code and its ``(role, kind, reference)`` input slots.
+
+    Only the slot's name is ever read from a reference: its filter, alias and
+    offset can carry literals and stay out. ``None`` for a type lineage does
+    not read.
+    """
+
+    metric_type = _type_code(node.raw.get("type"))
+    params = node.raw.get("type_params")
+    params = params if isinstance(params, Mapping) else {}
+
+    def present(value: Any) -> bool:
+        return value is not None and value != ""
+
+    slots: list[tuple[str, str, Any]] = []
+    if metric_type in ("simple", "cumulative"):
+        aggregation = params.get("metric_aggregation_params")
+        cumulative = params.get("cumulative_type_params")
+        if present(params.get("measure")):
+            slots.append(("measure", "measure", params.get("measure")))
+        elif (
+            metric_type == "cumulative"
+            and isinstance(cumulative, Mapping)
+            and (present(cumulative.get("metric")))
+        ):
+            slots.append(("input", "metric", cumulative.get("metric")))
+        elif isinstance(aggregation, Mapping) and present(
+            aggregation.get("semantic_model")
+        ):
+            slots.append(
+                ("aggregation", "semantic_model", aggregation.get("semantic_model"))
+            )
+    elif metric_type == "ratio":
+        slots.extend(
+            (role, "metric", params.get(role))
+            for role in ("numerator", "denominator")
+            if present(params.get(role))
+        )
+    elif metric_type == "derived":
+        # A collection that is not a list is one unreadable input, never
+        # iterated: a string would read as one input per character.
+        items = params.get("metrics")
+        # Absent is no input; anything supplied that is not a list, falsy or
+        # not, is one unreadable input.
+        items = items if isinstance(items, list) else ([] if items is None else [None])
+        slots.extend(("input", "metric", item) for item in items)
+    elif metric_type == "conversion":
+        conversion = params.get("conversion_type_params")
+        conversion = conversion if isinstance(conversion, Mapping) else {}
+        for role in ("base", "conversion"):
+            if present(conversion.get(f"{role}_measure")):
+                slots.append((role, "measure", conversion.get(f"{role}_measure")))
+            elif present(conversion.get(f"{role}_metric")):
+                slots.append((role, "metric", conversion.get(f"{role}_metric")))
+    else:
+        return None
+    return metric_type, slots
+
+
+def _measure_names(node: LineageNode) -> set[str]:
+    measures = node.raw.get("measures")
+    if not isinstance(measures, list):
+        return set()
+    return {
+        str(measure["name"])
+        for measure in measures
+        if isinstance(measure, Mapping) and isinstance(measure.get("name"), str)
+    }
+
+
+@dataclass
+class MetricIndex:
+    """What resolving a metric's inputs reads, built once per graph."""
+
+    #: Names of the drawn nodes of each kind, and the measures each semantic
+    #: model holds, so an input absent from the parents can be told apart from
+    #: one absent from the manifest.
+    names: dict[str, set[str]]
+    measures: dict[str, set[str]]
+
+    @classmethod
+    def of(cls, graph: LineageGraph) -> MetricIndex:
+        names: dict[str, set[str]] = {"metric": set(), "semantic_model": set()}
+        measures: dict[str, set[str]] = {}
+        for uid, node in graph.nodes.items():
+            if node.kind in names:
+                names[node.kind].add(node.name)
+            if node.kind == "semantic_model":
+                measures[uid] = _measure_names(node)
+        return cls(names=names, measures=measures)
+
+    def anywhere(self, kind: str, name: str) -> bool:
+        if kind == "measure":
+            return any(name in held for held in self.measures.values())
+        return name in self.names.get(kind, set())
+
+
+def _metric(
+    node: LineageNode, graph: LineageGraph, index: MetricIndex
+) -> dict[str, Any] | None:
+    """A metric's type code and what it reads in which role; ``None`` elsewhere.
+
+    Each input resolves only among the metric's own manifest parents, so a
+    resolved ``node`` is always the source of a ``metric_input`` edge in the
+    manifest's graph. The payload draws that edge only when the selection and
+    the edge cap keep both ends: the id still names the parent when they do not.
+    One that does not resolve is listed with ``node: null`` and a reason code,
+    never left out and never matched by a guess.
+    """
+
+    if node.kind != "metric":
+        return None
+    read = _metric_slots(node)
+    if read is None:
+        return {"type": _type_code(node.raw.get("type")), "inputs": []}
+    metric_type, slots = read
+    parents = [graph.nodes[uid] for uid in graph.parents.get(node.id, ())]
+    inputs: list[dict[str, Any]] = []
+    for role, kind, reference in slots:
+        name = _named(reference)
+        entry: dict[str, Any] = {"role": role, "kind": kind, "name": name, "node": None}
+        if name is None:
+            entry["reason_code"] = "unreadable"
+            inputs.append(entry)
+            continue
+        if kind == "measure":
+            found = [
+                p.id
+                for p in parents
+                if p.kind == "semantic_model" and name in index.measures.get(p.id, ())
+            ]
+        else:
+            found = [p.id for p in parents if p.kind == kind and p.name == name]
+        if len(found) == 1:
+            entry["node"] = found[0]
+        elif found:
+            # Two parents answer to the name: neither is picked.
+            entry["reason_code"] = "ambiguous"
+        else:
+            entry["reason_code"] = (
+                "not_a_parent" if index.anywhere(kind, name) else "not_in_manifest"
+            )
+        inputs.append(entry)
+    return {"type": metric_type, "inputs": inputs}
 
 
 # --- the plan overlay ------------------------------------------------------
@@ -1201,6 +1451,9 @@ def compose(
 
     nodes_out: list[dict[str, Any]] = []
     elided_tests = elided_pii = 0
+    metric_index = MetricIndex.of(graph)
+    unresolved_inputs = 0
+    unread_types: set[str] = set()
     cuts = {collection: 0 for collection, _ in MEMBERS}
     unreadable = 0
     for uid in kept:
@@ -1211,6 +1464,7 @@ def compose(
         shown_pii = pii if full else pii[:PII_CAP]
         elided_tests += len(tests) - len(shown_tests)
         elided_pii += len(pii) - len(shown_pii)
+        metric = _metric(node, graph, metric_index)
         record: dict[str, Any] = {
             "id": uid,
             "label": node.label,
@@ -1223,7 +1477,12 @@ def compose(
             "population": _population(node),
             "pii": shown_pii,
             "tests": {"count": len(tests), "items": shown_tests},
+            "metric": metric,
         }
+        if metric is not None:
+            unresolved_inputs += sum(1 for i in metric["inputs"] if i["node"] is None)
+            if metric["type"] not in METRIC_TYPES:
+                unread_types.add(f"`{metric['type']}`" if metric["type"] else "none")
         if overlay is not None:
             role = overlay.roles.get(uid, "outside")
             plan_record: dict[str, Any] = {"role": role}
@@ -1268,6 +1527,18 @@ def compose(
     ):
         if count:
             notes.append(f"{count} {what} were left out; --full lists them all")
+    if unresolved_inputs:
+        warnings.append(
+            f"{unresolved_inputs} metric input(s) name no node lineage could place "
+            "among the metric's parents: each is listed under metric.inputs with "
+            "node null and its reason_code"
+        )
+    if unread_types:
+        notes.append(
+            "lineage does not read the inputs of a metric of type "
+            + ", ".join(sorted(unread_types))
+            + ", so its metric.inputs is empty; its edges are still drawn"
+        )
     notes.append(
         "tests, exposures, analyses and disabled nodes are not drawn; each test "
         "is listed on the node it tests"
@@ -1314,6 +1585,10 @@ def compose(
 
 __all__ = [
     "KINDS",
+    "METRIC_INPUT_KINDS",
+    "METRIC_INPUT_REASON_CODES",
+    "METRIC_INPUT_ROLES",
+    "METRIC_TYPES",
     "REASON_CODES",
     "SCHEMA",
     "SCHEMA_VERSION",
@@ -1327,4 +1602,5 @@ __all__ = [
     "plan_overlay",
     "read_graph",
     "schema",
+    "strict_schema",
 ]
