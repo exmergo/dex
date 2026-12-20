@@ -2856,6 +2856,80 @@ def test_compile_estimate_skips_and_notes_unpriceable_nodes(
     assert excluded == ("mart_b",)
 
 
+@pytest.mark.parametrize("catalog_answers", [True, False], ids=["priced", "refused"])
+def test_a_redshift_node_is_priced_above_zero_or_named_unpriced(
+    dbt_project_dir: Path, monkeypatch, fake_redshift_connection, catalog_answers
+):
+    """The live Redshift build came back with an estimate of 0.0 or none at all
+    (#2007). A node Redshift prices is never zero (one second's floor, plus the
+    Serverless wake), so a zero total has to mean every node was left out, and
+    by name: pricing reads the catalog, and a read the warehouse refuses leaves
+    the node unpriced, never priced at zero."""
+
+    from redshift_connector import error as rs_errors
+
+    from exmergo_dex_core.adapters.redshift import RedshiftAdapter
+    from exmergo_dex_core.config import RedshiftTarget
+    from exmergo_dex_core.guards.cost_guard import CostGate
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+    connection = fake_redshift_connection
+    if not catalog_answers:
+        serve = connection.cursor
+
+        def refusing_cursor():
+            cursor = serve()
+
+            def execute(sql: str):
+                raise rs_errors.OperationalError("server closed the connection")
+
+            cursor.execute = execute
+            return cursor
+
+        monkeypatch.setattr(connection, "cursor", refusing_cursor)
+    adapter = RedshiftAdapter(
+        connection=connection,
+        cost_gate=CostGate(
+            paradigm=Paradigm.COMPUTE_TIME,
+            ceiling=600.0,
+            session_ceiling=None,
+            session_spent=0.0,
+            confirmed=False,
+            connector="redshift",
+            command="transform build",
+        ),
+        target=RedshiftTarget(),
+        compute={"kind": "serverless", "workgroup": "dex-wg", "base_capacity_rpus": 8},
+        auth_method="iam_serverless:default_chain",
+        clock=connection.clock,
+    )
+    nodes = {
+        "model.p.stg_customers": {
+            "resource_type": "model",
+            "name": "stg_customers",
+            "compiled_code": "select id from shop.customers",
+            "config": {"materialized": "view"},
+        }
+    }
+    _write_manifest(dbt_project_dir, nodes)
+    _compile_runner(
+        monkeypatch,
+        dbt_project_dir,
+        {"results": [{"unique_id": uid} for uid in nodes]},
+    )
+    estimate = build_mod.compile_estimate(dbt_project_dir, adapter, target="dev")
+    if catalog_answers:
+        assert estimate.total > 0
+        assert estimate.complete is True
+        assert set(estimate.per_node) == {"stg_customers"}
+    else:
+        assert estimate.total == 0.0
+        assert estimate.per_node == {}
+        assert estimate.complete is False
+        assert estimate.excluded == ("stg_customers",)
+        assert any("could not be priced" in n for n in estimate.notes)
+
+
 def test_compile_estimate_without_compile_artifacts_is_not_complete(
     dbt_project_dir: Path, monkeypatch
 ):
@@ -3819,6 +3893,7 @@ def _snowflake_build(
     returncode: int = 0,
     raise_exc: Exception | None = None,
     write_run_results: bool = True,
+    wakes_warehouse: bool = True,
 ) -> _SnowflakeBuild:
     """One project, one model, and a warehouse dbt is about to write into.
 
@@ -3829,7 +3904,10 @@ def _snowflake_build(
 
     dbt reports 1.5 seconds of node time spread over a 4-second run, and wakes
     the warehouse the way a real build does. ``others_running`` is other
-    sessions' load, still there when the build finishes.
+    sessions' load, still there when the build finishes. ``wakes_warehouse``
+    false is a build whose statements Snowflake answers without the warehouse
+    (a view's DDL runs on the cloud-services layer), so a suspended warehouse
+    stays suspended.
     """
 
     pytest.importorskip("snowflake.connector")
@@ -3936,7 +4014,7 @@ def _snowflake_build(
         if "build" not in argv:
             return
         warehouse = connection.warehouses[0]
-        if warehouse.state != "STARTED":
+        if wakes_warehouse and warehouse.state != "STARTED":
             warehouse.state = "STARTED"
             warehouse.resumed_on = "2026-01-01T00:01:00.000-08:00"
         connection.tables[:] = [
@@ -4208,6 +4286,37 @@ def test_a_build_on_a_warehouse_others_keep_busy_charges_no_idle_tail(
     # The run's own wall time, and no tail: the build is not the last user.
     assert envelope["data"]["spend"]["seconds_billed"] == pytest.approx(4.0)
     assert "no idle tail is charged" in _uptime_notes(envelope)[0]
+
+
+@pytest.mark.parametrize("wakes", [True, False], ids=["woke_it", "never_woke_it"])
+def test_a_build_notes_uptime_exactly_when_it_claims_the_warehouse(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch, wakes: bool
+):
+    """The live Snowflake build asserts the uptime note whenever the build's own
+    ledger holds its claim on the warehouse (#2007). Here the two move together:
+    a build that woke the warehouse claims it and says what the uptime added,
+    and one Snowflake answered without the warehouse claims nothing, notes
+    nothing and is charged dbt's own statement time alone."""
+
+    run = _snowflake_build(
+        monkeypatch, dbt_project_dir, tmp_path, built_rows=4, wakes_warehouse=wakes
+    )
+    rc, envelope = _sf_build(tmp_path, capsys)
+    assert rc == 0, envelope
+    rows = [json.loads(line) for line in run.ledger.read_text().splitlines()]
+    claims = [
+        r["warehouse_claim"]
+        for r in rows
+        if r["command"] == "transform build" and r["warehouse_claim"]
+    ]
+    notes = _uptime_notes(envelope)
+    assert bool(claims) is wakes, rows
+    assert bool(notes) is wakes, envelope["warnings"]
+    if wakes:
+        assert "This command resumed DEX_WH" in notes[0]
+        assert envelope["data"]["spend"]["seconds_billed"] == pytest.approx(64.0)
+    else:
+        assert envelope["data"]["spend"]["seconds_billed"] == pytest.approx(1.5)
 
 
 def test_a_failed_build_reports_the_uptime_it_ledgered_and_counts_it_once(

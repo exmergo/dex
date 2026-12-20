@@ -66,6 +66,34 @@ def seed_repo_password_path(
     (root / ".dex" / "config.yml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
 
+def assert_priced_or_says_why(envelope: dict) -> None:
+    """The build is priced upfront, or its envelope says why it is not.
+
+    A node Redshift prices is never zero: a heuristic compute-seconds estimate
+    floored at one second, plus the Serverless wake once. Pricing reads the
+    catalog, though, and a read the warehouse refuses leaves Dex two documented
+    answers rather than a number (#2007): a node it could not price is left out
+    and named (`build_nodes` under `cost.unpriced`, a total of zero), and
+    pricing that could not run at all is `None` with a warning saying why. Both
+    are `unknown` quality, and the build still runs under the budget and the
+    server-side cap. A zero or a `None` with no stated reason is Dex wrong.
+    """
+
+    cost, warnings = envelope["cost"], envelope["warnings"]
+    estimate = cost["estimate"]
+    if estimate is not None and estimate > 0:
+        return
+    assert cost["estimate_quality"] == "unknown", (cost, warnings)
+    if estimate is None:
+        assert any("could not price this build upfront" in w for w in warnings), (
+            cost,
+            warnings,
+        )
+    else:
+        assert estimate == 0, (cost, warnings)
+        assert "build_nodes" in (cost.get("unpriced") or []), (cost, warnings)
+
+
 def test_init_and_build_write_only_the_dev_schema(tmp_path: Path, capsys, dev_env):
     seed_repo_password_path(tmp_path, schemas=["app"], budget=BUILD_BUDGET)
     rc, envelope = run_cli(
@@ -113,10 +141,7 @@ def test_init_and_build_write_only_the_dev_schema(tmp_path: Path, capsys, dev_en
     data = envelope["data"]
     assert data["success"] is True
     assert any(n["name"] == "stg_orders" for n in data["nodes"])
-    # The build is priced upfront now: a heuristic compute-seconds estimate is
-    # surfaced before the run (the 5x budget covers it comfortably).
-    assert envelope["cost"]["estimate"] is not None
-    assert envelope["cost"]["estimate"] > 0
+    assert_priced_or_says_why(envelope)
     assert data["spend"]["seconds_billed"] > 0
     assert any("statement_timeout" in w for w in envelope["warnings"])
 

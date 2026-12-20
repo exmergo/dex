@@ -51,6 +51,42 @@ def dbt_capable_connection():
         pytest.skip("dbt needs a durable credential; workload identity not yet in dbt")
 
 
+def assert_uptime_follows_the_claim(built: dict, ledger: Path) -> None:
+    """Warehouse time is accounted, and as uptime, whenever the build's own
+    record says it held the warehouse.
+
+    A build that woke the warehouse, or found it running, books its claim on
+    the resume cycle as a `warehouse_claim` row in the spend ledger and says
+    what the uptime added. A build that never woke it (the probe is a view, and
+    its DDL runs without a warehouse) books neither, because Snowflake billed
+    no uptime (#2007). So the claim, not the warehouse's state when the test
+    happened to run, decides whether the note is owed. Where the note is there,
+    a build that left the warehouse idle owes at least its AUTO_SUSPEND tail,
+    and one that resumed it at least the 60-second minimum.
+    """
+
+    seconds = built["data"]["spend"]["seconds_billed"]
+    assert seconds >= 0
+    rows = [
+        json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()
+    ]
+    claims = [
+        row["warehouse_claim"]
+        for row in rows
+        if row.get("command") == "transform build" and row.get("warehouse_claim")
+    ]
+    uptime = [w for w in built["warnings"] if "no statement reported" in w]
+    if claims:
+        assert uptime, (claims, built["warnings"])
+    if not uptime:
+        return
+    tail = re.search(r"its (\d+)-second AUTO_SUSPEND tail is charged", uptime[0])
+    if tail:
+        assert seconds >= int(tail.group(1))
+    if "This command resumed" in uptime[0]:
+        assert seconds >= 60
+
+
 def test_init_plan_apply_build_into_the_scratch_database(
     tmp_path: Path, capsys, sf_scratch_database, sf_warehouse, sf_connection_name
 ):
@@ -130,18 +166,7 @@ def test_init_plan_apply_build_into_the_scratch_database(
     assert built["status"] == "ok"
     statuses = {n["name"]: n["status"] for n in built["data"]["nodes"]}
     assert statuses.get(MODEL_NAME) == "success"
-    # Warehouse time is accounted, and as uptime: a build that left the
-    # warehouse idle owes at least its AUTO_SUSPEND tail, whatever dbt's
-    # statements took, and one that resumed it at least the 60-second minimum.
-    seconds = built["data"]["spend"]["seconds_billed"]
-    assert seconds >= 0
-    uptime = [w for w in built["warnings"] if "no statement reported" in w]
-    assert uptime, built["warnings"]
-    tail = re.search(r"its (\d+)-second AUTO_SUSPEND tail is charged", uptime[0])
-    if tail:
-        assert seconds >= int(tail.group(1))
-    if "This command resumed" in uptime[0]:
-        assert seconds >= 60
+    assert_uptime_follows_the_claim(built, tmp_path / ".dex" / "spend.jsonl")
 
     # The relation exists exactly where the dev target points, then
     # best-effort cleanup; the transient database is the backstop.
