@@ -652,7 +652,7 @@ def _lineage(root: Path, capsys, *argv: str) -> dict:
 
 def _validate(data: dict) -> None:
     jsonschema = pytest.importorskip("jsonschema")
-    jsonschema.Draft202012Validator(lineage_mod.schema()).validate(data)
+    jsonschema.Draft202012Validator(lineage_mod.strict_schema()).validate(data)
 
 
 def test_the_demo_metric_upstream_is_its_ancestors_with_typed_edges(demo, capsys):
@@ -995,7 +995,7 @@ def test_a_selector_refusal_in_values_free_mode_carries_a_stable_code(demo, caps
 
 def test_the_schema_holds_evidence_to_its_check_and_nodes_to_the_plan():
     jsonschema = pytest.importorskip("jsonschema")
-    validator = jsonschema.Draft202012Validator(lineage_mod.schema())
+    validator = jsonschema.Draft202012Validator(lineage_mod.strict_schema())
     node = {
         "id": "model.a.b",
         "label": "b",
@@ -1011,7 +1011,7 @@ def test_the_schema_holds_evidence_to_its_check_and_nodes_to_the_plan():
     }
     base = {
         "schema": "dex.explore.lineage",
-        "schema_version": 1,
+        "schema_version": 2,
         "manifest": {
             "project": None,
             "dbt_version": None,
@@ -1565,7 +1565,7 @@ def test_a_type_lineage_does_not_read_keeps_its_code_with_no_inputs():
 
 def test_the_schema_holds_metric_to_its_kind_and_reason_to_an_unresolved_input():
     jsonschema = pytest.importorskip("jsonschema")
-    schema = lineage_mod.schema()
+    schema = lineage_mod.strict_schema()
     node_schema = {"$defs": schema["$defs"], "$ref": "#/$defs/node"}
     validator = jsonschema.Draft202012Validator(node_schema)
     model = {
@@ -1584,7 +1584,7 @@ def test_the_schema_holds_metric_to_its_kind_and_reason_to_an_unresolved_input()
     resolved = {"role": "numerator", "kind": "metric", "name": "x", "node": "m.x"}
     metric = {"type": "ratio", "inputs": [resolved]}
     as_metric = model | {"id": "metric.a.b", "kind": "metric"}
-    # The field is optional: a payload from before it still validates.
+    # The field is optional: a node without it still validates.
     assert validator.is_valid(model)
     assert validator.is_valid(model | {"metric": None})
     assert validator.is_valid(as_metric | {"metric": metric})
@@ -1819,3 +1819,190 @@ def test_a_type_that_is_no_code_is_never_echoed(malformed):
     assert _by_id(envelope)["metric.shop.odd"]["metric"] == {"type": None, "inputs": []}
     assert LITERAL not in json.dumps(envelope)
     assert LITERAL.upper() not in json.dumps(envelope)
+
+
+def test_semantic_members_are_names_and_codes_only(demo, capsys):
+    data = _lineage(demo, capsys, "--full")["data"]
+    nodes = {n["id"]: n for n in data["nodes"]}
+    orders = nodes["semantic_model.analytics.orders"]
+    assert orders["entities"] == [
+        {"name": "order", "type": "primary"},
+        {"name": "customer", "type": "foreign"},
+    ]
+    assert orders["dimensions"] == [
+        {"name": "status", "type": "categorical"},
+        {"name": "ordered_at", "type": "time"},
+    ]
+    assert orders["measures"] == [
+        {"name": "order_count", "agg": "count_distinct"},
+        {"name": "order_revenue", "agg": "sum"},
+    ]
+    items = nodes["semantic_model.analytics.order_items"]
+    assert items["dimensions"] == items["measures"] == []
+    for node in nodes.values():
+        if node["kind"] != "semantic_model":
+            assert node["entities"] is node["dimensions"] is node["measures"] is None
+    validator = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.strict_schema()
+    )
+    assert validator.is_valid(data)
+    for bad in (
+        {"entities": None},
+        {"measures": [{"name": "x", "type": "sum"}]},
+        {"dimensions": [{"name": "x", "type": "time", "expr": "secret"}]},
+        {"kind": "model"},
+    ):
+        assert not validator.is_valid(data | {"nodes": [orders | bad]})
+    assert not validator.is_valid(data | {"elided_measure_count": -1})
+
+
+def test_semantic_members_cap_each_list_on_each_returned_model():
+    manifest = _manifest()
+    models = manifest["semantic_models"]
+    first = models["semantic_model.shop.orders"]
+    for field, code, size in (
+        ("entities", "type", 13),
+        ("dimensions", "type", 14),
+        ("measures", "agg", 15),
+    ):
+        first[field] = [
+            {"name": f"member_{i}", code: "custom", "expr": "SECRET"}
+            for i in range(size)
+        ]
+    uid = "semantic_model.shop.other"
+    models[uid] = first | {"unique_id": uid, "name": "other"}
+    for full in (False, True):
+        result = lineage_mod.compose(manifest, full=full)
+        data = result.data()
+        assert "SECRET" not in json.dumps(data)
+        assert [
+            data[f"elided_{k}_count"] for k in ("entity", "dimension", "measure")
+        ] == ([0, 0, 0] if full else [2, 4, 6])
+        assert sum("--full" in note for note in result.notes) == (0 if full else 3)
+        for node in data["nodes"]:
+            if node["kind"] == "semantic_model":
+                for field in ("entities", "dimensions", "measures"):
+                    assert node[field] == [
+                        {k: v for k, v in item.items() if k != "expr"}
+                        for item in first[field][: None if full else 12]
+                    ]
+
+
+def test_bad_semantic_members_are_counted_separately():
+    manifest = _manifest()
+    node = manifest["semantic_models"]["semantic_model.shop.orders"]
+    node.update(
+        entities=False,
+        dimensions=[
+            None,
+            {"name": "x", "type": {"expr": "SECRET"}},
+            {"name": "", "type": "time"},
+            {"name": "day", "type": "time"},
+        ],
+    )
+    result = lineage_mod.compose(manifest)
+    item = next(n for n in result.nodes if n["kind"] == "semantic_model")
+    assert item["entities"] == item["measures"] == []
+    assert item["dimensions"] == [{"name": "day", "type": "time"}]
+    assert any("4 unreadable" in w for w in result.warnings)
+    assert result.elided_dimension_count == 0
+    assert "SECRET" not in result.model_dump_json()
+
+
+def test_two_selected_metrics_share_one_set_of_declarations():
+    manifest = _manifest()
+    orders = manifest["semantic_models"]["semantic_model.shop.orders"]
+    orders["measures"] = [{"name": "total", "agg": "sum", "expr": "'SECRET'"}]
+    metrics = manifest["metrics"]
+    uid = "metric.shop.sales"
+    metrics[uid] = metrics["metric.shop.revenue"] | {
+        "name": "sales",
+        "unique_id": uid,
+        "fqn": ["shop", "semantic", "sales"],
+    }
+    result = lineage_mod.compose(
+        manifest, select=["metric:revenue", "metric:sales"], upstream=True
+    )
+    assert {n["id"] for n in result.nodes if n["selected"]} == {
+        "metric.shop.revenue",
+        uid,
+    }
+    assert [n["measures"] for n in result.nodes if n["kind"] == "semantic_model"] == [
+        [{"name": "total", "agg": "sum"}]
+    ]
+    assert "SECRET" not in result.model_dump_json()
+
+
+# --- the contract: v2 grows by addition, v1 stays as released ---------------
+
+
+def _open_validator():
+    return pytest.importorskip("jsonschema").Draft202012Validator(lineage_mod.schema())
+
+
+def test_the_published_schema_accepts_an_added_key_at_every_level_and_a_new_code(
+    demo, capsys
+):
+    """A consumer holding this schema keeps validating what later releases add."""
+
+    data = _lineage(demo, capsys, "--full")["data"]
+    assert data["schema_version"] == lineage_mod.SCHEMA_VERSION == 2
+    validator = _open_validator()
+    strict = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.strict_schema()
+    )
+    assert validator.is_valid(data) and strict.is_valid(data)
+    metric = next(n for n in data["nodes"] if n["metric"] and n["metric"]["inputs"])
+    semantic = next(n for n in data["nodes"] if n["kind"] == "semantic_model")
+    added = [
+        data | {"later": 1},
+        data | {"manifest": data["manifest"] | {"later": 1}},
+        data | {"nodes": [semantic | {"later": 1}]},
+        data | {"nodes": [semantic | {"tests": semantic["tests"] | {"later": 1}}]},
+        data
+        | {
+            "nodes": [
+                metric
+                | {
+                    "metric": {
+                        "type": "percentile",
+                        "inputs": [
+                            metric["metric"]["inputs"][0]
+                            | {"role": "weight", "kind": "dimension", "later": 1}
+                        ],
+                    }
+                }
+            ]
+        },
+        data | {"edges": [data["edges"][0] | {"kind": "exposure", "later": 1}]},
+        # A new node kind: what the other kinds carry as null, it does too.
+        data
+        | {
+            "nodes": [
+                semantic
+                | {
+                    "kind": "exposure",
+                    "entities": None,
+                    "dimensions": None,
+                    "measures": None,
+                }
+            ]
+        },
+    ]
+    for payload in added:
+        assert validator.is_valid(payload), payload
+        assert not strict.is_valid(payload)
+    # What a field means still binds: a removed required field, a wrong type.
+    assert not validator.is_valid({k: v for k, v in data.items() if k != "nodes"})
+    assert not validator.is_valid(data | {"node_count": "many"})
+    assert not validator.is_valid(data | {"schema_version": 1})
+
+
+def test_version_one_ships_as_released_and_closed():
+    v1 = lineage_mod.schema(1)
+    assert v1["properties"]["schema_version"] == {"const": 1}
+    assert v1["$defs"]["node"]["additionalProperties"] is False
+    assert "metric" not in v1["$defs"]["node"]["properties"]
+    assert "entities" not in v1["$defs"]["node"]["properties"]
+    with pytest.raises(ValueError):
+        lineage_mod.schema(3)

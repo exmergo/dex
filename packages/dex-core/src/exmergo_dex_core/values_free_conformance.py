@@ -896,6 +896,9 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
             "elided_node_count",
             "elided_edge_count",
             "elided_test_count",
+            "elided_entity_count",
+            "elided_dimension_count",
+            "elided_measure_count",
             "elided_pii_count",
             "full",
         }
@@ -945,6 +948,18 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].pii[].sources",
         "[].pii[].sources[]",
         "[].tests",
+        "[].entities",
+        "[].entities[]",
+        "[].entities[].name",
+        "[].entities[].type",
+        "[].dimensions",
+        "[].dimensions[]",
+        "[].dimensions[].name",
+        "[].dimensions[].type",
+        "[].measures",
+        "[].measures[]",
+        "[].measures[].name",
+        "[].measures[].agg",
         "[].tests.count",
         "[].tests.items",
         "[].tests.items[]",
@@ -1509,10 +1524,21 @@ class ValuesFreeContract:
                     "resource_type": "semantic_model",
                     "name": "orders",
                     "package_name": "shop",
-                    "description": value,
-                    "measures": [
-                        {"name": "amount", "agg": "sum", "expr": f"'{value}'"}
+                    "entities": [{"name": "order", "type": "primary", "expr": value}],
+                    "dimensions": [
+                        {"name": "status", "type": "categorical", "description": value}
                     ],
+                    "measures": [
+                        {
+                            "name": "total",
+                            "agg": "sum",
+                            "expr": f"case when status = '{value}' then 1 end",
+                            "label": value,
+                            "agg_params": {"extra": value},
+                        },
+                        {"name": "amount", "agg": "sum", "expr": f"'{value}'"},
+                    ],
+                    "description": value,
                     "depends_on": {"nodes": [model]},
                 }
             },

@@ -43,6 +43,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from ..dbt_project import jinja_regions
+from ..references import BUILT_KINDS
 from .declarations import model_sql_path
 from .drafting import (
     Usage,
@@ -417,9 +418,9 @@ def _in_lineage(
 ) -> bool:
     """Whether any driver derives from the parent or feeds it."""
 
-    upstream = _lowered(graph.ancestors_of(parent))
+    upstream = _lowered(graph.ancestors_of(parent, kinds=BUILT_KINDS))
     for driver in drivers:
-        if parent.lower() in _lowered(graph.ancestors_of(driver)):
+        if parent.lower() in _lowered(graph.ancestors_of(driver, kinds=BUILT_KINDS)):
             return True
         if driver.lower() in upstream:
             return True
@@ -533,7 +534,7 @@ def _unsettled(
             f"the declared parent '{parent}' is not defined in this project or an "
             "installed package, so its lineage cannot be read"
         )
-    lineage = set(graph.ancestors_of(parent))
+    lineage = set(graph.ancestors_of(parent, kinds=BUILT_KINDS))
     for driver in drivers:
         if driver.lower() in sources:
             continue
@@ -544,7 +545,7 @@ def _unsettled(
                 "not installed yet, or a name nothing defines), so its lineage "
                 "cannot be read"
             )
-        lineage |= graph.ancestors_of(driver)
+        lineage |= graph.ancestors_of(driver, kinds=BUILT_KINDS)
     stems = _lowered(lineage)
     for reference in graph.indeterminate_for("model"):
         if PurePosixPath(reference.path).stem.lower() in stems:

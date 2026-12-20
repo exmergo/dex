@@ -475,6 +475,9 @@ class LineageResult(Result):
     elided_node_count: int = 0
     elided_edge_count: int = 0
     elided_test_count: int = 0
+    elided_entity_count: int = 0
+    elided_dimension_count: int = 0
+    elided_measure_count: int = 0
     elided_pii_count: int = 0
     schedule: dict[str, Any] = Field(default_factory=dict)
     #: The plan's summary; ``None`` (and absent from the payload) with no plan.
@@ -494,6 +497,9 @@ class LineageResult(Result):
             "elided_node_count": self.elided_node_count,
             "elided_edge_count": self.elided_edge_count,
             "elided_test_count": self.elided_test_count,
+            "elided_entity_count": self.elided_entity_count,
+            "elided_dimension_count": self.elided_dimension_count,
+            "elided_measure_count": self.elided_measure_count,
             "elided_pii_count": self.elided_pii_count,
             "schedule": dict(self.schedule),
             "full": self.full,

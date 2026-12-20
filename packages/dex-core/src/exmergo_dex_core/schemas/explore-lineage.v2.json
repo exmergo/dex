@@ -1,0 +1,1071 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/exmergo/dex/schemas/explore-lineage.v2.json",
+  "title": "dex explore lineage, data payload, version 2",
+  "description": "The project graph from the dbt manifest, with an optional plan's reach and evidence. Identifiers, codes and counts only: no warehouse value, no population rule text, no test argument. Version 2 grows only by addition: a new optional field at any level, or a new value of any code. A consumer ignores a key it does not know and treats a code it does not know as unknown; each code lists its known values under anyOf. A removal, a rename or a change of meaning moves the version.",
+  "type": "object",
+  "required": [
+    "schema",
+    "schema_version",
+    "manifest",
+    "selection",
+    "nodes",
+    "edges",
+    "node_count",
+    "edge_count",
+    "elided_node_count",
+    "elided_edge_count",
+    "elided_test_count",
+    "elided_pii_count",
+    "schedule",
+    "full",
+    "notes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dex.explore.lineage"
+    },
+    "schema_version": {
+      "const": 2
+    },
+    "manifest": {
+      "type": "object",
+      "required": [
+        "project",
+        "dbt_version",
+        "generated_at",
+        "stale",
+        "newer_files"
+      ],
+      "properties": {
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dbt_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generated_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stale": {
+          "type": "boolean"
+        },
+        "newer_files": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "required": [
+        "selectors",
+        "upstream",
+        "downstream",
+        "unmatched",
+        "selected_count"
+      ],
+      "properties": {
+        "selectors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "upstream": {
+          "$ref": "#/$defs/depth"
+        },
+        "downstream": {
+          "$ref": "#/$defs/depth"
+        },
+        "unmatched": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "selected_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/node"
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/edge"
+      }
+    },
+    "node_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "edge_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_node_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_edge_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_test_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_pii_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "schedule": {
+      "type": "object",
+      "required": [
+        "read"
+      ],
+      "properties": {
+        "read": {
+          "type": "boolean"
+        },
+        "reason_code": {
+          "type": "string"
+        }
+      }
+    },
+    "plan": {
+      "$ref": "#/$defs/plan"
+    },
+    "full": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "result_mode": {
+      "const": "values_free"
+    },
+    "session_ceiling_cap": {
+      "type": "object",
+      "description": "The host's cap on the daily spend ceiling, stamped on every result while one is set."
+    },
+    "elided_entity_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_dimension_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_measure_count": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "$defs": {
+    "depth": {
+      "description": "null: no walk; -1: unbounded; otherwise the number of hops.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "const": -1
+        },
+        {
+          "type": "integer",
+          "minimum": 1
+        }
+      ]
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "enum": [
+            "source",
+            "seed",
+            "snapshot",
+            "model",
+            "semantic_model",
+            "metric"
+          ]
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "node": {
+      "type": "object",
+      "required": [
+        "id",
+        "label",
+        "kind",
+        "package",
+        "path",
+        "materialization",
+        "selected",
+        "grain",
+        "population",
+        "pii",
+        "tests"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The manifest unique id."
+        },
+        "label": {
+          "type": "string",
+          "description": "The readable name; <name>.v<N> for a model version."
+        },
+        "kind": {
+          "$ref": "#/$defs/kind"
+        },
+        "package": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "materialization": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected": {
+          "type": "boolean"
+        },
+        "grain": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1
+            }
+          ]
+        },
+        "population": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "declared",
+                "form",
+                "filter_columns",
+                "parent"
+              ],
+              "properties": {
+                "declared": {
+                  "const": true
+                },
+                "form": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "prose",
+                        "executable"
+                      ]
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                },
+                "filter_columns": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "parent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "pii": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "column",
+              "category",
+              "confidence",
+              "sources"
+            ],
+            "properties": {
+              "column": {
+                "type": "string"
+              },
+              "category": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "confidence": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 1
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "profile",
+                        "project"
+                      ]
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                },
+                "minItems": 1
+              }
+            }
+          }
+        },
+        "tests": {
+          "type": "object",
+          "required": [
+            "count",
+            "items"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "test",
+                  "column"
+                ],
+                "properties": {
+                  "kind": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "generic",
+                          "singular",
+                          "unit",
+                          "freshness"
+                        ]
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "test": {
+                    "type": "string"
+                  },
+                  "column": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "plan": {
+          "type": "object",
+          "required": [
+            "role"
+          ],
+          "properties": {
+            "role": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "edited",
+                    "reached",
+                    "outside"
+                  ]
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "evidence": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/evidence"
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "role": {
+                "enum": [
+                  "edited",
+                  "reached"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "role",
+              "evidence"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "evidence"
+              ]
+            }
+          }
+        },
+        "entities": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "type"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "type": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "dimensions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "type"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "type": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "measures": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "agg"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "agg": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "metric": {
+          "description": "A metric's type code and what it reads in which role; null on every other kind. Names and node ids only: never the metric's expression, a filter, an alias, its label or its description.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/metric"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "semantic_model"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "entities": {
+                "type": "array"
+              },
+              "dimensions": {
+                "type": "array"
+              },
+              "measures": {
+                "type": "array"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "entities": {
+                "type": "null"
+              },
+              "dimensions": {
+                "type": "null"
+              },
+              "measures": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "metric"
+              }
+            },
+            "required": [
+              "kind",
+              "metric"
+            ]
+          },
+          "then": {
+            "properties": {
+              "metric": {
+                "$ref": "#/$defs/metric"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "metric": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "metric": {
+      "type": "object",
+      "required": [
+        "type",
+        "inputs"
+      ],
+      "properties": {
+        "type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "dbt's own type code: simple, ratio, derived, cumulative or conversion. A type lineage does not read keeps its code (null when the manifest names none) with no inputs, and a note says so."
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/metric_input"
+          },
+          "description": "One entry per authored input, in the manifest's order; a derived metric reading the same metric twice lists it twice."
+        }
+      }
+    },
+    "metric_input": {
+      "type": "object",
+      "required": [
+        "role",
+        "kind",
+        "name",
+        "node"
+      ],
+      "properties": {
+        "role": {
+          "anyOf": [
+            {
+              "enum": [
+                "measure",
+                "numerator",
+                "denominator",
+                "input",
+                "base",
+                "conversion",
+                "aggregation"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "enum": [
+                "measure",
+                "metric",
+                "semantic_model"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The measure, metric or semantic model the input names; null when the manifest's reference carries no readable name."
+        },
+        "node": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The id of the input metric, of the semantic model holding the measure, or of the semantic model aggregated; always a parent of the metric in the manifest, so the source of a metric_input edge in the manifest's graph; the payload draws that edge only when the selection and the edge cap keep both ends. null when unresolved."
+        },
+        "reason_code": {
+          "description": "Why node is null: no drawn node of that name; one exists but the metric's depends_on does not name it; two parents answer to the name; the reference has no readable name.",
+          "anyOf": [
+            {
+              "enum": [
+                "not_in_manifest",
+                "not_a_parent",
+                "ambiguous",
+                "unreadable"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "node": {
+            "type": "null"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "reason_code"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "reason_code"
+          ]
+        }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "required": [
+        "from",
+        "to",
+        "kind"
+      ],
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "enum": [
+                "ref",
+                "source",
+                "semantic_model",
+                "metric_input"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "required": [
+        "check",
+        "state"
+      ],
+      "properties": {
+        "check": {
+          "anyOf": [
+            {
+              "enum": [
+                "comparison",
+                "build"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "enum": [
+                "compared",
+                "refused",
+                "built",
+                "unchecked"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "enum": [
+                "equivalent",
+                "as_expected",
+                "different",
+                "unexpected"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "compared_at": {
+          "type": "string"
+        },
+        "reason_code": {
+          "type": "string"
+        },
+        "result": {
+          "type": "string"
+        },
+        "invocation_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generated_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verified_for_plan": {
+          "type": "boolean"
+        },
+        "completed_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "compared"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "verdict"
+            ],
+            "properties": {
+              "check": {
+                "const": "comparison"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "refused"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "reason_code"
+            ],
+            "properties": {
+              "check": {
+                "const": "comparison"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "unchecked"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "reason_code"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "built"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "result",
+              "invocation_id",
+              "generated_at",
+              "completed_at",
+              "verified_for_plan"
+            ],
+            "properties": {
+              "check": {
+                "const": "build"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "check": {
+                "const": "comparison"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "result"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "plan": {
+      "type": "object",
+      "required": [
+        "plan_id",
+        "source",
+        "applied",
+        "reach",
+        "unplaced",
+        "counts",
+        "not_drawn"
+      ],
+      "properties": {
+        "plan_id": {
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "enum": [
+                "store",
+                "document"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "reach": {
+          "type": "object",
+          "required": [
+            "bounded",
+            "reason_codes"
+          ],
+          "properties": {
+            "bounded": {
+              "type": "boolean"
+            },
+            "reason_codes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "unplaced": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "counts": {
+          "type": "object",
+          "required": [
+            "roles",
+            "evidence"
+          ],
+          "properties": {
+            "roles": {
+              "type": "object",
+              "required": [
+                "edited",
+                "reached",
+                "outside"
+              ],
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "evidence": {
+              "type": "object",
+              "required": [
+                "compared",
+                "refused",
+                "built",
+                "unchecked"
+              ],
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "not_drawn": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Edited files that are no graph node (a test, an analysis)."
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "plan"
+        ]
+      },
+      "then": {
+        "properties": {
+          "nodes": {
+            "items": {
+              "required": [
+                "plan"
+              ]
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "nodes": {
+            "items": {
+              "not": {
+                "required": [
+                  "plan"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

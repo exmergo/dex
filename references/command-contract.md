@@ -246,9 +246,11 @@ dex explore lineage               -> the project graph from the dbt manifest on 
   [--select <selector>...]           models, seeds, snapshots, semantic models and metrics,
   [--upstream [N]]                   with typed edges (ref, source, semantic_model,
   [--downstream [N]]                 metric_input), each node's declared grain, population
-  [--for-plan <id> |                 shape, PII flags and attached tests; identifiers, codes
+  [--for-plan <id> |                 shape, PII flags and attached tests, plus semantic
+                                     model entities, dimensions and measures by name and
+                                     type or aggregation code; identifiers, codes
    --for-plan-file <f>]              and counts only, versioned (schema dex.explore.lineage,
-  [--full]                           schema_version 1) against a shipped JSON schema; free
+  [--full]                           schema_version 2) against a shipped JSON schema; free
                                      and connectionless (no parse, no warehouse); --select
                                      is dbt syntax evaluated in-process, and a method only
                                      dbt evaluates is refused by name; --for-plan marks each
@@ -496,7 +498,10 @@ dex transform references <name>   -> where each name is used: model SQL, schema.
                                      data.limits names the rest. Capped, with every elision in notes;
                                      --full lifts the caps. --usage adds, for each model.column, how
                                      other models filter, branch on or aggregate it, grouped and
-                                     counted (a bare column name is refused)
+                                     counted (a bare column name is refused). --kind takes
+                                     semantic_model too: the index holds sources, seeds, snapshots,
+                                     semantic models and metrics as nodes with their kinds, and each
+                                     source(), semantic model model: and metric input as an edge (#1711)
 dex transform graph-check         -> the reference index compared with the graph that runs (#1714): the
   [--graph-file <f>] [--full]        manifest on disk (depends_on), or a dex.project_graph file an
                                      orchestrator wrote. Each edge on one side only under
@@ -504,8 +509,12 @@ dex transform graph-check         -> the reference index compared with the graph
                                      where known), each built node one side lacks under data.nodes,
                                      and each endpoint naming no node under data.unresolved
                                      (bare_name, unknown_version, not_a_node, unread_version_pin,
-                                     indeterminate_ref, source_id_form). data.status is agree only when
-                                     all three are empty. Against a graph file, ephemeral models it
+                                     indeterminate_ref, source_id_form, undeclared_input,
+                                     unread_metric_type). data.status is agree only when all three are
+                                     empty. Against the manifest, semantic models (semantic_model:<n>)
+                                     and metrics (metric:<n>) are nodes and their edges are compared
+                                     (#1711); a graph file holds none, so against one those edges count
+                                     as out of scope. Against a graph file, ephemeral models it
                                      does not list are contracted (data.contracted). Identifiers, codes
                                      and counts only; capped at 100 per list, --full lifts. No manifest
                                      is a refusal naming dbt parse. Repo-only and free on every
@@ -708,9 +717,11 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      (incremental_test_failed) when it failed, else unchecked
                                      (full_refresh_only, no_incremental_test) (#1130). A model
                                      declaring partitions is satisfied only where a window test
-                                     (overrides.vars sets min_date and max_date) and a watermark
-                                     test (neither) both passed, else unchecked (no_window_test,
-                                     no_watermark_test) (#1739).
+                                     (both min_date and max_date set) and a watermark test
+                                     (neither set) both passed, else unchecked (no_window_test,
+                                     no_watermark_test) (#1739). A test inherits vars it does not
+                                     override from the root project's own block and global vars
+                                     in dbt_project.yml, not from a dependency's block (#1909).
                                      obligations.comparison (--for-plan only) holds each required
                                      rewrite to its recorded compare verdict: equivalent or
                                      as_expected satisfied, different or unexpected contradicted,
@@ -3683,6 +3694,28 @@ Rules the envelope enforces, all of them Tier-2 eval targets:
   is, so a `config` diff withholds its own: any value under a credential-like
   name, including one on a context line, reads `<withheld>`. This is a
   release-blocking safety guarantee.
+
+### Versioned payloads
+
+A payload Dex publishes a JSON schema for (`explore lineage`'s `data`, and the
+Dagster entries `dex_diagnosis`, `dex_observation` and `dex_verify`) names its
+contract with `schema` and `schema_version`, and the schema ships in the package
+under `exmergo_dex_core/schemas/`. A version grows only by addition: a new
+optional field at any level, or a new value of any code. Its schema therefore
+accepts keys it does not list, and each code lists its known values without
+refusing others, so a consumer holding the schema from an earlier release keeps
+validating what later releases add. A consumer ignores a key it does not know
+and treats a code it does not know as unknown. A removal, a rename, a change of
+type or a change of meaning moves the version, and the old schema keeps shipping
+as released.
+
+`explore lineage` follows this from version 2. Its version 1 and the Dagster
+schemas at version 1 were written closed (every object refuses unlisted keys,
+every code refuses unlisted values), so an added field fails a copy of them;
+each moves to an open version at its next change. Dex's own tests hold its
+output to a closed variant of the current schema
+(`exmergo_dex_core.explore.lineage.strict_schema()`), which catches a misspelt
+field or an unlisted code in Dex's output and is no consumer's contract.
 
 ## Why this is the first artifact
 

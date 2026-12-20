@@ -54,11 +54,15 @@ if TYPE_CHECKING:
     from ..values_free import ResultMode
     from .results import LineageResult
 
-#: The envelope's name and version. A change to a field's meaning moves the
-#: version; an added optional field does not.
+#: The envelope's name and version. Version 2 grows only by addition: a new
+#: optional field at any level, or a new value of any code, so its schema
+#: accepts keys and codes it does not list and a consumer ignores them. A
+#: removal, a rename or a change of meaning moves the version. Version 1 was
+#: closed, so an added field broke a consumer holding its schema; its file stays
+#: shipped, as released, for payloads from before version 2.
 SCHEMA = "dex.explore.lineage"
-SCHEMA_VERSION = 1
-SCHEMA_RESOURCE = "explore-lineage.v1.json"
+SCHEMA_VERSION = 2
+SCHEMA_RESOURCE = "explore-lineage.v{version}.json"
 
 #: The node kinds lineage draws, in the order they are listed.
 KINDS = ("source", "seed", "snapshot", "model", "semantic_model", "metric")
@@ -70,6 +74,8 @@ NODE_CAP = 200
 EDGE_CAP = 400
 TEST_CAP = 12
 PII_CAP = 12
+MEMBER_CAP = 12
+MEMBERS = (("entities", "type"), ("dimensions", "type"), ("measures", "agg"))
 
 #: dbt statuses that mean a node was built, and those that mean it was not run.
 BUILT_STATUSES = frozenset({"success", "pass", "warn"})
@@ -129,11 +135,53 @@ class LineageGraph:
     dangling: int = 0
 
 
-def schema() -> dict[str, Any]:
-    """The published JSON schema of the ``explore lineage`` payload (``data``)."""
+def schema(version: int = SCHEMA_VERSION) -> dict[str, Any]:
+    """The published JSON schema of the ``explore lineage`` payload (``data``).
 
-    text = resources.files("exmergo_dex_core.schemas").joinpath(SCHEMA_RESOURCE)
+    ``version`` 1 is the closed schema releases before version 2 validated
+    against, kept as released.
+    """
+
+    if version not in (1, SCHEMA_VERSION):
+        raise ValueError(f"no explore lineage schema version {version!r}")
+    resource = SCHEMA_RESOURCE.format(version=version)
+    text = resources.files("exmergo_dex_core.schemas").joinpath(resource)
     return json.loads(text.read_text(encoding="utf-8"))
+
+
+def strict_schema() -> dict[str, Any]:
+    """The current schema closed at every level, for Dex's own tests.
+
+    The published schema accepts keys and codes it does not list, so it cannot
+    catch a misspelt field or an unlisted code in Dex's own output. This one
+    can: every object that lists its properties accepts no other, and every
+    code takes only its known values. Not published, and never a consumer's
+    contract.
+    """
+
+    def close(node: Any) -> Any:
+        if isinstance(node, list):
+            return [close(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        closed = {key: close(value) for key, value in node.items()}
+        kinds = closed.get("type")
+        is_object = kinds == "object" or (isinstance(kinds, list) and "object" in kinds)
+        if is_object and "properties" in closed:
+            closed.setdefault("additionalProperties", False)
+        known = closed.get("anyOf")
+        if (
+            isinstance(known, list)
+            and len(known) == 2
+            and isinstance(known[0], dict)
+            and set(known[0]) == {"enum"}
+            and known[1] == {"type": "string"}
+        ):
+            del closed["anyOf"]
+            closed["enum"] = known[0]["enum"]
+        return closed
+
+    return close(schema())
 
 
 def _kind(resource_type: Any) -> str | None:
@@ -1278,6 +1326,31 @@ def _request(
     return selectors, terms, up, down
 
 
+def _members(raw: Any, code: str, full: bool) -> tuple[list[dict[str, str]], int, int]:
+    """Project names and codes, counting capped and malformed entries separately."""
+    if not isinstance(raw, list):
+        return [], 0, 1
+    shown = []
+    elided = unreadable = 0
+    for item in raw:
+        if not isinstance(item, Mapping):
+            unreadable += 1
+            continue
+        name, value = item.get("name"), item.get(code)
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(value, str)
+            or not value.strip()
+        ):
+            unreadable += 1
+        elif full or len(shown) < MEMBER_CAP:
+            shown.append({"name": name, code: value})
+        else:
+            elided += 1
+    return shown, elided, unreadable
+
+
 def compose(
     manifest: Mapping[str, Any],
     *,
@@ -1381,6 +1454,8 @@ def compose(
     metric_index = MetricIndex.of(graph)
     unresolved_inputs = 0
     unread_types: set[str] = set()
+    cuts = {collection: 0 for collection, _ in MEMBERS}
+    unreadable = 0
     for uid in kept:
         node = graph.nodes[uid]
         tests = graph.tests.get(uid, [])
@@ -1414,7 +1489,26 @@ def compose(
             if role != "outside":
                 plan_record["evidence"] = overlay.evidence.get(uid, [])
             record["plan"] = plan_record
+        for collection, code in MEMBERS:
+            record[collection] = None
+            if node.kind == "semantic_model":
+                record[collection], cut, bad = _members(
+                    node.raw.get(collection, []), code, full
+                )
+                cuts[collection] += cut
+                unreadable += bad
         nodes_out.append(record)
+
+    for collection, count in cuts.items():
+        if count:
+            notes.append(
+                f"{count} {collection} past the cap of {MEMBER_CAP} per semantic model "
+                "were left out. --full lists them all"
+            )
+    if unreadable:
+        warnings.append(
+            f"Skipped {unreadable} unreadable semantic model entries or collections"
+        )
 
     edges = [
         {"from": parent, "to": child, "kind": kind}
@@ -1476,6 +1570,9 @@ def compose(
         elided_node_count=elided_nodes,
         elided_edge_count=elided_edges,
         elided_test_count=elided_tests,
+        elided_entity_count=cuts["entities"],
+        elided_dimension_count=cuts["dimensions"],
+        elided_measure_count=cuts["measures"],
         elided_pii_count=elided_pii,
         schedule=dict(SCHEDULE_NOT_READ),
         plan=overlay.summary() if overlay is not None else None,
@@ -1505,4 +1602,5 @@ __all__ = [
     "plan_overlay",
     "read_graph",
     "schema",
+    "strict_schema",
 ]
