@@ -809,8 +809,9 @@ def test_an_elementary_test_that_checked_nothing_asserts_no_model(
         **{name: (["fct"], code) for name in ELEMENTARY_FCT_TESTS},
         ONLY_VOLUME: (["only_volume"], code),
     }
-    # With the package enabled its own models crowd the capped build_only
-    # names, so only_volume is told apart by not being asserted.
+    # The project's own models lead the capped build_only names (#1500),
+    # so only_volume is named there and told apart by not being asserted.
+    assert assurance.build_only.names[:2] == ["stg_orders", "only_volume"]
     assert assurance.asserted.names == ["fct"]
     assert not FCT_TESTS - ELEMENTARY_FCT_TESTS & set(listed)
     assert any("unchecked_tests" in line for line in result.warnings)
