@@ -23,6 +23,7 @@ from exmergo_dex_core.dagster_dependency import (
 from exmergo_dex_core.envelope import Reason, reason_for
 from exmergo_dex_core.errors import DexError
 
+UV_INSTALL = 'uv tool install "exmergo-dex-core[duckdb]"'
 INSTALL = 'pip install "exmergo-dex-core[dagster]"'
 
 
@@ -43,8 +44,10 @@ def test_no_extra_is_a_named_prerequisite(monkeypatch):
     with pytest.raises(DagsterDependencyError) as raised:
         ensure_available()
 
-    assert INSTALL in str(raised.value)
-    assert "Dagster is not installed" in str(raised.value)
+    message = str(raised.value)
+    # Both forms, the uv one first: a pip install misses a uv tool (#1897).
+    assert -1 < message.find(UV_INSTALL) < message.find(INSTALL)
+    assert "Dagster is not installed" in message
     assert reason_for(raised.value) is Reason.PREREQUISITE
     assert isinstance(raised.value, DexError)
     assert not isinstance(raised.value, ImportError)

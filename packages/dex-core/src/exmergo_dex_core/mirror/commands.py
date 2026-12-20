@@ -1,9 +1,9 @@
 """``dex mirror`` (#1793): copy the allowlisted tables of a MotherDuck database
 into a local DuckDB file Dex owns.
 
-The file is the dbt dev target for MotherDuck (builds run locally and free, and
-never write to MotherDuck) and a free, offline copy ``explore`` and
-``maintain`` read once ``duckdb.path`` points at it. A refresh followed by
+The file is an optional, free, offline copy that ``explore`` and ``maintain``
+read under ``motherduck.read_from: mirror``. dbt never builds in it: it builds
+on MotherDuck (#1816). A refresh followed by
 ``maintain check`` makes drift in a fast-moving source a cheap loop.
 
 The order is the guarantee, and every refusal comes before any spend or write:
@@ -65,7 +65,6 @@ class MirrorResult(Result):
     row_count: int = 0
     skipped: list[dict[str, str]] = Field(default_factory=list)
     pii_columns: list[dict[str, str]] = Field(default_factory=list)
-    dropped_dev_relations: int = 0
     next_steps: list[dict[str, str]] = Field(default_factory=list)
 
     def data(self) -> dict[str, Any]:
@@ -82,7 +81,6 @@ class MirrorResult(Result):
             "row_count": self.row_count,
             "skipped": self.skipped,
             "pii_columns": self.pii_columns,
-            "dropped_dev_relations": self.dropped_dev_relations,
             "next_steps": self.next_steps,
         }
 
@@ -306,9 +304,9 @@ def _locked(exc: Exception) -> bool:
 
 def _ownership(
     destination: Path, target: Any, rel: str
-) -> tuple[str | None, str | None, int]:
-    """The existing mirror's id and refresh time, and the dev relations a
-    refresh drops, or a refusal. ``(None, None, 0)`` where nothing is there."""
+) -> tuple[str | None, str | None]:
+    """The existing mirror's id and refresh time, or a refusal. ``(None,
+    None)`` where nothing is there."""
 
     if _sidecar(destination).is_symlink():
         raise writer.MirrorGuardError(
@@ -321,16 +319,16 @@ def _ownership(
             f"{rel} is not a regular file; dex mirror writes only a file it created"
         )
     if not destination.exists():
-        return None, None, 0
+        return None, None
     try:
-        manifest, dev_count = writer.inspect(destination)
+        manifest = writer.inspect(destination)
     except writer.MirrorDependencyError:
         raise
     except Exception as exc:
         if _locked(exc):
             raise writer.MirrorGuardError(
-                f"{rel} is held open by another process (a dbt build, or another "
-                "dex command); close it and run dex mirror again"
+                f"{rel} is held open by another process (another dex command, "
+                "or a client of your own); close it and run dex mirror again"
             ) from None
         raise writer.MirrorGuardError(
             f"{rel} exists and is not a mirror dex created; dex mirror never "
@@ -347,7 +345,7 @@ def _ownership(
             f"{_sidecar(destination).name} do not name the same mirror of "
             f"{target.database}); dex mirror never replaces a file it does not own"
         )
-    return str(manifest["mirror_id"]), manifest.get("refreshed_at"), dev_count
+    return str(manifest["mirror_id"]), manifest.get("refreshed_at")
 
 
 def _narrowed(target: Any, scopes: list[str] | None) -> list[str]:
@@ -417,24 +415,15 @@ def _next_steps(
     target: Any, connector: str, has_snapshot: bool
 ) -> list[dict[str, str]]:
     steps: list[dict[str, str]] = []
-    if connector != "duckdb":
+    if connector == "motherduck" and target.read_from != "mirror":
         steps.append(
             {
-                "command": (
-                    "dex config set connector duckdb duckdb.path "
-                    f"{target.mirror_relative} --confirm"
-                ),
-                "shows": "every command then reads the mirror, locally and free; "
-                "dex mirror still refreshes it",
+                "command": "dex config set motherduck.read_from mirror --confirm",
+                "shows": "explore and maintain then read the mirror, locally and "
+                "free; transform still runs on MotherDuck, and dex mirror "
+                "refreshes the copy",
             }
         )
-    steps.append(
-        {
-            "command": "dex transform build --target dev",
-            "shows": f"dbt builds into {target.dev} inside the mirror, never on "
-            "MotherDuck; a refresh drops what it built, so rebuild after one",
-        }
-    )
     if has_snapshot:
         steps.append(
             {
@@ -600,7 +589,7 @@ def _copy_and_publish(
         writer.finish(connection)
         connection = None
         # A writer that opened the destination after the ownership check
-        # (a dbt build) would lose what it builds to the swap: look again.
+        # would lose what it writes to the swap: look again.
         if destination.exists():
             try:
                 writer.inspect(destination)
@@ -679,7 +668,7 @@ def run_mirror(
     staged = _staged_sidecar(destination)
     git_checked = _require_ignored(root, destination, rel, partial, staged)
     with writer.exclusive(destination):
-        mirror_id, previous, dev_count = _ownership(destination, target, rel)
+        mirror_id, previous = _ownership(destination, target, rel)
         mode = "refreshed" if mirror_id else "created"
         mirror_id = mirror_id or uuid.uuid4().hex
         published = _copy_and_publish(
@@ -733,12 +722,6 @@ def run_mirror(
             f"schema(s) {', '.join(empty)} exist in {target.database} and hold no "
             "table to copy"
         )
-    if dev_count:
-        warnings.append(
-            f"the refresh dropped {dev_count} relation(s) the mirror had not "
-            "copied (dbt's dev builds); rebuild them with "
-            "dex transform build --target dev"
-        )
     if created_ignore:
         folder = destination.parent.relative_to(root).as_posix()
         notes.append(f"wrote {folder}/.gitignore ('*'), so git never sees the copy")
@@ -758,7 +741,6 @@ def run_mirror(
         row_count=sum(t["row_count"] or 0 for t in tables_out),
         skipped=found.skipped,
         pii_columns=pii,
-        dropped_dev_relations=dev_count,
         next_steps=_next_steps(target, connector, has_snapshot),
         warnings=warnings,
         notes=notes,

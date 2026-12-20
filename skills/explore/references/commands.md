@@ -89,15 +89,14 @@ an issue is public.
 ## `mirror [--scope <schema>] [--budget N --confirm]`
 
 Copies the allowlisted tables of the configured MotherDuck database into a local
-DuckDB file Dex owns, `.dex/mirror/<database>.duckdb`. Run it under `connector:
-motherduck`, or under `connector: duckdb` once `duckdb.path` is the mirror, to
-refresh. Under `connector: motherduck` the file is where every `transform`
-command and every `--target dev` read runs, so write it before the first plan
-or build. Unconfirmed it returns `needs_confirmation` with a line per table;
-confirmed, `data.mode` is `created` or `refreshed`. Relay `data.skipped` (views
-are not copied), `data.pii_columns` (flagged columns copied as they are into the
-local file), and `data.dropped_dev_relations` (what dbt had built there, which
-the refresh dropped; rebuild them). A file at the path that Dex did not create
+DuckDB file Dex owns, `.dex/mirror/<database>.duckdb`: an optional, free,
+offline copy that `explore` and `maintain` read under `motherduck.read_from:
+mirror`. dbt never builds in it, and nothing else needs it. Run it under
+`connector: motherduck`, or under `connector: duckdb` once `duckdb.path` is the
+mirror, to refresh. Unconfirmed it returns `needs_confirmation` with a line per
+table; confirmed, `data.mode` is `created` or `refreshed`. Relay `data.skipped`
+(views are not copied) and `data.pii_columns` (flagged columns copied as they
+are into the local file). A file at the path that Dex did not create
 is refused with `reason: guard`, and no flag overrides that: never move or
 delete it to get past the refusal without asking. Refused in values-free mode.
 
@@ -321,9 +320,13 @@ under `data.plan.unplaced`. An edited test or analysis is no graph node: it is
 listed under `data.plan.not_drawn`. Only files of the project that owns the plan
 are matched, so a package file at the same path is not edited. A plan made for
 another dbt project than the configured one is refused. `--for-plan-file` takes
-an exported plan document, which carries edits and no evidence: each check that
-applies reads `evidence_not_in_document`, while a semantic model, a metric or an
-ephemeral model keeps its own reason (`not_built_by_dbt`, `ephemeral`).
+an exported plan document. Its comparisons read `evidence_not_in_document`.
+A document build records the digest and invocation after checking the edits
+on disk. A successful node must finish after that check. A bound skip or
+failure can report `skipped` or `build_failed` even without execution timing.
+A latest attempt without matching evidence reads `build_not_bound`.
+The document carries no apply timestamp, so `data.plan.applied` stays false.
+Semantic models, metrics and ephemeral models keep their own reasons.
 
 Use `lineage` for "what is above or below this node, and what did the change
 reach". Use `explore diagram` for how tables join, and `transform references` for

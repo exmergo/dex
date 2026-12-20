@@ -605,11 +605,15 @@ def _tz(label: str, setting: str, value: Any) -> str:
             f"written as text, not {_named(value)}"
         )
     try:
-        return valid_timezone(value)
+        tz = valid_timezone(value)
     except ValueError as error:
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: {label}: {setting}: {error}"
         ) from None
+    listed = _listed_zone_problem(tz)
+    if listed is not None:
+        raise ScheduleFileError(f"{SCHEDULE_FILE}: {label}: {setting}: {listed}")
+    return tz
 
 
 def _duration(label: str, setting: str, value: Any) -> int:
@@ -819,9 +823,6 @@ def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, 
         if never is not None:
             raise ScheduleFileError(f"{SCHEDULE_FILE}: {label}: cron {never}")
         tz = _tz(label, "tz", item["tz"])
-        listed = _listed_zone_problem(tz)
-        if listed is not None:
-            raise ScheduleFileError(f"{SCHEDULE_FILE}: {label}: tz: {listed}")
         found.append(
             Job(
                 name=name,
@@ -836,10 +837,10 @@ def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, 
 
 
 def _listed_zone_problem(tz: str) -> str | None:
-    """Why a job's zone is not written as the IANA database lists it, or
+    """Why an entry's zone is not written as the IANA database lists it, or
     ``None``: ``europe/rome`` names a zone on a disk that folds case and none on
-    one that does not, so a job's schedule would run on one host and refuse on
-    another."""
+    one that does not, so a schedule would run on one host and refuse on
+    another. Model entries and jobs are held to the same spelling."""
 
     from .orchestration_derivation import zone_problem
 

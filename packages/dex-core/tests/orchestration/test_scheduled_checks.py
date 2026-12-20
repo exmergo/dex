@@ -438,11 +438,20 @@ def test_a_cron_on_a_day_that_exists_is_built_and_its_next_tick_recorded(
     )
 
 
+def _held(test: str) -> dict[str, Any]:
+    return {test: {"config": {"tags": ["dex_scheduled"]}}}
+
+
 def test_a_job_with_no_entries_over_a_versioned_model(built, tmp_path):
+    from exmergo_dex_core.transform.orchestration_jobs_plan import held_out_tests
+
     fixture = _copy(built("versioned"), tmp_path)
     path = fixture.dbt_dir / f"models/marts/{VERSIONED_MODEL}.yml"
     document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    document["models"][0]["data_tests"] = [
+    (model,) = document["models"]
+    # A shared test, which v1 inherits and v2 overrides with its own, and a
+    # column's test, which both versions admit.
+    model["data_tests"] = [
         {
             "not_null": {
                 "arguments": {"column_name": "customer_id"},
@@ -450,7 +459,23 @@ def test_a_job_with_no_entries_over_a_versioned_model(built, tmp_path):
             }
         }
     ]
-    path.write_text("version: 2\n\n" + yaml.safe_dump(document), encoding="utf-8")
+    model["columns"] = [{"name": "customer_id", "data_tests": [_held("unique")]}]
+    model["versions"] = [
+        {"v": 1},
+        {
+            "v": 2,
+            "data_tests": [
+                {
+                    "not_null": {
+                        "arguments": {"column_name": "orders"},
+                        "config": {"tags": ["dex_scheduled"]},
+                    }
+                }
+            ],
+        },
+    ]
+    text = "version: 2\n\n" + yaml.safe_dump(document)
+    path.write_text(text, encoding="utf-8")
     _with_jobs(
         fixture,
         _job("versions", "tag:dex_scheduled"),
@@ -458,12 +483,30 @@ def test_a_job_with_no_entries_over_a_versioned_model(built, tmp_path):
     )
     definitions = load_definitions(fixture)
     (record,) = _split(fixture)["jobs"]
-    # One test per version, each a check of its own version's asset.
-    assert record["built"] is True and len(record["tests"]) == 2
+    # One test per version that has it, each a check of its own version's asset.
+    assert record["built"] is True and len(record["tests"]) == 4
     from exmergo_dex_core.dagster.ejected import job_name
 
     name = job_name("versions", PROJECT_NAME)
     assert definitions.resolve_job_def(name).name == name
+    # The plan counts the job's tests as dbt attaches them (#1880): each one
+    # the component's job holds, on the version dbt's manifest attaches it to.
+    manifest = json.loads(
+        (fixture.dbt_dir / "target" / "manifest.json").read_text(encoding="utf-8")
+    )
+    attached = sorted(
+        manifest["nodes"][test]["attached_node"].split(".", 2)[2]
+        for test in record["tests"]
+    )
+    assert attached == [
+        f"{VERSIONED_MODEL}.v1",
+        f"{VERSIONED_MODEL}.v1",
+        f"{VERSIONED_MODEL}.v2",
+        f"{VERSIONED_MODEL}.v2",
+    ]
+    files = {f"models/marts/{VERSIONED_MODEL}.yml": text}
+    planned = sorted(t["model"] for t in held_out_tests(files) if t["reached"])
+    assert planned == attached
 
 
 def test_a_job_name_dagster_reserves_refuses_the_load(built, tmp_path):
@@ -842,6 +885,10 @@ def test_two_pairs_that_join_alike_load_together_with_distinct_names(
 #: (``models/staging/scheduled_fails/``), so its fqn begins with the test's.
 UNDER_A_TEST = "under_a_test_name"
 UNDER_A_TEST_CHECK = "under_a_test_name_passes"
+#: A table model under a held-out test that passes
+#: (``models/staging/scheduled_passes/``, #1887), with a job of that test alone.
+UNDER_A_PASSING_TEST = "unexpected_write"
+PASSING_JOB = "passing_only"
 #: A model of the held-out test's own name in the test's folder: its fqn is
 #: the test's (``analytics.staging.scheduled_fails``).
 SAME_FQN_MODEL = f"model.{PROJECT_NAME}.{SCHEDULED_FAILS}"
@@ -853,7 +900,8 @@ def colliding(built, tmp_path_factory):
     its own, under ``models/staging/scheduled_fails/``: the test
     ``scheduled_fails`` (``models/staging/_staging.yml``) has the fqn
     ``analytics.staging.scheduled_fails``, which begins the model's. Beside
-    them, :data:`SAME_FQN_MODEL`, a model of that fqn exactly."""
+    them, :data:`SAME_FQN_MODEL`, a model of that fqn exactly, and
+    :data:`UNDER_A_PASSING_TEST` with :data:`PASSING_JOB`."""
 
     fixture = _copy(built("cadenced"), tmp_path_factory.mktemp("colliding"))
     folder = fixture.dbt_dir / "models" / "staging" / SCHEDULED_FAILS
@@ -883,6 +931,12 @@ def colliding(built, tmp_path_factory):
         ),
         encoding="utf-8",
     )
+    passing = folder.parent / SCHEDULED_PASSES
+    passing.mkdir()
+    (passing / f"{UNDER_A_PASSING_TEST}.sql").write_text(
+        "{{ config(materialized='table') }}\nselect 1 as id\n", encoding="utf-8"
+    )
+    _with_jobs(fixture, _job(PASSING_JOB, SCHEDULED_PASSES))
     return fixture, load_definitions(fixture)
 
 
@@ -900,6 +954,115 @@ def test_a_model_under_a_held_out_tests_name_is_still_built(colliding):
     assert {UNDER_A_TEST, SCHEDULED_FAILS} <= set(run.materialized)
     # The held-out test is still left out.
     assert not _tests_run(nodes) & HELD_OUT
+
+
+def _run_to_dbts_end(definitions: Any, name: str) -> Any:
+    """Run the job ``name`` and wait for each dbt it started: dbt runs on to
+    its end after Dagster fails the run (#1887)."""
+
+    from dagster_dbt import DbtCliResource
+
+    started = []
+    cli = DbtCliResource.cli
+
+    def keeping(self, *args, **kwargs):
+        started.append(cli(self, *args, **kwargs))
+        return started[-1]
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(DbtCliResource, "cli", keeping)
+        run = run_job(definitions, name)
+    for invocation in started:
+        invocation.process.wait(timeout=600)
+    return run
+
+
+@pytest.mark.parametrize("threshold", [None, 0])
+def test_a_job_whose_tests_name_begins_a_models_builds_no_model(
+    colliding, built, threshold, monkeypatch
+):
+    """On the command line, and in the selector dagster-dbt generates over its
+    threshold (#1887), read from the warehouse's catalog. The pairs: a
+    materializing run passes no flag, and the job without it writes the table,
+    then fails."""
+
+    from exmergo_dex_core.dagster import component
+    from exmergo_dex_core.dagster.ejected import job_name
+
+    from .partition_runs import dbt_args_since, drop_relation, relation_exists
+    from .test_exclude_by_tag import FOLDED, _folding
+
+    fixture, definitions = colliding
+    # The copy's profile still names the built fixture's warehouse.
+    warehouse = built("cadenced")
+    job = job_name(PASSING_JOB, PROJECT_NAME)
+    before = run_results(fixture.root)
+    with _folding(threshold) as seen:
+        assert PARENT in materialize(definitions, [PARENT]).materialized
+    assert any(FOLDED in line for line in seen) is (threshold is not None)
+    assert [a["resource_types"] for a in dbt_args_since(fixture, before)] == [[]]
+    before = run_results(fixture.root)
+    with _folding(threshold) as seen:
+        run = _run_to_dbts_end(definitions, job)
+    assert not relation_exists(warehouse, "main", UNDER_A_PASSING_TEST)
+    assert any(FOLDED in line for line in seen) is (threshold is not None)
+    assert run.success and run.materialized == ()
+    assert [c.check for c in run.checks] == [SCHEDULED_PASSES]
+    assert _names(nodes_run(fixture.root, before)) == {SCHEDULED_PASSES}
+    args = dbt_args_since(fixture, before)
+    assert [a["resource_types"] for a in args] == [["test"]]
+
+    monkeypatch.setattr(component, "materialization_args", lambda context, where: [])
+    try:
+        with _folding(threshold):
+            unflagged = _run_to_dbts_end(definitions, job)
+        assert relation_exists(warehouse, "main", UNDER_A_PASSING_TEST)
+        assert not unflagged.success and unflagged.materialized == ()
+    finally:
+        # The module's copies share this warehouse.
+        drop_relation(warehouse, "main", UNDER_A_PASSING_TEST)
+
+
+def test_a_run_of_checks_alone_is_restricted_where_nothing_is_held_out():
+    """A check launched by hand in a location with no held-out test (#1887)."""
+
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.dagster.ejected import materialization_args
+
+    checks_alone = SimpleNamespace(selected_asset_keys=set())
+    assert materialization_args(checks_alone, None) == ["--resource-type", "test"]
+    materializing = SimpleNamespace(selected_asset_keys={PARENT})
+    assert materialization_args(materializing, None) == []
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "recorded"),
+    [
+        (["run"], ("run", [])),
+        (["build", "--resource-type", "model"], ("build", ["model"])),
+        (["build", "--resource-types=model"], ("build", ["model"])),
+    ],
+)
+def test_a_job_is_passed_no_flag_its_cli_args_refuse_or_settle(
+    cadenced, built, tmp_path, cli_args, recorded
+):
+    """`dbt run` has no ``--resource-type``, and one the component's own
+    ``cli_args`` pass stands, never widened to tests: the job still runs dbt,
+    which finds nothing to run, as before #1887."""
+
+    from .partition_runs import dbt_args_since
+
+    fixture = _copy(built("cadenced"), tmp_path)
+    document = yaml.safe_load(fixture.defs_yaml.read_text(encoding="utf-8"))
+    document["attributes"]["cli_args"] = cli_args
+    fixture.defs_yaml.write_text(yaml.safe_dump(document), encoding="utf-8")
+    definitions = load_definitions(fixture, refresh=False)
+    before = run_results(fixture.root)
+    run = run_job(definitions, DAGSTER_JOB)
+    assert run.success and run.materialized == ()
+    args = dbt_args_since(fixture, before)
+    assert [(a["which"], a.get("resource_types") or []) for a in args] == [recorded]
 
 
 def test_a_bare_fqn_exclusion_drops_the_model_under_the_test(colliding, monkeypatch):
@@ -1043,3 +1206,12 @@ def test_an_ejected_location_holds_the_same_split(cadenced, built, tmp_path):
     ran = _names(nodes_run(ejected.root, before))
     assert PARENT in ran and not ran & HELD_OUT
     assert ran >= IN_MATERIALIZATION
+    # Its job is restricted to tests, as the component's is (#1887).
+    from .partition_runs import dbt_args_since
+
+    before = run_results(ejected.root)
+    # Not success: the fixture's job holds tests that fail by design.
+    assert run_job(definitions, DAGSTER_JOB).materialized == ()
+    assert all(u.startswith("test.") for u in nodes_run(ejected.root, before))
+    args = dbt_args_since(ejected, before)
+    assert [a["resource_types"] for a in args] == [["test"]]

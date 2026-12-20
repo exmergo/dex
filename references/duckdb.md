@@ -38,7 +38,8 @@ for the mirror).
 
 A `--path` or `duckdb.path` that starts with `md:` or `motherduck:` is refused:
 it would open MotherDuck through this free adapter, with no cost guard. Use the
-`motherduck` connector, or `dex mirror` for a local copy. Inventory here hides
+`motherduck` connector, which prices what it runs, or `dex mirror` for a local
+copy. Inventory here hides
 the `_dex_mirror` schema, where a mirror keeps its manifest.
 
 ## The demo warehouse
@@ -153,9 +154,9 @@ steps after `dg dev` name the two settings the demo leaves to you:
 `maintain incidents` reads the run history `dg dev` serves (unset, the tour's
 incident reads dial no instance), and `dex config set orchestration.vendor
 dagster`, so a later `transform plan` derives the schedule and loads the code
-location (unset, plans behave as before). The demo imports no Dagster: without
-the `[dagster]` extra it writes the same files and names the extra's install
-before `dg dev`.
+location (unset, plans behave as before). The demo imports no Dagster,
+which the `[duckdb]` extra installs: where it is missing the demo writes the
+same files and names its install before `dg dev`.
 
 **The builds are dated back from when the demo ran**, and so are the
 shipments, unlike every other date here but the project's source files, dated a
@@ -230,8 +231,9 @@ never a stray file at the caller's shell cwd. If that dev DuckDB file does not y
 exist and the project reads from `sources`, build refuses with an actionable
 message rather than letting dbt create an empty database: seed the dev target first
 (copy the shared source warehouse, or point the dev `path:` at an existing file;
-for a MotherDuck source, `dex mirror` makes that copy, and the refusal names it
-instead, whether or not the project declares sources). A
+for a MotherDuck source, dbt builds on MotherDuck under `connector: motherduck`,
+and a dev path that is the local mirror is refused, whether or not the project
+declares sources). A
 source-less project is allowed to create its dev database on first build, with a
 warning.
 

@@ -104,7 +104,7 @@ dex demo [path]                   -> generate a seeded local DuckDB warehouse (t
                                      running that dbt project with the schedule
                                      transform plan derives, which dg dev loads and
                                      runs offline, and demo_project/dagster_home/
-                                     (#1741), written without the [dagster] extra too;
+                                     (#1741), written where Dagster is missing too;
                                      reports every artifact under data.created and
                                      names what to run next under data.next_steps,
                                      dg dev and the two settings the demo leaves
@@ -462,13 +462,16 @@ dex transform plan "<intent>"     -> proposed dbt edits as diffs (nothing applie
                                      none) is not none %}, its {% else %} the branch verbatim; any
                                      rewrite in the plan (Dex's or the payload's) is refused, naming
                                      the model, where the fallback is not the original branch
-                                     verbatim or the full build changed, and none is offered a
-                                     compare. partitions is refused, naming why, where no window can
+                                     verbatim, the full build changed, or the window arm is not
+                                     >= min_date and < max_date on the partitions' column, and none
+                                     is offered a compare; an edit to a model already carrying the
+                                     window is held to the same checks (#1905). partitions is refused, naming why, where no window can
                                      be written (no one flat branch, no single watermark comparison),
                                      and where a re-run would load the window twice (append, or merge
                                      or delete+insert with no unique_key); a model reading both vars
-                                     is accepted as written (#1739;
-                                     skills/transform/references/declarations.md)
+                                     is accepted as written, under the same replay rule, and refused
+                                     where it reads them only outside its is_incremental() branch
+                                     (#1739, #1904; skills/transform/references/declarations.md)
 dex transform apply [plan-id]     -> write diffs into the dbt project (a reviewable git diff);
                                      no id means the latest unapplied plan of any kind, named in
                                      data.resolved_plan and a warnings line, and an empty id is refused
@@ -1105,7 +1108,9 @@ dex maintain incidents [<models>] [--invocations N]
                                      its latest build skipped because a parent failed is named in a
                                      note with the failed node and its run, as maintain verify's
                                      node_skipped reads it (#1659), so an empty list is not read as
-                                     healthy. Read-only; refused in values-free mode
+                                     healthy. A Dagster check without an evaluation is unobserved.
+                                     Matching local dbt invocation results can identify the failed
+                                     parent (#1931). Read-only and refused in values-free mode
 dex maintain diagnose [<models>] [--invocations N]
                                   -> each open incident on the selected models' tests diagnosed to a
                                      cause (#1475), read as maintain incidents reads them, with the

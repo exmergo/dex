@@ -7,6 +7,13 @@ on:
 permissions:
   contents: read
 
+# A new push supersedes the previous run for the same pull request, so cancel
+# it instead of holding runners for a head the pull request no longer shows.
+# The ref fallback keeps any future non-pull-request trigger in its own group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # The test groups, read from packages/dex-core/tests/ci_groups.py rather than
   # listed here, so a group added there cannot be missing from the matrix below.
@@ -15,10 +22,19 @@ jobs:
     # Two parts, one job each: GitHub expands a job's matrix to at most 256
     # entries, and every group runs on four Pythons.
     outputs:
+      channels: ${{ steps.channels.outputs.run }}
       groups: ${{ steps.groups.outputs.groups }}
       orchestration: ${{ steps.groups.outputs.orchestration }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      # Compare the PR merge commit to its base. The filter only controls
+      # execution. Collection stays identical across all test groups.
+      - id: channels
+        run: |
+          git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/changed"
+          python3 scripts/orchestration_channels.py < "$RUNNER_TEMP/changed" >> "$GITHUB_OUTPUT"
       - id: groups
         run: |
           echo "groups=$(python3 scripts/check_test_groups.py matrix --part engine)" >> "$GITHUB_OUTPUT"
@@ -144,6 +160,7 @@ jobs:
       - name: Tier-1 unit tests (${{ matrix.group }})
         env:
           DEX_TEST_ORCHESTRATION: "1"
+          DEX_TEST_CHANNELS: ${{ needs.test-groups.outputs.channels }}
         run: >-
           uv run --no-sync pytest -q --durations=15
           --ci-group ${{ matrix.group }}

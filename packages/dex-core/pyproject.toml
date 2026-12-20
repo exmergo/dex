@@ -152,11 +152,17 @@ sql = ["sqlglot>=28.6,<31"]
 # through dbt-core's requests and each warehouse client, so the floor sits where
 # it arrives and protects an install that resolves its own versions, which the
 # lockfile cannot.
+#
+# And every connector extra self-references [dagster] (#1897), as it does [sql], so
+# the one install line the README gives runs what `dex demo` prints, `dg dev`
+# included, and a project can set `orchestration.vendor: dagster` with nothing more
+# to install. It roughly doubles the DuckDB install (276 MB to 559 MB).
 duckdb = [
   "duckdb>=1.5,<3",
   "dbt-duckdb>=1.11",
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
+  "exmergo-dex-core[dagster]",
 ]
 # MotherDuck (#822): the duckdb client and its MotherDuck extension, which the
 # client downloads on the first `md:` open. Capped below 2.1 because MotherDuck
@@ -168,6 +174,7 @@ motherduck = [
   "dbt-duckdb>=1.11",
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
+  "exmergo-dex-core[dagster]",
 ]
 # 3.17 is the floor for workload-identity auth (the keyless CI path). Like
 # [duckdb], the extra carries the dbt adapter so transform can build against a
@@ -179,6 +186,7 @@ snowflake = [
   "dbt-snowflake>=1.12",
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
+  "exmergo-dex-core[dagster]",
 ]
 # Like [duckdb], the extra carries the dbt adapter (which pulls dbt-core) so
 # transform can build against a BigQuery dev target with one install.
@@ -187,6 +195,7 @@ bigquery = [
   "dbt-bigquery>=1.12",
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
+  "exmergo-dex-core[dagster]",
 ]
 # Like [duckdb], the extra carries the dbt adapter (which pulls dbt-core) so
 # transform can build against a Databricks dev target with one install. The SDK
@@ -198,6 +207,7 @@ databricks = [
   "dbt-databricks>=1.12",
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
+  "exmergo-dex-core[dagster]",
 ]
 # Like [duckdb], the extra carries the dbt adapter (which pulls dbt-core) so
 # transform can build against a Postgres dev schema with one install.
@@ -206,6 +216,7 @@ postgres = [
   "dbt-postgres>=1.11",
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
+  "exmergo-dex-core[dagster]",
 ]
 # Like [duckdb], the extra carries the dbt adapter (which pulls dbt-core) so
 # transform can build against a Redshift dev schema with one install. boto3
@@ -219,6 +230,7 @@ redshift = [
   "dbt-redshift>=1.11",
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
+  "exmergo-dex-core[dagster]",
 ]
 # Like [duckdb], the extra carries the dbt adapter (which pulls dbt-core) so
 # transform can build against a ClickHouse dev database with one install.
@@ -229,6 +241,7 @@ clickhouse = [
   "dbt-clickhouse>=1.10.3",
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
+  "exmergo-dex-core[dagster]",
 ]
 # Like [clickhouse], the extra carries the dbt adapter so transform can build
 # against a Trino dev schema with one install. dbt-trino pins the same client
@@ -238,6 +251,7 @@ trino = [
   "dbt-trino>=1.10",
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
+  "exmergo-dex-core[dagster]",
 ]
 # The local semantic-layer query backend (`explore semantic query --local`):
 # MetricFlow renders metric SQL via explain(), and dex executes it through its own
@@ -318,7 +332,9 @@ metric-views = ["exmergo-dex-core[sql]"]
 # both.
 semantic-views = ["exmergo-dex-core[sql]"]
 # The Dagster runtime (`orchestration.vendor: dagster`, #1716), importable as
-# `exmergo_dex_core.dagster`. Heavy, so never in a base install: Dagster brings
+# `exmergo_dex_core.dagster`. Every connector extra self-references it (#1897), so it
+# is an extra of its own to keep the floors in one place and for a deployment that
+# names it. Heavy, so never in a base install: Dagster brings
 # gRPC and SQLAlchemy, dagster-graphql a GraphQL stack, dagster-dbt its own
 # dbt-core, and dagster-webserver (which serves an instance's GraphQL API, to
 # `dg dev` and to the run-history reader's fixture, #1731) starlette and
@@ -418,7 +434,7 @@ values-free-conformance = ["pytest>=8", "exmergo-dex-core[duckdb]"]
 # every extra. Excludes dev and storage-conformance, both contributor tooling rather
 # than a capability: nobody installing "everything dex can do" wants a test runner.
 # This is the heaviest install there is (eight dbt adapters, MetricFlow, and
-# scikit-learn); the light default and the [duckdb] on-ramp are unchanged.
+# scikit-learn); the light default is unchanged.
 all = [
   "exmergo-dex-core[bigquery,clickhouse,cluster,cube,dagster,databricks,duckdb,metric-views,motherduck,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
 ]
@@ -463,7 +479,7 @@ source = "vcs"
 [tool.hatch.version.raw-options]
 # This package lives in a subdirectory; the repository .git is two levels up.
 root = "../.."
-fallback_version = "1.19.5"
+fallback_version = "1.20.1"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

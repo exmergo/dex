@@ -5026,3 +5026,31 @@ def test_a_build_records_each_node_it_attempted(
             "command": "build",
         }
     }
+
+
+def test_document_binding_fences_the_build(dbt_project_dir):
+    import subprocess
+
+    from exmergo_dex_core.transform.build import build
+
+    events = []
+
+    def observe():
+        events.append("check")
+        return "digest" if len(events) == 1 else None
+
+    def run(argv):
+        events.append("run")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    summary, _ = build(
+        dbt_project_dir,
+        target="dev",
+        confirmed=True,
+        runner=run,
+        document_binding=observe,
+    )
+    assert events == ["check", "run", "check"]
+    assert summary["success"]
+    assert "bound_document_digest" not in summary
+    assert any("build_not_bound" in note for note in summary["notes"])

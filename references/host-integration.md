@@ -275,6 +275,42 @@ result.evidence["outcome"]
 dex transform build --target dev --for-plan-file plan.json --confirm --budget N
 ```
 
+To inspect the graph in the build checkout, keep the same document and the
+build artifacts, including Dex's `dex_node_runs.json` and verification history.
+
+```bash
+dex transform export <plan-id> | jq '.data.plan' > plan.json
+# Transfer plan.json to the build checkout and pin its digest independently.
+dex transform apply --plan-file plan.json --expect-digest "$DIGEST"
+dex transform build --target dev --verify --for-plan-file plan.json
+# On a billed connector, inspect the envelope. If it asks for confirmation,
+# obtain spending approval and rerun with --confirm --budget "$LIMIT".
+# Read lineage only after the actual build attempt.
+dex explore lineage --for-plan-file plan.json
+```
+
+The Python equivalent is `engine.lineage(for_plan_document=document)`.
+No authoring store is required. Before building, Dex checks the edited files
+against the document and records the time of that observation. It links
+the digest to each attempted node only when dbt's log and results identify
+the same invocation. Dex rechecks the edits when dbt returns. A mismatch at either boundary
+withholds the binding, including when a cold checkout rewrites a package path.
+Use an exclusive checkout and trusted artifacts. These checks cannot detect a
+concurrent edit reverted during execution.
+
+For each edited or reached node, lineage reads the latest attempt
+still visible in the artifacts. A direct dbt invocation can overwrite another
+direct run's results, leaving only an older Dex record. This is a snapshot of
+the surviving evidence, without a complete history of external runs. A later
+unrelated attempt on that node, missing binding or older record without a
+digest gives `unchecked` with `build_not_bound`. No attempt gives `never_built`.
+Success requires an execution completion strictly after the edit check.
+A bound skip or failure can still report `skipped` or `build_failed` when dbt
+omits execution timing. Only a matching sweep covering the model establishes
+`verified_for_plan`. Comparisons remain `evidence_not_in_document` and
+`plan.applied` remains false because the document has no recorded apply time.
+These facts describe the build, without attesting to later file changes.
+
 `BuildResult.success` is unchanged and still means dbt's process outcome, which
 is the right meaning for a command line and the wrong one for a host: a build
 whose selection matched no nodes exits zero, and so does a build of a model the

@@ -17,6 +17,7 @@ import pytest
 
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.demo import DEMO_FILENAME
+from exmergo_dex_core.demo import orchestration as demo_orchestration
 from exmergo_dex_core.demo.orchestration import INSTANCE_URL
 
 pytest.importorskip("duckdb")
@@ -70,8 +71,13 @@ ALL_FILES = [*PROJECT_FILES, *ORCHESTRATION_FILES]
 def _dg_dev(location: str, home: Path) -> str:
     """The printed `dg dev`, as the shell the demo ran from types it."""
 
+    # The `dg` this environment resolves; test_orchestration.py holds which.
+    dg = demo_orchestration._dg()
+    folder = demo_orchestration._path_entry(dg.parent)
     return (
-        f"DAGSTER_HOME={shlex.quote(home.as_posix())} dg dev "
+        f'PATH={shlex.quote(folder)}:"$PATH" '
+        f"DAGSTER_HOME={shlex.quote(home.as_posix())} "
+        f"{shlex.quote(dg.as_posix())} dev "
         f"--target-path {shlex.quote(location)}"
     )
 
@@ -168,6 +174,7 @@ def test_demo_creates_the_warehouse_and_wires_it_up(run_from, capsys):
         ),
         f"dex config set orchestration.instance.url {INSTANCE_URL}{run_from.rerun}",
         f"dex config set orchestration.vendor dagster{run_from.rerun}",
+        f"dex transform build --target dev{run_from.rerun}",
     ]
     assert all(step["shows"] for step in data["next_steps"])
 
@@ -265,7 +272,9 @@ def test_demo_takes_a_target_path(run_from, capsys):
     # file: a bare `explore map` run from here would not find that config. The
     # name is spelled from the caller's shell, because a live --path is.
     named = f"{run_from.rerun} --path {run_from.spell('sandbox/shop.duckdb')}"
-    *explore, incidents, diagnose, dg_dev, url, vendor = payload["data"]["next_steps"]
+    *explore, incidents, diagnose, dg_dev, url, vendor, dev = payload["data"][
+        "next_steps"
+    ]
     assert all(step["command"].endswith(named) for step in explore)
     # The incident commands find the dbt project from the config's root, so they
     # name that root, spelled from the caller's shell, rather than the file.
@@ -277,6 +286,7 @@ def test_demo_takes_a_target_path(run_from, capsys):
         f"dex config set orchestration.instance.url {INSTANCE_URL}{rooted}"
     )
     assert vendor["command"] == f"dex config set orchestration.vendor dagster{rooted}"
+    assert dev["command"] == f"dex transform build --target dev{rooted}"
     assert dg_dev["command"] == _dg_dev(
         run_from.spell("sandbox/demo_project/orchestration"),
         run_from.root / "sandbox" / "demo_project" / "dagster_home",
@@ -311,12 +321,14 @@ def test_an_absolute_target_is_written_where_it_names(
     assert _files_under(project) == []
     assert _files_under(caller) == []
     rerun = f" --repo-root {project.as_posix()}" if with_repo_root else ""
-    *explore, incidents, diagnose, dg_dev, url, vendor = payload["data"]["next_steps"]
+    *explore, incidents, diagnose, dg_dev, url, vendor, dev = payload["data"][
+        "next_steps"
+    ]
     assert all(
         step["command"].endswith(f"{rerun} --path {target.as_posix()}")
         for step in explore
     )
-    for step in (incidents, diagnose, url, vendor):
+    for step in (incidents, diagnose, url, vendor, dev):
         assert step["command"].endswith(f" --repo-root {elsewhere.as_posix()}")
     assert dg_dev["command"] == _dg_dev(
         (elsewhere / "demo_project" / "orchestration").as_posix(),
@@ -418,7 +430,7 @@ def test_an_existing_config_above_the_target_is_left_alone(run_from, capsys):
     assert not (root / "scratch" / "demo_project").exists()
     assert any("need a directory of their own" in w for w in payload["warnings"])
     assert not any(
-        "dex maintain" in step["command"] or "dg dev" in step["command"]
+        "dex maintain" in step["command"] or " dev --target-path " in step["command"]
         for step in payload["data"]["next_steps"]
     )
     named = f"{run_from.rerun} --path {run_from.spell('scratch/shop.duckdb')}"

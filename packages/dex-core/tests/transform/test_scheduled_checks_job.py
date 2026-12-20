@@ -31,6 +31,7 @@ from .schedule_helpers import (
     apply,
     pin_clock,
     plan,
+    reach_read,
     repo,
     schedule_text,
     sql,
@@ -179,6 +180,35 @@ def test_runs_per_day_and_the_next_ticks():
     assert cc.runs_per_day("0 */6 * * *", "UTC", now) == 4
 
 
+@pytest.mark.parametrize(
+    "cron",
+    ["0 0 31 2 *", "0 0 31 2 MON", "0 0 30 2 1-5", "0 0 31 2 */1", "0 0 31 FEB MON"],
+)
+def test_a_february_30th_or_31st_alone_is_refused_as_dagster_refuses_it(cron):
+    # Dagster refuses these when the code location loads, whatever the day of
+    # the week says, so the refusal names that and not a tick that never comes.
+    refusal = cc.impossible_day(cron)
+    assert refusal is not None
+    assert "Dagster refuses a schedule on it" in refusal
+
+
+@pytest.mark.parametrize("cron", ["0 0 31 4 *", "0 0 31 4,6 *", "0 0 30-31 2 *"])
+def test_a_day_that_never_comes_is_refused_without_claiming_dagster_refuses_it(cron):
+    # Dagster accepts these and builds a schedule that never ticks; Dex refuses
+    # them for never firing, and the refusal must not say Dagster refuses them.
+    refusal = cc.impossible_day(cron)
+    assert refusal is not None
+    assert refusal.endswith("so it never fires")
+    assert "Dagster" not in refusal
+
+
+@pytest.mark.parametrize(
+    "cron", ["0 0 31 1-2 *", "0 0 29 2 *", "0 0 31 4 MON", "0 0 * 2 *"]
+)
+def test_a_cron_naming_a_day_that_exists_is_not_refused(cron):
+    assert cc.impossible_day(cron) is None
+
+
 # --- the reader ----------------------------------------------------------------
 
 
@@ -219,6 +249,10 @@ def _file(jobs: str) -> str:
         (
             'jobs:\n  - {name: n, cron: "0 3 31 2 *", tz: UTC, select: x}\n',
             "names no day that exists",
+        ),
+        (
+            'jobs:\n  - {name: n, cron: "0 3 31 2 MON", tz: UTC, select: x}\n',
+            "Dagster refuses a schedule on it",
         ),
     ],
 )
@@ -592,6 +626,85 @@ def test_a_scheduled_checks_cron_naming_no_day_that_exists_refuses_the_plan(
     assert _jobs(plan(root, sql("stg_a", "select 2 as id\n")))[JOB.name]
 
 
+def _writes_its_own_job(tmp_path: Path, monkeypatch, cron: str):
+    """A repo whose last plan wrote the job, its scheduled_checks_cron then set
+    to ``cron``, and an edit writing the schedule file itself, the job as that
+    plan wrote it and a second job added beside it."""
+
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    pin_clock(monkeypatch)
+    root = _repo(tmp_path)
+    apply(root, plan(root, sql("stg_a", "select 2 as id\n")).plan_id)
+    _set(root, scheduled_checks_cron=cron)
+    text = schedule_text(root)
+    assert text.endswith('select: "tag:dex_scheduled tag:dex_monitor"\n')
+    text += '  - {name: audit, cron: "0 4 * * 0", tz: UTC, select: "tag:dex_monitor"}\n'
+    written = PlanEdit(
+        path=f"{ORCH}/dex_schedule.yml",
+        new_content=text,
+        kind=EditKind.ORCHESTRATION_YML,
+    )
+    return root, written
+
+
+def test_a_plan_writing_its_own_job_is_made_beside_a_cron_naming_no_day(
+    tmp_path, monkeypatch
+):
+    """A break: the payload writes the schedule file, so the configured cron is
+    not applied, and the plan was refused for it. It is made, the setting's
+    error a note, and the file's jobs read as written: Dex's not compared with
+    the settings, the other one added by hand."""
+
+    from exmergo_dex_core.transform.plans import PlanError
+
+    root, written = _writes_its_own_job(tmp_path, monkeypatch, "0 3 31 2 *")
+    refused: PlanError | None = None
+    try:
+        result = plan(root, written)
+    except PlanError as error:
+        refused = error
+    assert refused is None, (
+        f"a plan applying its own schedule file was refused: {refused}"
+    )
+    orchestration = result.data()["orchestration"]
+    assert orchestration["derived"] is False
+    (note,) = [
+        n for n in orchestration["notes"] if "orchestration.scheduled_checks_cron" in n
+    ]
+    assert "'0 3 31 2 *' names no day that exists" in note
+    jobs = _jobs(result)
+    assert jobs[JOB.name]["status"] == "not_compared"
+    assert jobs[JOB.name]["derived"] is True
+    assert "settings" not in jobs[JOB.name]
+    assert jobs[JOB.name]["cron"] == "0 3 * * *"
+    assert len(jobs[JOB.name]["next_ticks"]) == 3
+    assert jobs[JOB.name]["price"]
+    assert (jobs["audit"]["status"], jobs["audit"]["derived"]) == ("hand_added", False)
+    assert not any("next plan that derives the schedule" in w for w in result.warnings)
+
+
+def test_the_same_cron_still_refuses_a_plan_deriving_the_job(tmp_path, monkeypatch):
+    """The pair: with the same configuration, a plan that derives the job from
+    the setting is refused, naming it; and with a cron that fires, the plan
+    writing its own job reads Dex's against the settings, as before."""
+
+    from exmergo_dex_core.transform.plans import PlanError
+
+    root, _written = _writes_its_own_job(tmp_path, monkeypatch, "0 3 31 2 *")
+    with pytest.raises(PlanError) as raised:
+        plan(root, sql("stg_a", "select 3 as id\n"))
+    assert "orchestration.scheduled_checks_cron" in str(raised.value)
+    assert "names no day that exists" in str(raised.value)
+    _set(root, scheduled_checks_cron="15 4 * * *")
+    result = plan(root, _written)
+    jobs = _jobs(result)
+    assert jobs[JOB.name]["status"] == "left_behind"
+    assert jobs[JOB.name]["settings"]["cron"] == "15 4 * * *"
+    assert jobs["audit"]["status"] == "hand_added"
+    assert not result.data()["orchestration"].get("notes")
+
+
 # --- the price ------------------------------------------------------------------
 
 
@@ -635,6 +748,7 @@ def _priced(tmp_path: Path, *, prod: bool = True, tables: bool = True) -> Path:
 
 def test_the_jobs_price_per_day_with_every_test_priced(tmp_path, monkeypatch):
     pin_clock(monkeypatch)
+    reach_read(monkeypatch)
     root = _priced(tmp_path)
     result = plan(root, yml(SCHEDULED_YML), sql("stg_a", "select 2 as id\n"))
     row = _jobs(result)[JOB.name]
@@ -653,6 +767,7 @@ def test_the_jobs_price_per_day_with_every_test_priced(tmp_path, monkeypatch):
 
 def test_one_unpriced_test_makes_the_price_partial(tmp_path, monkeypatch):
     pin_clock(monkeypatch)
+    reach_read(monkeypatch)
     root = _priced(tmp_path, tables=False)
     result = plan(root, yml(SCHEDULED_YML), sql("stg_a", "select 2 as id\n"))
     price = _jobs(result)[JOB.name]["price"]
@@ -663,6 +778,7 @@ def test_one_unpriced_test_makes_the_price_partial(tmp_path, monkeypatch):
 
 def test_with_no_held_out_test_the_job_is_priced_at_zero(tmp_path, monkeypatch):
     pin_clock(monkeypatch)
+    reach_read(monkeypatch)
     root = _priced(tmp_path)
     result = plan(root, sql("stg_a", "select 2 as id\n"))
     row = _jobs(result)[JOB.name]
@@ -747,6 +863,34 @@ def test_a_job_zone_not_written_as_listed_is_refused_wherever_zoneinfo_finds_it(
     assert read.tz == "Europe/Rome"
 
 
+@pytest.mark.parametrize("tz", ["europe/rome", "utc", "america/new_york"])
+def test_a_model_zone_not_written_as_listed_is_refused_like_a_jobs(tz, monkeypatch):
+    # A model entry is held to the listed spelling a job is, wherever
+    # zoneinfo finds the name: the platform's own lookup set aside, as in
+    # the job test above, the rule alone refuses it and names the entry.
+    from exmergo_dex_core import orchestration_schedule
+
+    monkeypatch.setattr(orchestration_schedule, "valid_timezone", lambda value: value)
+    entry = (
+        "version: 1\nentries:\n  - model: orders\n    trigger: on_cron\n"
+        f'    cron: "0 3 * * *"\n    tz: {tz}\n'
+    )
+    with pytest.raises(ScheduleFileError) as raised:
+        load_schedule(entry)
+    assert "model orders" in str(raised.value)
+    assert "as the IANA database lists it" in str(raised.value)
+
+
+@pytest.mark.parametrize("tz", ["Europe/Rome", "UTC", "America/New_York"])
+def test_a_model_zone_written_as_listed_reads(tz):
+    entry = (
+        "version: 1\nentries:\n  - model: orders\n    trigger: on_cron\n"
+        f'    cron: "0 3 * * *"\n    tz: {tz}\n'
+    )
+    (read,) = load_schedule(entry).entries
+    assert read.tz == tz
+
+
 MARKER_ONLY_YML = """\
 version: 2
 models:
@@ -771,6 +915,37 @@ def test_a_monitor_with_the_marker_alone_is_said_unscheduled(tmp_path, monkeypat
     assert row["unscheduled"] == ["marker_only"]
     assert row["tests"] == 1
     assert any("without the dex_monitor tag" in w for w in result.warnings)
+
+
+def test_a_versions_unscheduled_monitor_is_named_with_its_version():
+    marker = (
+        "      - accepted_values:\n"
+        "          name: marker_only\n"
+        "          arguments: {column_name: id, values: [1]}\n"
+        "          config:\n"
+        "            meta: {dex: {monitor: {vendor: elementary, field: f}}}\n"
+    )
+    versioned = VERSIONED_YML.replace(
+        "    latest_version: 2\n    data_tests:\n",
+        "    latest_version: 2\n    data_tests:\n" + marker,
+    )
+    report: dict = {}
+    row = {
+        "name": JOB.name,
+        "cron": JOB.cron,
+        "tz": JOB.tz,
+        "select": cc.DERIVED_SELECT,
+        "derived": True,
+        "status": "added",
+    }
+    jp.report_jobs(
+        object(),
+        report,
+        [row],
+        {"models/m.yml": versioned},
+        now=datetime(2027, 1, 10, tzinfo=UTC),
+    )
+    assert row["unscheduled"] == ["marker_only (m.v1)", "marker_only (m.v2)"]
 
 
 # --- the cold review's cases ------------------------------------------------------
@@ -874,6 +1049,313 @@ def test_a_test_reading_another_relation_is_priced_over_both(monkeypatch):
     assert row["price"]["per_run"]["complete"] is False
 
 
+# --- a versioned model's tests (#1880) ------------------------------------------
+
+#: A versioned model ``m``: a shared test, a column's test, and versions that
+#: inherit or override the shared one.
+VERSIONED_YML = """\
+version: 2
+models:
+  - name: m
+    latest_version: 2
+    data_tests:
+      - not_null:
+          arguments: {column_name: id}
+          config: {tags: [dex_scheduled]}
+    columns:
+      - name: id
+        data_tests:
+          - unique:
+              config: {tags: [dex_scheduled]}
+    versions:
+      - v: 1
+      - v: 2
+"""
+
+#: v2 states tests of its own, which replace the shared ones for it alone.
+OWN = """\
+      - v: 2
+        data_tests:
+          - accepted_values:
+              arguments: {column_name: id, values: [1]}
+              config: {tags: [dex_scheduled]}
+"""
+
+#: A version's own tests, none of them held out: the shared test is not its.
+UNTAGGED = """\
+        data_tests:
+          - not_null:
+              arguments: {column_name: other}
+"""
+
+
+def _rows(content: str) -> list[tuple[str, str]]:
+    return sorted(
+        (t["model"], t["test"])
+        for t in jp.held_out_tests({"models/m.yml": content})
+        if t["reached"]
+    )
+
+
+def test_a_versions_own_test_is_listed_under_the_versions_label():
+    assert _rows(VERSIONED_YML.replace("      - v: 2\n", OWN)) == [
+        ("m.v1", "not_null"),
+        ("m.v1", "unique"),
+        ("m.v2", "accepted_values"),
+        ("m.v2", "unique"),
+    ]
+    # The pair: the same test on a model with no versions is the model's.
+    plain = (
+        "version: 2\nmodels:\n  - name: m\n    data_tests:\n"
+        "      - accepted_values:\n"
+        "          arguments: {column_name: id, values: [1]}\n"
+        "          config: {tags: [dex_scheduled]}\n"
+    )
+    assert _rows(plain) == [("m", "accepted_values")]
+
+
+def test_a_shared_test_is_listed_once_per_version_inheriting_it():
+    # dbt attaches a shared test, and a column's, to each version.
+    assert _rows(VERSIONED_YML) == [
+        ("m.v1", "not_null"),
+        ("m.v1", "unique"),
+        ("m.v2", "not_null"),
+        ("m.v2", "unique"),
+    ]
+    # The pair: a version that excludes the column has none of its tests.
+    excluded = VERSIONED_YML.replace(
+        "      - v: 2\n",
+        "      - v: 2\n        columns:\n          - include: all\n"
+        "            exclude: [id]\n",
+    )
+    assert _rows(excluded) == [
+        ("m.v1", "not_null"),
+        ("m.v1", "unique"),
+        ("m.v2", "not_null"),
+    ]
+
+
+def test_a_shared_test_every_version_overrides_is_not_listed():
+    both = VERSIONED_YML.replace("      - v: 1\n", "      - v: 1\n" + UNTAGGED).replace(
+        "      - v: 2\n", "      - v: 2\n" + UNTAGGED
+    )
+    assert [t for t in _rows(both) if t[1] == "not_null"] == []
+    # The pair: overridden by one version, it is the other's alone.
+    one = VERSIONED_YML.replace("      - v: 2\n", "      - v: 2\n" + UNTAGGED)
+    assert [t for t in _rows(one) if t[1] == "not_null"] == [("m.v1", "not_null")]
+
+
+def test_an_unversioned_models_rows_read_as_before():
+    held = jp.held_out_tests({"models/schema.yml": SCHEDULED_YML})
+    assert [(t["model"], t["test"], t["monitor"], t["reached"]) for t in held] == [
+        ("stg_a", "not_null", False, True),
+        ("stg_a", "accepted_values", True, True),
+    ]
+
+
+def test_a_versions_test_is_priced_over_its_own_version(monkeypatch):
+    from exmergo_dex_core.transform import test_cost
+
+    captured: list = []
+    monkeypatch.setattr(test_cost, "price", _fake_price(captured))
+    row: dict = {"name": JOB.name, "runs_per_day": 1}
+    jp._price(object(), row, jp.held_out_tests({"models/m.yml": VERSIONED_YML}))
+    # Each row reads its own version, never the bare name the latest answers.
+    assert sorted(reads[0]["model"] for reads in captured) == [
+        "m.v1",
+        "m.v1",
+        "m.v2",
+        "m.v2",
+    ]
+    assert row["price"]["tests"] == 4
+    assert {t["model"] for t in row["price"]["by_test"]} == {"m.v1", "m.v2"}
+
+
+def _priced_versions(tmp_path: Path) -> Path:
+    """:func:`_priced`, with the versioned model ``m`` beside ``stg_a``: its YAML
+    and version files on disk, each version's production table, and its
+    nodes in the manifest dbt last wrote."""
+
+    root = _priced(tmp_path)
+    models = root / "analytics" / "models"
+    (models / "m.yml").write_text(VERSIONED_YML, encoding="utf-8")
+    for v in (1, 2):
+        (models / f"m_v{v}.sql").write_text("select 1 as id\n", encoding="utf-8")
+    with duckdb.connect(str(root / "dev.duckdb")) as conn:
+        for v in (1, 2):
+            conn.execute(f"create table prod.m_v{v} as select 1 as id")
+    path = root / "analytics" / "target" / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for v in (1, 2):
+        manifest["nodes"][f"model.t.m.v{v}"] = {
+            "name": "m",
+            "version": v,
+            "latest_version": 2,
+            "resource_type": "model",
+            "package_name": "t",
+            "database": "dev",
+            "schema": "main",
+            "alias": f"m_v{v}",
+            "config": {"schema": None, "materialized": "table"},
+            "relation_name": f'"dev"."main"."m_v{v}"',
+            "depends_on": {"nodes": []},
+        }
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def test_a_versions_test_is_counted_and_priced_by_the_plan(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    reach_read(monkeypatch)
+    root = _priced_versions(tmp_path)
+    result = plan(root, sql("m_v2", "select 2 as id\n"))
+    row = _jobs(result)[JOB.name]
+    assert row["tests"] == 4
+    price = row["price"]
+    assert price["per_run"]["complete"] is True, price["by_test"]
+    by = {(t["model"], t["test"]): t["cost"] for t in price["by_test"]}
+    assert by[("m.v1", "not_null")]["status"] == "estimated"
+    assert by[("m.v2", "unique")]["status"] == "estimated"
+    # The pair: an unversioned model's test in the same plan reads as today.
+    result = plan(root, yml(SCHEDULED_YML), sql("m_v2", "select 3 as id\n"))
+    row = _jobs(result)[JOB.name]
+    assert row["tests"] == 6
+    assert {t["model"] for t in row["price"]["by_test"]} == {"stg_a", "m.v1", "m.v2"}
+
+
+# --- a placement the plan changes (#1880) ---------------------------------------
+
+#: Each edit moves where a tested model builds, with its old relation still in
+#: production's catalog.
+MOVED = {
+    "model_config": yml(
+        VERSIONED_YML.replace(
+            "    latest_version: 2\n",
+            "    latest_version: 2\n    config: {alias: moved}\n",
+        ),
+        path="models/m.yml",
+    ),
+    "version_config": yml(
+        VERSIONED_YML.replace(
+            "      - v: 2\n", "      - v: 2\n        config: {alias: moved}\n"
+        ),
+        path="models/m.yml",
+    ),
+    "version_file": sql("m_v2", "{{ config(alias='moved') }}\nselect 1 as id\n"),
+}
+
+
+@pytest.mark.parametrize("moved", sorted(MOVED))
+def test_a_placement_the_plan_changes_leaves_the_jobs_price_partial(
+    tmp_path, monkeypatch, moved
+):
+    pin_clock(monkeypatch)
+    reach_read(monkeypatch)
+    root = _priced_versions(tmp_path)
+    result = plan(root, MOVED[moved])
+    price = _jobs(result)[JOB.name]["price"]
+    assert price["per_run"]["complete"] is False
+    assert price["per_day"]["complete"] is False
+    by = {(t["model"], t["test"]): t["cost"] for t in price["by_test"]}
+    assert by[("m.v2", "unique")]["reason"] == "placement_changed"
+    # A version the plan leaves in place is priced from where it builds.
+    assert by[("m.v1", "unique")]["status"] == (
+        "unknown" if moved == "model_config" else "estimated"
+    )
+    # The pair: the same plan with no placement changed is complete.
+    unmoved = (
+        sql("m_v2", "select 2 as id\n")
+        if moved == "version_file"
+        else yml(
+            VERSIONED_YML.replace(
+                "    latest_version: 2\n", "    latest_version: 2\n    description: d\n"
+            ),
+            path="models/m.yml",
+        )
+    )
+    price = _jobs(plan(root, unmoved))[JOB.name]["price"]
+    assert price["per_run"]["complete"] is True, price["by_test"]
+
+
+def test_an_unversioned_models_placement_change_leaves_the_jobs_price_partial(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    reach_read(monkeypatch)
+    root = _priced(tmp_path)
+    moved = sql("stg_a", "{{ config(alias='stg_moved') }}\nselect 2 as id\n")
+    price = _jobs(plan(root, yml(SCHEDULED_YML), moved))[JOB.name]["price"]
+    assert price["per_run"]["complete"] is False
+    assert {t["cost"].get("reason") for t in price["by_test"]} == {"placement_changed"}
+    # The pair: the existing test_the_jobs_price_per_day_with_every_test_priced.
+    price = _jobs(plan(root, yml(SCHEDULED_YML), sql("stg_a", "select 2 as id\n")))[
+        JOB.name
+    ]["price"]
+    assert price["per_run"]["complete"] is True
+
+
+def test_a_plan_writing_the_schedule_itself_prices_with_its_edits(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    pin_clock(monkeypatch)
+    reach_read(monkeypatch)
+    root = _priced(tmp_path)
+    apply(
+        root, plan(root, yml(SCHEDULED_YML), sql("stg_a", "select 2 as id\n")).plan_id
+    )
+    written = PlanEdit(
+        path=f"{ORCH}/dex_schedule.yml",
+        new_content=schedule_text(root) + "# reviewed\n",
+        kind=EditKind.ORCHESTRATION_YML,
+    )
+    moved = sql("stg_a", "{{ config(alias='stg_moved') }}\nselect 2 as id\n")
+    result = plan(root, written, moved)
+    assert result.data()["orchestration"]["derived"] is False
+    price = _jobs(result)[JOB.name]["price"]
+    assert price["per_run"]["complete"] is False
+    assert {t["cost"].get("reason") for t in price["by_test"]} == {"placement_changed"}
+    # The pair: the same schedule written beside an edit that moves nothing.
+    result = plan(root, written, sql("stg_a", "select 3 as id\n"))
+    price = _jobs(result)[JOB.name]["price"]
+    assert price["per_run"]["complete"] is True, price["by_test"]
+
+
+def test_report_jobs_hands_the_plans_edits_to_the_price(monkeypatch):
+    from exmergo_dex_core.transform import test_cost
+
+    seen: list = []
+
+    def fake(engine, report, **kwargs):
+        seen.append(kwargs.get("edits"))
+        return _fake_price([])(engine, report)
+
+    monkeypatch.setattr(test_cost, "price", fake)
+    edits = [object()]
+    report: dict = {}
+    row = {
+        "name": JOB.name,
+        "cron": JOB.cron,
+        "tz": JOB.tz,
+        "select": cc.DERIVED_SELECT,
+        "derived": True,
+        "status": "added",
+    }
+    jp.report_jobs(
+        object(),
+        report,
+        [row],
+        {"models/schema.yml": SCHEDULED_YML},
+        now=datetime(2027, 1, 10, tzinfo=UTC),
+        edits=edits,
+    )
+    # Priced once the load check has read the reach (#1887).
+    assert seen == []
+    jp.price_jobs(object(), report, jp.JobReach(jobs={}))
+    assert seen == [edits]
+
+
 def test_a_hand_edited_select_is_not_priced_as_the_derived_one(tmp_path, monkeypatch):
     pin_clock(monkeypatch)
     root = _priced(tmp_path)
@@ -903,6 +1385,7 @@ def test_a_weekly_jobs_average_day_is_a_seventh_of_its_busiest(monkeypatch):
     report: dict = {}
     files = {"models/s.yml": SCHEDULED_YML}
     jp.report_jobs(object(), report, rows, files, now=now)
+    jp.price_jobs(object(), report, jp.JobReach(jobs={}))
     per_day = report["jobs"][0]["price"]["per_day"]
     assert per_day["runs"] == 1
     # One priced test (the monitor is unknown on a billed connector), one run

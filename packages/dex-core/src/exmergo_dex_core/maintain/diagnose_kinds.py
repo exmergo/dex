@@ -1093,8 +1093,8 @@ def _arrival_step(
             "edits": edits,
             "purpose": (
                 f"{landed}: this edit to {schedule.path} observes {source} on "
-                f"{capture}, so a run on a cron waits for the source to update "
-                "after its tick instead of reading it before the rows land. "
+                f"{capture}, so a run on a cron waits for the source to change "
+                f"since {model} was last built instead of running on the clock. "
                 "The probe scans the column; the plan prices it per day under "
                 "data.orchestration.probe_cost. Pipe this step's `edits` to "
                 "the command, review and apply the plan, rebuild "
@@ -1162,18 +1162,20 @@ def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
         return None
     folder = str(surface.path).rstrip("/")
     relative = posixpath.normpath(f"{folder}/{SCHEDULE_FILE}")
+    refused = ScheduleRead(
+        relative,
+        "",
+        None,
+        f"{relative} is not a file an orchestration_yml edit writes (a link, "
+        "a path outside orchestration.path, or a name spelled otherwise than "
+        "on disk)",
+    )
     try:
         # The surface refuses a path an edit could not write (a link, a path
         # outside orchestration.path); the bytes it vouches for are read once.
         current = surface.read(relative)
     except PlanError:
-        return ScheduleRead(
-            relative,
-            "",
-            None,
-            f"{relative} is not a file an orchestration_yml edit writes (a link, "
-            "or a path outside orchestration.path)",
-        )
+        return refused
     except OSError:
         return ScheduleRead(relative, "", None, f"{relative} could not be read")
     if current is None:
@@ -1183,6 +1185,10 @@ def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
     try:
         raw = surface.contained(relative).read_bytes()
         text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except PlanError:
+        # The path changed between the two reads (a link put in its place, the
+        # root renamed to another spelling): refused as the first read is.
+        return refused
     except (OSError, UnicodeDecodeError):
         return ScheduleRead(relative, "", None, f"{relative} could not be read")
     try:

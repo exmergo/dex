@@ -653,6 +653,23 @@ def test_a_window_that_passes_after_the_year_is_no_miss_within_it():
     assert early is not None and early["day"] == "2027-10-28"
 
 
+def test_a_window_that_passes_exactly_at_the_year_end_is_no_miss():
+    # From 2027-10-01 the year ends 2028-10-01, 215 days after the only leap-day
+    # tick at 2028-02-29. A 215d window passes exactly at that edge, so it is no
+    # miss within the year; a 214d one passes a day earlier, on 2028-09-30.
+    start = datetime(2027, 10, 1, tzinfo=UTC)
+    assert view.judge(_lag_entry("0 0 29 2 *", "215d", tz="UTC"), start) is None
+    shorter = view.judge(_lag_entry("0 0 29 2 *", "214d", tz="UTC"), start)
+    assert shorter is not None and shorter["day"] == "2028-09-30"
+
+
+def test_a_between_ticks_window_that_passes_at_the_year_end_is_no_miss():
+    # From 2027-12-31 the 366-day gap reaches the 2029-01-01 tick, so the
+    # 365-day window ends 2028-12-31, exactly at the horizon: no miss.
+    start = datetime(2027, 12, 31, tzinfo=UTC)
+    assert view.judge(_lag_entry("0 0 1 1 *", "365d", tz="UTC"), start) is None
+
+
 def test_a_gap_after_the_last_tick_that_passes_after_the_year_is_no_miss():
     # From 2027-03-10 the year's one 29 February tick is 2028-02-29, 356 days
     # on; against 365d its window passes on 2029-02-28, after the year ends on
@@ -1518,3 +1535,92 @@ def test_a_payload_written_schedules_unknown_probe_is_pointed_at_where_its_reaso
     (source,) = report["probe_cost"]["sources"]
     assert source["reason"] == "rung_cost_unknown"
     assert any("probe_cost.sources[].reason" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("# docs", "proj.raw.old"),
+        ("identifier: new", "proj.raw.new"),
+        ("schema: staging", "proj.staging.old"),
+        ("database: other", "other.raw.old"),
+        ("identifier: '{{ var(\"table\") }}'", None),
+        ("remove", "proj.raw.orders"),
+    ],
+)
+def test_probe_prices_the_planned_source(change, expected):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.orchestration_schedule_plan import _sources
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    path = "models/sources.yml"
+    before = (
+        SOURCES.replace("database: dev", "database: proj") + "        identifier: old\n"
+    )
+    if change == "remove":
+        after = before.replace("        identifier: old\n", "")
+    elif change.startswith("#"):
+        after = before + change
+    else:
+        key = change.split(":")[0]
+        old = {"schema": "raw", "database": "proj", "identifier": "old"}[key]
+        after = before.replace(f"{key}: {old}", change)
+    edit = PlanEdit(
+        path=path, kind=EditKind.SCHEMA_YML, op=EditOp.UPSERT, new_content=after
+    )
+    project = SimpleNamespace(files={path: SimpleNamespace(content=before)})
+    manifest = {
+        "sources": {
+            "source.p.shop.orders": {
+                "name": "orders",
+                "source_name": "shop",
+                "relation_name": "proj.raw.old",
+            }
+        }
+    }
+    sources = _sources({path: after}, manifest, project, [edit])
+    g = od.ProjectGraph(
+        models={"m": od.ModelNode(name="m", declared=(deadline(),))},
+        sources=sources,
+        children={"shop.orders": frozenset({"m"})},
+    )
+
+    def catalog(source):
+        assert source.relation == expected
+        if source.relation == "proj.raw.old":
+            return od.PartitionReading(
+                status="read", partition_kind="column", partitioned_on="loaded_at"
+            )
+        return od.PartitionReading(status="missing")
+
+    derivation = od.derive(g, settings(partition_metadata=True), catalog)
+    assert ("rung: pruned" in derivation.text()) == (expected == "proj.raw.old")
+    engine = _engine(
+        prod="analytics",
+        project="proj",
+        datasets=["proj.raw", "proj.staging", "other.raw"],
+    )
+    adapter = _Adapter(
+        {
+            "proj.raw.old": (100, "table"),
+            "proj.raw.new": (500, "table"),
+            "proj.raw.orders": (200, "table"),
+            "other.raw.old": (300, "table"),
+            "proj.staging.old": (400, "table"),
+        }
+    )
+    engine._adapter = lambda _: adapter
+    report = {"entries": [{"source": "shop.orders"}]}
+    # A hand-kept scan is priced even where the derivation would prune.
+    text = derivation.text().replace("rung: pruned", "rung: scan")
+    view.complete(engine, report, g, derivation, text, path=SCHEDULE, now=NOW)
+    cost = report["entries"][0]["cost"]
+    assert adapter.asked == ([expected] if expected else [])
+    day = report["probe_cost"]["per_day"]
+    if expected:
+        assert cost["relation"] == expected
+        assert expected in cost["statement"].replace("`", "")
+        assert day["estimate"] == adapter.sizes[expected][0] * day["ticks"]
+    else:
+        assert cost["reason"] == "placement_changed"
+        assert not day["complete"] and day["estimate"] is None

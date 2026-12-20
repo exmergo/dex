@@ -206,9 +206,13 @@ schedule and never shrink it. The clocks changing are read as Dagster reads
 them: a local time the zone skips (a clock moved forward) fires at the first
 instant after the gap, and one it repeats fires once, at its second
 occurrence, except on a cron firing every hour, which fires on both passes. The
-two day fields combine as cron's: where either is written from `*` (`*/2`
-included), a day fires where both match, otherwise where either does. A gap
-is counted tick by tick, never capped.
+two day fields combine as Dagster's iterator combines them (#1941). A day field
+restricts nothing when one of its items is a bare `*`, or when it names every
+day it can (`*/1`, `1-31`, `0-6`) and the other day field holds a `*`;
+otherwise it restricts the days, `*/2` included. Where both restrict, a day
+fires where either matches, so `0 0 */2 * 1` fires on odd days and on Mondays;
+otherwise where both do, so `0 0 */2 * 0-6` fires on odd days only. A gap is
+counted tick by tick, never capped.
 
 ### Order and commits
 
@@ -413,12 +417,21 @@ and a run history, under the source name `dagster`. It reads nothing itself.
   and not folded. Any other check is counted
   (`unmapped`, or `ambiguous` where several tests carry the name) and never
   guessed. Two graph files under the folder are neither read, with a warning.
-- **A status is an outcome.** `SUCCEEDED` is good; `FAILED` and
-  `EXECUTION_FAILED` (the check errored, as dbt's `error`) are bad; `SKIPPED`
-  and `IN_PROGRESS` are unobserved. A check a run planned and never executed,
-  or one past the read's check bound (500 distinct checks, the rest counted
-  under `data.sources.dagster.checks_cut`), observes nothing, though the
-  source still reads `read`.
+- **A check needs an evaluation.** A successful evaluation is good and
+  a failed evaluation is bad. A planned check with no evaluation is
+  unobserved, even when Dagster reports `EXECUTION_FAILED` after a run
+  fails. It cannot open or close an incident. Checks beyond the read bound
+  (500 distinct checks, the rest counted under
+  `data.sources.dagster.checks_cut`) also observe nothing.
+- **A failed model can skip its tests.** For an unevaluated test in a failed
+  run, Dex looks for dagster-dbt's local invocation results under the project
+  target and the component's local state. The run ID prefix, run interval
+  and test ID must identify one invocation that skipped the test. Dex reads
+  the manifest with that invocation ID beside the results and follows
+  its skipped dependencies to a node that failed in that same invocation.
+  The note names the test, failed node and Dagster run. A later measured
+  result clears the note. With no matching evidence, for example on a
+  separate worker, the cause remains unknown.
 - **A run's commit is the orchestrator's.** It is read from the `dagster/git-sha`
   and `dex/git-sha` tags alone and carried as the run's
   `orchestrator_commit`, so a run Dagster alone placed has `commit_basis:
@@ -751,8 +764,8 @@ and takes each open incident to a cause, or to none.
     (a `downstream` one builds only where a model below it runs on a cron,
     which diagnosis does not confirm, and a consumer triggered `none` builds
     when someone runs it, so neither gets an edit). The entry observes it with a `scan` probe on the
-    capture column, so a run on a cron waits for the source to update after
-    its tick, and the plan prices the probe under
+    capture column, so a run on a cron waits for the source to change since
+    the consumer's last build, and the plan prices the probe under
     `data.orchestration.probe_cost`. A source already observed, or any source
     while `orchestration.observation.enabled` is false (the component then
     observes nothing), gets `schedule_after_arrival`, which names the
@@ -808,11 +821,11 @@ and takes each open incident to a cause, or to none.
   or grouping on a dimension is not traced, nor is a semantic model written
   inline under a model's `models:` entry, which the fingerprint does not read.
   Repo-only: no warehouse query.
-- **Priced.** The incident read prices its own statements first; the checks
-  are then priced together as one handshake before any probe runs, within
-  what the per-command ceiling has left after the read. Checks that do not
-  fit are offered (`scan_offered`, `price.checks.offered`), not asked for
-  again, and `data.spend` sums both phases.
+- **Priced.** The first confirmation quotes the incident read. Once Dex knows
+  which incidents are open, it prices their checks against the remaining command
+  budget. `cost.estimate` adds the estimates for the read and the checks that
+  ran. Checks that exceed the budget are offered (`scan_offered`,
+  `price.checks.offered`). `data.spend` sums what both phases billed.
 
 ## No value crosses into an incident
 
