@@ -65,6 +65,8 @@ NODE_CAP = 200
 EDGE_CAP = 400
 TEST_CAP = 12
 PII_CAP = 12
+MEMBER_CAP = 12
+MEMBERS = (("entities", "type"), ("dimensions", "type"), ("measures", "agg"))
 
 #: dbt statuses that mean a node was built, and those that mean it was not run.
 BUILT_STATUSES = frozenset({"success", "pass", "warn"})
@@ -1074,6 +1076,31 @@ def _request(
     return selectors, terms, up, down
 
 
+def _members(raw: Any, code: str, full: bool) -> tuple[list[dict[str, str]], int, int]:
+    """Project names and codes, counting capped and malformed entries separately."""
+    if not isinstance(raw, list):
+        return [], 0, 1
+    shown = []
+    elided = unreadable = 0
+    for item in raw:
+        if not isinstance(item, Mapping):
+            unreadable += 1
+            continue
+        name, value = item.get("name"), item.get(code)
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(value, str)
+            or not value.strip()
+        ):
+            unreadable += 1
+        elif full or len(shown) < MEMBER_CAP:
+            shown.append({"name": name, code: value})
+        else:
+            elided += 1
+    return shown, elided, unreadable
+
+
 def compose(
     manifest: Mapping[str, Any],
     *,
@@ -1174,6 +1201,8 @@ def compose(
 
     nodes_out: list[dict[str, Any]] = []
     elided_tests = elided_pii = 0
+    cuts = {collection: 0 for collection, _ in MEMBERS}
+    unreadable = 0
     for uid in kept:
         node = graph.nodes[uid]
         tests = graph.tests.get(uid, [])
@@ -1201,7 +1230,26 @@ def compose(
             if role != "outside":
                 plan_record["evidence"] = overlay.evidence.get(uid, [])
             record["plan"] = plan_record
+        for collection, code in MEMBERS:
+            record[collection] = None
+            if node.kind == "semantic_model":
+                record[collection], cut, bad = _members(
+                    node.raw.get(collection, []), code, full
+                )
+                cuts[collection] += cut
+                unreadable += bad
         nodes_out.append(record)
+
+    for collection, count in cuts.items():
+        if count:
+            notes.append(
+                f"{count} {collection} past the cap of {MEMBER_CAP} per semantic model "
+                "were left out. --full lists them all"
+            )
+    if unreadable:
+        warnings.append(
+            f"Skipped {unreadable} unreadable semantic model entries or collections"
+        )
 
     edges = [
         {"from": parent, "to": child, "kind": kind}
@@ -1251,6 +1299,9 @@ def compose(
         elided_node_count=elided_nodes,
         elided_edge_count=elided_edges,
         elided_test_count=elided_tests,
+        elided_entity_count=cuts["entities"],
+        elided_dimension_count=cuts["dimensions"],
+        elided_measure_count=cuts["measures"],
         elided_pii_count=elided_pii,
         schedule=dict(SCHEDULE_NOT_READ),
         plan=overlay.summary() if overlay is not None else None,

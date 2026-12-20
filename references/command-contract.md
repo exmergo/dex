@@ -246,7 +246,9 @@ dex explore lineage               -> the project graph from the dbt manifest on 
   [--select <selector>...]           models, seeds, snapshots, semantic models and metrics,
   [--upstream [N]]                   with typed edges (ref, source, semantic_model,
   [--downstream [N]]                 metric_input), each node's declared grain, population
-  [--for-plan <id> |                 shape, PII flags and attached tests; identifiers, codes
+  [--for-plan <id> |                 shape, PII flags and attached tests, plus semantic
+                                     model entities, dimensions and measures by name and
+                                     type or aggregation code; identifiers, codes
    --for-plan-file <f>]              and counts only, versioned (schema dex.explore.lineage,
   [--full]                           schema_version 1) against a shipped JSON schema; free
                                      and connectionless (no parse, no warehouse); --select

@@ -170,6 +170,18 @@
     "session_ceiling_cap": {
       "type": "object",
       "description": "The host's cap on the daily spend ceiling, stamped on every result while one is set."
+    },
+    "elided_entity_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_dimension_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_measure_count": {
+      "type": "integer",
+      "minimum": 0
     }
   },
   "additionalProperties": false,
@@ -430,9 +442,118 @@
               ]
             }
           }
+        },
+        "entities": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "type"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "type": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "dimensions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "type"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "type": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "measures": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "agg"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "agg": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false
+          }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "semantic_model"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "entities": {
+                "type": "array"
+              },
+              "dimensions": {
+                "type": "array"
+              },
+              "measures": {
+                "type": "array"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "entities": {
+                "type": "null"
+              },
+              "dimensions": {
+                "type": "null"
+              },
+              "measures": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
     },
     "edge": {
       "type": "object",
