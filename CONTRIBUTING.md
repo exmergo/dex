@@ -1032,8 +1032,8 @@ pre-commit run --all-files
 
 ## The linter must pass before a PR can merge
 
-Every push to `main` and every pull request into `main` runs the **Lint**
-workflow (`.github/workflows/lint.yml`), which fails the build if
+Every pull request into `main`, and the merge queue's run on it, runs the
+**Lint** workflow (`.github/workflows/lint.yml`), which fails the build if
 `ruff check` reports any issue or if `ruff format --check` finds unformatted
 code. Open PRs cannot merge until this check is green, alongside the existing
 CI (tests, safety spine, and the em-dash prose check). Run Ruff or the
