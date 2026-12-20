@@ -330,8 +330,18 @@ Semantic models, metrics and ephemeral models keep their own reasons.
 
 Use `lineage` for "what is above or below this node, and what did the change
 reach". Use `explore diagram` for how tables join, and `transform references` for
-where a name is used in the code. Caps: 200 nodes, 400 edges, 12 tests and 12 PII
-flags per node, each cut counted in `elided_*` and `notes`; `--full` lifts them.
+where a name is used in the code.
+
+On a semantic model, read `entities` and `dimensions` as arrays of `{name, type}`
+and `measures` as an array of `{name, agg}`. Each lists declarations in manifest
+order with dbt's codes. An empty array means no readable declarations in that
+category. A warning counts malformed entries or collections. A metric can
+aggregate directly over a semantic model with no measures. On other node kinds
+all three fields are `null`.
+
+The caps are 200 nodes, 400 edges, 12 tests and 12 PII flags per node, and 12
+entries per list per semantic model. Each cut is counted in `elided_*` and
+`notes`. Use `--full` to lift all caps.
 The payload validates against the JSON schema
 `exmergo_dex_core/schemas/explore-lineage.v1.json` (`schema`,
 `schema_version`). `data.schedule` stays `read: false` until orchestration

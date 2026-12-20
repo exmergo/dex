@@ -1325,3 +1325,91 @@ def test_binding_checks_exact_bytes_and_case_rename(demo):
         assert _document_binding(engine, document, project) == document.digest
         path.write_bytes(b"select 1 as id\n")
         assert _document_binding(engine, document, project) is None
+
+
+def test_semantic_members_are_names_and_codes_only(demo, capsys):
+    data = _lineage(demo, capsys, "--full")["data"]
+    nodes = {n["id"]: n for n in data["nodes"]}
+    orders = nodes["semantic_model.analytics.orders"]
+    assert orders["entities"] == [
+        {"name": "order", "type": "primary"},
+        {"name": "customer", "type": "foreign"},
+    ]
+    assert orders["dimensions"] == [
+        {"name": "status", "type": "categorical"},
+        {"name": "ordered_at", "type": "time"},
+    ]
+    assert orders["measures"] == [
+        {"name": "order_count", "agg": "count_distinct"},
+        {"name": "order_revenue", "agg": "sum"},
+    ]
+    items = nodes["semantic_model.analytics.order_items"]
+    assert items["dimensions"] == items["measures"] == []
+    for node in nodes.values():
+        if node["kind"] != "semantic_model":
+            assert node["entities"] is node["dimensions"] is node["measures"] is None
+    validator = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.schema()
+    )
+    assert validator.is_valid(data)
+    for bad in (
+        {"entities": None},
+        {"measures": [{"name": "x", "type": "sum"}]},
+        {"dimensions": [{"name": "x", "type": "time", "expr": "secret"}]},
+        {"kind": "model"},
+    ):
+        assert not validator.is_valid(data | {"nodes": [orders | bad]})
+    assert not validator.is_valid(data | {"elided_measure_count": -1})
+
+
+def test_semantic_members_cap_each_list_on_each_returned_model():
+    manifest = _manifest()
+    models = manifest["semantic_models"]
+    first = models["semantic_model.shop.orders"]
+    for field, code, size in (
+        ("entities", "type", 13),
+        ("dimensions", "type", 14),
+        ("measures", "agg", 15),
+    ):
+        first[field] = [
+            {"name": f"member_{i}", code: "custom", "expr": "SECRET"}
+            for i in range(size)
+        ]
+    uid = "semantic_model.shop.other"
+    models[uid] = first | {"unique_id": uid, "name": "other"}
+    for full in (False, True):
+        result = lineage_mod.compose(manifest, full=full)
+        data = result.data()
+        assert "SECRET" not in json.dumps(data)
+        assert [
+            data[f"elided_{k}_count"] for k in ("entity", "dimension", "measure")
+        ] == ([0, 0, 0] if full else [2, 4, 6])
+        assert sum("--full" in note for note in result.notes) == (0 if full else 3)
+        for node in data["nodes"]:
+            if node["kind"] == "semantic_model":
+                for field in ("entities", "dimensions", "measures"):
+                    assert node[field] == [
+                        {k: v for k, v in item.items() if k != "expr"}
+                        for item in first[field][: None if full else 12]
+                    ]
+
+
+def test_bad_semantic_members_are_counted_separately():
+    manifest = _manifest()
+    node = manifest["semantic_models"]["semantic_model.shop.orders"]
+    node.update(
+        entities=False,
+        dimensions=[
+            None,
+            {"name": "x", "type": {"expr": "SECRET"}},
+            {"name": "", "type": "time"},
+            {"name": "day", "type": "time"},
+        ],
+    )
+    result = lineage_mod.compose(manifest)
+    item = next(n for n in result.nodes if n["kind"] == "semantic_model")
+    assert item["entities"] == item["measures"] == []
+    assert item["dimensions"] == [{"name": "day", "type": "time"}]
+    assert any("4 unreadable" in w for w in result.warnings)
+    assert result.elided_dimension_count == 0
+    assert "SECRET" not in result.model_dump_json()
