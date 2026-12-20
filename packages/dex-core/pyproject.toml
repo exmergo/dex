@@ -446,7 +446,7 @@ all = [
 # tests/test_changelog.py fails if the two pins part. mypy and types-PyYAML are
 # pinned for the Lint workflow, which runs them, with the pydantic this lock holds,
 # through scripts/uvx_locked.py.
-dev = ["ruff==0.17.6", "towncrier==26.9.0", "mypy==2.5.0", "types-PyYAML==6.0.12.20261217", "scikit-learn>=1.4", "exmergo-dex-core[ossie,sql,storage-conformance]"]
+dev = ["ruff==0.17.8", "towncrier==26.9.0", "mypy==2.5.0", "types-PyYAML==6.0.12.20261217", "scikit-learn>=1.4", "exmergo-dex-core[ossie,sql,storage-conformance]"]
 
 [project.urls]
 Homepage = "https://www.exmergo.com/dex"
