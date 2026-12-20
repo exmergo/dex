@@ -314,7 +314,9 @@ def reference_jobs(engine: Any, path: str) -> dict[str, str] | None:
             with contextlib.suppress(ScheduleFileError):
                 return {
                     job.name: _normalized(job.text)
-                    for job in load_schedule(newest.orchestration["derived"]).jobs
+                    for job in load_schedule(
+                        newest.orchestration["derived"], recorded=True
+                    ).jobs
                 }
     return None
 
@@ -498,7 +500,14 @@ def _values(job: Any) -> tuple[str, str, str]:
 
     from ..cron import valid_cron
 
-    return (valid_cron("cron", job.cron), job.tz, job.select)
+    try:
+        cron = valid_cron("cron", job.cron)
+    except ValueError:
+        # A recorded job whose cron this version refuses (#1960): its values
+        # are the ones written, so it still compares as itself and as
+        # nothing the settings now give.
+        cron = " ".join(str(job.cron).split())
+    return (cron, job.tz, job.select)
 
 
 def _reference_values(text: str) -> tuple[str, str, str] | None:
@@ -512,7 +521,9 @@ def _reference_values(text: str) -> tuple[str, str, str] | None:
         lines = [f"- {lines[0]}", *(f"  {line}" for line in lines[1:])]
     indented = "".join(f"  {line}\n" for line in lines)
     try:
-        (job,) = load_schedule("version: 1\nentries: []\njobs:\n" + indented).jobs
+        (job,) = load_schedule(
+            "version: 1\nentries: []\njobs:\n" + indented, recorded=True
+        ).jobs
     except (ScheduleFileError, ValueError):
         return None
     return _values(job)
