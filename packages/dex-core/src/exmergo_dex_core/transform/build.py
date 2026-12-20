@@ -221,7 +221,7 @@ def build(
     seed_history_directory: Path | None = None,
     budget_seconds: float | None = None,
     on_deadline: Callable[[], Any] | None = None,
-    document_binding: tuple[str, str] | None = None,
+    document_binding: Callable[[], str | None] | None = None,
 ) -> tuple[dict[str, Any], Cost]:
     """Run ``dbt build`` against a dev target, gated. Returns (summary, cost).
 
@@ -473,11 +473,24 @@ def build(
         # The build that follows reloads these seeds and tests them, so its own
         # results are the evidence; the refresh's are not.
         clear_run_results(artifacts)
+    digest = document_binding() if document_binding else None
+    checked_at = datetime.now(UTC).isoformat()
     completed = run(argv)
+    # A persistent change during dbt invalidates the pre-build observation.
+    if document_binding and (not digest or document_binding() != digest):
+        digest = None
+        target_warnings = [
+            *target_warnings,
+            "build_not_bound: could not confirm the document edits "
+            "in the build checkout before and after dbt. A cold checkout "
+            "can rewrite local package paths.",
+        ]
     # Before anything else reads or replaces it: the next build overwrites this
     # run_results.json, and the record keeps what this one attempted (#1524).
     record_node_runs(
-        artifacts, binding=document_binding, logged_id=_logged_invocation_id(completed)
+        artifacts,
+        binding=(digest, checked_at) if digest else None,
+        logged_id=_logged_invocation_id(completed),
     )
 
     summary = _summarize(
@@ -488,6 +501,8 @@ def build(
         log_file=log_file,
         label_root=run_cwd if detached else None,
     )
+    if digest:
+        summary["bound_document_digest"] = digest
     if select is not None:
         summary.setdefault("selection", select)
     try:

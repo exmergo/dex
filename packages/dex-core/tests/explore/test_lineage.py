@@ -1289,3 +1289,39 @@ def test_document_build_without_plan_store(demo, capsys):
     assert build["verified_for_plan"]
     assert cli["plan"]["source"] == "document"
     assert not cli["plan"]["applied"]
+
+
+def test_binding_checks_exact_bytes_and_case_rename(demo):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.transform.commands import _document_binding
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit, TransformPlan
+    from exmergo_dex_core.transform.portable import plan_document
+
+    plan = TransformPlan(
+        plan_id="prename",
+        created_at=datetime.now(UTC).isoformat(),
+        intent="rename",
+        project_dir="demo_project/dbt",
+        edits=[
+            PlanEdit(
+                path="models/example.sql",
+                kind=EditKind.MODEL_SQL,
+                op=EditOp.DELETE,
+                old_content_hash="0" * 64,
+            ),
+            PlanEdit(
+                path="models/Example.sql",
+                kind=EditKind.MODEL_SQL,
+                new_content="select 1 as id\r\n",
+            ),
+        ],
+    )
+    document = plan_document(plan, read_existing=lambda path: None)
+    with DexEngine.from_repo(demo) as engine:
+        project = engine.project_dir()
+        path = project / "models/Example.sql"
+        path.write_bytes(b"select 1 as id\r\n")
+        assert _document_binding(engine, document, project) == document.digest
+        path.write_bytes(b"select 1 as id\n")
+        assert _document_binding(engine, document, project) is None

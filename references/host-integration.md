@@ -283,6 +283,9 @@ dex transform export <plan-id> | jq '.data.plan' > plan.json
 # Transfer plan.json to the build checkout and pin its digest independently.
 dex transform apply --plan-file plan.json --expect-digest "$DIGEST"
 dex transform build --target dev --verify --for-plan-file plan.json
+# On a billed connector, inspect the envelope. If it asks for confirmation,
+# obtain spending approval and rerun with --confirm --budget "$LIMIT".
+# Read lineage only after the actual build attempt.
 dex explore lineage --for-plan-file plan.json
 ```
 
@@ -290,9 +293,15 @@ The Python equivalent is `engine.lineage(for_plan_document=document)`.
 No authoring store is required. Before building, Dex checks the edited files
 against the document and records the time of that observation. It links
 the digest to each attempted node only when dbt's log and results identify
-the same invocation. The host must trust the artifact directory.
+the same invocation. Dex rechecks the edits when dbt returns. A mismatch at either boundary
+withholds the binding, including when a cold checkout rewrites a package path.
+Use an exclusive checkout and trusted artifacts. These checks cannot detect a
+concurrent edit reverted during execution.
 
-For each edited or reached node, lineage reads its latest attempt. A later
+For each edited or reached node, lineage reads the latest attempt
+still visible in the artifacts. A direct dbt invocation can overwrite another
+direct run's results, leaving only an older Dex record. This is a snapshot of
+the surviving evidence, without a complete history of external runs. A later
 unrelated attempt on that node, missing binding or older record without a
 digest gives `unchecked` with `build_not_bound`. No attempt gives `never_built`.
 Success requires an execution completion strictly after the edit check.

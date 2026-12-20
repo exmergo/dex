@@ -7170,7 +7170,7 @@ def _build_project(
     )
 
     binding = (
-        _document_binding(engine, for_plan_document, checkout)
+        (lambda: _document_binding(engine, for_plan_document, checkout))
         if for_plan_document is not None
         else None
     )
@@ -7204,6 +7204,7 @@ def _build_project(
             ),
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        bound_digest = summary.pop("bound_document_digest", None)
         _restore_selection(summary, select, run_select)
         # An interrupted run through Dagster stops here: no sweep, no priced
         # phase after it (#1726).
@@ -7227,7 +7228,7 @@ def _build_project(
                 ),
                 history=(seed_history_dir, target),
                 plan_id=for_plan,
-                document_digest=binding[0] if binding else None,
+                document_digest=bound_digest,
                 impact=(
                     _impact_input(
                         engine,
@@ -7379,6 +7380,7 @@ def _build_project(
             on_deadline=deadline_hook,
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        bound_digest = summary.pop("bound_document_digest", None)
         _restore_selection(summary, select, run_select)
         # What dbt ran stays counted against the budget, so a verification
         # phase after it sizes its statements from what is left (#1817).
@@ -7509,7 +7511,7 @@ def _build_project(
         ),
         history=(seed_history_dir, target),
         plan_id=for_plan,
-        document_digest=binding[0] if binding else None,
+        document_digest=bound_digest,
         impact=impact,
     )
     decisions = _with_retirement(
@@ -7833,10 +7835,9 @@ def _plan_contract(
     return None
 
 
-def _document_binding(
-    engine: DexEngine, raw: Any, checkout: Path
-) -> tuple[str, str] | None:
-    """Observe the applied bytes before dbt starts, even without an apply store."""
+def _document_binding(engine: DexEngine, raw: Any, checkout: Path) -> str | None:
+    """Identify a document whose final bytes match the checkout."""
+    from ..dbt_project import case_only_renames
     from ..edits import EditOp, content_hash
     from .portable import verify_plan_document
 
@@ -7850,27 +7851,38 @@ def _document_binding(
             or not document.edits
         ):
             return None
+        pairs = case_only_renames([item.as_edit() for item in document.edits])
+        renames = {delete.path: create.path for delete, create in pairs.values()}
         for edit in document.edits:
             if edit.kind is EditKind.ORCHESTRATION_YML:
                 surface = _orchestration_surface(engine, root)
                 if surface is None:
                     return None
-                current = surface.read(edit.path)
-                content = current.content if current else None
+                path = surface.contained(edit.path)
             else:
                 path = (checkout / edit.path.replace("\\", "/")).resolve()
                 if not path.is_relative_to(checkout.resolve()):
                     return None
-                try:
-                    content = path.read_text(encoding="utf-8")
-                except FileNotFoundError:
-                    content = None
             if edit.op is EditOp.DELETE:
-                if content is not None:
-                    return None
-            elif content is None or content_hash(content) != edit.new_content_hash:
+                if path.exists():
+                    # A case-insensitive filesystem resolves the old spelling
+                    # too. Require the exact new spelling in the directory.
+                    if edit.path not in renames:
+                        return None
+                    created = checkout / renames[edit.path].replace("\\", "/")
+                    if (
+                        not path.samefile(created)
+                        or created.name
+                        not in {p.name for p in created.parent.iterdir()}
+                        or PurePosixPath(edit.path).name
+                        in {p.name for p in path.parent.iterdir()}
+                    ):
+                        return None
+            elif (
+                content_hash(path.read_bytes().decode("utf-8")) != edit.new_content_hash
+            ):
                 return None
-        return document.digest, datetime.now(UTC).isoformat()
+        return document.digest
     except Exception:
         # Optional evidence must never prevent a build or change its result.
         return None
