@@ -14,6 +14,76 @@ pending fragments into a new section below. See
 
 <!-- towncrier release notes start -->
 
+## [1.20.2] - 2026-12-20
+
+### Added
+
+- **The project index holds sources, seeds, snapshots, semantic models and metrics as
+  nodes, with the edges dbt writes.** Every node carries its kind, and a semantic
+  model or metric is named `semantic_model:<name>` or `metric:<name>`. Each `source()`
+  a model, seed or snapshot reads, each semantic model's `model:`, and each metric's
+  inputs (the semantic model owning a simple, cumulative or conversion metric's
+  measures, a ratio or derived metric's input metrics) is an edge, so a walk up from a
+  model reaches the sources above it and a walk down reaches the semantic models and
+  metrics on it. `transform references --kind semantic_model` reports a semantic
+  model's definition. `transform graph-check` compares the semantic layer's edges with
+  the manifest's `depends_on` too, and names a metric input nothing declares
+  (`undeclared_input`) and a metric type whose inputs Dex does not read
+  (`unread_metric_type`). A YAML snapshot's `relation: ref(...)` is now an edge as well,
+  so a plan's `change_scope.downstream` lists a YAML snapshot that reads an edited
+  model; every other downstream answer is unchanged. ([#1808](https://github.com/exmergo/dex/pull/1808))
+- **`explore lineage` states each metric's type and what it reads in which role.** Every node now carries `metric`, `null` on any kind but a metric. On a metric it holds dbt's type code (`simple`, `ratio`, `derived`, `cumulative`, `conversion`) and `inputs`, one `{role, kind, name, node}` per authored input: a ratio's `numerator` and `denominator` are told apart, a simple metric's `measure` is named with the semantic model holding it, a derived metric's inputs keep their order, a conversion metric's `base` and `conversion` sides are named, and a dbt 1.12 simple metric with no measure reads as an `aggregation` over its semantic model. Each `node` is resolved among the metric's own manifest parents, so it is always the source of a `metric_input` edge in the manifest's graph (the payload draws the edge when the selection keeps both ends); an input that does not resolve is listed with `node: null` and a `reason_code` and counted in a warning, never left out. Names and codes only: a metric's expression, filters, aliases, label and description stay out. The published JSON schema covers the field. ([#2000](https://github.com/exmergo/dex/pull/2000))
+- Follow a metric upstream with `dex explore lineage` or `DexEngine.lineage()`
+  to see each semantic model's entities, dimensions and measures with their dbt
+  types or aggregations. Use `--full` to see more than 12 entries per list. ([#2004](https://github.com/exmergo/dex/pull/2004))
+
+### Changed
+
+- **Lineage reads build evidence for exported plans.** After a build with
+  `--for-plan-file`, pass the same document to `explore lineage` to see which
+  nodes built, failed or were skipped. A run Dex cannot link to the document
+  stays unchecked. ([#1999](https://github.com/exmergo/dex/pull/1999))
+- **`explore lineage` payloads are `schema_version: 2`, and version 2 grows only by addition.** The payload gained fields in this release (each metric's type and inputs, each semantic model's entities, dimensions and measures), and the version 1 schema refused any field it did not list, so a consumer validating against a copy of it would have rejected every new payload while the payload still claimed version 1. The new schema, `exmergo_dex_core/schemas/explore-lineage.v2.json`, accepts keys and codes it does not list: a later release can add a field at any level or a new value of any code without a new version, and a consumer ignores what it does not know. A removal, a rename or a change of meaning moves the version. If you validate lineage JSON, move to `explore.lineage.schema()` (version 2); `schema(1)` returns version 1 unchanged, as released, for payloads from earlier releases. The rule is written down for every payload Dex versions, under "Versioned payloads" in the command contract. ([#2000](https://github.com/exmergo/dex/pull/2000))
+- Lineage now lists declared column names on sources, seeds, snapshots and models, and reports the severity of each attached test. Use `--full` for more than 12 names or tests per node. ([#2013](https://github.com/exmergo/dex/pull/2013))
+
+### Fixed
+
+- **`maintain diagnose` reports a combined cost estimate.** The first confirmation quotes the incident read and explains when Dex will price the checks. After confirmation, `cost.estimate` includes the checks that ran. Checks offered for a later run stay under `data.price.checks`. ([#1699](https://github.com/exmergo/dex/pull/1699))
+- **Hand-edited `materialized_within` schedules no longer report an `outside_window`
+  divergence when their `fail_window` expires at the exact end of the judged year.**
+  Previously, a window ending on the one-year boundary was treated as passing
+  within the coming year, flagging a false miss for the gap before the next tick or
+  after the year's last tick. It is now treated as passing outside the year, with
+  no miss reported. ([#1902](https://github.com/exmergo/dex/pull/1902))
+- **Partition plans and incremental replay ignore a dependency's window vars.**
+  Setting `min_date` or `max_date` only for another package in `dbt_project.yml`
+  could trigger a misleading plan warning and make a watermark test count as
+  a window test or neither. Only global vars and the root project's own vars
+  now count. ([#1949](https://github.com/exmergo/dex/pull/1949))
+- **A scheduled-checks job on two dbt ops is priced for each build that runs a
+  test.** dagster-dbt runs a job of checks alone as one `dbt build` per op, so a
+  job whose checks sit on the unpartitioned dbt assets and on a partitions group
+  runs two builds. The plan priced each test once: a test both builds run was
+  counted for one run, and a check of one op that the other op's build also runs
+  was not counted again at all, while the per-day price still read complete.
+
+  Each reached test in `data.orchestration.jobs[].price.by_test` now carries
+  `runs`, the number of the job's builds that run it, and `price.per_run` counts
+  its estimate that many times. A check of the job that another op's build runs
+  again is now listed under the job's `reached` with `own: true`, and in `by_test`
+  a second time beside its own entry, so `price.tests` counts it twice and
+  `price.reached` counts it; the load check's `job_reach` lists it among the
+  job's tests. The plan's warning and the load's log name it as an own check run
+  a second time. A job whose checks sit on one op reads and is priced as before. ([#1977](https://github.com/exmergo/dex/pull/1977))
+- **A model schedule entry now refuses a time zone not written as the IANA
+  database lists it, as a job entry already did.** `tz: utc` on a model loaded
+  where `zoneinfo` finds it and refused where it does not, while the same
+  spelling on a job was refused everywhere. Both entries now share the one
+  listed-spelling check, so a schedule file reads the same on every host; write
+  the zone as the IANA database lists it (`UTC`, `Europe/Rome`). ([#1984](https://github.com/exmergo/dex/pull/1984))
+- **A schedule on February 30th or 31st alone is refused whatever its day of the week.** Dagster refuses that schedule when the code location loads, but the reader only refused it with a bare `*` day of the week, so `0 3 31 2 MON` passed the schedule file and the plan and the location then failed to load. The refusal now matches Dagster's check. A cron naming no day that exists which Dagster accepts (`0 3 31 4 *`, `0 3 30-31 2 *`) is still refused, now saying it never fires rather than that Dagster refuses it. ([#1989](https://github.com/exmergo/dex/pull/1989))
+
+
 ## [1.20.1] - 2026-12-18
 
 ### Fixed
