@@ -289,8 +289,20 @@ connection, so it is free everywhere. With no manifest it refuses and names
 Each node carries `id` (the manifest unique id), `label` (`<name>.v<N>` for a
 model version), `kind`, `package`, `path`, `materialization`, the declared
 `grain`, the declared `population` as a shape (`form`, `filter_columns`,
-`parent`), its `pii` flags and its `tests` (kind, test, column). Nothing in it is
-a value: no population rule, no filter value, no test argument.
+`parent`), its `pii` flags and its `tests` (kind, test, column, severity).
+Each generic or singular test reports the severity dbt resolved from YAML,
+SQL or project defaults, `warn` or `error` (the default). Unit tests carry
+`null`. Source freshness reports `error` if an error threshold exists and
+`warn` for a warning threshold alone. Severity describes configuration.
+Consult run evidence to determine what actually failed. Population rules,
+filter values, test arguments and threshold expressions stay out.
+
+On a source, seed, snapshot or model, `columns` holds the total declared
+`count` and the names in `items`, once each in manifest order. No declarations
+gives `{"count": 0, "items": []}`. A relation can have additional physical
+columns. Semantic models and metrics carry `columns: null`. A warning counts
+unreadable entries separately from `elided_column_count`, which totals names
+past the cap across returned nodes. Descriptions and data types stay out.
 
 Every node also carries `metric`: `null` unless the node is a metric, and on a
 metric `{type, inputs}`. `type` is dbt's code (`simple`, `ratio`, `derived`,
@@ -361,7 +373,8 @@ category. A warning counts malformed entries or collections. A metric can
 aggregate directly over a semantic model with no measures. On other node kinds
 all three fields are `null`.
 
-The caps are 200 nodes, 400 edges, 12 tests and 12 PII flags per node, and 12
+The caps are 200 nodes, 400 edges, 12 declared column names, 12 tests and
+12 PII flags per node, and 12
 entries per list per semantic model. Each cut is counted in `elided_*` and
 `notes`. Use `--full` to lift all caps.
 The payload validates against the JSON schema

@@ -105,6 +105,17 @@ primary order and foreign customer, and its `measures` include `order_revenue`
 with aggregation `sum`. Use `--full` for more than 12 entries in any of these
 lists.
 
+On sources, seeds, snapshots and models, `columns` shows what the project
+declares. For example, `{"count": 2, "items": ["order_id", "amount"]}` means
+the manifest declares two columns in that order. The warehouse may have more.
+Use `--full` to see every declared name when the count exceeds 12.
+
+Read `tests.items` alongside the names. For example,
+`{"kind": "generic", "test": "unique", "column": "order_id", "severity": "warn"}`
+shows a warning configured on the declared key. Data tests default to `error`.
+Unit tests have `null` severity. Source freshness reports the strongest
+configured threshold. Use `--full` for more than 12 tests per node.
+
 Add `--for-plan <plan-id>` to see which nodes a plan edited and
 reached, and whether each one was compared or built. A node nothing checked is
 marked `unchecked`, with the reason.

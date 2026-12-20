@@ -1448,6 +1448,10 @@ class DexEngine:
 
         Free and connectionless: it reads the manifest on disk, the exploration
         cache (PII flags) and, with a plan, the plan store and the run artifacts.
+        Sources, seeds, snapshots and models list declared column names in
+        manifest order. Attached tests report their configured severity or
+        freshness policy, with None for unit tests. ``full=True`` lifts the
+        limits of 12 names and 12 tests per node.
         ``select`` takes dbt selection syntax (a string or a list); ``upstream``
         and ``downstream`` add the selection's ancestors or descendants, all of
         them with ``True`` or within that many hops. ``for_plan`` (a stored plan

@@ -474,6 +474,7 @@ class LineageResult(Result):
     edge_count: int = 0
     elided_node_count: int = 0
     elided_edge_count: int = 0
+    elided_column_count: int = 0
     elided_test_count: int = 0
     elided_entity_count: int = 0
     elided_dimension_count: int = 0
@@ -496,6 +497,7 @@ class LineageResult(Result):
             "edge_count": self.edge_count,
             "elided_node_count": self.elided_node_count,
             "elided_edge_count": self.elided_edge_count,
+            "elided_column_count": self.elided_column_count,
             "elided_test_count": self.elided_test_count,
             "elided_entity_count": self.elided_entity_count,
             "elided_dimension_count": self.elided_dimension_count,
