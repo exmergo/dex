@@ -708,9 +708,11 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      (incremental_test_failed) when it failed, else unchecked
                                      (full_refresh_only, no_incremental_test) (#1130). A model
                                      declaring partitions is satisfied only where a window test
-                                     (overrides.vars sets min_date and max_date) and a watermark
-                                     test (neither) both passed, else unchecked (no_window_test,
-                                     no_watermark_test) (#1739).
+                                     (both min_date and max_date set) and a watermark test
+                                     (neither set) both passed, else unchecked (no_window_test,
+                                     no_watermark_test) (#1739). A test inherits vars it does not
+                                     override from the root project's own block and global vars
+                                     in dbt_project.yml, not from a dependency's block (#1909).
                                      obligations.comparison (--for-plan only) holds each required
                                      rewrite to its recorded compare verdict: equivalent or
                                      as_expected satisfied, different or unexpected contradicted,
