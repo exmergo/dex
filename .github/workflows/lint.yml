@@ -32,6 +32,12 @@ jobs:
       - name: Ruff format check
         run: python3 scripts/uvx_locked.py ruff format --check --diff .
 
+  # mypy, the pydantic its plugin comes from, and the PyYAML stubs run at the
+  # versions packages/dex-core/uv.lock pins, through the same helper, each passed
+  # as `--with NAME==<locked>` into mypy's own tool environment. The helper prints
+  # the command it runs, so the log names all three versions. Their own
+  # dependencies (mypy's librt and ast-serialize among them) still resolve inside
+  # the bounds those three declare.
   mypy:
     runs-on: ubuntu-latest
     defaults:
@@ -43,4 +49,4 @@ jobs:
         with:
           enable-cache: true
       - name: Type check maintain, storage and node ids
-        run: uvx --with pydantic --with types-PyYAML mypy
+        run: python3 ../../scripts/uvx_locked.py --with pydantic --with types-PyYAML mypy
