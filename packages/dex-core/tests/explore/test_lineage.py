@@ -2071,6 +2071,8 @@ def test_only_readable_declarations_count_even_when_tests_name_columns():
     manifest["nodes"]["model.shop.dim_customers.v2"]["columns"] = {"v2": {}}
     result = lineage_mod.compose(manifest)
     assert "SECRET" not in json.dumps(result.data())
+    customer = next(n for n in result.nodes if n["id"] == "model.shop.stg_customers")
+    assert [flag["column"] for flag in customer["pii"]] == ["bad"]
     assert any("4 unreadable column" in w for w in result.warnings)
     assert result.elided_column_count == 0
     cols = {n["id"]: n["columns"] for n in result.nodes}

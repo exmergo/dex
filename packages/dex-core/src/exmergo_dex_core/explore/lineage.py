@@ -393,7 +393,10 @@ def _project_pii(node: LineageNode) -> dict[str, dict[str, Any]]:
         meta = entry_meta(dict(column))
         if not says_pii(meta):
             continue
-        name = column.get("name", key)
+        name = column.get("name")
+        if not isinstance(name, str) or not name.strip():
+            # Keep the mark under the manifest key without echoing malformed metadata.
+            name = key
         if not isinstance(name, str) or not name.strip():
             continue
         category = meta.get(PII_CATEGORY)
