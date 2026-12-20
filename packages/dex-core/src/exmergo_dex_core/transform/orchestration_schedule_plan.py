@@ -1268,6 +1268,8 @@ def _splice(
                     count = end - at + 1
                     trailing = lines[end][entries_node.end_mark.column :]
                     suffix = trailing if trailing.strip() else ""
+                    if suffix and not suffix[0].isspace():
+                        suffix = " " + suffix
                     kept = [
                         f"{prefix}  {line.strip()}"
                         for line in lines[at + 1 : end + 1]
