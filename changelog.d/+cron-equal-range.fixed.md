@@ -1,0 +1,1 @@
+**A cron range whose two ends are equal is refused.** Dex read `5-5` as that one value and Dagster reads it as the whole field, so a schedule Dex counted as firing once a day could fire every minute of an hour in Dagster. `valid_cron` now refuses an equal-ended range in any field, stepped or in a list, naming the field and the single value to write instead.
