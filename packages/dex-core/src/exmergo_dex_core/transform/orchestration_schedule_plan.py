@@ -1255,7 +1255,16 @@ def _splice(
             if entries_key is not None:
                 at = entries_key.start_mark.line
                 prefix = lines[at][: entries_key.start_mark.column]
-                operations.append((at, 1, [f"{prefix}entries:", *new]))
+                count = 1
+                suffix = ""
+                if isinstance(entries_node, yaml.SequenceNode):
+                    end = entries_node.end_mark.line
+                    count = end - at + 1
+                    trailing = lines[end][entries_node.end_mark.column :]
+                    suffix = trailing if trailing.strip() else ""
+                operations.append(
+                    (at, count, [f"{prefix}entries:{suffix}", *new])
+                )
             else:
                 at = len(lines) - 1 if lines and lines[-1] == "" else len(lines)
                 operations.append((at, 0, ["entries:", *new]))
