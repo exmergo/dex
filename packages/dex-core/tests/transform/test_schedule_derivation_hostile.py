@@ -1599,12 +1599,12 @@ def _spliced(text: str, entry: od.Entry) -> tuple[str, str | None]:
 
 
 def test_a_non_bmp_name_is_written_as_itself_and_read_back_whole():
-    name = "loaded_\U0001F600"
+    name = "loaded_\U0001f600"
     entry = od.Entry(
         kind="model", name=name, trigger="capture_deadline", probe=(("column", name),)
     )
     written = "\n".join(entry.lines())
-    assert "\U0001F600" in written
+    assert "\U0001f600" in written
     assert "\\ud83d" not in written
     import yaml
 
@@ -1632,3 +1632,36 @@ def test_a_bracket_sequence_on_its_own_line_is_replaced_whole():
     import yaml
 
     assert [e["model"] for e in yaml.safe_load(out)["entries"]] == ["stg_a"]
+
+
+def test_a_name_holding_a_character_yaml_would_not_read_back_is_escaped():
+    for character in ("\u0085", "\x7f", "\u2028"):
+        name = f"loaded{character}at"
+        quoted = od._scalar(name)
+        assert character not in quoted
+        import yaml
+
+        assert yaml.safe_load("k: " + quoted)["k"] == name
+
+
+def test_a_comment_between_the_key_and_a_bracket_sequence_is_kept():
+    text = "version: 1\nentries:\n  # keep\n  []\n"
+    entry = od.Entry(kind="model", name="stg_a", trigger="capture_deadline")
+    out, why = _spliced(text, entry)
+    assert why is None
+    assert "# keep" in out
+    import yaml
+
+    assert [e["model"] for e in yaml.safe_load(out)["entries"]] == ["stg_a"]
+
+
+def test_an_aliased_entries_sequence_replaces_the_alias_not_the_node_it_names():
+    text = "version: 1\njobs: &a []\nentries: *a\n"
+    entry = od.Entry(kind="model", name="stg_a", trigger="capture_deadline")
+    out, why = _spliced(text, entry)
+    assert why is None
+    import yaml
+
+    data = yaml.safe_load(out)
+    assert data["jobs"] == []
+    assert [e["model"] for e in data["entries"]] == ["stg_a"]
