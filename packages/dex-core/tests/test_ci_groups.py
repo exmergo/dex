@@ -208,7 +208,8 @@ def test_the_matrix_takes_its_pythons_from_the_event(jobs):
     for _, job in _grouped_jobs(jobs):
         pythons = job["strategy"]["matrix"]["python-version"]
         assert isinstance(pythons, str) and "fromJSON(needs." in pythons
-        producer = pythons.split("needs.", 1)[1].split(".outputs.", 1)[0]
+        producer, output = pythons.split("needs.", 1)[1].split(".outputs.", 1)
+        output = output.split(")", 1)[0].strip()
         assert producer in _needs(job)
         step = next(
             s
@@ -217,6 +218,11 @@ def test_the_matrix_takes_its_pythons_from_the_event(jobs):
         )
         assert '--event "$EVENT"' in step["run"]
         assert step["env"]["EVENT"] == "${{ github.event_name }}"
+        # And the printed list is the output the matrix reads.
+        assert jobs[producer]["outputs"][output] == (
+            f"${{{{ steps.{step['id']}.outputs.{output} }}}}"
+        )
+        assert f'echo "{output}=$' in step["run"]
 
 
 def test_every_group_writes_a_report_and_a_gate_verifies_them(jobs):
@@ -346,9 +352,9 @@ def _missing(problems: list[str]) -> list[str]:
         ("pull_request", ["3.11"], ["Python 3.14"]),
         # A queue run whose matrix dropped one.
         ("merge_group", ["3.11", "3.13", "3.14"], ["Python 3.12"]),
-        # An event the matrix does not know, or none, expects every Python.
+        # An event the matrix does not know expects every Python.
         ("merge-group", ["3.11", "3.14"], ["Python 3.12", "Python 3.13"]),
-        (None, ["3.11", "3.14"], ["Python 3.12", "Python 3.13"]),
+        ("", ["3.11", "3.14"], ["Python 3.12", "Python 3.13"]),
     ],
 )
 def test_an_expected_python_that_sent_no_reports_fails(
@@ -365,6 +371,9 @@ def test_an_expected_python_that_sent_no_reports_fails(
         ("merge_group", ["3.11", "3.12", "3.13", "3.14"]),
         # More than a push expects is checked like the rest, not refused.
         ("pull_request", ["3.11", "3.12", "3.13", "3.14"]),
+        # A caller that names no event states no Pythons: os-canaries.yml
+        # runs the groups on 3.14 alone and checks what reported.
+        (None, ["3.14"]),
     ],
 )
 def test_every_expected_python_reporting_verifies(tmp_path, checked, event, reported):

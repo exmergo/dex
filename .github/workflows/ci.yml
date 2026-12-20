@@ -42,11 +42,16 @@ jobs:
       - id: groups
         env:
           EVENT: ${{ github.event_name }}
+        # Each read on its own line, so a failing script fails the step
+        # rather than writing an empty matrix.
         run: |
+          groups=$(python3 scripts/check_test_groups.py matrix --part engine)
+          orchestration=$(python3 scripts/check_test_groups.py matrix --part orchestration)
+          pythons=$(python3 scripts/check_test_groups.py matrix --pythons --event "$EVENT")
           {
-            echo "groups=$(python3 scripts/check_test_groups.py matrix --part engine)"
-            echo "orchestration=$(python3 scripts/check_test_groups.py matrix --part orchestration)"
-            echo "pythons=$(python3 scripts/check_test_groups.py matrix --pythons --event "$EVENT")"
+            echo "groups=$groups"
+            echo "orchestration=$orchestration"
+            echo "pythons=$pythons"
           } >> "$GITHUB_OUTPUT"
 
   # Tier 1: engine correctness + the safety-critical assertions. Deterministic,

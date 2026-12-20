@@ -26,9 +26,9 @@ any other event or none (ci_groups.py's ``pythons_for``).
 ``verify`` reads every report a grouped run wrote (``pytest --ci-group NAME
 --ci-group-report PATH``, or ``--eval-group``/``--eval-group-report`` for the
 evals, searched for recursively under REPORT_DIR) and fails
-unless, for the engine, every Python the event expects (the same set ``matrix
---pythons`` prints for it) sent reports, and, for every Python version that
-reported:
+unless, for the engine with ``--event``, every Python the event expects (the
+same set ``matrix --pythons`` prints for it) sent reports, and, for every
+Python version that reported:
 
   - every group reported exactly once, and nothing reported a group that does
     not exist;
@@ -136,12 +136,14 @@ def verify(
         by_python[report["python"]][report["group"]].append(report)
 
     problems: list[str] = []
-    if suite_name == "engine":
+    if suite_name == "engine" and event is not None:
         # A Python the matrix dropped sends nothing, so the checks below, which
-        # hold each Python that reported, would never see it.
-        run = f"a {event!r} run" if event else "a run that names no event"
+        # hold each Python that reported, would never see it. A caller that
+        # names no event (the OS canaries, which run one Python of their own)
+        # states no Pythons, and only the ones that reported are checked.
         problems.extend(
-            f"Python {python}: no group reported, and {run} runs every group on it"
+            f"Python {python}: no group reported, though a {event!r} run expects"
+            " every group on it"
             for python in _pythons(event)
             if python not in by_python
         )

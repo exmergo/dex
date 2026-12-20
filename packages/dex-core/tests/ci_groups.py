@@ -587,7 +587,8 @@ def pythons_for(event: str | None) -> tuple[str, ...]:
     Only a push to a pull request takes the pair. Every other event, the merge
     queue's ``merge_group`` and any event this does not know, takes every
     supported Python, so a typo or a new trigger costs runner time rather than
-    coverage. ``scripts/check_test_groups.py verify`` expects the same set.
+    coverage. ``scripts/check_test_groups.py verify --event`` expects the same
+    set.
     """
 
     return PER_PUSH if event in PER_PUSH_EVENTS else PYTHONS
