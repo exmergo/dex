@@ -1452,7 +1452,9 @@ class DexEngine:
         and ``downstream`` add the selection's ancestors or descendants, all of
         them with ``True`` or within that many hops. ``for_plan`` (a stored plan
         id) or ``for_plan_document`` (an exported plan document) marks each node
-        edited, reached or outside, with its evidence. Returns the envelope the
+        edited, reached or outside, with its evidence. Document builds use
+        the digest and invocation recorded beside dbt's results. Comparisons
+        require the stored plan. Returns the envelope the
         CLI prints; its payload validates against
         :func:`~.explore.lineage.schema`.
         """

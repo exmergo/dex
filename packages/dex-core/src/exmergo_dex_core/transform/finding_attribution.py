@@ -191,6 +191,7 @@ def record_sweep(
     unchecked: Iterable[str] = (),
     invocation_id: str | None = None,
     plan_id: str | None = None,
+    document_digest: str | None = None,
     now: datetime | None = None,
 ) -> None:
     """Append one sweep to the history, keeping the latest :data:`MAX_SWEEPS`.
@@ -209,6 +210,7 @@ def record_sweep(
             # The plan a `--for-plan` build answered for: that plan never takes
             # its own sweep as its baseline, applied or not.
             "plan_id": plan_id,
+            **({"document_digest": document_digest} if document_digest else {}),
             "scope": sorted(set(scope)),
             "suppressed": sorted(set(suppressed)),
             "fingerprints": sorted(set(fingerprints)),

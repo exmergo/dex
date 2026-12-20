@@ -221,6 +221,7 @@ def build(
     seed_history_directory: Path | None = None,
     budget_seconds: float | None = None,
     on_deadline: Callable[[], Any] | None = None,
+    document_binding: tuple[str, str] | None = None,
 ) -> tuple[dict[str, Any], Cost]:
     """Run ``dbt build`` against a dev target, gated. Returns (summary, cost).
 
@@ -475,7 +476,9 @@ def build(
     completed = run(argv)
     # Before anything else reads or replaces it: the next build overwrites this
     # run_results.json, and the record keeps what this one attempted (#1524).
-    record_node_runs(artifacts)
+    record_node_runs(
+        artifacts, binding=document_binding, logged_id=_logged_invocation_id(completed)
+    )
 
     summary = _summarize(
         project,

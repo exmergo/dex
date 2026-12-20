@@ -275,6 +275,33 @@ result.evidence["outcome"]
 dex transform build --target dev --for-plan-file plan.json --confirm --budget N
 ```
 
+To inspect the graph in the build checkout, keep the same document and the
+build artifacts, including Dex's `dex_node_runs.json` and verification history.
+
+```bash
+dex transform export <plan-id> | jq '.data.plan' > plan.json
+# Transfer plan.json to the build checkout and pin its digest independently.
+dex transform apply --plan-file plan.json --expect-digest "$DIGEST"
+dex transform build --target dev --verify --for-plan-file plan.json
+dex explore lineage --for-plan-file plan.json
+```
+
+The Python equivalent is `engine.lineage(for_plan_document=document)`.
+No authoring store is required. Before building, Dex checks the edited files
+against the document and records the time of that observation. It links
+the digest to each attempted node only when dbt's log and results identify
+the same invocation. The host must trust the artifact directory.
+
+For each edited or reached node, lineage reads its latest attempt. A later
+unrelated attempt on that node, missing binding or older record without a
+digest gives `unchecked` with `build_not_bound`. No attempt gives `never_built`.
+Success requires an execution completion strictly after the edit check.
+A bound skip or failure can still report `skipped` or `build_failed` when dbt
+omits execution timing. Only a matching sweep covering the model establishes
+`verified_for_plan`. Comparisons remain `evidence_not_in_document` and
+`plan.applied` remains false because the document has no recorded apply time.
+These facts describe the build, without attesting to later file changes.
+
 `BuildResult.success` is unchanged and still means dbt's process outcome, which
 is the right meaning for a command line and the wrong one for a host: a build
 whose selection matched no nodes exits zero, and so does a build of a model the

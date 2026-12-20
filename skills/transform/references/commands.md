@@ -857,6 +857,14 @@ writes, and build again without the flag. Recipe:
 - The DuckDB stale-seed rebuild above is skipped, because the build already
   rebuilds every seed it selects.
 
+### Carrying document evidence into lineage
+
+Build with `--for-plan-file plan.json` after applying the exported edits.
+Keep `dex_node_runs.json` beside the dbt artifacts for
+`explore lineage --for-plan-file plan.json`. The record links each attempted
+node to the verified digest and invocation. A matching verification sweep
+also lets lineage report `verified_for_plan` for models in its scope.
+
 ### Where the build writes dbt's artifacts
 
 Every dbt invocation Dex runs on the project writes to one artifact directory,

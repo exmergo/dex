@@ -1195,3 +1195,97 @@ def test_a_blank_plan_file_in_values_free_mode_carries_a_stable_code(demo, capsy
     refused = _lineage(demo, capsys, "--for-plan-file", " ", "--values-free")
     assert refused["status"] == "error"
     assert refused["data"].get("code")
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        ("success", None),
+        ("skipped", "skipped"),
+        ("error", "build_failed"),
+        ("success_untimed", "execution_time_unknown"),
+    ],
+)
+def test_document_build_requires_bound_attempt(tmp_path, status, reason):
+    from exmergo_dex_core.transform.node_record import record_node_runs
+
+    manifest = _manifest()
+    graph = read_graph(manifest)
+    uid = "model.shop.stg_orders"
+    directory = tmp_path / "target"
+    directory.mkdir()
+    row = {"unique_id": uid, "status": status.split("_")[0]}
+    if status == "success":
+        row["timing"] = [{"name": "execute", "completed_at": "2026-01-02T00:00:00Z"}]
+    results = {
+        "metadata": {"invocation_id": "inv", "generated_at": "2026-01-03T00:00:00Z"},
+        "args": {"which": "build"},
+        "results": [row],
+    }
+    path = directory / "run_results.json"
+    path.write_text(json.dumps(results))
+
+    def check(digest):
+        overlay = plan_overlay(
+            graph,
+            manifest,
+            plan_id="p",
+            edits=[_edit("models/staging/stg_orders.sql")],
+            stored=None,
+            project_dir=tmp_path,
+            document_digest=digest,
+        )
+        comparison, build = overlay.evidence[uid]
+        assert comparison["reason_code"] == "evidence_not_in_document"
+        return build
+
+    binding = ("digest", "2026-01-01T00:00:00Z")
+    record_node_runs(directory, binding=binding, logged_id="other")
+    assert check("digest")["reason_code"] == "build_not_bound"
+    record_node_runs(directory, binding=binding, logged_id="inv")
+    assert check("other")["reason_code"] == "build_not_bound"
+    entry = check("digest")
+    assert entry.get("reason_code") == reason
+    assert entry["state"] == ("unchecked" if reason else "built")
+    path.unlink()
+    assert check("digest") == entry
+
+
+def test_document_build_without_plan_store(demo, capsys):
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.results import to_envelope
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit, TransformPlan
+    from exmergo_dex_core.transform.portable import plan_document
+
+    plan = TransformPlan(
+        plan_id="pportable",
+        created_at=datetime.now(UTC).isoformat(),
+        intent="build a portable model",
+        project_dir="demo_project/dbt",
+        edits=[
+            PlanEdit(
+                path="models/portable.sql",
+                kind=EditKind.MODEL_SQL,
+                new_content="select 1 as id",
+            )
+        ],
+    )
+    document = plan_document(plan, read_existing=lambda path: None)
+    path = demo / "portable.json"
+    path.write_text(document.model_dump_json(), encoding="utf-8")
+    with DexEngine.from_repo(demo) as engine:
+        engine.apply_plan_document(document)
+        engine.build(
+            target="dev", select="portable", for_plan_document=document, verify=True
+        )
+        data = to_envelope(engine.lineage(for_plan_document=document)).data
+    cli = _lineage(demo, capsys, "--for-plan-file", str(path))["data"]
+    assert cli == data
+    _validate(cli)
+    node = next(n for n in cli["nodes"] if n["label"] == "portable")
+    comparison, build = node["plan"]["evidence"]
+    assert comparison["reason_code"] == "evidence_not_in_document"
+    assert build["state"] == "built"
+    assert build["verified_for_plan"]
+    assert cli["plan"]["source"] == "document"
+    assert not cli["plan"]["applied"]
