@@ -342,9 +342,13 @@ under `data.plan.unplaced`. An edited test or analysis is no graph node: it is
 listed under `data.plan.not_drawn`. Only files of the project that owns the plan
 are matched, so a package file at the same path is not edited. A plan made for
 another dbt project than the configured one is refused. `--for-plan-file` takes
-an exported plan document, which carries edits and no evidence: each check that
-applies reads `evidence_not_in_document`, while a semantic model, a metric or an
-ephemeral model keeps its own reason (`not_built_by_dbt`, `ephemeral`).
+an exported plan document. Its comparisons read `evidence_not_in_document`.
+A document build records the digest and invocation after checking the edits
+on disk. A successful node must finish after that check. A bound skip or
+failure can report `skipped` or `build_failed` even without execution timing.
+A latest attempt without matching evidence reads `build_not_bound`.
+The document carries no apply timestamp, so `data.plan.applied` stays false.
+Semantic models, metrics and ephemeral models keep their own reasons.
 
 Use `lineage` for "what is above or below this node, and what did the change
 reach". Use `explore diagram` for how tables join, and `transform references` for

@@ -81,6 +81,7 @@ VERDICTS = frozenset({"equivalent", "as_expected", "different", "unexpected"})
 REASON_CODES = (
     "not_compared",
     "plan_unapplied",
+    "build_not_bound",
     "no_build_after_apply",
     "never_built",
     "execution_time_unknown",
@@ -641,7 +642,9 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def _verified_invocations(runs: Iterable[Any], plan_id: str) -> dict[str, set[str]]:
+def _verified_invocations(
+    runs: Iterable[Any], plan_id: str, document_digest: str | None = None
+) -> dict[str, set[str]]:
     """Per invocation, the models a ``--verify --for-plan`` sweep of the plan judged."""
 
     from ..transform.finding_attribution import _read
@@ -651,8 +654,15 @@ def _verified_invocations(runs: Iterable[Any], plan_id: str) -> dict[str, set[st
     for directory in directories:
         if directory is None:
             continue
+        if document_digest and directory.name == "cold":
+            directory = directory.parent
         for sweep in _read(Path(directory)):
-            if sweep.get("plan_id") == plan_id and sweep.get("invocation_id"):
+            matches = (
+                sweep.get("document_digest") == document_digest
+                if document_digest
+                else sweep.get("plan_id") == plan_id
+            )
+            if matches and sweep.get("invocation_id"):
                 found.setdefault(str(sweep["invocation_id"]), set()).update(
                     str(model) for model in sweep.get("scope") or ()
                 )
@@ -667,6 +677,7 @@ def plan_overlay(
     edits: Sequence[Any],
     stored: Any | None,
     project_dir: Path | None,
+    document_digest: str | None = None,
 ) -> PlanOverlay:
     """Mark each node edited, reached or outside, with its evidence.
 
@@ -746,12 +757,20 @@ def plan_overlay(
     builds: dict[str, tuple[dict, Any]] = {}
     verified: dict[str, set[str]] = {}
     notes: list[str] = []
-    if stored is not None and applied_at is not None and project_dir is not None:
+    attempts: dict[Path, dict[str, dict[str, Any]]] = {}
+    if (document_digest or applied_at is not None) and project_dir is not None:
         from ..maintain.verify import node_results
 
         results = node_results(project_dir, manifest=dict(manifest))
         builds = results.nodes
-        verified = _verified_invocations(results.runs, plan_id)
+        verified = _verified_invocations(results.runs, plan_id, document_digest)
+        if document_digest:
+            from ..transform.node_record import document_attempts
+
+            attempts = {
+                directory: document_attempts(directory, document_digest)
+                for directory in {run.directory for run in results.runs}
+            }
 
     label_count: dict[str, int] = {}
     for node in graph.nodes.values():
@@ -795,15 +814,14 @@ def plan_overlay(
                 builds,
                 verified,
                 label_unique=node.label in unique_labels,
+                attempts=attempts if document_digest else None,
             )
         )
         evidence[uid] = entries
     if stored is None:
         notes.append(
-            "the plan was read from a document, which carries its edits and no "
-            "evidence: every comparison and build reads unchecked, "
-            "`evidence_not_in_document`; run the command with the plan id where "
-            "the plan store is"
+            "the document carries no apply timestamp or comparisons. "
+            "Build evidence requires a matching document digest and dbt invocation."
         )
     return PlanOverlay(
         plan_id=plan_id,
@@ -899,15 +917,16 @@ def _build_entry(
     verified: Mapping[str, set[str]],
     *,
     label_unique: bool = True,
+    attempts: Mapping[Path, dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     base = {"check": "build"}
     if node.kind not in BUILT_KINDS:
         return {**base, "state": "unchecked", "reason_code": "not_built_by_dbt"}
     if node.materialization == "ephemeral":
         return {**base, "state": "unchecked", "reason_code": "ephemeral"}
-    if stored is None:
+    if stored is None and attempts is None:
         return {**base, "state": "unchecked", "reason_code": "evidence_not_in_document"}
-    if applied_at is None:
+    if applied_at is None and attempts is None:
         return {**base, "state": "unchecked", "reason_code": "plan_unapplied"}
     found = builds.get(node.id)
     if found is None:
@@ -916,15 +935,39 @@ def _build_entry(
     # The node's own execution, not the run's artifact stamp, which dbt writes
     # when the whole invocation ends: a node run before the apply, in an
     # invocation that finished after it, built the prior state.
-    # With no node timing (Dex's own node record keeps none), nothing shows the
+    # With no node timing, nothing shows the
     # node ran after the apply, so it is not read as built.
     finished = _execution_end(row)
+    status = str(row.get("status") or "unknown").lower()
+    if attempts is not None:
+        record = attempts.get(run.directory, {}).get(node.id, {})
+        applied_at = _parse_time(record.get("checked_at"))
+        if (
+            not run.invocation_id
+            or record.get("invocation_id") != run.invocation_id
+            or record.get("generated_at") != (run.generated_at or None)
+            or record.get("status") != status
+            or applied_at is None
+        ):
+            return {**base, "state": "unchecked", "reason_code": "build_not_bound"}
+        if run.source == "dex_record":
+            finished = record.get("completed_at")
+        # A skipped child may never enter execute. Its invocation proves the
+        # skip, but cannot substitute for execution timing on a success.
+        if not finished and status not in BUILT_STATUSES:
+            return {
+                **base,
+                "state": "unchecked",
+                "reason_code": "skipped"
+                if status in SKIPPED_STATUSES
+                else "build_failed",
+                "result": status,
+            }
     ran_at = _parse_time(finished)
-    if ran_at is None:
+    if ran_at is None or applied_at is None:
         return {**base, "state": "unchecked", "reason_code": "execution_time_unknown"}
     if ran_at <= applied_at:
         return {**base, "state": "unchecked", "reason_code": "no_build_after_apply"}
-    status = str(row.get("status") or "unknown").lower()
     invocation = getattr(run, "invocation_id", None)
     if status in SKIPPED_STATUSES:
         return {
@@ -1071,6 +1114,7 @@ class PlanInput:
     edits: list[Any]
     stored: Any | None = None
     project_dir: Path | None = None
+    document_digest: str | None = None
 
 
 def lineage(
@@ -1113,7 +1157,9 @@ def lineage(
 
         document = verify_plan_document(for_plan_document)
         _same_project(engine, document.project_dir, project_dir, document.plan_id)
-        plan = PlanInput(document.plan_id, list(document.edits), None, project_dir)
+        plan = PlanInput(
+            document.plan_id, list(document.edits), None, project_dir, document.digest
+        )
     notes: list[str] = []
     cache = _readable_cache(engine, notes)
     result = compose(
@@ -1267,6 +1313,7 @@ def compose(
             edits=plan.edits,
             stored=plan.stored,
             project_dir=plan.project_dir,
+            document_digest=plan.document_digest,
         )
         notes.extend(overlay.notes)
         if overlay.unplaced:

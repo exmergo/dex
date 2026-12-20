@@ -7169,6 +7169,11 @@ def _build_project(
         connection=engine.connection,
     )
 
+    binding = (
+        (lambda: _document_binding(engine, for_plan_document, checkout))
+        if for_plan_document is not None
+        else None
+    )
     # Free/local (DuckDB): nothing bills, so there is nothing to price and no
     # confirmation to ask for (issue #197); the engine runs the dev-target
     # check and gates the ceiling/ready-to-run checks that still apply.
@@ -7185,6 +7190,7 @@ def _build_project(
             connector=connector,
             run_cwd=project,
             seed_history_directory=seed_history_dir,
+            document_binding=binding,
             dev_target_check=dev_check,
             dependencies=dependencies,
             approved_functions=frozenset(config.guards.approved_functions),
@@ -7198,6 +7204,7 @@ def _build_project(
             ),
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        bound_digest = summary.pop("bound_document_digest", None)
         _restore_selection(summary, select, run_select)
         # An interrupted run through Dagster stops here: no sweep, no priced
         # phase after it (#1726).
@@ -7221,6 +7228,7 @@ def _build_project(
                 ),
                 history=(seed_history_dir, target),
                 plan_id=for_plan,
+                document_digest=bound_digest,
                 impact=(
                     _impact_input(
                         engine,
@@ -7353,6 +7361,7 @@ def _build_project(
             connector=connector,
             run_cwd=project,
             seed_history_directory=seed_history_dir,
+            document_binding=binding,
             estimate=estimate,
             estimate_quality=estimate_quality_of(
                 adapter, estimate, paradigm=paradigm, unpriced=unpriced_codes
@@ -7371,6 +7380,7 @@ def _build_project(
             on_deadline=deadline_hook,
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        bound_digest = summary.pop("bound_document_digest", None)
         _restore_selection(summary, select, run_select)
         # What dbt ran stays counted against the budget, so a verification
         # phase after it sizes its statements from what is left (#1817).
@@ -7501,6 +7511,7 @@ def _build_project(
         ),
         history=(seed_history_dir, target),
         plan_id=for_plan,
+        document_digest=bound_digest,
         impact=impact,
     )
     decisions = _with_retirement(
@@ -7824,6 +7835,59 @@ def _plan_contract(
     return None
 
 
+def _document_binding(engine: DexEngine, raw: Any, checkout: Path) -> str | None:
+    """Identify a document whose final bytes match the checkout."""
+    from ..dbt_project import case_only_renames
+    from ..edits import EditOp, content_hash
+    from .portable import verify_plan_document
+
+    try:
+        document = verify_plan_document(raw)
+        project = engine.project_dir().resolve()
+        root = Path(engine.require_repo_root("checking the plan document"))
+        if (
+            (root / document.project_dir.replace("\\", "/")).resolve() != project
+            or document.edit_target != "project"
+            or not document.edits
+        ):
+            return None
+        pairs = case_only_renames([item.as_edit() for item in document.edits])
+        renames = {delete.path: create.path for delete, create in pairs.values()}
+        for edit in document.edits:
+            if edit.kind is EditKind.ORCHESTRATION_YML:
+                surface = _orchestration_surface(engine, root)
+                if surface is None:
+                    return None
+                path = surface.contained(edit.path)
+            else:
+                path = (checkout / edit.path.replace("\\", "/")).resolve()
+                if not path.is_relative_to(checkout.resolve()):
+                    return None
+            if edit.op is EditOp.DELETE:
+                if path.exists():
+                    # A case-insensitive filesystem resolves the old spelling
+                    # too. Require the exact new spelling in the directory.
+                    if edit.path not in renames:
+                        return None
+                    created = checkout / renames[edit.path].replace("\\", "/")
+                    if (
+                        not path.samefile(created)
+                        or created.name
+                        not in {p.name for p in created.parent.iterdir()}
+                        or PurePosixPath(edit.path).name
+                        in {p.name for p in path.parent.iterdir()}
+                    ):
+                        return None
+            elif (
+                content_hash(path.read_bytes().decode("utf-8")) != edit.new_content_hash
+            ):
+                return None
+        return document.digest
+    except Exception:
+        # Optional evidence must never prevent a build or change its result.
+        return None
+
+
 def _verify_build(
     engine: DexEngine,
     project,
@@ -7840,6 +7904,7 @@ def _verify_build(
     attribution: Any = None,
     history: tuple[Path, str] | None = None,
     plan_id: str | None = None,
+    document_digest: str | None = None,
     impact: Any = None,
 ) -> BuildVerification:
     """The sweep, or the statement that it did not run, recorded as the next
@@ -7906,6 +7971,7 @@ def _verify_build(
             unchecked=unchecked_keys(result.payload()),
             invocation_id=invocation_id,
             plan_id=plan_id,
+            document_digest=document_digest,
         )
     return result
 
