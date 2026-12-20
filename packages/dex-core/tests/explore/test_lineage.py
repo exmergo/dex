@@ -1413,3 +1413,27 @@ def test_bad_semantic_members_are_counted_separately():
     assert any("4 unreadable" in w for w in result.warnings)
     assert result.elided_dimension_count == 0
     assert "SECRET" not in result.model_dump_json()
+
+
+def test_two_selected_metrics_share_one_set_of_declarations():
+    manifest = _manifest()
+    orders = manifest["semantic_models"]["semantic_model.shop.orders"]
+    orders["measures"] = [{"name": "total", "agg": "sum", "expr": "'SECRET'"}]
+    metrics = manifest["metrics"]
+    uid = "metric.shop.sales"
+    metrics[uid] = metrics["metric.shop.revenue"] | {
+        "name": "sales",
+        "unique_id": uid,
+        "fqn": ["shop", "semantic", "sales"],
+    }
+    result = lineage_mod.compose(
+        manifest, select=["metric:revenue", "metric:sales"], upstream=True
+    )
+    assert {n["id"] for n in result.nodes if n["selected"]} == {
+        "metric.shop.revenue",
+        uid,
+    }
+    assert [n["measures"] for n in result.nodes if n["kind"] == "semantic_model"] == [
+        [{"name": "total", "agg": "sum"}]
+    ]
+    assert "SECRET" not in result.model_dump_json()
