@@ -37,9 +37,11 @@ jobs:
           fetch-depth: 2
       # Compare the commit under test to its first parent: a pull request's
       # merge commit to its base, or a merge queue entry's commit to the one it
-      # was built on, the base or the entry ahead of it. The
-      # filter only controls execution. Collection stays identical across all
-      # test groups.
+      # was built on, the base or the entry ahead of it. That holds
+      # for the squash and merge methods; with rebase, the first parent would
+      # be the pull request's own previous commit, and the diff only its last.
+      # The filter only controls execution. Collection stays identical across
+      # all test groups.
       - id: channels
         run: |
           git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/changed"

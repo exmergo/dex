@@ -32,6 +32,7 @@ jobs:
         with:
           # A pull request checks out its merge commit, whose first parent is the
           # base branch tip, so two commits are enough to diff the pull request.
+          # A merge queue run skips that diff.
           fetch-depth: 2
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
