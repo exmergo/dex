@@ -307,7 +307,9 @@ metric `{type, inputs}`. `type` is dbt's code (`simple`, `ratio`, `derived`,
 | conversion | `base`, `conversion` | `measure` or `metric` | the semantic model or the metric |
 
 `node` is resolved among the metric's own parents only, so it is always the
-source of a `metric_input` edge. An input that does not resolve keeps its entry
+source of a `metric_input` edge in the manifest's graph. The payload draws that
+edge only when the selection and the edge cap keep both ends; without
+`--upstream`, a selected metric names parents the payload leaves out. An input that does not resolve keeps its entry
 with `node: null` and a `reason_code`: `not_in_manifest`, `not_a_parent`,
 `ambiguous` or `unreadable`. The metric's expression, filters, aliases, label
 and description never appear.

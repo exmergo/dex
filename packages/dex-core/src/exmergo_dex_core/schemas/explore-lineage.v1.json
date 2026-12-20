@@ -537,7 +537,7 @@
             "string",
             "null"
           ],
-          "description": "The id of the input metric, of the semantic model holding the measure, or of the semantic model aggregated; always a parent of the metric, so the source of a metric_input edge. null when unresolved."
+          "description": "The id of the input metric, of the semantic model holding the measure, or of the semantic model aggregated; always a parent of the metric in the manifest, so the source of a metric_input edge in the manifest's graph; the payload draws that edge only when the selection and the edge cap keep both ends. null when unresolved."
         },
         "reason_code": {
           "enum": [

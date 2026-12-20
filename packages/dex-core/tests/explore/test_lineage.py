@@ -1618,3 +1618,46 @@ def test_the_demo_ratio_states_its_numerator_and_denominator(demo, capsys):
         ("measure", "measure", "semantic_model.analytics.orders")
     ]
     _validate(payload["data"])
+
+
+@pytest.mark.parametrize("collection", [42, "revenue", {"name": "revenue"}])
+def test_a_derived_collection_that_is_not_a_list_is_one_unreadable_input(collection):
+    envelope = _compose_metrics(
+        _metric_manifest(
+            *_base_metrics(),
+            _metric("odd", "derived", {"metrics": collection}, ["metric.shop.revenue"]),
+        )
+    )
+    assert _by_id(envelope)["metric.shop.odd"]["metric"]["inputs"] == [
+        {
+            "role": "input",
+            "kind": "metric",
+            "name": None,
+            "node": None,
+            "reason_code": "unreadable",
+        }
+    ]
+
+
+def test_a_selected_metric_names_parents_the_selection_leaves_out():
+    """`node` names the manifest parent; the edge is drawn only when kept."""
+
+    from exmergo_dex_core.results import to_envelope
+
+    manifest = _metric_manifest(
+        *_base_metrics(),
+        _metric(
+            "aov",
+            "ratio",
+            {"numerator": "revenue", "denominator": "orders"},
+            ["metric.shop.revenue", "metric.shop.orders"],
+        ),
+    )
+    data = to_envelope(lineage_mod.compose(manifest, select=["metric:aov"])).data
+    _validate(data)
+    (node,) = data["nodes"]
+    assert [i["node"] for i in node["metric"]["inputs"]] == [
+        "metric.shop.revenue",
+        "metric.shop.orders",
+    ]
+    assert data["edges"] == []

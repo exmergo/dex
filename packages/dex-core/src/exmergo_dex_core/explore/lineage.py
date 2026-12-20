@@ -457,7 +457,11 @@ def _metric_slots(node: LineageNode) -> tuple[str, list[tuple[str, str, Any]]] |
             if present(params.get(role))
         )
     elif metric_type == "derived":
-        slots.extend(("input", "metric", item) for item in params.get("metrics") or ())
+        # A collection that is not a list is one unreadable input, never
+        # iterated: a string would read as one input per character.
+        items = params.get("metrics")
+        items = items if isinstance(items, list) else ([None] if items else [])
+        slots.extend(("input", "metric", item) for item in items)
     elif metric_type == "conversion":
         conversion = params.get("conversion_type_params")
         conversion = conversion if isinstance(conversion, Mapping) else {}
@@ -515,7 +519,9 @@ def _metric(
     """A metric's type code and what it reads in which role; ``None`` elsewhere.
 
     Each input resolves only among the metric's own manifest parents, so a
-    resolved ``node`` is always the source of a drawn ``metric_input`` edge.
+    resolved ``node`` is always the source of a ``metric_input`` edge in the
+    manifest's graph. The payload draws that edge only when the selection and
+    the edge cap keep both ends: the id still names the parent when they do not.
     One that does not resolve is listed with ``node: null`` and a reason code,
     never left out and never matched by a guess.
     """
