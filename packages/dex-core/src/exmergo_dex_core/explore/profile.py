@@ -509,12 +509,33 @@ def _type_permits(category: PIICategory, data_type: str) -> bool:
 # account_num, cc_num are values, and cc_num is already a FINANCIAL token) and
 # `_total` (salary_total reads as a value as readily as an aggregate).
 _AGGREGATE_SUFFIXES = ("_count", "_cnt", "_sum", "_avg", "_pct", "_ratio")
+_MEASURE_UNIT_SUFFIXES = ("_cents", "_bps", "_pct", "_rate")
+_SOFT_CARD_OR_PHONE_TOKEN = re.compile(r"(?<![a-z0-9])(card|phone)(?![a-z0-9])")
 
 
 def _is_derived_statistic(name: str, data_type: str) -> bool:
     """A non-string column whose normalized name ends in an aggregate suffix."""
 
     return not _is_string_type(data_type) and name.endswith(_AGGREGATE_SUFFIXES)
+
+
+def _is_numeric_card_or_phone_measure(
+    name: str, data_type: str, category: PIICategory
+) -> bool:
+    """A non-string column carrying a measure token or unit/rate suffix whose
+    match to FINANCIAL or PHONE rests solely on `card` or `phone`."""
+
+    if _is_string_type(data_type):
+        return False
+    if category not in (PIICategory.FINANCIAL, PIICategory.PHONE):
+        return False
+    if not (_MEASURE_TOKEN_PATTERN.search(name) or name.endswith(_MEASURE_UNIT_SUFFIXES)):
+        return False
+    stripped = _SOFT_CARD_OR_PHONE_TOKEN.sub("_", name)
+    for pattern, pat_category, _ in _PII_PATTERNS:
+        if pat_category == category and pattern.search(stripped):
+            return False
+    return True
 
 
 def detect_pii(column_name: str, data_type: str) -> PIIFlag | None:
@@ -565,6 +586,8 @@ def classify_pii(column_name: str, data_type: str) -> tuple[PIIFlag | None, bool
             if not _type_permits(category, data_type):
                 continue
             if _is_derived_statistic(name, data_type):
+                continue
+            if _is_numeric_card_or_phone_measure(name, data_type, category):
                 continue
             return PIIFlag(category=category, confidence=confidence), False
 
