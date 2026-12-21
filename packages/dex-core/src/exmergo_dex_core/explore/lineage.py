@@ -73,6 +73,7 @@ BUILT_KINDS = frozenset({"seed", "snapshot", "model"})
 NODE_CAP = 200
 EDGE_CAP = 400
 TEST_CAP = 12
+COLUMN_CAP = 12
 PII_CAP = 12
 MEMBER_CAP = 12
 MEMBERS = (("entities", "type"), ("dimensions", "type"), ("measures", "agg"))
@@ -278,7 +279,7 @@ def read_graph(manifest: Mapping[str, Any]) -> LineageGraph:
 def _attached_tests(
     manifest: Mapping[str, Any], graph: LineageGraph
 ) -> dict[str, list[dict[str, Any]]]:
-    """Each node's tests, as ``{kind, test, column}``, in one pass over the tests."""
+    """Attach tests with their names, columns and configured severities."""
 
     from ..dbt_tests import (
         data_test_kind,
@@ -287,6 +288,7 @@ def _attached_tests(
         generic_test_targets,
         test_enabled,
         test_reads,
+        test_severity,
     )
 
     attached: dict[str, list[dict[str, Any]]] = {}
@@ -315,6 +317,7 @@ def _attached_tests(
                 "test": str(test.get("name") or ""),
                 "column": None,
             }
+        item["severity"] = test_severity(dict(test))
         for target in targets:
             if target in graph.nodes:
                 attached.setdefault(target, []).append(item)
@@ -327,15 +330,25 @@ def _attached_tests(
             if isinstance(unit.get("depends_on"), Mapping)
             else {}
         )
-        item = {"kind": "unit", "test": str(unit.get("name") or ""), "column": None}
+        item = {
+            "kind": "unit",
+            "test": str(unit.get("name") or ""),
+            "column": None,
+            "severity": None,
+        }
         for target in depends.get("nodes") or ():
             if target in graph.nodes and graph.nodes[target].kind == "model":
                 attached.setdefault(str(target), []).append(item)
                 break
     for unique_id, node in graph.nodes.items():
-        if node.kind == "source" and freshness_policy(node.raw):
+        if node.kind == "source" and (policy := freshness_policy(node.raw)):
             attached.setdefault(unique_id, []).append(
-                {"kind": "freshness", "test": "freshness", "column": None}
+                {
+                    "kind": "freshness",
+                    "test": "freshness",
+                    "column": None,
+                    "severity": policy,
+                }
             )
     for items in attached.values():
         items.sort(key=lambda item: (item["kind"], item["test"], item["column"] or ""))
@@ -380,7 +393,12 @@ def _project_pii(node: LineageNode) -> dict[str, dict[str, Any]]:
         meta = entry_meta(dict(column))
         if not says_pii(meta):
             continue
-        name = str(column.get("name") or key)
+        name = column.get("name")
+        if not isinstance(name, str) or not name.strip():
+            # Keep the mark under the manifest key without echoing malformed metadata.
+            name = key
+        if not isinstance(name, str) or not name.strip():
+            continue
         category = meta.get(PII_CATEGORY)
         found[name.lower()] = {
             "column": name,
@@ -1326,6 +1344,29 @@ def _request(
     return selectors, terms, up, down
 
 
+def _declared_columns(
+    node: LineageNode, full: bool
+) -> tuple[dict[str, Any] | None, int, int]:
+    """Return the manifest inventory, number omitted and number unreadable."""
+    if node.kind not in BUILT_KINDS and node.kind != "source":
+        return None, 0, 0
+    raw = node.raw.get("columns", {})
+    if not isinstance(raw, Mapping):
+        return {"count": 0, "items": []}, 0, 1
+    names: dict[str, None] = {}
+    unreadable = 0
+    for key, entry in raw.items():
+        name = entry.get("name", key) if isinstance(entry, Mapping) else None
+        if not isinstance(name, str) or not name.strip():
+            unreadable += 1
+            continue
+        names[name] = None
+    items = list(names)
+    if not full:
+        items = items[:COLUMN_CAP]
+    return {"count": len(names), "items": items}, len(names) - len(items), unreadable
+
+
 def _members(raw: Any, code: str, full: bool) -> tuple[list[dict[str, str]], int, int]:
     """Project names and codes, counting capped and malformed entries separately."""
     if not isinstance(raw, list):
@@ -1451,6 +1492,7 @@ def compose(
 
     nodes_out: list[dict[str, Any]] = []
     elided_tests = elided_pii = 0
+    elided_columns = unreadable_columns = 0
     metric_index = MetricIndex.of(graph)
     unresolved_inputs = 0
     unread_types: set[str] = set()
@@ -1458,6 +1500,9 @@ def compose(
     unreadable = 0
     for uid in kept:
         node = graph.nodes[uid]
+        columns, omitted, invalid = _declared_columns(node, full)
+        elided_columns += omitted
+        unreadable_columns += invalid
         tests = graph.tests.get(uid, [])
         pii = _pii(node, cache)
         shown_tests = tests if full else tests[:TEST_CAP]
@@ -1476,6 +1521,7 @@ def compose(
             "grain": _grain(node),
             "population": _population(node),
             "pii": shown_pii,
+            "columns": columns,
             "tests": {"count": len(tests), "items": shown_tests},
             "metric": metric,
         }
@@ -1499,6 +1545,14 @@ def compose(
                 unreadable += bad
         nodes_out.append(record)
 
+    notes.append(
+        "Column lists cover only dbt manifest declarations. A relation may have "
+        "additional columns in the warehouse."
+    )
+    if unreadable_columns:
+        warnings.append(
+            f"Skipped {unreadable_columns} unreadable column entries or collections"
+        )
     for collection, count in cuts.items():
         if count:
             notes.append(
@@ -1522,6 +1576,7 @@ def compose(
     for count, what in (
         (elided_nodes, f"node(s) past the cap of {NODE_CAP}"),
         (elided_edges, f"edge(s) past the cap of {EDGE_CAP}"),
+        (elided_columns, f"declared column(s) past the cap of {COLUMN_CAP} per node"),
         (elided_tests, f"test(s) past the cap of {TEST_CAP} per node"),
         (elided_pii, f"PII flag(s) past the cap of {PII_CAP} per node"),
     ):
@@ -1569,6 +1624,7 @@ def compose(
         edge_count=len(edges_shown),
         elided_node_count=elided_nodes,
         elided_edge_count=elided_edges,
+        elided_column_count=elided_columns,
         elided_test_count=elided_tests,
         elided_entity_count=cuts["entities"],
         elided_dimension_count=cuts["dimensions"],

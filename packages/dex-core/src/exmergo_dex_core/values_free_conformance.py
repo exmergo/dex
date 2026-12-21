@@ -895,6 +895,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
             "edge_count",
             "elided_node_count",
             "elided_edge_count",
+            "elided_column_count",
             "elided_test_count",
             "elided_entity_count",
             "elided_dimension_count",
@@ -947,6 +948,10 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].pii[].confidence",
         "[].pii[].sources",
         "[].pii[].sources[]",
+        "[].columns",
+        "[].columns.count",
+        "[].columns.items",
+        "[].columns.items[]",
         "[].tests",
         "[].entities",
         "[].entities[]",
@@ -966,6 +971,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].tests.items[].kind",
         "[].tests.items[].test",
         "[].tests.items[].column",
+        "[].tests.items[].severity",
         # A metric's type code and its inputs by role, name and node id (#1995):
         # never its expression, a filter or an alias.
         "[].metric",
@@ -1489,7 +1495,9 @@ class ValuesFreeContract:
                         "status": {
                             "name": "status",
                             "description": value,
-                            "config": {"meta": {"contains_pii": True}},
+                            "data_type": value,
+                            "expr": value,
+                            "config": {"meta": {"contains_pii": True, "extra": value}},
                         }
                     },
                     "depends_on": {"nodes": ["source.shop.raw.orders"]},
@@ -1503,7 +1511,14 @@ class ValuesFreeContract:
                         "name": "accepted_values",
                         "kwargs": {"values": [value]},
                     },
-                    "config": {"enabled": True},
+                    "config": {
+                        "enabled": True,
+                        "severity": "warn",
+                        "warn_if": value,
+                        "error_if": value,
+                        "where": value,
+                        "fail_calc": value,
+                    },
                     "depends_on": {"nodes": [model]},
                 },
             },

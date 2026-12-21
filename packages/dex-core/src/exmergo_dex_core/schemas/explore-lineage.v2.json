@@ -179,6 +179,11 @@
     "elided_measure_count": {
       "type": "integer",
       "minimum": 0
+    },
+    "elided_column_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Declared names omitted by the per-node cap across returned nodes."
     }
   },
   "$defs": {
@@ -411,8 +416,69 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "severity": {
+                    "description": "Configured data test severity or source freshness policy. Unit tests have no severity.",
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "error",
+                              "warn"
+                            ]
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ]
+                      }
+                    ]
                   }
-                }
+                },
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "generic",
+                            "singular",
+                            "freshness"
+                          ]
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "severity": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "unit"
+                          ]
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "severity": {
+                          "type": "null"
+                        }
+                      }
+                    }
+                  }
+                ]
               }
             }
           }
@@ -548,6 +614,31 @@
               "$ref": "#/$defs/metric"
             }
           ]
+        },
+        "columns": {
+          "description": "Names declared in the manifest, in order. Count includes names beyond the cap. Physical columns may be undeclared.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "count",
+            "items"
+          ],
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "items": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
         }
       },
       "allOf": [
@@ -608,6 +699,46 @@
           "else": {
             "properties": {
               "metric": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "model",
+                  "source",
+                  "seed",
+                  "snapshot"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "columns": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "metric",
+                  "semantic_model"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "columns": {
                 "type": "null"
               }
             }

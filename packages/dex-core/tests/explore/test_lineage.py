@@ -288,13 +288,33 @@ def test_a_disabled_node_is_not_drawn_and_a_reference_to_it_is_counted():
 def test_tests_are_attached_by_test_and_column_never_by_their_arguments():
     graph = read_graph(_manifest())
     items = graph.tests["model.shop.fct_orders"]
-    assert {"kind": "generic", "test": "unique", "column": "order_id"} in items
-    assert {"kind": "generic", "test": "accepted_values", "column": "status"} in items
-    assert {"kind": "singular", "test": "assert_no_negatives", "column": None} in items
-    assert {"kind": "unit", "test": "test_fct", "column": None} in items
+    assert {
+        "kind": "generic",
+        "test": "unique",
+        "column": "order_id",
+        "severity": "error",
+    } in items
+    assert {
+        "kind": "generic",
+        "test": "accepted_values",
+        "column": "status",
+        "severity": "error",
+    } in items
+    assert {
+        "kind": "singular",
+        "test": "assert_no_negatives",
+        "column": None,
+        "severity": "error",
+    } in items
+    assert {
+        "kind": "unit",
+        "test": "test_fct",
+        "column": None,
+        "severity": None,
+    } in items
     assert "SENTINEL" not in json.dumps(items)
     assert graph.tests["source.shop.raw.orders"] == [
-        {"kind": "freshness", "test": "freshness", "column": None}
+        {"kind": "freshness", "test": "freshness", "column": None, "severity": "error"}
     ]
 
 
@@ -892,7 +912,12 @@ def test_a_model_level_test_shows_no_column_from_its_arguments():
     test.pop("column_name")
     test["test_metadata"]["kwargs"]["column_name"] = "coalesce(order_id, 'SENTINEL')"
     items = read_graph(manifest).tests["model.shop.fct_orders"]
-    assert {"kind": "generic", "test": "unique", "column": None} in items
+    assert {
+        "kind": "generic",
+        "test": "unique",
+        "column": None,
+        "severity": "error",
+    } in items
     assert "SENTINEL" not in json.dumps(items)
 
 
@@ -2006,3 +2031,176 @@ def test_version_one_ships_as_released_and_closed():
     assert "entities" not in v1["$defs"]["node"]["properties"]
     with pytest.raises(ValueError):
         lineage_mod.schema(3)
+
+
+def test_declared_columns_follow_manifest_order_and_kind():
+    manifest = _manifest()
+    for kind in ("seed", "snapshot"):
+        manifest["nodes"][f"{kind}.shop.example"] = {"resource_type": kind}
+    for section in ("nodes", "sources"):
+        for node in manifest[section].values():
+            node["columns"] = {
+                "z": {"description": "SECRET"},
+                "other": {"name": "Order ID", "data_type": "SECRET"},
+                "Z": {},
+                "again": {"name": "z"},
+            }
+    result = lineage_mod.compose(manifest)
+    assert "SECRET" not in json.dumps(result.data())
+    assert any("manifest" in note and "columns" in note for note in result.notes)
+    assert {node["kind"] for node in result.nodes} == set(lineage_mod.KINDS)
+    for node in result.nodes:
+        if node["kind"] in {"semantic_model", "metric"}:
+            assert node["columns"] is None
+        else:
+            assert node["columns"] == {"count": 3, "items": ["z", "Order ID", "Z"]}
+
+
+def test_only_readable_declarations_count_even_when_tests_name_columns():
+    manifest = _manifest()
+    manifest["nodes"]["model.shop.stg_customers"]["columns"] = {
+        "bad": {
+            "name": {"nested": "SECRET"},
+            "config": {"meta": {"contains_pii": True}},
+        },
+        "other": None,
+        "empty": {"name": " "},
+        "valid": {},
+    }
+    manifest["nodes"]["model.shop.dim_customers.v1"]["columns"] = ["SECRET"]
+    manifest["nodes"]["model.shop.dim_customers.v2"]["columns"] = {"v2": {}}
+    result = lineage_mod.compose(manifest)
+    assert "SECRET" not in json.dumps(result.data())
+    customer = next(n for n in result.nodes if n["id"] == "model.shop.stg_customers")
+    assert [flag["column"] for flag in customer["pii"]] == ["bad"]
+    assert any("4 unreadable column" in w for w in result.warnings)
+    assert result.elided_column_count == 0
+    cols = {n["id"]: n["columns"] for n in result.nodes}
+    assert cols["model.shop.stg_customers"] == {"count": 1, "items": ["valid"]}
+    assert cols["model.shop.dim_customers.v1"] == {"count": 0, "items": []}
+    assert cols["model.shop.dim_customers.v2"]["items"] == ["v2"]
+    assert cols["model.shop.stg_orders"] == {"count": 0, "items": []}
+
+
+@pytest.mark.parametrize("size", [11, 12, 13])
+def test_column_cap_counts_only_returned_nodes(size, monkeypatch):
+    columns = {f"col_{i}": {} for i in range(size)}
+    manifest = {"nodes": dict(_model(name, [], columns=columns) for name in ("a", "b"))}
+    cut = max(size - 12, 0)
+    result = lineage_mod.compose(manifest)
+    assert result.data()["elided_column_count"] == 2 * cut
+    assert any("--full" in note for note in result.notes) == bool(cut)
+    for node in result.nodes:
+        assert node["columns"] == {"count": size, "items": list(columns)[:12]}
+    assert lineage_mod.compose(manifest, select=["a"]).elided_column_count == cut
+    monkeypatch.setattr(lineage_mod, "NODE_CAP", 1)
+    assert lineage_mod.compose(manifest).elided_column_count == cut
+    full = lineage_mod.compose(manifest, full=True)
+    assert full.elided_column_count == 0
+    assert len(full.nodes) == 2
+    assert all(n["columns"]["items"] == list(columns) for n in full.nodes)
+
+
+def test_column_schema_extends_open_v2(demo, capsys):
+    data = _lineage(demo, capsys)["data"]
+    validator = _open_validator()
+    strict = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.strict_schema()
+    )
+    model = next(n for n in data["nodes"] if n["kind"] == "model")
+    metric = next(n for n in data["nodes"] if n["kind"] == "metric")
+    assert not validator.is_valid(data | {"elided_column_count": -1})
+    for invalid in (
+        None,
+        {},
+        {"count": -1, "items": []},
+        {"count": 1, "items": [1]},
+        {"count": 2, "items": ["x", "x"]},
+    ):
+        assert not validator.is_valid(data | {"nodes": [model | {"columns": invalid}]})
+    assert not validator.is_valid(
+        data | {"nodes": [metric | {"columns": model["columns"]}]}
+    )
+    model["columns"]["future"] = True
+    assert validator.is_valid(data) and not strict.is_valid(data)
+    for node in data["nodes"]:
+        del node["columns"]
+    del data["elided_column_count"]
+    assert validator.is_valid(data)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (" WaRn ", "warn"),
+        ("ERROR", "error"),
+        ("SECRET", "error"),
+        ({"x": "SECRET"}, "error"),
+        (None, "error"),
+    ],
+)
+def test_configured_severity_is_a_code_on_every_attachment(raw, expected):
+    manifest = _manifest()
+    nodes = manifest["nodes"]
+    singular = nodes["test.shop.assert_no_negatives"]
+    singular["depends_on"]["nodes"] = ["model.shop.fct_orders", "model.shop.stg_orders"]
+    for test in (singular, nodes["test.shop.unique_order_id.abc123"]):
+        test["config"] = {"severity": raw, "warn_if": "SECRET", "error_if": "SECRET"}
+    nodes["test.shop.accepted_values_status.abc123"]["config"]["enabled"] = False
+    tests = read_graph(manifest).tests
+    assert "SECRET" not in json.dumps(tests)
+    for uid, name in [
+        ("model.shop.fct_orders", "unique"),
+        ("model.shop.fct_orders", "assert_no_negatives"),
+        ("model.shop.stg_orders", "assert_no_negatives"),
+    ]:
+        assert [t["severity"] for t in tests[uid] if t["test"] == name] == [expected]
+    assert all(t["test"] != "accepted_values" for t in tests["model.shop.fct_orders"])
+
+
+@pytest.mark.parametrize("both", [True, False])
+def test_source_severity_uses_freshness_policy(both):
+    manifest = _manifest()
+    uid = "source.shop.raw.orders"
+    source = manifest["sources"][uid]
+    policy = source.pop("freshness") if both else {}
+    source.pop("freshness", None)
+    policy["warn_after"] = {"count": 1, "period": "hour"}
+    source["config"] = {"freshness": policy}
+    assert read_graph(manifest).tests[uid][0]["severity"] == (
+        "error" if both else "warn"
+    )
+
+
+def test_test_severity_survives_caps_and_extends_open_v2(demo, capsys):
+    uid, model = _model("wide", [])
+    nodes = {uid: model}
+    for i in range(14):
+        key, test = _generic_test("unique", uid, f"c{i}")
+        test["config"]["severity"] = "warn"
+        nodes[key] = test
+    for full in (False, True):
+        result = lineage_mod.compose({"nodes": nodes}, full=full)
+        tests = result.nodes[0]["tests"]
+        assert tests["count"] == 14
+        assert [t["severity"] for t in tests["items"]] == ["warn"] * (
+            14 if full else 12
+        )
+        assert result.elided_test_count == (0 if full else 2)
+    data = _lineage(demo, capsys)["data"]
+    item = next(
+        t for n in data["nodes"] for t in n["tests"]["items"] if t["kind"] == "generic"
+    )
+    validator = _open_validator()
+    strict = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.strict_schema()
+    )
+    for bad in (None, 1, {}):
+        item["severity"] = bad
+        assert not validator.is_valid(data)
+    item["severity"] = "future"
+    assert validator.is_valid(data) and not strict.is_valid(data)
+    del item["severity"]
+    assert validator.is_valid(data)
+    item["future"] = 1
+    assert validator.is_valid(data) and not strict.is_valid(data)
