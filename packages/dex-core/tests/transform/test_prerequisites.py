@@ -452,8 +452,8 @@ def test_new_fields_stay_inside_the_budget():
     assert completion.details[:2] == ["data.cold_verification", "data.prerequisites"]
 
 
-def _failed_with(message: str, manifest=None) -> dict:
-    [entry] = diagnose([(RPT, "error", message)], manifest or _manifest())
+def _failed_with(message: str, manifest=None, **kwargs) -> dict:
+    [entry] = diagnose([(RPT, "error", message)], manifest or _manifest(), **kwargs)
     return entry
 
 
@@ -515,3 +515,43 @@ def test_the_blocker_carries_the_missing_parent():
     [blocker] = completion.blockers
     assert blocker.missing_parent == "stg"
     assert blocker.next == "build: dex transform build --target dev"
+
+
+def test_a_missing_column_of_the_parent_claims_no_missing_parent():
+    entry = _failed_with("column stg.shipped_at does not exist")
+    assert "missing_parent" not in entry
+    assert entry["next"] == "repair: transform plan on rpt"
+
+
+def test_a_suggested_name_is_not_the_missing_relation():
+    entry = _failed_with('Table with name stgg does not exist! Did you mean "stg"?')
+    assert "missing_parent" not in entry
+
+
+def test_a_namesake_in_another_schema_is_not_the_missing_parent():
+    manifest = _manifest(
+        **{"source.proj.shop.stg": _node("source.proj.shop.stg", schema="raw")}
+    )
+    manifest["nodes"][OWN] = _node(OWN, schema="dev")
+    manifest["nodes"][RPT] = _node(RPT, OWN, "source.proj.shop.stg")
+    entry = _failed_with('relation "raw.stg" does not exist', manifest)
+    assert "missing_parent" not in entry
+    entry = _failed_with('relation "dev.stg" does not exist', manifest)
+    assert entry["missing_parent"] == "stg"
+
+
+def test_authorization_wording_keeps_the_repair_routes():
+    entry = _failed_with("Object 'DEV.STG' does not exist or not authorized.")
+    assert entry["missing_parent"] == "stg"
+    assert [option["kind"] for option in entry["options"]] == [
+        "build_parent",
+        "project_edit",
+    ]
+
+
+def test_the_parent_build_pointer_names_the_build_target():
+    entry = _failed_with('relation "ci.stg" does not exist', build_target="ci")
+    assert entry["missing_parent"] == "stg"
+    assert entry["build_target"] == "ci"
+    assert entry["next"] == "build: dex transform build --target ci"
+    assert "dex transform build --target ci" in _option(entry, "build_parent")["how"]

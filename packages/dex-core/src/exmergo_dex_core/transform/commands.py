@@ -6971,7 +6971,12 @@ def build(
             None,
             {
                 **_completion_inputs(
-                    engine, for_plan, for_plan_document, None, project
+                    engine,
+                    for_plan,
+                    for_plan_document,
+                    None,
+                    project,
+                    build_target=target,
                 ),
                 "cold": exc.report,
                 # Nothing ran, so nothing here reads a manifest of this tree.
@@ -7280,6 +7285,7 @@ def _build_project(
                 cold_report,
                 previous_run=previous_run,
                 orchestrated=orchestrated,
+                build_target=target,
             ),
         )
 
@@ -7558,6 +7564,7 @@ def _build_project(
             cold_report,
             previous_run=previous_run,
             orchestrated=orchestrated,
+            build_target=target,
         ),
     )
 
@@ -9215,6 +9222,7 @@ def _attach_prerequisites(
         edits=inputs.get("edits"),
         previous_run=inputs.get("previous_run"),
         install_dir=_install_dir(inputs.get("project")),
+        build_target=inputs.get("build_target"),
     )
     found.sort(
         key=lambda entry: (
@@ -9470,6 +9478,7 @@ def _completion_inputs(
     *,
     previous_run: dict[str, Any] | None = None,
     orchestrated: Any = None,
+    build_target: str | None = None,
 ) -> dict[str, Any]:
     """What the completion block reads beyond the result: the change it was
     asked to validate, the manifest's dependency edges (a skip's cause, a
@@ -9480,6 +9489,10 @@ def _completion_inputs(
         "project": project,
         "previous_run": previous_run,
         "orchestrated": orchestrated,
+        # The target this build read its parents from, resolved the way
+        # the build resolves it, so a missing parent's pointer names it
+        # rather than assuming dev (#1974).
+        "build_target": build_target or engine.config.dbt_target or "dev",
     }
     if cold_report is not None:
         inputs["cold"] = cold_report

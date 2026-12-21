@@ -304,6 +304,20 @@ _MISSING_RELATION = re.compile(
     re.IGNORECASE,
 )
 
+#: Snowflake says ``does not exist or not authorized`` for a missing object
+#: and for a missing grant alike, so that wording cannot drop the repair
+#: routes a grant fault needs (#1974).
+_AUTHORIZATION = re.compile(
+    r"not authorized|not authorised|permission|access denied"
+    r"|insufficient privilege",
+    re.IGNORECASE,
+)
+
+#: A suggestion names a relation the error is not about: DuckDB's ``Table
+#: with name stgg does not exist! Did you mean "stg"?`` reports ``stgg``
+#: missing, and only the clause before the suggestion says so.
+_SUGGESTION = re.compile(r"did you mean", re.IGNORECASE)
+
 
 def _missing_parent(
     unique_id: str,
@@ -319,11 +333,18 @@ def _missing_parent(
     Only a model, seed or snapshot parent counts: a missing source is the
     loader's to land, not a dev build's to make. The missing phrase must sit
     beside the parent's name or alias, so a column error that merely
-    mentions the parent does not claim it.
+    mentions the parent does not claim it. The occurrence must name the
+    relation itself: ``stg.shipped_at`` names a column of it, a name inside
+    a ``Did you mean`` suggestion is not the missing relation, and a
+    qualified ``raw.stg`` is a namesake in another schema where the
+    manifest knows the parent's own.
     """
 
     if not message:
         return None
+    suggestion = _SUGGESTION.search(message)
+    if suggestion is not None:
+        message = message[: suggestion.start()]
     for parent_id in graph.get(unique_id, []):
         if not parent_id.startswith(("model.", "seed.", "snapshot.")):
             continue
@@ -332,12 +353,31 @@ def _missing_parent(
         names = {
             str(parent.get(key) or _name_of(parent_id)) for key in ("alias", "name")
         }
+        qualifiers = {
+            str(parent[key]).lower()
+            for key in ("schema", "database")
+            if parent.get(key)
+        }
         for name in names:
             for match in re.finditer(
                 rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])",
                 message,
                 re.IGNORECASE,
             ):
+                # ``stg.shipped_at`` is a column reference, not the
+                # relation: the name is a qualifier there, not the tail.
+                if re.match(r"\.[A-Za-z_\"'`\[]", message[match.end() :]):
+                    continue
+                qualified = re.search(
+                    r"([A-Za-z0-9_]+)[.:][\"'`\[]?$",
+                    message[: match.start()],
+                )
+                if (
+                    qualified is not None
+                    and qualifiers
+                    and qualified.group(1).lower() not in qualifiers
+                ):
+                    continue
                 window = message[max(0, match.start() - 30) : match.end() + 50]
                 if _MISSING_RELATION.search(window):
                     return _label(parent_id, parent)
@@ -348,7 +388,9 @@ def _next(entry: Mapping[str, Any]) -> str | None:
     """The one line a truncating reader keeps: the command that repairs it."""
 
     if entry.get("missing_parent"):
-        return "build: dex transform build --target dev"
+        return (
+            f"build: dex transform build --target {entry.get('build_target') or 'dev'}"
+        )
     for option in entry.get("options") or ():
         if option.get("kind") == "project_override" and option.get("supported"):
             return f"repair: {option['repair']}"
@@ -444,9 +486,15 @@ def diagnose(
     edits: list[PlanEdit] | None = None,
     previous_run: dict[str, Any] | None = None,
     install_dir: str | None = None,
+    build_target: str | None = None,
 ) -> list[dict[str, Any]]:
     """One entry per failed node: ``(unique_id, status, message)`` in, the owner,
-    plan relation, historical context, what it blocks and repair routes out."""
+    plan relation, historical context, what it blocks and repair routes out.
+
+    ``build_target`` is the target the build read its parents from, so a
+    missing parent's pointer names that target rather than assuming dev:
+    a project whose configured target is ``ci`` reads ``ci`` (#1974).
+    """
 
     manifest = manifest or {}
     from .previous_build import node_context
@@ -501,23 +549,34 @@ def diagnose(
         missing_parent = _missing_parent(unique_id, message, graph, nodes)
         if missing_parent is not None:
             entry["missing_parent"] = missing_parent
+            entry["build_target"] = build_target or "dev"
         if owner != "unknown":
-            entry["options"] = (
-                [
+            if missing_parent is None:
+                entry["options"] = _options(
+                    unique_id, node, owner, nodes, macros, root, install_dir
+                )
+            else:
+                target = entry["build_target"]
+                entry["options"] = [
                     {
                         "kind": "build_parent",
                         "supported": True,
                         "how": (
                             f"{missing_parent} is a parent of {entry['node']} and "
-                            "its relation does not exist in dev, so this failure "
-                            "is not a defect in the model's SQL: build dev first "
-                            "(dex transform build --target dev), then build again"
+                            f"its relation does not exist in {target}, so this "
+                            "failure is not a defect in the model's SQL: build "
+                            f"{target} first (dex transform build --target "
+                            f"{target}), then build again"
                         ),
                     }
                 ]
-                if missing_parent is not None
-                else _options(unique_id, node, owner, nodes, macros, root, install_dir)
-            )
+                # Authorization wording covers a missing grant on an
+                # existing parent too, and a target build does not repair
+                # that: keep the usual routes beside the build (#1974).
+                if message and _AUTHORIZATION.search(message):
+                    entry["options"] += _options(
+                        unique_id, node, owner, nodes, macros, root, install_dir
+                    )
         if (pointer := _next(entry)) is not None:
             entry["next"] = pointer
         out.append(entry)
