@@ -1288,6 +1288,13 @@ _BEFORE_WHY = {
         "(no Dagster project, no Dex component, or an ejected location)"
     ),
     "pre_plan_load_failed": "the code location before the plan does not load",
+    "pre_plan_timed_out": (
+        "the code location before the plan did not load within its cap"
+    ),
+    "pre_plan_timed_out_unconfirmed": (
+        "the code location before the plan did not load within its cap, and "
+        "processes it started may still be running"
+    ),
     "pre_plan_graph_unread": (
         "the load of the code location before the plan wrote no graph file "
         "recording held-out cases"
@@ -1318,7 +1325,16 @@ def pre_plan_cases(
         scratch = copy.root.parent / "s"
         scratch.mkdir()
         outcome = run_load(location, scratch, timeout=LOAD_TIMEOUT_SECONDS)
-        if outcome.timed_out or outcome.returncode != 0:
+        if outcome.timed_out:
+            # The baseline load is not refused on, only noted, so what it left
+            # running has to reach the note: an unconfirmed cleanup is said in
+            # the warning rather than dropped with the timeout (#1840).
+            return None, (
+                "pre_plan_timed_out"
+                if outcome.cleanup_confirmed
+                else "pre_plan_timed_out_unconfirmed"
+            )
+        if outcome.returncode != 0:
             return None, "pre_plan_load_failed"
         graph_path = copy.root / PurePosixPath(schedule_path).parent / GRAPH_FILE
         try:
