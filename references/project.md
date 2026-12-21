@@ -621,13 +621,9 @@ model, seed or snapshot makes (a YAML snapshot's `relation:` included), every
 semantic model's `model:`, and every metric's inputs is an edge. A simple,
 cumulative or conversion metric reads the semantic model that owns each of its
 measures; a ratio or derived metric reads its input metrics; a measure with
-`create_metric: true` is a metric of its own. `above` and `below` (#1712) walk
-every edge, over adjacency built once, and `kinds=` narrows what they return: a
-caller asking about what dbt builds passes `references.BUILT_KINDS`. Both are
-version-aware: a `ref()` to a versioned model is an edge to the version it resolves
-to, named by its label, and the bare name is no node. `depth=` stops after that
-many edges. Each answer says whether it is `complete`, and names under
-`indeterminate` each `ref()` Dex could not read that could add a node to it. An input nothing declares is no guessed
+`create_metric: true` is a metric of its own. `ancestors_of` and `descendants_of`
+walk every edge, and `kinds=` narrows what they return: a caller asking about what
+dbt builds passes `references.BUILT_KINDS`. An input nothing declares is no guessed
 edge (`undeclared_metric_inputs`), and a metric type whose inputs Dex does not read
 is an unresolved reference.
 

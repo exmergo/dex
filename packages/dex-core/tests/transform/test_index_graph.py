@@ -78,7 +78,7 @@ def _index(root: Path) -> ReferenceIndex:
 def test_a_walk_up_reaches_the_source_a_model_reads(tmp_path: Path):
     index = _index(_project(tmp_path))
 
-    assert "raw.orders" in index.above("fct_orders").nodes
+    assert "raw.orders" in index.ancestors_of("fct_orders")
     assert index.graph_kind("raw.orders") == "source"
 
     gone = _index(
@@ -87,13 +87,13 @@ def test_a_walk_up_reaches_the_source_a_model_reads(tmp_path: Path):
             **{"models/stg_orders.sql": "select 1 as order_id\n"},
         )
     )
-    assert "raw.orders" not in gone.above("fct_orders").nodes
+    assert "raw.orders" not in gone.ancestors_of("fct_orders")
 
 
 def test_a_walk_down_reaches_the_semantic_model_and_its_metrics(tmp_path: Path):
     index = _index(_project(tmp_path))
 
-    below = index.below("fct_orders").nodes
+    below = index.descendants_of("fct_orders")
     assert {
         "semantic_model:orders",
         "metric:revenue",
@@ -107,7 +107,8 @@ def test_a_walk_down_reaches_the_semantic_model_and_its_metrics(tmp_path: Path):
     assert index.graph_kind("semantic_model:orders") == "semantic_model"
     assert index.graph_kind("metric:orders") == "metric"
 
-    assert index.below("unread").nodes == set()
+    unread = index.descendants_of("unread")
+    assert unread == {"unread"}
 
 
 def test_each_metric_edge_is_the_one_dbt_states(tmp_path: Path):
@@ -126,7 +127,7 @@ def test_each_metric_edge_is_the_one_dbt_states(tmp_path: Path):
         ("metric:orders", "metric:average_order_value", "metric_input"),
         ("metric:revenue", "metric:revenue_doubled", "metric_input"),
     }
-    assert index.above("metric:average_order_value", depth=1).nodes == {
+    assert index.parents_of("metric:average_order_value") == {
         "metric:revenue",
         "metric:orders",
     }
@@ -164,18 +165,23 @@ def test_every_node_carries_its_kind(tmp_path: Path):
         "semantic_model:orders": "semantic_model",
         "metric:revenue": "metric",
     }
-    assert "raw.orders" in index.above("orders_snapshot", depth=1).nodes
+    assert "raw.orders" in index.parents_of("orders_snapshot")
 
 
 def test_the_built_kinds_answer_as_the_ref_graph_did(tmp_path: Path):
     index = _index(_project(tmp_path))
 
-    assert index.above("fct_orders", kinds=BUILT_KINDS).nodes == {"stg_orders"}
-    assert index.below("stg_orders", kinds=BUILT_KINDS).nodes == {
+    assert index.ancestors_of("fct_orders", kinds=BUILT_KINDS) == {
+        "fct_orders",
+        "stg_orders",
+    }
+    assert index.descendants_of("stg_orders", kinds=BUILT_KINDS) == {
+        "stg_orders",
         "fct_orders",
         "unread",
     }
-    assert index.below("fct_orders", kinds=("metric",)).nodes == {
+    assert index.descendants_of("fct_orders", kinds=("metric",)) == {
+        "fct_orders",
         "metric:revenue",
         "metric:orders",
         "metric:order_count",
@@ -203,7 +209,8 @@ def test_a_source_read_outside_a_node_is_no_edge(tmp_path: Path):
         )
     )
 
-    assert index.below("raw.orders").nodes == {
+    assert index.descendants_of("raw.orders") == {
+        "raw.orders",
         "stg_orders",
         "fct_orders",
         "unread",
@@ -241,10 +248,9 @@ def test_a_semantic_model_on_a_version_lands_on_that_version(tmp_path: Path):
     edges = {(parent, child) for parent, child, _, _ in index.semantic_edges()}
     assert ("dim_customers.v2", "semantic_model:customers") in edges
     assert ("dim_customers.v1", "semantic_model:legacy_customers") in edges
-    assert "semantic_model:customers" in index.below("dim_customers_v2").nodes
-    assert (
-        "semantic_model:customers"
-        not in index.below("dim_customers_v2", kinds=BUILT_KINDS).nodes
+    assert "semantic_model:customers" in index.column_lineage({"dim_customers_v2"})
+    assert "semantic_model:customers" not in index.column_lineage(
+        {"dim_customers_v2"}, kinds=BUILT_KINDS
     )
 
 
@@ -257,8 +263,8 @@ def test_an_input_nothing_declares_is_unresolved_not_guessed(tmp_path: Path):
     )
     index = _index(_project(tmp_path, **{"models/semantic.yml": broken}))
 
-    assert index.above("metric:ghost_total", depth=1).nodes == set()
-    assert index.above("metric:ghost_ratio", depth=1).nodes == {"metric:revenue"}
+    assert index.parents_of("metric:ghost_total") == set()
+    assert index.parents_of("metric:ghost_ratio") == {"metric:revenue"}
     assert [
         (metric, kind, name)
         for metric, kind, name, _ in index.undeclared_metric_inputs()
@@ -279,7 +285,7 @@ def test_a_metric_type_dex_does_not_read_is_unresolved(tmp_path: Path):
     )
     index = _index(_project(tmp_path, **{"models/semantic.yml": odd}))
 
-    assert index.above("metric:future_metric", depth=1).nodes == set()
+    assert index.parents_of("metric:future_metric") == set()
     assert [
         (reference.owner, reference.note)
         for reference in index.indeterminate_for("metric")
@@ -301,7 +307,7 @@ def test_a_disabled_semantic_model_is_no_node(tmp_path: Path):
     index = _index(_project(tmp_path, **{"models/semantic.yml": disabled}))
 
     assert index.graph_kind("semantic_model:orders") is None
-    assert "semantic_model:orders" not in index.below("fct_orders").nodes
+    assert "semantic_model:orders" not in index.descendants_of("fct_orders")
 
 
 def test_a_semantic_model_is_a_kind_references_reports(tmp_path: Path):
@@ -390,9 +396,9 @@ def test_a_narrow_kind_filter_reads_a_yaml_snapshot_as_a_snapshot(tmp_path: Path
     index = _index(root)
 
     assert index.graph_kind("orders_history") == "snapshot"
-    assert "orders_history" in index.below("stg_orders", kinds=BUILT_KINDS).nodes
-    assert "orders_history" not in index.below("stg_orders", kinds=("model",)).nodes
-    assert "orders_history" in index.below("stg_orders", kinds=("snapshot",)).nodes
+    assert "orders_history" in index.descendants_of("stg_orders", kinds=BUILT_KINDS)
+    assert "orders_history" not in index.descendants_of("stg_orders", kinds=("model",))
+    assert "orders_history" in index.descendants_of("stg_orders", kinds=("snapshot",))
 
 
 def test_a_member_named_like_its_semantic_model_sits_on_its_own_line(
@@ -446,4 +452,4 @@ def test_an_entry_named_through_a_merge_key_keeps_its_place(tmp_path: Path):
         if hit.form == "definition"
     }
     assert definitions == {"revenue": 7, "orders": 9}
-    assert "metric:revenue" in index.below("fct_orders").nodes
+    assert "metric:revenue" in index.descendants_of("fct_orders")
