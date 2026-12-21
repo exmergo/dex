@@ -599,7 +599,14 @@ def test_a_new_test_that_is_a_case_refuses():
 
 
 @pytest.mark.parametrize(
-    "reason", ["pre_plan_not_loadable", "pre_plan_load_failed", "pre_plan_graph_unread"]
+    "reason",
+    [
+        "pre_plan_not_loadable",
+        "pre_plan_load_failed",
+        "pre_plan_graph_unread",
+        "pre_plan_timed_out",
+        "pre_plan_timed_out_unconfirmed",
+    ],
 )
 def test_where_the_location_before_the_plan_cannot_be_judged_each_case_is_noted(
     reason,
@@ -759,6 +766,47 @@ def test_each_way_the_second_load_fails_is_named(tmp_path, monkeypatch, load, br
         "ejected": "pre_plan_not_loadable",
     }[broken]
     assert olc.pre_plan_cases(*_location(root)) == (None, expected)
+
+
+@pytest.mark.parametrize(
+    ("cleanup_confirmed", "expected"),
+    [(True, "pre_plan_timed_out"), (False, "pre_plan_timed_out_unconfirmed")],
+)
+def test_a_second_load_that_runs_past_its_cap_keeps_its_cleanup_result(
+    tmp_path, monkeypatch, load, cleanup_confirmed, expected
+):
+    """The baseline load is noted, not refused on, so what it left running has
+    to reach the note instead of being dropped with the timeout (#1840)."""
+
+    root = _repo(tmp_path, monkeypatch)
+    load.graph = _document(_case(cc.BOTH_CADENCES))
+
+    def timed_out(location, scratch, *, timeout):
+        output = scratch / "load.out"
+        output.write_bytes(b"")
+        return olc.LoadOutcome(
+            returncode=None,
+            timed_out=True,
+            output=output,
+            cleanup_confirmed=cleanup_confirmed,
+        )
+
+    monkeypatch.setattr(olc, "run_load", timed_out)
+    assert olc.pre_plan_cases(*_location(root)) == (None, expected)
+
+
+def test_the_warning_for_an_unconfirmed_baseline_cleanup_says_processes_may_run():
+    checked = olc.held_out_check(
+        _document(_case(cc.BOTH_CADENCES)),
+        lambda: (None, "pre_plan_timed_out_unconfirmed"),
+    )
+    warning = " ".join(checked.warnings)
+    assert "may still be running" in warning
+    # The pair: a confirmed cleanup says only that the cap was run past.
+    confirmed = olc.held_out_check(
+        _document(_case(cc.BOTH_CADENCES)), lambda: (None, "pre_plan_timed_out")
+    )
+    assert "may still be running" not in " ".join(confirmed.warnings)
 
 
 # --- through `transform plan`, with a stand-in load --------------------------------
