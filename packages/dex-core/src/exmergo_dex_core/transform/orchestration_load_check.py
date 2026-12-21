@@ -1232,6 +1232,14 @@ _CASE_TEXT_KEPT = {
         "is in force, so it runs where dbt runs it"
     ),
 }
+_CASE_TEXT_NODE = {
+    "case_variant": (
+        "carries a tag matching a held-out tag only by case, which dbt's tag: "
+        "method matches on Windows, so the tag exclude would drop it and its "
+        "tests: the component uses per-test exclude selectors where possible "
+        "instead, which fails above 200 resources; remove the tag"
+    ),
+}
 
 
 def _tag_in_force(split: Mapping[str, Any]) -> bool:
@@ -1249,7 +1257,7 @@ def _case_line(case: Mapping[str, Any], tag_in_force: bool = True) -> str:
     kind = str(case.get("kind"))
     texts = _CASE_TEXT if tag_in_force else {**_CASE_TEXT, **_CASE_TEXT_KEPT}
     if kind == "case_variant" and case.get("node"):
-        texts = _CASE_TEXT
+        texts = _CASE_TEXT_NODE
     text = texts.get(kind, kind)
     return f"{case.get('unique_id')} {text.format(test_kind=case.get('test_kind'))}"
 
