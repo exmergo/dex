@@ -602,9 +602,15 @@ class _Builder:
         self._moves: list[tuple[str, str]] = []
         self._deletes: list[str] = []
         self._nodes = node_files(view)
-        self.lineage = (
-            index.column_lineage(self.roots, kinds=BUILT_KINDS) if self.roots else set()
-        )
+        #: The roots and every model, seed or snapshot below them, by the file
+        #: stem that builds each (a version by its own file, #1126), since the
+        #: rewrite edits files.
+        self.lineage = set(self.roots)
+        for root in self.roots:
+            self.lineage |= {
+                index.stem_of(node)
+                for node in index.below(root, kinds=BUILT_KINDS).nodes
+            }
         #: The versions of any versioned model the change reaches: the ones it
         #: names, and the ones built from a model in its lineage (#1126).
         self.in_scope = {
