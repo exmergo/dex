@@ -22,7 +22,9 @@ Rebalance by moving prefixes when one job becomes the long pole (each job
 prints its slowest tests and uploads JUnit timings). One prefix may not sit in
 two groups, which ``tests/test_ci_groups.py`` holds.
 
-Every group runs on every supported Python, and a job is held to five minutes
+Every group runs on the oldest and the newest supported Python on each push to
+a pull request, and on every supported Python in the merge queue (``PYTHONS``,
+``PER_PUSH`` and ``pythons_for`` below). A job is held to five minutes
 including setup (about a minute of checkout and sync), so each group is cut to
 at most about three minutes of tests on the slowest interpreter. The figures
 beside the groups below are seconds of test time from the 2026-11-09 run, the
@@ -565,11 +567,31 @@ GROUPS: dict[str, tuple[str, ...]] = {
 
 
 #: The parts the groups run in, one ci.yml job each: GitHub expands a job's
-#: matrix to at most 256 jobs, and every group runs on every supported Python.
+#: matrix to at most 256 jobs, and the merge queue runs every group on every
+#: supported Python.
 PARTS = ("engine", "orchestration")
-#: The Pythons every group runs on, as ci.yml's matrix lists them.
-PYTHONS = 4
+#: Every supported Python, oldest first. The merge queue runs every group on
+#: each, so the matrix limit is counted against all of them.
+PYTHONS = ("3.11", "3.12", "3.13", "3.14")
+#: The Pythons a push to a pull request runs every group on: the oldest and the
+#: newest supported, read from ``PYTHONS`` so a new Python moves the newest.
+PER_PUSH = (PYTHONS[0], PYTHONS[-1])
+#: The events that run only ``PER_PUSH``.
+PER_PUSH_EVENTS = ("pull_request",)
 MATRIX_LIMIT = 256
+
+
+def pythons_for(event: str | None) -> tuple[str, ...]:
+    """The Pythons ci.yml runs every group on for the GitHub ``event``.
+
+    Only a push to a pull request takes the pair. Every other event, the merge
+    queue's ``merge_group`` and any event this does not know, takes every
+    supported Python, so a typo or a new trigger costs runner time rather than
+    coverage. ``scripts/check_test_groups.py verify --event`` expects the same
+    set.
+    """
+
+    return PER_PUSH if event in PER_PUSH_EVENTS else PYTHONS
 
 
 def part_of(group: str) -> str:
