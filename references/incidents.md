@@ -205,8 +205,13 @@ missed run, so runs started by hand between two ticks never stand for a
 schedule and never shrink it. The clocks changing are read as Dagster reads
 them: a local time the zone skips (a clock moved forward) fires at the first
 instant after the gap, and one it repeats fires once, at its second
-occurrence, except on a cron firing every hour, which fires on both passes. The
-two day fields combine as Dagster's iterator combines them (#1941). A day field
+occurrence. An unrestricted cron firing every hour (`0 * * * *`) is placed at
+its minute past each UTC hour, as Dagster places it (#1943), so in
+`Australia/Lord_Howe`, whose clocks move half an hour, it holds one tick an
+hour across either change, at half past the local hour in standard time and
+on the local hour in daylight time; in a whole-hour zone that reading still
+fires on both passes of a repeated hour. The two day fields combine as
+Dagster's iterator combines them (#1941). A day field
 restricts nothing when one of its items is a bare `*`, or when it names every
 day it can (`*/1`, `1-31`, `0-6`) and the other day field holds a `*`;
 otherwise it restricts the days, `*/2` included. Where both restrict, a day
@@ -821,11 +826,11 @@ and takes each open incident to a cause, or to none.
   or grouping on a dimension is not traced, nor is a semantic model written
   inline under a model's `models:` entry, which the fingerprint does not read.
   Repo-only: no warehouse query.
-- **Priced.** The incident read prices its own statements first; the checks
-  are then priced together as one handshake before any probe runs, within
-  what the per-command ceiling has left after the read. Checks that do not
-  fit are offered (`scan_offered`, `price.checks.offered`), not asked for
-  again, and `data.spend` sums both phases.
+- **Priced.** The first confirmation quotes the incident read. Once Dex knows
+  which incidents are open, it prices their checks against the remaining command
+  budget. `cost.estimate` adds the estimates for the read and the checks that
+  ran. Checks that exceed the budget are offered (`scan_offered`,
+  `price.checks.offered`). `data.spend` sums what both phases billed.
 
 ## No value crosses into an incident
 

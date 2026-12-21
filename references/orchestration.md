@@ -442,7 +442,7 @@ jobs:
 |---|---|
 | `model` or `source` | What the entry is for: a model as dbt names it, one version of a versioned model by its label (`dim_customers.v2`, and the bare name for the version an unversioned `ref()` resolves to), a source as `<source name>.<table name>`. |
 | `trigger` | `on_cron`, `downstream` or `none` for a model; `observation` or `none` for a source. |
-| `cron`, `tz` | An `on_cron` entry's five-field cron and its IANA zone, both required. A model's `none` entry may name a `tz` too, the zone its freshness policy is read in. `tz` is the entry's one zone, read for its trigger and its freshness policy alike. |
+| `cron`, `tz` | An `on_cron` entry's five-field cron and its IANA zone, both required. A model's `none` entry may name a `tz` too, the zone its freshness policy is read in. `tz` is the entry's one zone, read for its trigger and its freshness policy alike. A `tz` not written as the IANA database lists it (`utc`) is refused, as a job's is. |
 | `freshness` | A model's only: `kind: materialized_by` with `deadline_cron` and `lower_bound_delta`, or `kind: materialized_within` with `fail_window`, an optional `warn_window`, and an optional `margin` (shown, applied to nothing). Durations are the declarations' grammar (`2h`). |
 | `probe` | An `observation` source's probe: `rung` (`metadata`, `pruned` or `scan`) and the `column` it reads, which `pruned` and `scan` need. |
 | `evidence` | Where the entry came from: `declaration` (with its `field`, and a `basis` of `business` or `capture`), `default` or `consumer`. |
@@ -461,7 +461,8 @@ model or source; `materialized_by` without `deadline_cron` or
 the component defines no asset for a dbt source to carry a policy; `on_cron`
 without `cron` or `tz`; a
 `cron` on any other trigger; a `tz` on a `downstream` or `observation` entry; a
-zone that is not an IANA name; a `tz` on a source entry; `observation` without a `probe`, or a `probe` on
+zone that is not an IANA name, or not written as the IANA database lists
+it; a `tz` on a source entry; `observation` without a `probe`, or a `probe` on
 anything else; `partitions` on a source entry, a `grain` other than `day` or
 `hour`, a `start` that is not a calendar day written `YYYY-MM-DD`, or a key
 `partitions` does not read; and any `{{` in the file, comments
@@ -706,11 +707,14 @@ and each probe's cost is under `probe_cost.sources`.
   included. An entry whose `fail_window` or `lower_bound_delta` is longer
   than a year is not judged, and a warning names it and says why; any other entry the judge cannot read is said in a warning
   as not judged. Neither is a refusal. Ticks are placed as
-  Dagster places them ("Deadlines", above), and a cron that ticks every
-  hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a
-  repeated hour. The two day fields combine as Dagster's iterator combines
-  them (#1941): a day field restricts nothing when one of its items is a bare
-  `*`, or when it names every day it can (`*/1`, `1-31`, `0-6`) and the other
+  Dagster places them ("Deadlines", above), and an unrestricted cron that
+  ticks every hour, however written (`*`, `0-23`, `*/1`), ticks at its
+  minute past each UTC hour (#1943), which in a whole-hour zone is both
+  passes of a repeated hour and across `Australia/Lord_Howe`'s half-hour
+  clock changes is one tick an hour with no gap. The two day fields combine
+  as Dagster's iterator combines them (#1941): a day field restricts nothing
+  when one of its items is a bare `*`, or when it names every day it can
+  (`*/1`, `1-31`, `0-6`) and the other
   day field holds a `*`, and where both restrict, either matching is enough.
   So `0 2 */2 * 1` ticks on every other day of the month or on a Monday, and
   `0 2 */2 * 0-6` on every other day of the month only. An entry Dex wrote is
@@ -1589,8 +1593,12 @@ and materializes nothing (#1887). The other tests such a name reaches still run
 naming `model` alone runs no test and still lets a model through. A job that
 reaches no held-out check is not built, nor its schedule, and the load logs it.
 A cron naming no day that
-exists (`0 3 31 2 *`, `0 3 31 4,6 *`) is refused by the reader, naming the job,
-since Dagster refuses a schedule on the 30th or 31st of February; one naming a
+exists (`0 3 31 2 *`, `0 3 31 4,6 *`) is refused by the reader, naming the job:
+one whose month is February alone and whose day is the 30th or the 31st alone
+(`0 3 31 2 MON`) because Dagster refuses that schedule when the code location
+loads, whatever the day of the week says, and one naming no day that exists
+with a bare `*` day of the week because it never fires, which Dagster itself
+accepts; one naming a
 day that exists with no tick in the coming year (`0 3 29 2 *`) is built and
 logged as never firing, which the load reads by whether the coming year
 holds a first tick, never by counting the year's ticks. A name Dagster
@@ -1812,12 +1820,14 @@ refused with the component's own words where Dex's own code refused; a
 duplicate asset key Dagster itself refused (its `DagsterInvalidDefinitionError`,
 raised in Dagster's own package) names the key and each file defining it;
 anything a project file raises (one of Dex's own error types, or Dagster's,
-included, and words that read like a duplicate-key refusal too) names its type,
-the file and the line, its message withheld as the plan's load check withholds
-it. Never a traceback. What the code location writes to stdout while it loads
-(a `print` at the top of a defs module, or the warning dbt logs when the
-held-out tests' tag selects nothing, through the logger dbt bound to stdout)
-goes to stderr, so the CLI's stdout stays its one JSON envelope. The load is the first thing the run does, after the cost
+included, and words that read like a duplicate-key refusal too, also where
+Dagster quotes them in a refusal of its own) names its type, the file and the
+line, its message withheld as the plan's load check withholds it. Never a
+traceback. What the code location writes to stdout while it loads
+(a `print` at the top of a defs module, the output of a process it starts or of
+native code, or the warning dbt logs when the held-out tests' tag selects
+nothing, through the logger dbt bound to stdout) goes to stderr, so the CLI's
+stdout stays its one JSON envelope. The load is the first thing the run does, after the cost
 preflight, which refuses before Dagster is imported; a load refusal therefore
 comes after Dex's own dbt steps (deps, a stale seed's reload).
 
