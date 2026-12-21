@@ -56,7 +56,6 @@ import ast
 import csv
 import logging
 from collections import defaultdict, deque
-from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -83,11 +82,17 @@ from .dbt_project import (
 from .dbt_project import load as load_project
 from .errors import RequestError
 from .node_ids import semantic_id
+from .project_graph import (
+    BUILT_KINDS,
+    GraphEdge,
+    Lineage,
+    ProjectGraph,
+    UnreadEdge,
+)
 from .results import Result, to_envelope
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Callable
 
     from . import envelope as env
     from .engine import DexEngine
@@ -109,17 +114,6 @@ KINDS = (
     "dimension",
     "measure",
 )
-
-#: The kinds of node the project graph holds (#1711), in the order dbt builds and
-#: reads them: a source is read by models, which semantic models read, which
-#: metrics read.
-GRAPH_KINDS = ("source", "seed", "snapshot", "model", "semantic_model", "metric")
-
-#: The kinds dbt builds into the warehouse. A caller asking about the models a
-#: change reaches (a plan's downstream, a placement, a lineage of SQL) walks with
-#: these, since a source is never built and a semantic model or metric builds no
-#: relation.
-BUILT_KINDS = ("model", "seed", "snapshot")
 
 #: What an edge is, named as ``explore lineage`` names a manifest's: a ``ref()``,
 #: a ``source()``, a semantic model's ``model:``, a metric's input.
@@ -152,9 +146,6 @@ _EDGE_FORMS = frozenset(
         "metric_input_metric",
     }
 )
-
-COMPLETE = "complete"
-INCOMPLETE = "incomplete"
 
 
 class Reference(BaseModel):
@@ -196,24 +187,6 @@ class Reference(BaseModel):
     #: inherits it through `include`. ``None`` where no versioned model is
     #: involved.
     versions: list[str] | None = None
-
-
-@dataclass(frozen=True)
-class Lineage:
-    """What one walk of the graph reached, and whether that is all of it.
-
-    ``nodes`` never holds the node the walk started from. ``completeness`` is
-    :data:`COMPLETE` unless something dex could not read could add a node:
-    each such reference is in ``indeterminate`` (a ``ref(var('x'))``, with its
-    path and line), and each version pin or Python model dex could not read is
-    a sentence in ``limits``. A reference that could only add a node already
-    reached is not one, so it does not make the answer incomplete.
-    """
-
-    nodes: frozenset[str]
-    completeness: str = COMPLETE
-    indeterminate: tuple[Reference, ...] = ()
-    limits: tuple[str, ...] = ()
 
 
 class ReferenceIndex:
@@ -261,7 +234,8 @@ class ReferenceIndex:
         self._node_paths: set[str] = set()
         #: Node -> its parents and node -> its children, every edge kind, by
         #: node id (a version by its label), built on first walk (#1712).
-        self._adjacency: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None
+        #: The graph the walks read (#1713), built on first use from the scan.
+        self._project_graph: ProjectGraph | None = None
         self._sqlglot_missing = False
         self._macro_args: list[tuple[str, int, str, str]] = []
         #: What each node in *this* project is, by node name. Packages are left
@@ -639,7 +613,7 @@ class ReferenceIndex:
         ``kinds`` narrows what is returned, never what the walk crosses.
         """
 
-        return self._lineage(node, up=True, depth=depth, kinds=kinds)
+        return self.graph().above(node, depth=depth, kinds=kinds)
 
     def below(
         self,
@@ -652,7 +626,7 @@ class ReferenceIndex:
         ``ref()`` it, and the semantic models and metrics on those. The other
         direction from :meth:`above`, read the same way."""
 
-        return self._lineage(node, up=False, depth=depth, kinds=kinds)
+        return self.graph().below(node, depth=depth, kinds=kinds)
 
     def node_id(self, name: str) -> str:
         """``name`` as a node of the walk: a version's file stem as its label,
@@ -713,125 +687,100 @@ class ReferenceIndex:
             return model.default_label
         return self.node_id(name)
 
-    def _lineage(
-        self,
-        node: str,
-        *,
-        up: bool,
-        depth: int | None,
-        kinds: tuple[str, ...] | None,
-    ) -> Lineage:
-        parents, children = self._graph()
-        step = parents if up else children
-        starts = self._starts(node)
-        distance = dict.fromkeys(starts, 0)
-        pending = deque(starts)
-        while pending:
-            current = pending.popleft()
-            if depth is not None and distance[current] >= depth:
-                continue
-            for neighbour in step.get(current, ()):
-                if neighbour not in distance:
-                    distance[neighbour] = distance[current] + 1
-                    pending.append(neighbour)
-        reached = set(distance) - set(starts)
-
-        def hides(where: str) -> bool:
-            """Whether an edge dex could not read, written in node ``where``,
-            could add a node to this answer. Going up, only what a walked node
-            reads can, and only where the walk would have gone on from it;
-            going down, any node not already reached may read one that was."""
-
-            if up:
-                return where in distance and (depth is None or distance[where] < depth)
-            # With a depth, an unread edge into a node already reached may be
-            # a shorter path to it, which brings more within the bound.
-            return where not in distance or (depth is not None and distance[where] > 1)
-
-        indeterminate = tuple(
-            reference
-            for reference in self._indeterminate
-            if reference.form in _EDGE_FORMS
-            and (reference.form != "source_call" or reference.path in self._node_paths)
-            and hides(self._node_of(reference))
-        )
-        limits = self._walk_limits(distance, up=up, hides=hides)
-        return Lineage(
-            nodes=frozenset(self._of_kinds(reached, kinds)),
-            completeness=INCOMPLETE if indeterminate or limits else COMPLETE,
-            indeterminate=indeterminate,
-            limits=limits,
-        )
-
-    def _starts(self, node: str) -> list[str]:
-        """The nodes a walk from ``node`` starts at."""
-
-        parents, children = self._graph()
-        if node in parents or node in children or node in self._graph_kinds:
-            return [node]
-        labels = mv.resolve(node, self.versions)
-        return list(labels) if labels is not None else [node]
-
-    def _node_of(self, reference: Reference) -> str:
-        """The node a reference is written in."""
-
-        return self.node_id(reference.owner or node_name(reference.path))
-
-    def _walk_limits(
-        self,
-        distance: dict[str, int],
-        *,
-        up: bool,
-        hides: Callable[[str], bool],
-    ) -> tuple[str, ...]:
-        """Why a walk may have missed a node that is not an unread reference:
-        a version pinned by an expression, and a Python model not read."""
-
-        limits: list[str] = []
-        for base, where in sorted(self._unread_pins.items()):
-            model = mv.lookup(self.versions, base)
-            reaches = up or any(
-                label in distance for label in (model.labels if model else [])
-            )
-            for site in where:
-                owner = self._unread_pin_owners.get(site)
-                node = owner or self.node_id(node_name(site.rpartition(":")[0]))
-                if reaches and hides(node):
-                    limits.append(
-                        f"{site} pins a version of '{base}' with an expression "
-                        "dex cannot read"
-                    )
-        limits.extend(
-            f"{path} is a Python model whose ref() and source() calls dex did not read"
-            for path in self._python_unread
-            if hides(self.node_id(node_name(path)))
-        )
-        return tuple(limits)
-
-    def _graph(self) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-        """Parents and children by node id, every edge kind, built once.
+    def graph(self) -> ProjectGraph:
+        """This project's graph (#1713), read from the scan and built once: the
+        nodes every walk crosses, by node id, and the edges dex could not read.
 
         A ``ref()`` to a versioned model's bare name is an edge to the versions
         the reading node's ``ref()`` calls resolve to (#1126), so the bare name
-        is never a node. A version pinned by an expression is no edge to any
-        version, and is named by the walk as a limit.
+        is never a node; a version's file stem and the bare name are aliases a
+        walk starts from. A version pinned by an expression is no edge to any
+        version, and is an unread edge bounded by that model's versions.
         """
 
-        if self._adjacency is None:
-            parents: dict[str, set[str]] = defaultdict(set)
-            children: dict[str, set[str]] = defaultdict(set)
-            versioned = {base.lower(): model for base, model in self.versions.items()}
-            for store in (self._model_refs, self._graph_parents):
-                for child, reads in store.items():
-                    node = self.node_id(child)
-                    for parent in reads:
-                        model = versioned.get(parent.lower()) if versioned else None
-                        for target in self._edge_targets(child, parent, model):
-                            if target != node:
-                                parents[node].add(target)
-                                children[target].add(node)
-            self._adjacency = (dict(parents), dict(children))
-        return self._adjacency
+        if self._project_graph is None:
+            self._project_graph = self._build_graph()
+        return self._project_graph
+
+    def _build_graph(self) -> ProjectGraph:
+        versioned = {base.lower(): model for base, model in self.versions.items()}
+        edges: list[GraphEdge] = []
+        for store in (self._model_refs, self._graph_parents):
+            for child, reads in store.items():
+                node = self.node_id(child)
+                for parent in reads:
+                    model = versioned.get(parent.lower()) if versioned else None
+                    kind = self._graph_edge_kinds.get((parent, child), "ref")
+                    edges.extend(
+                        GraphEdge(target, node, kind)
+                        for target in self._edge_targets(child, parent, model)
+                        if target != node
+                    )
+        names = (
+            {self.node_id(n) for n in self._node_kinds}
+            | set(self._graph_kinds)
+            | set(self.python_models())
+            | {e.parent for e in edges}
+            | {e.child for e in edges}
+        )
+        aliases: dict[str, list[str]] = {
+            stem: [label] for stem, label in self._version_labels.items()
+        }
+        for model in self.versions.values():
+            aliases[model.base] = list(model.labels)
+        return ProjectGraph(
+            {name: self.graph_kind(name) for name in names},
+            edges,
+            unread=self._unread_edges(),
+            aliases=aliases,
+        )
+
+    def _unread_edges(self) -> list[UnreadEdge]:
+        """Every edge dex could not read, placed in the node it is written in:
+        each unresolved ``ref()``, ``source()`` or metric input (a ``source()``
+        only in a node's own file, where a resolved one is an edge), each
+        version pinned by an expression, and each Python model not read."""
+
+        out = [
+            UnreadEdge(
+                node=self.node_id(reference.owner or node_name(reference.path)),
+                path=reference.path,
+                line=reference.line,
+                form=reference.form,
+                kind=reference.kind,
+            )
+            for reference in self._indeterminate
+            if reference.form in _EDGE_FORMS
+            and (reference.form != "source_call" or reference.path in self._node_paths)
+        ]
+        for base, where in sorted(self._unread_pins.items()):
+            model = mv.lookup(self.versions, base)
+            among = frozenset(model.labels) if model is not None else frozenset()
+            for site in where:
+                path, _, line = site.rpartition(":")
+                owner = self._unread_pin_owners.get(site)
+                out.append(
+                    UnreadEdge(
+                        node=owner or self.node_id(node_name(path)),
+                        path=path,
+                        line=int(line) if line.isdigit() else 1,
+                        form="version_pin",
+                        among=among,
+                        note=f"{site} pins a version of '{base}' with an "
+                        "expression dex cannot read",
+                    )
+                )
+        out.extend(
+            UnreadEdge(
+                node=self.node_id(node_name(path)),
+                path=path,
+                form="python_model",
+                note=f"{path} is a Python model whose ref() and source() calls "
+                "dex did not read",
+            )
+            for path in self._python_unread
+        )
+        return out
 
     def _edge_targets(
         self, child: str, parent: str, model: mv.VersionedModel | None
@@ -898,34 +847,6 @@ class ReferenceIndex:
             package = self._graph_packages.get(child)
             rows.extend((name, child, kind, package) for name in labels or [parent])
         return sorted(rows, key=lambda row: (row[1], row[0]))
-
-    def _of_kinds(
-        self,
-        nodes: set[str],
-        kinds: tuple[str, ...] | None,
-        *,
-        keep: set[str] | frozenset[str] = frozenset(),
-    ) -> set[str]:
-        """``nodes`` narrowed to those of ``kinds``, with ``keep`` always in.
-
-        Each node is judged by :meth:`graph_kind`, so a snapshot declared only
-        in YAML is a snapshot. A node the index read no definition of (a
-        package's model the scan could not see, a versioned model's base name)
-        counts as one dbt builds,
-        so asking for :data:`BUILT_KINDS` drops only sources, semantic models and
-        metrics, and answers exactly as the walk did before they were nodes.
-        """
-
-        if kinds is None:
-            return nodes
-        wanted = set(kinds)
-        built = bool(wanted & set(BUILT_KINDS))
-        out = set()
-        for node in nodes:
-            kind = self.graph_kind(node)
-            if node in keep or (kind in wanted if kind is not None else built):
-                out.add(node)
-        return out
 
     def node_reads(self) -> list[Reference]:
         """Every resolved ``ref()`` and ``source()`` call in this project's own
@@ -1011,7 +932,7 @@ class ReferenceIndex:
         if package is not None and self._project_defines(source):
             return
         self._model_refs[source].add(target)
-        self._adjacency = None
+        self._project_graph = None
 
     def _add_source_edge(self, source: str, child: str, package: str | None) -> None:
         """Record that node ``child`` reads source ``source`` (#1711), with the
@@ -1027,7 +948,7 @@ class ReferenceIndex:
             return
         self._graph_parents[child].add(parent)
         self._graph_edge_kinds.setdefault((parent, child), kind)
-        self._adjacency = None
+        self._project_graph = None
 
     def _project_defines(self, name: str) -> bool:
         """Whether this project, rather than an installed package, defines the
@@ -1858,7 +1779,7 @@ class ReferenceIndex:
             self._add_source_edge(target, owner, package)
         elif owner != target:
             self._model_refs[owner].add(target)
-            self._adjacency = None
+            self._project_graph = None
             for label in versions or ():
                 self._version_refs[owner].add(label)
 

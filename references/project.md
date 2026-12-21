@@ -47,7 +47,7 @@ implementation is complete rather than partial.
 `isinstance` rather than declared, so a format cannot claim a tier it has not
 implemented.
 
-Two protocols sit beside the tiers rather than in them.
+Three protocols sit beside the tiers rather than in them.
 
 `PlacingProject` is one, and reaching `reconcile`'s write path means implementing it
 as well as tier 3. Its three methods are `load()`, `edit_path()` and
@@ -57,6 +57,17 @@ as well as tier 3. Its three methods are `load()`, `edit_path()` and
 `SemanticCatalogProject` is the other, one method, `semantic_catalog()`, and it is
 what `explore semantic list --local` reads. It is described under
 [Reading the semantic layer twice](#reading-the-semantic-layer-twice-for-two-different-questions).
+
+`GraphProject` is the third, one method, `graph()`, which returns the project as a
+`ProjectGraph` (`exmergo_dex_core.project_graph`, #1713): each node by id and kind,
+each edge as `GraphEdge(parent, child, kind)`, and each edge the format could not
+read as an `UnreadEdge` (the node it is written in, its path and line, and where a
+format knows it, the nodes it could reach). `above` and `below` are methods of the
+graph, so a format with no files (an orchestrator's asset graph, say) supplies its
+nodes and edges and every walk, with the completeness it reports, is the same code
+as dbt's. dbt's format builds the graph from the reference index's scan, and
+`maintain`'s `TransformLayer.model_refs` is read from it. `GraphProjectContract`
+checks a format: hand it a project in which one model reads another.
 
 It is here because a *dbt project* happens to hold a semantic layer, not because
 a semantic layer is a project. A repository can have a layer and no
@@ -623,7 +634,9 @@ cumulative or conversion metric reads the semantic model that owns each of its
 measures; a ratio or derived metric reads its input metrics; a measure with
 `create_metric: true` is a metric of its own. `above` and `below` (#1712) walk
 every edge, over adjacency built once, and `kinds=` narrows what they return: a
-caller asking about what dbt builds passes `references.BUILT_KINDS`. Both are
+caller asking about what dbt builds passes `project_graph.BUILT_KINDS`. The walk
+belongs to the `ProjectGraph` the index builds (`ReferenceIndex.graph()`), which is
+what `GraphProject.graph()` returns for a dbt project. Both are
 version-aware: a `ref()` to a versioned model is an edge to the version it resolves
 to, named by its label, and the bare name is no node. `depth=` stops after that
 many edges. Each answer says whether it is `complete`, and names under

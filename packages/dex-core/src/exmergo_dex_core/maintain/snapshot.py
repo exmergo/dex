@@ -562,6 +562,29 @@ def warehouse_from_metadata(adapter: Adapter) -> WarehouseBaseline:
     return WarehouseBaseline(datasets=datasets)
 
 
+def _model_refs(view: DbtProjectView, models: set[str]) -> dict[str, list[str]]:
+    """What each of ``models`` reads that dbt builds, from the project graph
+    (#1713) rather than a second ``ref()`` pattern: a version is read by the
+    file it builds from (``dim_customers_v2``), so a ``ref()`` to a versioned
+    model's bare name lands on the version it resolves to, and a consumer in a
+    version's file is keyed by that file, as ``models`` is."""
+
+    from ..project_graph import BUILT_KINDS
+    from ..references import ReferenceIndex
+
+    index = ReferenceIndex(view, scan_packages=False)
+    graph = index.graph()
+    refs: dict[str, set[str]] = {}
+    for edge in graph.edges:
+        if graph.kind_of(edge.parent) not in (*BUILT_KINDS, None):
+            continue
+        child = index.stem_of(edge.child)
+        parent = index.stem_of(edge.parent)
+        if child in models and parent != child:
+            refs.setdefault(child, set()).add(parent)
+    return {model: sorted(reads) for model, reads in sorted(refs.items())}
+
+
 def transform_layer(view: DbtProjectView) -> TransformLayer:
     """Fingerprint the transformation layer from the project view.
 
@@ -582,7 +605,6 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
     models: list[str] = []
     model_paths: dict[str, str] = {}
     model_sources: dict[str, list[str]] = {}
-    model_refs: dict[str, list[str]] = {}
     for path, source in node_files(view).items():
         model = node_name(path)
         models.append(model)
@@ -593,14 +615,10 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
                 for name, table in SOURCE_PATTERN.findall(source.content)
             }
         )
-        ref_calls = sorted(
-            {name for name, *_ in REF_PATTERN.findall(source.content)} - {model}
-        )
         if source_calls:
             model_sources[model] = source_calls
-        if ref_calls:
-            model_refs[model] = ref_calls
     models.sort()
+    model_refs = _model_refs(view, set(models))
     sources: list[SourceTable] = []
     documents = yaml_documents(view)
     for parsed, path in documents:

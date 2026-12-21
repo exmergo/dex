@@ -94,6 +94,7 @@ __all__ = [
     "DeclaringProjectContract",
     "EditableProjectContract",
     "ExploreProjectContract",
+    "GraphProjectContract",
     "MaintainProjectContract",
     "PlacingProjectContract",
     "ProjectFactoryContract",
@@ -507,6 +508,72 @@ class SemanticCatalogContract(SemanticCatalogSourceContract):
             "the member is refused by name at the command rather than here. Drop "
             "this mixin if the format reads no semantic layer"
         )
+
+
+class GraphProjectContract:
+    """Opt-in, beside the tiers: the format supplies its project graph.
+
+    Mix in when your format implements :class:`~.project.GraphProject`::
+
+        class TestMyProject(GraphProjectContract, MaintainProjectContract):
+            def make_project(self): ...
+            def a_project_where_one_model_reads_another(self): ...
+
+    The hook returns ``(project, parent, child)``: a project of two models in
+    which ``child`` reads ``parent``, by their node ids. The assertions are about
+    what every walk relies on, so a format that passes reads ``above`` and
+    ``below`` exactly as dbt's does: an edge is walked in both directions, the
+    nodes it joins are nodes of the graph, and a graph with no unread edge
+    answers ``complete``.
+    """
+
+    def make_project(self):  # pragma: no cover - provided by the subclass
+        raise NotImplementedError
+
+    def a_project_where_one_model_reads_another(self):
+        # pragma: no cover - provided by the subclass
+        raise NotImplementedError
+
+    def test_the_format_declares_the_graph_channel(self) -> None:
+        from .project import GraphProject
+
+        assert isinstance(self.make_project(), GraphProject), (
+            "graph() is how a lineage question reaches a format, and it is "
+            "checked structurally; drop this mixin if the format reads no graph"
+        )
+
+    def test_an_edge_is_walked_both_ways(self) -> None:
+        from ..project_graph import COMPLETE
+
+        project, parent, child = self.a_project_where_one_model_reads_another()
+        graph = project.graph()
+        below = graph.below(parent)
+        above = graph.above(child)
+        assert child in below.nodes, f"below({parent!r}) missed {child!r}"
+        assert parent in above.nodes, f"above({child!r}) missed {parent!r}"
+        assert parent not in below.nodes and child not in above.nodes, (
+            "a walk never returns the node it started from"
+        )
+        assert below.completeness == above.completeness == COMPLETE, (
+            "two models and one written edge leave nothing unread: "
+            f"{below.indeterminate + above.indeterminate}, "
+            f"{below.limits + above.limits}"
+        )
+
+    def test_every_edge_joins_nodes_of_known_kinds(self) -> None:
+        from ..project_graph import GRAPH_KINDS
+
+        project, parent, child = self.a_project_where_one_model_reads_another()
+        graph = project.graph()
+        nodes = graph.nodes
+        for edge in graph.edges:
+            assert edge.parent in nodes and edge.child in nodes, edge
+        assert nodes.get(parent) == nodes.get(child) == "model", (
+            f"both ends of the edge are models: {nodes.get(parent)!r}, "
+            f"{nodes.get(child)!r}"
+        )
+        unknown = {kind for kind in nodes.values() if kind not in (*GRAPH_KINDS, None)}
+        assert not unknown, f"node kinds outside GRAPH_KINDS: {sorted(unknown)}"
 
 
 class MaintainProjectContract(ExploreProjectContract):

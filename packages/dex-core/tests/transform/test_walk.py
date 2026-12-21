@@ -17,12 +17,8 @@ from types import SimpleNamespace
 import pytest
 
 from exmergo_dex_core.dbt_project import load
-from exmergo_dex_core.references import (
-    BUILT_KINDS,
-    COMPLETE,
-    INCOMPLETE,
-    ReferenceIndex,
-)
+from exmergo_dex_core.project_graph import BUILT_KINDS, COMPLETE, INCOMPLETE
+from exmergo_dex_core.references import ReferenceIndex
 from exmergo_dex_core.transform import change_scope
 
 PROJECT = 'name: shop\nversion: "1.0.0"\nprofile: shop\n'
