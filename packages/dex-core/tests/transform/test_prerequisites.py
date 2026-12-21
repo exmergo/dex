@@ -450,3 +450,68 @@ def test_new_fields_stay_inside_the_budget():
     assert completion.cold.installed_edits_lost == 30
     assert completion.obligations.prose_population.count == 50
     assert completion.details[:2] == ["data.cold_verification", "data.prerequisites"]
+
+
+def _failed_with(message: str, manifest=None) -> dict:
+    [entry] = diagnose([(RPT, "error", message)], manifest or _manifest())
+    return entry
+
+
+def test_a_missing_parent_relation_names_the_dev_build_not_a_repair():
+    """#1974: a --for-plan build reads its parents from dev, so a parent
+    nobody built yet is not a defect in the child's SQL."""
+
+    entry = _failed_with(
+        'Catalog Error: Table with name stg does not exist! Did you mean "prod.stg"?'
+    )
+    assert entry["missing_parent"] == "stg"
+    assert entry["next"] == "build: dex transform build --target dev"
+    assert _option(entry, "build_parent")["supported"] is True
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        'relation "dev.stg" does not exist',
+        "Object 'DEV.STG' does not exist or not authorized.",
+        "Table 'dev.stg' does not exist",
+        "Table dev.stg doesn't exist.",
+        "Not found: Table proj:dev.stg was not found in location US",
+        "Table proj.dev.stg was not found in location US",
+        "[TABLE_OR_VIEW_NOT_FOUND] The table or view `dev.stg` cannot be found.",
+    ],
+)
+def test_each_warehouses_missing_relation_wording_names_the_parent(message):
+    assert _failed_with(message)["missing_parent"] == "stg"
+
+
+def test_a_column_error_that_mentions_the_parent_claims_no_missing_parent():
+    entry = _failed_with(
+        'Binder Error: Table "stg" does not have a column named "shipped_at"'
+    )
+    assert "missing_parent" not in entry
+    assert entry["next"] == "repair: transform plan on rpt"
+
+
+def test_a_missing_source_is_not_a_parent_a_dev_build_makes():
+    manifest = _manifest(
+        **{"source.proj.shop.orders": _node("source.proj.shop.orders")}
+    )
+    manifest["nodes"][RPT] = _node(RPT, "source.proj.shop.orders")
+    entry = _failed_with(
+        "Catalog Error: Table with name orders does not exist!", manifest
+    )
+    assert "missing_parent" not in entry
+
+
+def test_the_blocker_carries_the_missing_parent():
+    message = "Catalog Error: Table with name stg does not exist!"
+    nodes = [BuildNode(unique_id=RPT, name="rpt", status="error", message=message)]
+    completion = summarize_completion(
+        BuildEvidence(outcome=BuildOutcome.FAILED, nodes=nodes),
+        None,
+        prerequisites=diagnose([(RPT, "error", message)], _manifest()),
+    )
+    [blocker] = completion.blockers
+    assert blocker.missing_parent == "stg"
+    assert blocker.next == "build: dex transform build --target dev"

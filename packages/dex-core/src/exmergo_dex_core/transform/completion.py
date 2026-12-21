@@ -238,10 +238,15 @@ class Blocker(BaseModel):
     plan_relation: str | None = None
     previous_status: str | None = None
     message: str | None = None
+    #: The parent whose relation does not exist in dev, where the failure
+    #: names one (#1974): the model's SQL is not the defect, and ``next``
+    #: is the dev build that makes the parent.
+    missing_parent: str | None = None
     #: The one command that repairs it, kept ahead of the cut a truncating
     #: reader makes (#1229): `repair: dex transform repair <node>` for a
     #: package model the project can override, `repair: transform plan on
-    #: <path>` for the project's own.
+    #: <path>` for the project's own, `build: dex transform build --target
+    #: dev` where a parent's relation is missing (#1974).
     next: str | None = None
 
 
@@ -812,6 +817,7 @@ def _blockers(
                 diagnosed.get(n.unique_id, {}).get("previous_run", {}).get("status")
             ),
             message=(n.message[:_MESSAGE] if n.message else None),
+            missing_parent=diagnosed.get(n.unique_id, {}).get("missing_parent"),
             next=diagnosed.get(n.unique_id, {}).get("next"),
         )
         for n in failed

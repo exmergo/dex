@@ -26,6 +26,7 @@ supplied by the caller. Earlier statuses never revise the graph's plan relation.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from pathlib import PurePosixPath
 from typing import Any
@@ -291,9 +292,63 @@ def repair_command(name: str) -> str:
     return f"dex transform repair {name}"
 
 
+#: How the supported warehouses say a relation is not there, beside the
+#: relation's name (#1974): DuckDB's ``Table with name x does not exist``,
+#: Postgres' and Trino's ``relation "dev.x" does not exist``, Snowflake's
+#: ``Object 'DEV.X' does not exist``, BigQuery's ``Table p.d.x was not
+#: found`` and ``Not found: Table p:d.x``, Databricks' ``table or view
+#: `d.x` cannot be found``, ClickHouse's ``Table dev.x doesn't exist``.
+_MISSING_RELATION = re.compile(
+    r"does not exist|doesn't exist|was not found|not found|cannot be found"
+    r"|table_or_view_not_found|unknown table|no such table",
+    re.IGNORECASE,
+)
+
+
+def _missing_parent(
+    unique_id: str,
+    message: str | None,
+    graph: Mapping[str, list[str]],
+    nodes: Mapping[str, Any],
+) -> str | None:
+    """The parent whose relation the failure says is missing, if it names one.
+
+    A ``--for-plan`` build builds only the plan's models and reads their
+    parents from dev, so a parent nobody built yet fails the child with a
+    missing-relation error that is not a defect in the child's SQL (#1974).
+    Only a model, seed or snapshot parent counts: a missing source is the
+    loader's to land, not a dev build's to make. The missing phrase must sit
+    beside the parent's name or alias, so a column error that merely
+    mentions the parent does not claim it.
+    """
+
+    if not message:
+        return None
+    for parent_id in graph.get(unique_id, []):
+        if not parent_id.startswith(("model.", "seed.", "snapshot.")):
+            continue
+        parent = nodes.get(parent_id)
+        parent = parent if isinstance(parent, Mapping) else {}
+        names = {
+            str(parent.get(key) or _name_of(parent_id)) for key in ("alias", "name")
+        }
+        for name in names:
+            for match in re.finditer(
+                rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])",
+                message,
+                re.IGNORECASE,
+            ):
+                window = message[max(0, match.start() - 30) : match.end() + 50]
+                if _MISSING_RELATION.search(window):
+                    return _label(parent_id, parent)
+    return None
+
+
 def _next(entry: Mapping[str, Any]) -> str | None:
     """The one line a truncating reader keeps: the command that repairs it."""
 
+    if entry.get("missing_parent"):
+        return "build: dex transform build --target dev"
     for option in entry.get("options") or ():
         if option.get("kind") == "project_override" and option.get("supported"):
             return f"repair: {option['repair']}"
@@ -443,9 +498,25 @@ def diagnose(
             entry["path"] = posix(node["original_file_path"])
         if message:
             entry["message"] = message[:_MESSAGE]
+        missing_parent = _missing_parent(unique_id, message, graph, nodes)
+        if missing_parent is not None:
+            entry["missing_parent"] = missing_parent
         if owner != "unknown":
-            entry["options"] = _options(
-                unique_id, node, owner, nodes, macros, root, install_dir
+            entry["options"] = (
+                [
+                    {
+                        "kind": "build_parent",
+                        "supported": True,
+                        "how": (
+                            f"{missing_parent} is a parent of {entry['node']} and "
+                            "its relation does not exist in dev, so this failure "
+                            "is not a defect in the model's SQL: build dev first "
+                            "(dex transform build --target dev), then build again"
+                        ),
+                    }
+                ]
+                if missing_parent is not None
+                else _options(unique_id, node, owner, nodes, macros, root, install_dir)
             )
         if (pointer := _next(entry)) is not None:
             entry["next"] = pointer
