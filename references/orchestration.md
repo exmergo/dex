@@ -1817,12 +1817,14 @@ refused with the component's own words where Dex's own code refused; a
 duplicate asset key Dagster itself refused (its `DagsterInvalidDefinitionError`,
 raised in Dagster's own package) names the key and each file defining it;
 anything a project file raises (one of Dex's own error types, or Dagster's,
-included, and words that read like a duplicate-key refusal too) names its type,
-the file and the line, its message withheld as the plan's load check withholds
-it. Never a traceback. What the code location writes to stdout while it loads
-(a `print` at the top of a defs module, or the warning dbt logs when the
-held-out tests' tag selects nothing, through the logger dbt bound to stdout)
-goes to stderr, so the CLI's stdout stays its one JSON envelope. The load is the first thing the run does, after the cost
+included, and words that read like a duplicate-key refusal too, also where
+Dagster quotes them in a refusal of its own) names its type, the file and the
+line, its message withheld as the plan's load check withholds it. Never a
+traceback. What the code location writes to stdout while it loads
+(a `print` at the top of a defs module, the output of a process it starts or of
+native code, or the warning dbt logs when the held-out tests' tag selects
+nothing, through the logger dbt bound to stdout) goes to stderr, so the CLI's
+stdout stays its one JSON envelope. The load is the first thing the run does, after the cost
 preflight, which refuses before Dagster is imported; a load refusal therefore
 comes after Dex's own dbt steps (deps, a stale seed's reload).
 
