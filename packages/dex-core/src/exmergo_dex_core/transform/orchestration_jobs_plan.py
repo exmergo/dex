@@ -314,7 +314,9 @@ def reference_jobs(engine: Any, path: str) -> dict[str, str] | None:
             with contextlib.suppress(ScheduleFileError):
                 return {
                     job.name: _normalized(job.text)
-                    for job in load_schedule(newest.orchestration["derived"]).jobs
+                    for job in load_schedule(
+                        newest.orchestration["derived"], recorded=True
+                    ).jobs
                 }
     return None
 
@@ -512,6 +514,9 @@ def _reference_values(text: str) -> tuple[str, str, str] | None:
         lines = [f"- {lines[0]}", *(f"  {line}" for line in lines[1:])]
     indented = "".join(f"  {line}\n" for line in lines)
     try:
+        # Strict, not recorded: these values only compare against a live
+        # file's job, which can never hold a cron this version refuses, so
+        # a refused recorded cron reads as no match either way.
         (job,) = load_schedule("version: 1\nentries: []\njobs:\n" + indented).jobs
     except (ScheduleFileError, ValueError):
         return None
