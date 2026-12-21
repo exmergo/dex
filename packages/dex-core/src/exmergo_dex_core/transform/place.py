@@ -38,7 +38,7 @@ from sqlglot import expressions as exp
 
 from ..dbt_project import DbtProjectView, node_files, node_name
 from ..errors import RequestError
-from ..references import BUILT_KINDS, ReferenceIndex
+from ..references import BUILT_KINDS, Lineage, ReferenceIndex
 from .plans import EditKind, PlanEdit
 from .rewrite import RewriteError, output_columns, project_column_in_sql
 
@@ -142,8 +142,11 @@ def place(
             "`transform place` threads a column through models it can read"
         )
 
+    # A target is in its own lineage: one already upstream of the others can
+    # host the shared definition, the answer that needs no new model at all.
     ancestry = {
-        target: index.ancestors_of(target, kinds=BUILT_KINDS) for target in targets
+        target: _stems(index, index.above(target, kinds=BUILT_KINDS)) | {target}
+        for target in targets
     }
     common = set.intersection(*ancestry.values())
     reasoning: list[str] = []
@@ -206,7 +209,7 @@ def _lowest_eligible(
     lowest = [
         node
         for node in common
-        if not (index.descendants_of(node, kinds=BUILT_KINDS) - {node}) & common
+        if not _stems(index, index.below(node, kinds=BUILT_KINDS)) & common
     ]
     if not lowest:
         return None, "the targets' shared lineage has no lowest point dex could find"
@@ -251,6 +254,13 @@ def _projected(
         return None
 
 
+def _stems(index: ReferenceIndex, lineage: Lineage) -> set[str]:
+    """The file stems of the nodes a walk reached: placement edits files, so a
+    version is named by the file that builds it."""
+
+    return {index.stem_of(node) for node in lineage.nodes}
+
+
 def _path_between(index: ReferenceIndex, ancestor: str, target: str) -> list[str]:
     """One ``ref()`` path from ``ancestor`` down to ``target``, ancestor first.
 
@@ -267,7 +277,8 @@ def _path_between(index: ReferenceIndex, ancestor: str, target: str) -> list[str
     seen = {target}
     while frontier:
         route = frontier.pop(0)
-        for parent in sorted(index.parents_of(route[-1], kinds=BUILT_KINDS)):
+        parents = index.above(route[-1], depth=1, kinds=BUILT_KINDS)
+        for parent in sorted(_stems(index, parents)):
             if parent == ancestor:
                 return list(reversed([*route, parent]))
             if parent not in seen:
