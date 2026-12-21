@@ -69,6 +69,22 @@ as dbt's. dbt's format builds the graph from the reference index's scan, and
 `maintain`'s `TransformLayer.model_refs` is read from it. `GraphProjectContract`
 checks a format: hand it a project in which one model reads another.
 
+Which readers ask the graph, and which stay on the dbt format's own reading:
+
+- **Reads the graph:** `maintain`'s drift, through `TransformLayer.model_refs`.
+  It is the reader a format with no files reaches, so it reads what that format
+  supplies.
+- **Read the manifest, for what runs** (#1714): the walkers over dbt's
+  `child_map` in `transform build --verify` (downstream impact, finding
+  attribution) and in `transform test --mutate`. They walk test nodes and read
+  each node's compiled config, which only the manifest holds.
+- **Stay on `ReferenceIndex`:** every reader of a plan (change scope, placement,
+  propagation, retirement, toggles, grounding, the schedule's graph check),
+  since a plan is an edit to a format's files and a format with no files
+  receives none; and every reader of where a name is written (`references_to`,
+  `var()` reads, version pins), which is text a format with no files does not
+  have.
+
 It is here because a *dbt project* happens to hold a semantic layer, not because
 a semantic layer is a project. A repository can have a layer and no
 transformation project at all, and one that does is configured on the semantic
