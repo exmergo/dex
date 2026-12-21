@@ -440,6 +440,15 @@ def plan_reach(edits: Iterable[Any], manifest: Mapping[str, Any] | None) -> Reac
 def _children(
     manifest: Mapping[str, Any], nodes: Mapping[str, Any]
 ) -> dict[str, list[str]]:
+    """The children of each node as dbt compiled them: ``child_map``, else
+    each node's ``depends_on``.
+
+    The manifest's graph, not the project graph: the static graph answers
+    for a plan not yet applied and the manifest for what runs (#1714), and
+    this walks the nodes a ``--verify`` build's findings were raised on,
+    by ``unique_id``.
+    """
+
     child_map = manifest.get("child_map")
     if isinstance(child_map, Mapping) and child_map:
         return {str(k): [str(c) for c in v or ()] for k, v in child_map.items()}
