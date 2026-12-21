@@ -60,7 +60,8 @@ class ModelInput(NamedTuple):
     literal: str
     #: What the exploration cache is searched for: the relation a ``source()``
     #: declares, where the cache holds it (its ``identifier`` can differ from
-    #: the table name the model writes), otherwise ``name``.
+    #: the table name the model writes), otherwise the declared identifier's
+    #: bare name, or ``name`` where the source declares none.
     lookup: str = ""
 
     @property
@@ -1035,10 +1036,20 @@ def _pinned_to_sources(
 
 
 def _cached_relation(relation: str, known: list[str]) -> str:
-    """``relation`` where the cache holds it, otherwise ``""``, so an input
-    whose declared relation was never cached keeps the bare-name lookup."""
+    """``relation`` where the cache holds it, otherwise its bare name.
 
-    return relation if relation and match_identifier(relation, known) else ""
+    The bare name is the declared ``identifier``'s last part, not the name
+    the model writes: where the declared relation was never cached, looking
+    up by the table name could type the fixture from an unrelated table
+    that shares that name, so an ``identifier`` that differs from the name
+    must be looked up by itself and refuse when it is absent. Where the
+    identifier is the name itself, the bare name is the name, as before."""
+
+    if not relation:
+        return ""
+    if match_identifier(relation, known):
+        return relation
+    return relation.rsplit(".", 1)[-1]
 
 
 def _source_key(model_input: ModelInput) -> tuple[str, str]:
