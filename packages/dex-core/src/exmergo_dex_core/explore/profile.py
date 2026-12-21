@@ -529,7 +529,9 @@ def _is_numeric_card_or_phone_measure(
         return False
     if category not in (PIICategory.FINANCIAL, PIICategory.PHONE):
         return False
-    if not (_MEASURE_TOKEN_PATTERN.search(name) or name.endswith(_MEASURE_UNIT_SUFFIXES)):
+    if not (
+        _MEASURE_TOKEN_PATTERN.search(name) or name.endswith(_MEASURE_UNIT_SUFFIXES)
+    ):
         return False
     stripped = _SOFT_CARD_OR_PHONE_TOKEN.sub("_", name)
     for pattern, pat_category, _ in _PII_PATTERNS:

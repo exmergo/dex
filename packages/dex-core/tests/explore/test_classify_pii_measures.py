@@ -28,7 +28,9 @@ class TestClassifyPiiNumericMeasures(unittest.TestCase):
         for col, dtype in cases:
             with self.subTest(col=col, dtype=dtype):
                 flag, _provisional = classify_pii(col, dtype)
-                self.assertIsNone(flag, f"Expected {col} ({dtype}) not to be flagged, got {flag}")
+                self.assertIsNone(
+                    flag, f"Expected {col} ({dtype}) not to be flagged, got {flag}"
+                )
 
     def test_identifiers_and_string_columns_remain_flagged(self) -> None:
         cases = [
