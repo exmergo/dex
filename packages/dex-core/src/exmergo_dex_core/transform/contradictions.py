@@ -409,12 +409,11 @@ def _parent_verdict(
     return _Verdict("contradicted", said=said, signature=signature)
 
 
-def _lineage_names(graph: ReferenceIndex, name: str) -> set[str]:
-    """The node a ``ref()`` to ``name`` reaches and everything it reads, by
-    every name each answers to (a version by its label, its file and, for the
+def _lineage_names(graph: ReferenceIndex, node: str, name: str) -> set[str]:
+    """``node`` (the node ``name`` reaches) and everything it reads, by every
+    name each answers to (a version by its label, its file and, for the
     default version, its bare name), lowercased."""
 
-    node = graph.edge_node(name)
     nodes = graph.above(node, kinds=BUILT_KINDS).nodes | {node}
     return {s.lower() for n in nodes for s in graph.spellings(n)} | {name.lower()}
 
@@ -424,9 +423,12 @@ def _in_lineage(
 ) -> bool:
     """Whether any driver derives from the parent or feeds it."""
 
-    upstream = _lineage_names(graph, parent)
+    upstream = _lineage_names(graph, graph.edge_node(parent), parent)
     for driver in drivers:
-        if parent.lower() in _lineage_names(graph, driver):
+        # The version the model's own ref() reads (a `v=` pin included); one
+        # dex cannot name leaves this driver to the unsettled check.
+        node = graph.read_by(model, driver)
+        if node is not None and parent.lower() in _lineage_names(graph, node, driver):
             return True
         if driver.lower() in upstream:
             return True
@@ -546,7 +548,12 @@ def _unsettled(
     for driver in drivers:
         if driver.lower() in sources:
             continue
-        node = graph.edge_node(driver)
+        node = graph.read_by(model, driver)
+        if node is None:
+            return (
+                f"'{driver}' is a versioned model and dex cannot tell which of its "
+                "versions this model's ref() reads, so its lineage cannot be read"
+            )
         if graph.node_kind(node) is None and graph.package_node_kind(node) is None:
             return (
                 f"'{driver}' is not a SQL model of this project or an installed "

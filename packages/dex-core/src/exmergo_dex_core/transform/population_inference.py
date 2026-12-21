@@ -434,7 +434,10 @@ def draft_parent(
         """How many other candidates descend from this one."""
         if index is None:
             return 0
-        below = _named(index, index.below(candidate.model, kinds=BUILT_KINDS).nodes)
+        # A bare versioned name is drafted as its default version, so only that
+        # version's readers count (#1712's walk starts a bare name at all).
+        start = index.edge_node(candidate.model)
+        below = _named(index, index.below(start, kinds=BUILT_KINDS).nodes)
         return sum(
             1
             for other in candidates
@@ -456,16 +459,22 @@ def draft_parent(
     drivers = {d.lower() for d in reading.driving}
     drives = None
     if reading.driving:
-        drives = winner.model.lower() in drivers or (
-            index is not None
-            and any(
-                winner.model.lower()
-                in _named(
-                    index, index.above(index.edge_node(d), kinds=BUILT_KINDS).nodes
-                )
-                for d in reading.driving
-            )
-        )
+        drives = winner.model.lower() in drivers
+        if not drives and index is not None:
+            # Each driver is read at the version the model's own ref() reaches
+            # (a `v=` pin included); one dex cannot name leaves the answer open.
+            unnamed = False
+            for d in reading.driving:
+                node = index.read_by(model, d)
+                if node is None:
+                    unnamed = True
+                elif winner.model.lower() in _named(
+                    index, index.above(node, kinds=BUILT_KINDS).nodes
+                ):
+                    drives = True
+                    break
+            if not drives and unnamed:
+                drives = None
     return Draft(
         model=winner.model,
         key=winner.key,

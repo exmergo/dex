@@ -301,6 +301,10 @@ class ReferenceIndex:
         #: Versioned base name -> each `path:line` whose `ref()` pins a version
         #: with an expression dex cannot read (`v=var('x')`).
         self._unread_pins: dict[str, list[str]] = defaultdict(list)
+        #: Each of those ``path:line`` sites -> the node that reads through it,
+        #: where the file does not name it (a semantic model in a YAML file, a
+        #: YAML snapshot). A walk places an unread pin by this node.
+        self._unread_pin_owners: dict[str, str] = {}
 
         self._scan(view, package=None)
         if scan_packages:
@@ -678,6 +682,27 @@ class ReferenceIndex:
             names.add(model.base)
         return names
 
+    def read_by(self, reader: str, name: str) -> str | None:
+        """The node ``reader``'s ``ref()`` to ``name`` reaches, read from the
+        reader's own calls: for a versioned model, the one version they reach
+        (a ``v=`` pin included). ``None`` where they reach none, more than one,
+        or pin one dex cannot read, since no version can then be named."""
+
+        model = mv.lookup(self.versions, name)
+        if model is None:
+            return self.node_id(name)
+        stem = self.stem_of(self.node_id(reader))
+        if any(
+            self._unread_pin_owners.get(site, node_name(site.rpartition(":")[0]))
+            == stem
+            for site in self._unread_pins.get(model.base, ())
+        ):
+            return None
+        labels = [
+            label for label in self._version_refs.get(stem, ()) if label in model.labels
+        ]
+        return labels[0] if len(labels) == 1 else None
+
     def edge_node(self, name: str) -> str:
         """The node a ``ref()`` to ``name`` reaches: a versioned model's bare
         name as its default version, a version's stem as its label, anything
@@ -719,12 +744,16 @@ class ReferenceIndex:
 
             if up:
                 return where in distance and (depth is None or distance[where] < depth)
-            return where not in distance
+            # With a depth, an unread edge into a node already reached may be
+            # a shorter path to it, which brings more within the bound.
+            return where not in distance or (depth is not None and distance[where] > 1)
 
         indeterminate = tuple(
             reference
             for reference in self._indeterminate
-            if reference.form in _EDGE_FORMS and hides(self._node_of(reference))
+            if reference.form in _EDGE_FORMS
+            and (reference.form != "source_call" or reference.path in self._node_paths)
+            and hides(self._node_of(reference))
         )
         limits = self._walk_limits(distance, up=up, hides=hides)
         return Lineage(
@@ -765,8 +794,9 @@ class ReferenceIndex:
                 label in distance for label in (model.labels if model else [])
             )
             for site in where:
-                path = site.rpartition(":")[0]
-                if reaches and hides(self.node_id(node_name(path))):
+                owner = self._unread_pin_owners.get(site)
+                node = owner or self.node_id(node_name(site.rpartition(":")[0]))
+                if reaches and hides(node):
                     limits.append(
                         f"{site} pins a version of '{base}' with an expression "
                         "dex cannot read"
@@ -790,19 +820,22 @@ class ReferenceIndex:
         if self._adjacency is None:
             parents: dict[str, set[str]] = defaultdict(set)
             children: dict[str, set[str]] = defaultdict(set)
+            versioned = {base.lower(): model for base, model in self.versions.items()}
             for store in (self._model_refs, self._graph_parents):
                 for child, reads in store.items():
                     node = self.node_id(child)
                     for parent in reads:
-                        for target in self._edge_targets(child, parent):
+                        model = versioned.get(parent.lower()) if versioned else None
+                        for target in self._edge_targets(child, parent, model):
                             if target != node:
                                 parents[node].add(target)
                                 children[target].add(node)
             self._adjacency = (dict(parents), dict(children))
         return self._adjacency
 
-    def _edge_targets(self, child: str, parent: str) -> list[str]:
-        model = mv.lookup(self.versions, parent)
+    def _edge_targets(
+        self, child: str, parent: str, model: mv.VersionedModel | None
+    ) -> list[str]:
         if model is None:
             return [self.node_id(parent)]
         labels = set(model.labels)
@@ -1475,7 +1508,18 @@ class ReferenceIndex:
         model's versions names it as a limit.
         """
 
-        if package is not None or not target:
+        if not target:
+            return None
+        if package is not None:
+            # A package model reading this project's versioned model reaches a
+            # version too (#1712): the edge, never the reported occurrence, and
+            # never for a package model the project shadows (its edges are not
+            # the project's lineage, as on :meth:`_add_edge`).
+            reader = node_name(path)
+            if version != mv.UNREAD_VERSION and not self._project_defines(reader):
+                label = mv.ref_target(target, version, self.versions)
+                if label is not None:
+                    self._version_refs[reader].add(label)
             return None
         if version == mv.UNREAD_VERSION:
             model = mv.lookup(self.versions, target)
@@ -1790,11 +1834,14 @@ class ReferenceIndex:
                         )
                     )
             return
-        versions = self._snapshot_relation_versions(relation, target, package)
+        line = lines.peek(relation if isinstance(relation, str) else None)
+        versions = self._snapshot_relation_versions(
+            relation, target, package, site=f"{path}:{line}", owner=owner
+        )
         self._record(
             Reference(
                 path=path,
-                line=lines.peek(relation if isinstance(relation, str) else None),
+                line=line,
                 form="yaml_snapshot_relation",
                 kind="source" if "." in target else node_kinds.get(target, "model"),
                 name=target,
@@ -1816,20 +1863,32 @@ class ReferenceIndex:
                 self._version_refs[owner].add(label)
 
     def _snapshot_relation_versions(
-        self, relation: Any, target: str, package: str | None
+        self,
+        relation: Any,
+        target: str,
+        package: str | None,
+        *,
+        site: str,
+        owner: str | None,
     ) -> list[str] | None:
         """The version a YAML snapshot's ``relation: ref(...)`` reads: the one
         its ``v=`` pins, else the latest. ``None`` where the target is not a
-        versioned model of this project, or the pin names no version it has."""
+        versioned model of this project, or the pin names no version it has.
+        A pin dex cannot read is recorded at ``site`` like a SQL one, so a walk
+        through the snapshot names it."""
 
         if package is not None or not isinstance(relation, str):
             return None
-        if mv.lookup(self.versions, target) is None:
+        model = mv.lookup(self.versions, target)
+        if model is None:
             return None
         expression = relation if "{{" in relation else "{{ " + relation + " }}"
         call = next((c for c in jinja_calls(expression) if c.callee == "ref"), None)
         version = _written_version(expression, call) if call is not None else None
         if version == mv.UNREAD_VERSION:
+            self._unread_pins[model.base].append(site)
+            if owner is not None:
+                self._unread_pin_owners[site] = owner
             return None
         label = mv.ref_target(target, version, self.versions)
         # An empty list: the pin names a version the model does not have.
@@ -2130,9 +2189,10 @@ class ReferenceIndex:
             if version == mv.UNREAD_VERSION and model is not None:
                 # An unread pin reads some version: every version question
                 # names it, and the semantic model's edge lands on none.
-                self._unread_pins[model.base].append(
-                    f"{path}:{lines.peek(str(entry.get('model')))}"
-                )
+                site = f"{path}:{lines.peek(str(entry.get('model')))}"
+                self._unread_pins[model.base].append(site)
+                if node is not None:
+                    self._unread_pin_owners[site] = node
         if node is not None:
             self._record(
                 Reference(

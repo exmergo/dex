@@ -353,3 +353,162 @@ def test_removing_the_dynamic_ref_makes_downstream_complete(tmp_path):
     assert found is not None
     assert "rpt_dynamic" in found["models"]["stg_customers"]["models"]
     assert found["completeness"] == COMPLETE
+
+
+# --- review follow-ups (#2023) ----------------------------------------------------
+
+
+def test_a_package_model_reading_a_versioned_model_reaches_its_version(tmp_path):
+    root = _project(tmp_path, dynamic=False)
+    files = {
+        "dbt_packages/shared/dbt_project.yml": (
+            "name: shared\nversion: '1.0'\nconfig-version: 2\nmodel-paths: [models]\n"
+        ),
+        "dbt_packages/shared/models/pkg_customers.sql": (
+            "select * from {{ ref('dim_customers') }}\n"
+        ),
+    }
+    for relative, text in files.items():
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text(text, encoding="utf-8")
+    index = _index(root)
+
+    assert index.above("pkg_customers", depth=1).nodes == {"dim_customers.v2"}
+    assert "pkg_customers" in index.below("dim_customers.v2").nodes
+
+
+def test_a_yaml_snapshot_pinned_by_an_expression_is_a_limit(tmp_path):
+    root = _project(tmp_path, dynamic=False)
+    (root / "snapshots").mkdir()
+    (root / "snapshots/snapshots.yml").write_text(
+        "snapshots:\n  - name: customers_history\n"
+        "    relation: ref('dim_customers', v=var('which', 1))\n"
+        "    config: {unique_key: customer_id, strategy: check, check_cols: all}\n",
+        encoding="utf-8",
+    )
+    index = _index(root)
+
+    above = index.above("customers_history")
+    assert above.completeness == INCOMPLETE
+    assert any("snapshots.yml" in limit for limit in above.limits)
+    assert index.below("stg_customers").completeness == INCOMPLETE
+
+
+def test_a_semantic_model_pinned_by_an_expression_is_its_own_limit(tmp_path):
+    root = _project(tmp_path, dynamic=False)
+    (root / "models/marts/semantic.yml").write_text(
+        "semantic_models:\n  - name: customers\n"
+        "    model: ref('dim_customers', v=var('which', 1))\n"
+        "    entities:\n      - {name: customer, type: primary, expr: customer_id}\n",
+        encoding="utf-8",
+    )
+    index = _index(root)
+
+    above = index.above("semantic_model:customers")
+    assert above.nodes == frozenset()
+    assert above.completeness == INCOMPLETE
+    assert index.above("fct_orders").completeness == COMPLETE
+
+
+def test_an_unread_source_in_a_macro_leaves_a_walk_complete(tmp_path):
+    root = _project(tmp_path, dynamic=False)
+    (root / "macros").mkdir()
+    (root / "macros/pick.sql").write_text(
+        "{% macro pick() %}{{ source('raw', var('table')) }}{% endmacro %}\n",
+        encoding="utf-8",
+    )
+    index = _index(root)
+
+    assert index.below("stg_customers").completeness == COMPLETE
+
+
+def test_a_depth_limited_walk_down_counts_a_shorter_unread_path(tmp_path):
+    root = _project(tmp_path, versions=False, dynamic=False)
+    (root / "models/marts/rpt_far.sql").write_text(
+        "select * from {{ ref('fct_orders') }} "
+        "union all select * from {{ ref(var('also', 'stg_customers')) }}\n",
+        encoding="utf-8",
+    )
+    index = _index(root)
+
+    # rpt_far is two edges below stg_customers, but its unread ref() may read
+    # stg_customers directly, which would bring what reads rpt_far in reach.
+    assert index.below("stg_customers", depth=3).completeness == INCOMPLETE
+    assert index.below("stg_customers").completeness == COMPLETE
+
+
+def test_read_by_names_the_version_a_readers_ref_reaches(tmp_path):
+    root = _project(tmp_path, dynamic=False)
+    (root / "models/marts/rpt_pinned.sql").write_text(
+        "select * from {{ ref('dim_customers', v=var('which', 1)) }}\n",
+        encoding="utf-8",
+    )
+    index = _index(root)
+
+    assert index.read_by("rpt_legacy_customers", "dim_customers") == "dim_customers.v1"
+    assert index.read_by("fct_orders", "dim_customers") == "dim_customers.v2"
+    assert index.read_by("rpt_pinned", "dim_customers") is None
+    assert index.read_by("fct_orders", "int_orders") == "int_orders"
+
+
+def test_a_pinned_driver_is_checked_against_the_version_it_reads(tmp_path):
+    """A mart driven by ``ref('dim_customers', v=1)``, whose v1 reads
+    ``stg_legacy``, does not contradict a declared parent ``stg_legacy``: the
+    lineage is v1's, not the default version's."""
+
+    import yaml
+
+    from exmergo_dex_core.transform.drafting import draft
+
+    root = _project(tmp_path, dynamic=False)
+    (root / "models/staging/stg_legacy.sql").write_text(
+        "select customer_id from {{ source('raw', 'customers') }}\n", encoding="utf-8"
+    )
+    (root / "models/marts/dim_customers_v1.sql").write_text(
+        "select customer_id from {{ ref('stg_legacy') }}\n", encoding="utf-8"
+    )
+    (root / "models/marts/rpt_legacy.sql").write_text(
+        "select customer_id from {{ ref('dim_customers', v=1) }}\n", encoding="utf-8"
+    )
+    (root / "models/marts/rpt_legacy.yml").write_text(
+        yaml.safe_dump(
+            {
+                "version": 2,
+                "models": [
+                    {
+                        "name": "rpt_legacy",
+                        "config": {
+                            "meta": {
+                                "dex": {
+                                    "population": {
+                                        "parent": {
+                                            "model": "stg_legacy",
+                                            "key": {"customer_id": "customer_id"},
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    view = load(root)
+    files = {path: source.content for path, source in view.files.items()}
+    drafts, _ = draft(
+        ["rpt_legacy"],
+        files,
+        ["models"],
+        None,
+        dialect="duckdb",
+        prior={},
+        index=lambda: ReferenceIndex(load(root)),
+    )
+    found = [
+        c
+        for c in drafts["rpt_legacy"].get("contradictions") or []
+        if c["check"] == "population_parent"
+    ]
+    assert all(c.get("status") != "contradicted" for c in found), found
