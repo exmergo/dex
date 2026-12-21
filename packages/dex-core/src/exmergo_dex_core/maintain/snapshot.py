@@ -28,8 +28,8 @@ pass deemed safe to record.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
@@ -49,6 +49,9 @@ from ..dbt_project import (
 )
 from ..guards.pii_meta import entry_meta
 from ..model_versions import entry_variants, version_map
+
+if TYPE_CHECKING:
+    from ..project_graph import ProjectGraph
 
 #: The ``config.meta`` namespace a declaration lives under. The same string as
 #: ``transform.declarations.DEX_META_KEY``, restated rather than imported so
@@ -562,27 +565,57 @@ def warehouse_from_metadata(adapter: Adapter) -> WarehouseBaseline:
     return WarehouseBaseline(datasets=datasets)
 
 
-def _model_refs(view: DbtProjectView, models: set[str]) -> dict[str, list[str]]:
-    """What each of ``models`` reads that dbt builds, from the project graph
-    (#1713) rather than a second ``ref()`` pattern: a version is read by the
-    file it builds from (``dim_customers_v2``), so a ``ref()`` to a versioned
-    model's bare name lands on the version it resolves to, and a consumer in a
-    version's file is keyed by that file, as ``models`` is."""
+def model_refs_from_graph(
+    graph: ProjectGraph,
+    models: Iterable[str],
+    name_of: Callable[[str], str] = lambda node: node,
+) -> dict[str, list[str]]:
+    """``TransformLayer.model_refs`` as a project graph states it (#1713).
+
+    Each of ``models`` and the nodes it reads that are built (a model, seed or
+    snapshot, or a node of no known kind), each spelled by ``name_of``, which
+    turns a node id into the name ``models`` uses. A version pinned by an
+    expression dex could not read is a read of every version it could be:
+    drift traces a warehouse finding to the models it may reach, so a wider
+    list is the safe answer where a narrower one would be a guess.
+
+    A format implementing both :class:`~..adapters.project.GraphProject` and
+    ``transform_layer()`` fills ``model_refs`` from here, and
+    :class:`~..adapters.conformance.GraphProjectContract` checks the two agree.
+    """
 
     from ..project_graph import BUILT_KINDS
+
+    wanted = set(models)
+    built = (*BUILT_KINDS, None)
+    refs: dict[str, set[str]] = {}
+
+    def add(child: str, parent: str) -> None:
+        if graph.kind_of(parent) not in built:
+            return
+        name, read = name_of(child), name_of(parent)
+        if name in wanted and read != name:
+            refs.setdefault(name, set()).add(read)
+
+    for edge in graph.edges:
+        add(edge.child, edge.parent)
+    for unread in graph.unread:
+        for parent in sorted(unread.among or ()):
+            add(unread.node, parent)
+    return {model: sorted(reads) for model, reads in sorted(refs.items())}
+
+
+def _model_refs(view: DbtProjectView, models: set[str]) -> dict[str, list[str]]:
+    """What each of ``models`` reads that dbt builds, from the project graph
+    rather than a second ``ref()`` pattern: a version is read by the file it
+    builds from (``dim_customers_v2``), so a ``ref()`` to a versioned model's
+    bare name lands on the version it resolves to, and a consumer in a
+    version's file is keyed by that file, as ``models`` is."""
+
     from ..references import ReferenceIndex
 
     index = ReferenceIndex(view, scan_packages=False)
-    graph = index.graph()
-    refs: dict[str, set[str]] = {}
-    for edge in graph.edges:
-        if graph.kind_of(edge.parent) not in (*BUILT_KINDS, None):
-            continue
-        child = index.stem_of(edge.child)
-        parent = index.stem_of(edge.parent)
-        if child in models and parent != child:
-            refs.setdefault(child, set()).add(parent)
-    return {model: sorted(reads) for model, reads in sorted(refs.items())}
+    return model_refs_from_graph(index.graph(), models, index.stem_of)
 
 
 def transform_layer(view: DbtProjectView) -> TransformLayer:

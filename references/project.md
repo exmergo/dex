@@ -72,8 +72,11 @@ checks a format: hand it a project in which one model reads another.
 Which readers ask the graph, and which stay on the dbt format's own reading:
 
 - **Reads the graph:** `maintain`'s drift, through `TransformLayer.model_refs`.
-  It is the reader a format with no files reaches, so it reads what that format
-  supplies.
+  It is the reader a format with no files reaches. A format supplying both
+  `graph()` and `transform_layer()` fills `model_refs` from its graph with
+  `maintain.snapshot.model_refs_from_graph`, as dbt's does, and
+  `GraphProjectContract` checks that the two agree. A version pinned by an
+  expression is read there as every version it could be.
 - **Read the manifest, for what runs** (#1714): the walkers over dbt's
   `child_map` in `transform build --verify` (downstream impact, finding
   attribution) and in `transform test --mutate`. They walk test nodes and read

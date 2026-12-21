@@ -708,6 +708,10 @@ class ReferenceIndex:
         for store in (self._model_refs, self._graph_parents):
             for child, reads in store.items():
                 node = self.node_id(child)
+                if node.lower() in versioned:
+                    # A versioned model's unsuffixed file no version builds:
+                    # dbt reads it as no model, so it reads nothing.
+                    continue
                 for parent in reads:
                     model = versioned.get(parent.lower()) if versioned else None
                     kind = self._graph_edge_kinds.get((parent, child), "ref")
@@ -717,9 +721,15 @@ class ReferenceIndex:
                         if target != node
                     )
         names = (
-            {self.node_id(n) for n in self._node_kinds}
+            {
+                node
+                for node in map(self.node_id, self._node_kinds)
+                # The bare name of a versioned model is an alias, never a node,
+                # even where an unsuffixed file no version builds is on disk.
+                if node.lower() not in versioned
+            }
             | set(self._graph_kinds)
-            | set(self.python_models())
+            | {self.node_id(stem) for stem in self.python_models()}
             | {e.parent for e in edges}
             | {e.child for e in edges}
         )
@@ -728,6 +738,9 @@ class ReferenceIndex:
         }
         for model in self.versions.values():
             aliases[model.base] = list(model.labels)
+            # A label is a node; as an alias it is also found in any case, as
+            # a versioned model's base is.
+            aliases.update((label, [label]) for label in model.labels)
         return ProjectGraph(
             {name: self.graph_kind(name) for name in names},
             edges,
@@ -1356,7 +1369,10 @@ class ReferenceIndex:
                     ),
                 )
             )
-            if target:
+            # Only a node's own file is an edge: a ref() in a macro, a test or
+            # an analysis is read by whichever node calls it, never by a node
+            # named after that file, as a source() is not (#2024).
+            if target and path in self._node_paths:
                 self._add_edge(path, target, package=package)
             return
         if call.callee == "source":

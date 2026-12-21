@@ -508,3 +508,56 @@ def test_a_pinned_driver_is_checked_against_the_version_it_reads(tmp_path):
         if c["check"] == "population_parent"
     ]
     assert all(c.get("status") != "contradicted" for c in found), found
+
+
+# --- the graph's inventory (#2024 review) ---------------------------------------
+
+
+def test_a_ref_in_a_macro_is_no_edge_of_a_node_named_after_it(tmp_path):
+    root = _project(tmp_path, dynamic=False)
+    (root / "macros").mkdir()
+    # A macro file sharing a model's stem: its ref() is read by whoever calls
+    # the macro, never by the model of the same name.
+    (root / "macros/stg_customers.sql").write_text(
+        "{% macro orders() %}{{ ref('int_orders') }}{% endmacro %}\n",
+        encoding="utf-8",
+    )
+    index = _index(root)
+
+    assert "stg_customers" not in index.below("int_orders").nodes
+    assert index.above("stg_customers", kinds=BUILT_KINDS).nodes == frozenset()
+
+
+def test_a_version_label_starts_a_walk_in_any_case(tmp_path):
+    index = _index(_project(tmp_path, dynamic=False))
+
+    assert index.below("DIM_CUSTOMERS.v1").nodes == {"rpt_legacy_customers"}
+
+
+def test_an_unsuffixed_file_no_version_builds_is_no_node(tmp_path):
+    root = _project(tmp_path, dynamic=False)
+    (root / "models/marts/dim_customers.sql").write_text(
+        "select 1 as customer_id from {{ ref('stg_orders') }}\n", encoding="utf-8"
+    )
+    index = _index(root)
+
+    assert "dim_customers" not in index.graph().nodes
+    assert index.below("dim_customers", kinds=BUILT_KINDS).nodes == {
+        "fct_orders",
+        "rpt_legacy_customers",
+    }
+    assert "dim_customers" not in index.below("stg_orders").nodes
+
+
+def test_maintain_reads_a_pinned_version_as_every_version_it_could_be(tmp_path):
+    from exmergo_dex_core.maintain.snapshot import transform_layer
+
+    root = _project(tmp_path, dynamic=False)
+    (root / "models/marts/rpt_pinned.sql").write_text(
+        "select * from {{ ref('dim_customers', v=var('which', 1)) }}\n",
+        encoding="utf-8",
+    )
+    refs = transform_layer(load(root)).model_refs
+
+    assert refs["rpt_pinned"] == ["dim_customers_v1", "dim_customers_v2"]
+    assert refs["fct_orders"] == ["dim_customers_v2", "int_orders"]

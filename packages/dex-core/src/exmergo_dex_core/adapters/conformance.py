@@ -575,6 +575,23 @@ class GraphProjectContract:
         unknown = {kind for kind in nodes.values() if kind not in (*GRAPH_KINDS, None)}
         assert not unknown, f"node kinds outside GRAPH_KINDS: {sorted(unknown)}"
 
+    def test_maintain_reads_the_same_edge(self) -> None:
+        """A format that also supplies ``transform_layer()`` states the edge in
+        ``model_refs`` too: that is what ``maintain``'s drift reads to trace a
+        warehouse finding to the models on it, so a graph it disagrees with
+        would leave those models out. ``maintain.snapshot.model_refs_from_graph``
+        derives one from the other."""
+
+        project, parent, child = self.a_project_where_one_model_reads_another()
+        layer = getattr(project, "transform_layer", None)
+        if layer is None:
+            return
+        refs = layer().model_refs
+        assert parent in refs.get(child, []), (
+            f"the graph has {child!r} reading {parent!r}, and "
+            f"transform_layer().model_refs does not: {refs.get(child)!r}"
+        )
+
 
 class MaintainProjectContract(ExploreProjectContract):
     """Tier 2. Inherits every tier-1 assertion.
