@@ -555,3 +555,41 @@ def test_the_parent_build_pointer_names_the_build_target():
     assert entry["build_target"] == "ci"
     assert entry["next"] == "build: dex transform build --target ci"
     assert "dex transform build --target ci" in _option(entry, "build_parent")["how"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        'column "stg" does not exist',
+        'Referenced column "stg" not found in FROM clause!',
+        'column "rpt.stg" does not exist',
+    ],
+)
+def test_a_column_named_like_the_parent_claims_no_missing_parent(message):
+    entry = _failed_with(message)
+    assert "missing_parent" not in entry
+    assert entry["next"] == "repair: transform plan on rpt"
+
+
+def test_a_hyphenated_schema_qualifier_still_names_the_parent():
+    manifest = _manifest()
+    manifest["nodes"][OWN] = _node(OWN, schema="analytics-dev")
+    entry = _failed_with('relation "analytics-dev.stg" does not exist', manifest)
+    assert entry["missing_parent"] == "stg"
+
+
+def test_a_separately_quoted_namesake_is_not_the_missing_parent():
+    manifest = _manifest()
+    manifest["nodes"][OWN] = _node(OWN, schema="dev")
+    entry = _failed_with('relation "raw"."stg" does not exist', manifest)
+    assert "missing_parent" not in entry
+    entry = _failed_with('relation "dev"."stg" does not exist', manifest)
+    assert entry["missing_parent"] == "stg"
+
+
+def test_the_parent_build_pointer_shell_quotes_the_target():
+    entry = _failed_with('relation "dev.stg" does not exist', build_target="ci dev")
+    assert entry["next"] == "build: dex transform build --target 'ci dev'"
+    assert (
+        "dex transform build --target 'ci dev'" in _option(entry, "build_parent")["how"]
+    )

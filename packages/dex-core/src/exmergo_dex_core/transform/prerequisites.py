@@ -27,6 +27,7 @@ supplied by the caller. Earlier statuses never revise the graph's plan relation.
 from __future__ import annotations
 
 import re
+import shlex
 from collections.abc import Iterable, Mapping
 from pathlib import PurePosixPath
 from typing import Any
@@ -318,6 +319,14 @@ _AUTHORIZATION = re.compile(
 #: missing, and only the clause before the suggestion says so.
 _SUGGESTION = re.compile(r"did you mean", re.IGNORECASE)
 
+#: ``column "stg" does not exist`` names a column that happens to share the
+#: parent's name; building the parent cannot repair that reference. The
+#: guard covers one optional qualifier segment (``column "rpt.stg"``).
+_COLUMN_NAME = re.compile(
+    r"\bcolumn\s+(?:[\"'`\[]?[A-Za-z0-9_-]+[\"'`\]]?\s*[.:]\s*)?[\"'`\[]?$",
+    re.IGNORECASE,
+)
+
 
 def _missing_parent(
     unique_id: str,
@@ -368,8 +377,12 @@ def _missing_parent(
                 # relation: the name is a qualifier there, not the tail.
                 if re.match(r"\.[A-Za-z_\"'`\[]", message[match.end() :]):
                     continue
+                # ``column "stg" does not exist`` is a column sharing the
+                # parent's name, not the missing relation.
+                if _COLUMN_NAME.search(message[: match.start()]):
+                    continue
                 qualified = re.search(
-                    r"([A-Za-z0-9_]+)[.:][\"'`\[]?$",
+                    r"([A-Za-z0-9_-]+)[\"'`\]]?\s*[.:]\s*[\"'`\[]?$",
                     message[: match.start()],
                 )
                 if (
@@ -388,9 +401,8 @@ def _next(entry: Mapping[str, Any]) -> str | None:
     """The one line a truncating reader keeps: the command that repairs it."""
 
     if entry.get("missing_parent"):
-        return (
-            f"build: dex transform build --target {entry.get('build_target') or 'dev'}"
-        )
+        target = shlex.quote(str(entry.get("build_target") or "dev"))
+        return f"build: dex transform build --target {target}"
     for option in entry.get("options") or ():
         if option.get("kind") == "project_override" and option.get("supported"):
             return f"repair: {option['repair']}"
@@ -566,7 +578,7 @@ def diagnose(
                             f"its relation does not exist in {target}, so this "
                             "failure is not a defect in the model's SQL: build "
                             f"{target} first (dex transform build --target "
-                            f"{target}), then build again"
+                            f"{shlex.quote(str(target))}), then build again"
                         ),
                     }
                 ]
