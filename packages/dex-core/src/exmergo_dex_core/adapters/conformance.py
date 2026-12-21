@@ -534,6 +534,14 @@ class GraphProjectContract:
         # pragma: no cover - provided by the subclass
         raise NotImplementedError
 
+    def maintenance_name(self, node: str) -> str:
+        """The name ``transform_layer().model_refs`` uses for graph node
+        ``node``. The node id itself by default; a format whose layer names a
+        node otherwise (dbt names a version by its file, ``dim_v2``, where the
+        graph says ``dim.v2``) overrides it."""
+
+        return node
+
     def test_the_format_declares_the_graph_channel(self) -> None:
         from .project import GraphProject
 
@@ -577,19 +585,21 @@ class GraphProjectContract:
 
     def test_maintain_reads_the_same_edge(self) -> None:
         """A format that also supplies ``transform_layer()`` states the edge in
-        ``model_refs`` too: that is what ``maintain``'s drift reads to trace a
-        warehouse finding to the models on it, so a graph it disagrees with
-        would leave those models out. ``maintain.snapshot.model_refs_from_graph``
-        derives one from the other."""
+        ``model_refs`` too, in its own names (:meth:`maintenance_name`): that
+        is what ``maintain``'s drift reads to trace a warehouse finding to the
+        models on it, so a graph it disagrees with would leave those models
+        out. ``maintain.snapshot.model_refs_from_graph`` derives one from the
+        other."""
 
         project, parent, child = self.a_project_where_one_model_reads_another()
         layer = getattr(project, "transform_layer", None)
         if layer is None:
             return
         refs = layer().model_refs
-        assert parent in refs.get(child, []), (
+        reader, read = self.maintenance_name(child), self.maintenance_name(parent)
+        assert read in refs.get(reader, []), (
             f"the graph has {child!r} reading {parent!r}, and "
-            f"transform_layer().model_refs does not: {refs.get(child)!r}"
+            f"transform_layer().model_refs does not: {refs.get(reader)!r}"
         )
 
 

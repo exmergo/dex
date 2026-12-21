@@ -561,3 +561,79 @@ def test_maintain_reads_a_pinned_version_as_every_version_it_could_be(tmp_path):
 
     assert refs["rpt_pinned"] == ["dim_customers_v1", "dim_customers_v2"]
     assert refs["fct_orders"] == ["dim_customers_v2", "int_orders"]
+
+
+def test_a_pin_in_a_macro_is_no_read_of_a_node_named_after_it(tmp_path):
+    from exmergo_dex_core.maintain.snapshot import transform_layer
+
+    root = _project(tmp_path, dynamic=False)
+    (root / "macros").mkdir()
+    (root / "macros/int_orders.sql").write_text(
+        "{% macro pick() %}{{ ref('dim_customers', v=var('which', 1)) }}"
+        "{% endmacro %}\n",
+        encoding="utf-8",
+    )
+    view = load(root)
+
+    assert transform_layer(view).model_refs["int_orders"] == ["stg_orders"]
+    assert ReferenceIndex(view).below("dim_customers.v1").completeness == COMPLETE
+
+
+def test_an_unsuffixed_file_no_version_builds_reads_nothing(tmp_path):
+    from exmergo_dex_core.maintain.snapshot import transform_layer
+
+    root = _project(tmp_path, dynamic=False)
+    (root / "models/marts/dim_customers.sql").write_text(
+        "select * from {{ ref('dim_customers', v=var('which', 1)) }}\n",
+        encoding="utf-8",
+    )
+    view = load(root)
+
+    assert "dim_customers" not in transform_layer(view).model_refs
+    assert ReferenceIndex(view).below("dim_customers.v1").completeness == COMPLETE
+
+
+def test_a_package_model_pinning_by_an_expression_is_a_limit(tmp_path):
+    root = _project(tmp_path, dynamic=False)
+    files = {
+        "dbt_packages/shared/dbt_project.yml": (
+            "name: shared\nversion: '1.0'\nconfig-version: 2\nmodel-paths: [models]\n"
+        ),
+        "dbt_packages/shared/models/pkg_customers.sql": (
+            "select * from {{ ref('dim_customers', v=var('which', 1)) }}\n"
+        ),
+    }
+    for relative, text in files.items():
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text(text, encoding="utf-8")
+    index = _index(root)
+
+    below = index.below("dim_customers.v1")
+    assert below.completeness == INCOMPLETE
+    assert any("pkg_customers" in limit for limit in below.limits), below.limits
+    # A package's pin is the walk's limit, never one of the project's own.
+    assert "dim_customers" not in index.unread_version_pins()
+
+
+def test_the_prior_side_reads_its_driver_from_its_own_sql(tmp_path):
+    """The plan replaced the pinned driver: the prior side still reads v1."""
+
+    from exmergo_dex_core.transform import contradictions
+
+    root = _project(tmp_path, dynamic=False)
+    prior = "select customer_id from {{ ref('dim_customers', v=1) }}\n"
+    (root / "models/marts/rpt_legacy.sql").write_text(
+        "select customer_id from {{ ref('int_orders') }}\n", encoding="utf-8"
+    )
+    after = _index(root)
+    side = contradictions._Side(
+        reading=None,  # type: ignore[arg-type]
+        declared={},
+        files={"models/marts/rpt_legacy.sql": prior},
+    )
+
+    assert after.read_by("rpt_legacy", "dim_customers") is None
+    assert (
+        contradictions._read_by(after, side, ["models"], "rpt_legacy", "dim_customers")
+        == "dim_customers.v1"
+    )

@@ -279,6 +279,10 @@ class ReferenceIndex:
         #: where the file does not name it (a semantic model in a YAML file, a
         #: YAML snapshot). A walk places an unread pin by this node.
         self._unread_pin_owners: dict[str, str] = {}
+        #: Versions an unshadowed package model pins with an expression, as
+        #: ``(base, site, reader)``: a limit of the walk only, never one of the
+        #: project's own pins :meth:`unread_version_pins` reports (#2024).
+        self._package_unread_pins: list[tuple[str, str, str]] = []
 
         self._scan(view, package=None)
         if scan_packages:
@@ -744,7 +748,13 @@ class ReferenceIndex:
         return ProjectGraph(
             {name: self.graph_kind(name) for name in names},
             edges,
-            unread=self._unread_edges(),
+            # A versioned model's unsuffixed file no version builds is no node,
+            # so nothing it writes is unread lineage of one.
+            unread=[
+                edge
+                for edge in self._unread_edges()
+                if edge.node.lower() not in versioned
+            ],
             aliases=aliases,
         )
 
@@ -766,23 +776,33 @@ class ReferenceIndex:
             if reference.form in _EDGE_FORMS
             and (reference.form != "source_call" or reference.path in self._node_paths)
         ]
-        for base, where in sorted(self._unread_pins.items()):
+        # A pin is a node's only where that node's own file writes it, or where
+        # the scan placed it (a YAML snapshot's, a semantic model's): one in a
+        # macro, a test or an analysis is read by whoever calls it (#2024).
+        built = self._node_paths | set(self.python_models().values())
+        pins = [
+            (base, site, self._unread_pin_owners.get(site))
+            for base, where in sorted(self._unread_pins.items())
+            for site in where
+        ]
+        pins.extend((base, site, None) for base, site, _ in self._package_unread_pins)
+        for base, site, owner in pins:
             model = mv.lookup(self.versions, base)
             among = frozenset(model.labels) if model is not None else frozenset()
-            for site in where:
-                path, _, line = site.rpartition(":")
-                owner = self._unread_pin_owners.get(site)
-                out.append(
-                    UnreadEdge(
-                        node=owner or self.node_id(node_name(path)),
-                        path=path,
-                        line=int(line) if line.isdigit() else 1,
-                        form="version_pin",
-                        among=among,
-                        note=f"{site} pins a version of '{base}' with an "
-                        "expression dex cannot read",
-                    )
+            path, _, line = site.rpartition(":")
+            if owner is None and path not in built:
+                continue
+            out.append(
+                UnreadEdge(
+                    node=owner or self.node_id(node_name(path)),
+                    path=path,
+                    line=int(line) if line.isdigit() else 1,
+                    form="version_pin",
+                    among=among,
+                    note=f"{site} pins a version of '{base}' with an "
+                    "expression dex cannot read",
                 )
+            )
         out.extend(
             UnreadEdge(
                 node=self.node_id(node_name(path)),
@@ -1453,10 +1473,18 @@ class ReferenceIndex:
             # never for a package model the project shadows (its edges are not
             # the project's lineage, as on :meth:`_add_edge`).
             reader = node_name(path)
-            if version != mv.UNREAD_VERSION and not self._project_defines(reader):
-                label = mv.ref_target(target, version, self.versions)
-                if label is not None:
-                    self._version_refs[reader].add(label)
+            if self._project_defines(reader):
+                return None
+            if version == mv.UNREAD_VERSION:
+                model = mv.lookup(self.versions, target)
+                if model is not None:
+                    self._package_unread_pins.append(
+                        (model.base, f"{path}:{line}", reader)
+                    )
+                return None
+            label = mv.ref_target(target, version, self.versions)
+            if label is not None:
+                self._version_refs[reader].add(label)
             return None
         if version == mv.UNREAD_VERSION:
             model = mv.lookup(self.versions, target)

@@ -79,6 +79,29 @@ class TestDbtProjectGraph(GraphProjectContract):
         return self.make_project(), "orders", "revenue"
 
 
+class TestVersionedDbtProjectGraph(TestDbtProjectGraph):
+    """A versioned reader: the graph names it by label, maintain by its file."""
+
+    def make_project(self) -> DbtProject:
+        project = super().make_project()
+        models = project.project_dir / "models"
+        (models / "revenue.sql").unlink()
+        (models / "revenue_v1.sql").write_text(
+            "select * from {{ ref('orders') }}\n", encoding="utf-8"
+        )
+        (models / "revenue.yml").write_text(
+            "version: 2\nmodels:\n  - name: revenue\n    versions:\n      - v: 1\n",
+            encoding="utf-8",
+        )
+        return project
+
+    def a_project_where_one_model_reads_another(self):
+        return self.make_project(), "orders", "revenue.v1"
+
+    def maintenance_name(self, node: str) -> str:
+        return node.replace(".v", "_v")
+
+
 def test_a_fileless_format_answers_below_from_its_one_edge() -> None:
     project = _AssetGraphProject(["orders", "revenue"], [("orders", "revenue")])
     assert isinstance(project, GraphProject)

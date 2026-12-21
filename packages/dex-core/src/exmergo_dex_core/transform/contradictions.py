@@ -382,7 +382,13 @@ def _parent_verdict(
     said = ", ".join(drivers) or None
     if parent.lower() in {d.lower() for d in drivers}:
         return _Verdict("holds", said=said, signature=signature)
-    if graph is not None and _in_lineage(graph, parent, drivers, model):
+    if graph is not None and _in_lineage(
+        graph,
+        parent,
+        drivers,
+        model,
+        lambda d: _read_by(graph, side, model_paths, model, d),
+    ):
         return _Verdict("holds", said=said, signature=signature)
 
     def unknown(reason: str) -> _Verdict:
@@ -418,16 +424,53 @@ def _lineage_names(graph: ReferenceIndex, node: str, name: str) -> set[str]:
     return {s.lower() for n in nodes for s in graph.spellings(n)} | {name.lower()}
 
 
+def _read_by(
+    graph: ReferenceIndex,
+    side: _Side,
+    model_paths: list[str],
+    model: str,
+    driver: str,
+) -> str | None:
+    """The node ``driver`` is for this side of the model: a versioned model's
+    version as this side's own SQL pins it (the default where it pins none),
+    so the prior side is read from the prior SQL, never from the project the
+    plan leaves (#2024). ``None`` where this side's ref() pins an expression,
+    or a version the model does not declare."""
+
+    from ..model_versions import lookup, ref_target
+    from .model_versions import model_refs
+
+    if lookup(graph.versions, driver) is None:
+        return graph.node_id(driver)
+    path = model_sql_path(side.files, model_paths, model)
+    text = side.files.get(path) if path is not None else None
+    if text is None:
+        return graph.read_by(model, driver)
+    labels = {
+        ref_target(driver, version, graph.versions)
+        for name, version, _written in model_refs(text)
+        if name.lower() == driver.lower()
+    }
+    if not labels:
+        return graph.read_by(model, driver)
+    return next(iter(labels)) if len(labels) == 1 else None
+
+
 def _in_lineage(
-    graph: ReferenceIndex, parent: str, drivers: list[str], model: str
+    graph: ReferenceIndex,
+    parent: str,
+    drivers: list[str],
+    model: str,
+    read: Callable[[str], str | None],
 ) -> bool:
-    """Whether any driver derives from the parent or feeds it."""
+    """Whether any driver derives from the parent or feeds it. ``read`` names
+    the node each driver is for the side being judged."""
 
     upstream = _lineage_names(graph, graph.edge_node(parent), parent)
     for driver in drivers:
         # The version the model's own ref() reads (a `v=` pin included); one
         # dex cannot name leaves this driver to the unsettled check.
-        node = graph.read_by(model, driver)
+        node = read(driver)
         if node is not None and parent.lower() in _lineage_names(graph, node, driver):
             return True
         if driver.lower() in upstream:
@@ -548,7 +591,7 @@ def _unsettled(
     for driver in drivers:
         if driver.lower() in sources:
             continue
-        node = graph.read_by(model, driver)
+        node = _read_by(graph, side, model_paths, model, driver)
         if node is None:
             return (
                 f"'{driver}' is a versioned model and dex cannot tell which of its "
