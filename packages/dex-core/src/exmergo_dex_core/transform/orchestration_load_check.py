@@ -1849,7 +1849,9 @@ def check_code_location(
             copy.orchestration_dir, scratch, timeout=LOAD_TIMEOUT_SECONDS
         )
         after = _edited_digests(repo_root, dbt_dir, dbt_edits, orchestration_edits)
-        _refuse_moved(before, after)
+        # A load that ran past its cap is refused before the moved-file check:
+        # the load did not finish, so what it read is not the question, and a
+        # cleanup it could not confirm is the thing the operator has to know.
         if outcome.timed_out:
             capped = (
                 f"the code location at {path} did not load within the "
@@ -1863,6 +1865,7 @@ def check_code_location(
                 f"{capped}the cleanup could not confirm it stopped: processes it "
                 "started may still be running; the plan is not stored"
             )
+        _refuse_moved(before, after)
         if outcome.returncode != 0:
             reason = read_reason(outcome.output, copy.root)
             raise CodeLocationLoadError(
