@@ -1456,14 +1456,6 @@ def compose(
                 "plan): they are listed under plan.unplaced, not drawn; run `dbt "
                 "parse` after applying the plan to place them"
             )
-        if any(
-            node.raw.get("version") not in (None, "") for node in graph.nodes.values()
-        ):
-            notes.append(
-                "reached nodes are read from the manifest's graph, which follows "
-                "model versions; `transform plan`'s change_scope.downstream does not "
-                "yet, so the two can differ on this project"
-            )
 
     if newer_files:
         warnings.append(
