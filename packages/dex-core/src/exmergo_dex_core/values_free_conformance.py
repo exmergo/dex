@@ -1927,6 +1927,8 @@ class ValuesFreeContract:
         envelope = to_envelope(result)
         self.assert_no_sentinel(envelope.model_dump(mode="json"))
         assert _unknown_paths("coverage", envelope.data) == []
+        assert envelope.data["summary"]["tests"]["by_last_run"]["before_deadline"] == 1
+        assert envelope.data["models"][0]["last_run"]["before_deadline"] == 1
 
     def test_every_field_is_known(self, engine) -> None:
         outputs = {
