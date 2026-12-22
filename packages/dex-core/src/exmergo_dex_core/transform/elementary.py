@@ -1144,8 +1144,11 @@ def reaches_history_test(manifest: Mapping[str, Any], test: Mapping[str, Any]) -
 
 # The first projection is the UTC deadline. Later timestamps in the same
 # CTE bound the target day. Adapters spell the timestamp cast differently.
+# BigQuery's regexp_replace adds two raw string arguments after the timestamp.
 _DEADLINE = re.compile(
-    r"\bsla_deadline\s+as\s*\(\s*select\s+[^',]*'([^']+)'[^',]*\bas\s+deadline_utc\b",
+    r"\bsla_deadline\s+as\s*\(\s*select\s+[^',]*'"
+    r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}[^']*)'"
+    r"[^',]*(?:,\s*r'[^']*'[^',]*)*\bas\s+deadline_utc\b",
     re.IGNORECASE,
 )
 
@@ -1178,7 +1181,10 @@ def before_deadline(
 
     # The build may finish after the deadline even if this test did not.
     recorded = None
-    for timing in row.get("timing") or []:
+    timings = row.get("timing", [])
+    if not isinstance(timings, list):
+        return False
+    for timing in timings:
         if isinstance(timing, Mapping) and timing.get("name") == "execute":
             recorded = _utc(timing.get("completed_at"))
             break
@@ -1226,17 +1232,24 @@ def unchecked_tests(
     release_code = runtime.release_reason_code
     macros = manifest.get("macros") or {}
     found: dict[str, UncheckedReason] = {}
-    run = run or {}
-    metadata = run.get("metadata") or {}
-    invocation = metadata.get("invocation_id")
+    # Unusable timing evidence must not erase manifest-only exclusions.
+    run = run if isinstance(run, Mapping) else {}
+    metadata = run.get("metadata")
+    results = run.get("results")
     rows = {}
-    if invocation and invocation == (manifest.get("metadata") or {}).get(
-        "invocation_id"
+    generated_at = None
+    if (
+        isinstance(metadata, Mapping)
+        and isinstance(results, list)
+        and metadata.get("invocation_id")
+        and metadata["invocation_id"]
+        == (manifest.get("metadata") or {}).get("invocation_id")
     ):
+        generated_at = metadata.get("generated_at")
         rows = {
-            row.get("unique_id"): row
-            for row in run.get("results") or []
-            if isinstance(row, Mapping)
+            row["unique_id"]: row
+            for row in results
+            if isinstance(row, Mapping) and isinstance(row.get("unique_id"), str)
         }
     for uid, node in (manifest.get("nodes") or {}).items():
         if not isinstance(node, Mapping) or node.get("resource_type") != "test":
@@ -1266,7 +1279,7 @@ def unchecked_tests(
         elif uid in rows and before_deadline(
             manifest,
             {**rows[uid], "compiled_code": compiled},
-            metadata.get("generated_at"),
+            generated_at,
         ):
             found[str(uid)] = "before_deadline"
     return found

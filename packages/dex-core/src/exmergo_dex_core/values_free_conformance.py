@@ -363,6 +363,16 @@ _DECLARATION = (
 # Every result in the mode carries these.
 _COMMON = frozenset({"result_mode", "notes", "notes[]", "spend"})
 
+_RUN_STATUSES = (
+    "pass",
+    "fail",
+    "warn",
+    "error",
+    "skipped",
+    "not_run",
+    "before_deadline",
+)
+
 #: A ``maintain coverage`` resource record (#1280): names, counts and kinds read
 #: from the manifest. A generic test is named by the test it applies, never by
 #: its node name, which dbt builds from its arguments.
@@ -412,10 +422,7 @@ _COVERAGE_RESOURCE = (
     # Last run status (#1285): a status per test and counts per resource.
     "[].tests[].last_run",
     "[].last_run",
-    *(
-        f"[].last_run.{status}"
-        for status in ("pass", "fail", "warn", "error", "skipped", "not_run")
-    ),
+    *(f"[].last_run.{status}" for status in _RUN_STATUSES),
     # Recorded mutation strength (#1284): scores, counts and timestamps.
     "[].strength",
     *(
@@ -459,7 +466,6 @@ _COVERAGE_RESOURCE = (
     ),
 )
 _RATIO = ("", ".numerator", ".denominator", ".of")
-_RUN_STATUSES = ("pass", "fail", "warn", "error", "skipped", "not_run")
 _FACT_KINDS = (
     "grain",
     "key",
@@ -1886,7 +1892,10 @@ class ValuesFreeContract:
         found = inventory(
             manifest,
             full=True,
-            statuses={"test.shop.accepted": "fail"},
+            statuses={
+                "test.shop.accepted": "fail",
+                "test.shop.assert_status": "before_deadline",
+            },
             records={model: record},
             referenced=reads,
         )
