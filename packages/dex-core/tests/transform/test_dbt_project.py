@@ -1000,6 +1000,18 @@ def test_latest_spec_entries_need_an_enabled_semantic_model():
     )
     assert latest_spec_entries({"models": [{"name": "a", "semantic_model": {}}]}) == []
     assert latest_spec_entries({"models": "not a list"}) == []
+    assert latest_spec_entries({"models": 1}) == []
+    # Lists the YAML did not write as lists are read as empty, not iterated.
+    odd = {
+        "name": "x",
+        "semantic_model": {"enabled": True},
+        "columns": 1,
+        "metrics": True,
+        "derived_semantics": {"dimensions": 2},
+    }
+    assert latest_spec_entries({"models": [odd]}) == [
+        ("semantic_model", {"name": "x", "model": "ref('x')"})
+    ]
 
 
 def test_metric_inputs_reads_promoted_type_params_keys():

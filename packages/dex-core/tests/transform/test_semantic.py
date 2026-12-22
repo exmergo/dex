@@ -1812,7 +1812,60 @@ def test_a_latest_spec_definition_is_read_but_not_edited_in_place(
     assert rc == 1
     assert "nothing to remove" not in envelope["errors"][0]
     assert "models/staging/semantic.yml" in envelope["errors"][0]
-    assert "editor can lift out" in envelope["errors"][0]
+    assert "written under a model" in envelope["errors"][0]
+
+    # A replacement, with or without the path, is refused the same way rather
+    # than appending a top-level copy beside the nested one.
+    for extra in ({}, {"path": "models/staging/semantic.yml"}):
+        rc, envelope = _plan_definitions(
+            tmp_path,
+            capsys,
+            [
+                {
+                    "kind": "metric",
+                    "content": "name: revenue\ntype: simple\n"
+                    "type_params:\n  measure: order_total\n",
+                    **extra,
+                }
+            ],
+            "latest-update.json",
+            mode="update",
+        )
+        assert rc == 1, envelope
+        assert "written under a model" in envelope["errors"][0]
+
+
+def test_a_nested_simple_metric_is_no_measure_to_a_new_metric(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A latest-spec simple metric stands for a measure of its own name only for
+    lineage (#1790); an authored metric still cannot draw on it as a measure."""
+
+    (dbt_project_dir / "models" / "staging" / "semantic.yml").write_text(
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [
+            {
+                "kind": "metric",
+                "path": "models/staging/extra.yml",
+                "content": "name: gross\nlabel: Gross\ntype: simple\n"
+                "type_params:\n  measure: revenue\n",
+            }
+        ],
+        "placeholder.json",
+        mode="define",
+    )
+    assert rc == 1
+    assert "revenue" in envelope["errors"][0]
 
 
 def test_a_delete_entry_is_a_name_and_no_content(

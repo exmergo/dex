@@ -40,6 +40,7 @@ from ..dbt_project import (
     SourceFile,
     content_hash,
     document_semantic_entries,
+    latest_spec_entries,
     metric_inputs,
 )
 from ..yaml_spans import uses_anchors_or_aliases
@@ -137,9 +138,14 @@ def collect_namespace(documents: Iterable[Any]) -> SemanticNamespace:
     metrics: set[str] = set()
     measures: set[str] = set()
     for parsed in documents:
-        for kind, entry in document_semantic_entries(parsed):
-            if kind == "metric":
-                metrics.add(entry["name"])
+        for kind, entry in latest_spec_entries(parsed):
+            # A latest-spec semantic model's measures stand for its simple
+            # metrics, so only its name and the metrics' names are declared.
+            (metrics if kind == "metric" else semantic_models).add(entry["name"])
+        if not isinstance(parsed, dict):
+            continue
+        for entry in parsed.get("semantic_models") or []:
+            if not isinstance(entry, dict) or not entry.get("name"):
                 continue
             semantic_models.add(entry["name"])
             for measure in entry.get("measures") or []:
@@ -148,6 +154,9 @@ def collect_namespace(documents: Iterable[Any]) -> SemanticNamespace:
                 measures.add(measure["name"])
                 if measure.get("create_metric"):
                     metrics.add(measure["name"])
+        for entry in parsed.get("metrics") or []:
+            if isinstance(entry, dict) and entry.get("name"):
+                metrics.add(entry["name"])
     return SemanticNamespace(semantic_models, metrics, measures)
 
 
@@ -199,11 +208,13 @@ class SemanticDefinitions(NamedTuple):
 
     ``definitions`` is keyed by role and name; ``skipped`` lists every YAML
     file that did not parse, so a name that reads as absent can be told apart
-    from one the read could not see.
+    from one the read could not see. ``nested`` names the definitions written
+    under a model in dbt's latest YAML spec, which this editor cannot address.
     """
 
     definitions: dict[DefinitionKey, tuple[str, dict[str, Any]]]
     skipped: list[SkippedSemanticFile]
+    nested: frozenset[DefinitionKey] = frozenset()
 
 
 def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
@@ -227,6 +238,7 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
 
     definitions: dict[DefinitionKey, tuple[str, dict[str, Any]]] = {}
     skipped: list[SkippedSemanticFile] = []
+    nested: set[DefinitionKey] = set()
     for source in view.files.values():
         if not source.path.endswith((".yml", ".yaml")):
             continue
@@ -241,7 +253,10 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
             continue
         for kind, entry in document_semantic_entries(parsed):
             definitions[(kind, entry["name"])] = (source.path, entry)
-    return SemanticDefinitions(definitions, skipped)
+        nested.update(
+            (kind, entry["name"]) for kind, entry in latest_spec_entries(parsed)
+        )
+    return SemanticDefinitions(definitions, skipped, frozenset(nested))
 
 
 def _unreadable_note(skipped: Sequence[SkippedSemanticFile]) -> str:
@@ -856,6 +871,16 @@ def splice_definitions(
     targets: list[tuple[str, DefinitionEdit]] = []
     for definition in definitions:
         current = on_disk.definitions.get((definition.kind, definition.name))
+        if current is not None and (definition.kind, definition.name) in on_disk.nested:
+            # dbt's latest spec (#1790): written under a model, where neither a
+            # removal nor a replacement can reach it, and a top-level copy would
+            # declare the name twice.
+            raise EditValidationError(
+                f"{definition.kind} '{definition.name}' is written under a model in "
+                f"'{current[0]}' (dbt's latest YAML spec), and this editor writes "
+                "only top-level semantic_models and metrics; change it there with "
+                "--edits-file"
+            )
         if definition.op is EditOp.DELETE:
             if current is None:
                 raise EditValidationError(

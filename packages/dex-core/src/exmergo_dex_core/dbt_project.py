@@ -153,7 +153,7 @@ def stale_semantic_files(project: Path | str) -> list[str]:
                 or any(
                     isinstance(model, dict)
                     and {"semantic_model", "metrics"} & model.keys()
-                    for model in parsed.get("models") or []
+                    for model in _list_of(parsed.get("models"))
                 )
             ):
                 stale.append(path.relative_to(root).as_posix())
@@ -1443,7 +1443,7 @@ def latest_spec_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
     if not isinstance(parsed, dict):
         return []
     entries: list[tuple[str, dict[str, Any]]] = []
-    for model in parsed.get("models") or []:
+    for model in _list_of(parsed.get("models")):
         if not isinstance(model, dict) or not isinstance(model.get("name"), str):
             continue
         semantic = model.get("semantic_model")
@@ -1451,12 +1451,19 @@ def latest_spec_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
             continue
         metrics = [
             metric
-            for metric in model.get("metrics") or []
+            for metric in _list_of(model.get("metrics"))
             if isinstance(metric, dict) and metric.get("name")
         ]
         entries.append(("semantic_model", _latest_semantic_model(model, metrics)))
         entries.extend(("metric", metric) for metric in metrics)
     return entries
+
+
+def _list_of(value: Any) -> list[Any]:
+    """``value`` if the YAML wrote a list there, else nothing: a hand-written
+    file with ``models: 1`` must not stop the reader."""
+
+    return value if isinstance(value, list) else []
 
 
 def _latest_semantic_model(
@@ -1478,7 +1485,7 @@ def _latest_semantic_model(
         entry["primary_entity"] = model["primary_entity"]
     entities: list[dict[str, Any]] = []
     dimensions: list[dict[str, Any]] = []
-    for column in model.get("columns") or []:
+    for column in _list_of(model.get("columns")):
         if not isinstance(column, dict) or not isinstance(column.get("name"), str):
             continue
         entity = _column_element(column, "entity")
@@ -1490,7 +1497,7 @@ def _latest_semantic_model(
     derived = model.get("derived_semantics")
     derived = derived if isinstance(derived, dict) else {}
     for bucket, key in ((entities, "entities"), (dimensions, "dimensions")):
-        for item in derived.get(key) or []:
+        for item in _list_of(derived.get(key)):
             if isinstance(item, dict) and isinstance(item.get("name"), str):
                 bucket.append(_with_granularity(dict(item), item.get("granularity")))
     measures = [

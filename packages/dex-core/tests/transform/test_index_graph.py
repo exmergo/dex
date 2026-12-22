@@ -203,6 +203,42 @@ def test_latest_spec_definitions_point_at_the_lines_that_wrote_them(tmp_path: Pa
     assert line("average_order_value", "metric", "definition") == 20
 
 
+def test_latest_spec_definitions_are_found_under_their_own_model(tmp_path: Path):
+    # An input that names a nested metric before it, and a semantic model named
+    # like its model, must not lend their lines to the definitions.
+    semantic = """\
+version: 2
+metrics:
+  - name: revenue_doubled
+    type: derived
+    expr: revenue * 2
+    input_metrics: [revenue]
+models:
+  - name: fct_orders
+    semantic_model:
+      enabled: true
+      name: fct_orders
+    columns:
+      - name: order_id
+        entity: primary
+    metrics:
+      - {name: revenue, type: simple, agg: sum, expr: amount}
+"""
+    index = _index(_project(tmp_path, **{"models/semantic.yml": semantic}))
+
+    def line(name: str, kind: str) -> int:
+        (hit,) = [
+            ref
+            for ref in index.references_to(name, kind)[0]
+            if ref.path == "models/semantic.yml" and ref.form == "definition"
+        ]
+        return hit.line
+
+    assert line("fct_orders", "semantic_model") == 11
+    assert line("revenue", "metric") == 16
+    assert line("revenue_doubled", "metric") == 3
+
+
 def test_every_node_carries_its_kind(tmp_path: Path):
     root = _project(
         tmp_path,

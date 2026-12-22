@@ -1735,6 +1735,7 @@ class ReferenceIndex:
         # document order rather than at its first occurrence every time.
         trackers: dict[str, _ScalarLines] = {}
         ordinals: dict[tuple[str, str], int] = defaultdict(int)
+        nested_under: tuple[str, str] | None = None
         for kind, entry, raw_path in semantic_yaml_entries(view):
             path = f"{prefix}{raw_path}"
             lines = trackers.get(raw_path)
@@ -1745,15 +1746,20 @@ class ReferenceIndex:
             section = "semantic_models" if kind == "semantic_model" else "metrics"
             at = lines.entry(section, ordinals[(raw_path, section)])
             ordinals[(raw_path, section)] += 1
-            if (
-                at is None
-                and kind == "semantic_model"
-                and isinstance(entry["name"], str)
+            if at is None and kind == "semantic_model":
+                # One of dbt's latest spec, under `models:` (#1790), writes no
+                # `model:`: anchored at its own entry, and so are the metrics
+                # nested with it, which follow it in the reader's order.
+                written = str(entry.get("model"))
+                owner = None if lines.has(written) else _relation_from(written)
+                nested_under = (raw_path, owner) if owner else None
+                at = lines.model_entry(owner) if owner else None
+                if at is None and isinstance(entry["name"], str):
+                    at = lines.take(entry["name"])
+            elif (
+                at is None and nested_under is not None and nested_under[0] == raw_path
             ):
-                # One of dbt's latest spec, under `models:` (#1790): anchored at
-                # its name, so its elements are found below it rather than taken
-                # from the metrics that share their names.
-                at = lines.take(entry["name"])
+                at = lines.model_entry(nested_under[1], str(entry["name"]))
             if kind == "semantic_model":
                 self._scan_semantic_model(
                     entry, path, lines, node_kinds, package=package, at=at
@@ -2424,6 +2430,9 @@ class _ScalarLines:
         #: Section key (``metrics``) -> the line of each named entry's ``name``,
         #: in list order: where an entry sits, whatever order the sections are.
         self._entries: dict[str, list[int]] = defaultdict(list)
+        #: Model name -> where dbt's latest spec writes its semantics: the
+        #: semantic model's ``name`` (or the model's) and each nested metric's.
+        self._models: dict[str, tuple[int, dict[str, int]]] = {}
         try:
             root = yaml.compose(content)
         except yaml.YAMLError:
@@ -2438,6 +2447,41 @@ class _ScalarLines:
                         for item in value.value
                         if (line := _entry_line(item)) is not None
                     ]
+                    if key.value == "models":
+                        for item in value.value:
+                            self._read_model(item)
+
+    def _read_model(self, item: Any) -> None:
+        """One ``models:`` entry's semantic lines, as :attr:`_models` keeps them."""
+
+        if not isinstance(item, yaml.MappingNode):
+            return
+        fields = {k.value: v for k, v in item.value if isinstance(k, yaml.ScalarNode)}
+        name = fields.get("name")
+        if not isinstance(name, yaml.ScalarNode) or not name.value:
+            return
+        anchor = name.start_mark.line + 1
+        semantic = fields.get("semantic_model")
+        if isinstance(semantic, yaml.MappingNode):
+            anchor = _entry_line(semantic) or anchor
+        metrics = fields.get("metrics")
+        nested = {}
+        if isinstance(metrics, yaml.SequenceNode):
+            for metric in metrics.value:
+                line = _entry_line(metric)
+                metric_name = _mapping_name(metric)
+                if line is not None and metric_name is not None:
+                    nested.setdefault(metric_name, line)
+        self._models.setdefault(name.value, (anchor, nested))
+
+    def model_entry(self, model: str, metric: str | None = None) -> int | None:
+        """The line of the semantic model dbt's latest spec writes on ``model``,
+        or of its nested ``metric``; ``None`` where the file has neither."""
+
+        found = self._models.get(model)
+        if found is None:
+            return None
+        return found[0] if metric is None else found[1].get(metric)
 
     def _walk(self, node: Any, *, is_key: bool) -> None:
         if node is None:
@@ -2548,6 +2592,21 @@ def _tests_of(entry: dict[str, Any]) -> list[Any]:
     """
 
     return [test for key in ("tests", "data_tests") for test in (entry.get(key) or [])]
+
+
+def _mapping_name(item: Any) -> str | None:
+    """A mapping node's literal ``name``, if it writes one."""
+
+    if not isinstance(item, yaml.MappingNode):
+        return None
+    for key, value in item.value:
+        if (
+            isinstance(key, yaml.ScalarNode)
+            and key.value == "name"
+            and isinstance(value, yaml.ScalarNode)
+        ):
+            return value.value or None
+    return None
 
 
 def _entry_line(item: Any) -> int | None:

@@ -940,6 +940,11 @@ def test_stale_semantic_files_names_latest_spec_semantic_yaml(tmp_path: Path):
         "models/metrics_only.yml",
         "models/orders.yml",
     ]
+    (project / "models" / "odd.yml").write_text("models: 1\n")
+    assert dbt_project_module.stale_semantic_files(project) == [
+        "models/metrics_only.yml",
+        "models/orders.yml",
+    ]
 
 
 def test_stale_semantic_files_reads_a_null_model_paths_as_unreadable(tmp_path: Path):
