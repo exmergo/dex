@@ -1745,6 +1745,15 @@ class ReferenceIndex:
             section = "semantic_models" if kind == "semantic_model" else "metrics"
             at = lines.entry(section, ordinals[(raw_path, section)])
             ordinals[(raw_path, section)] += 1
+            if (
+                at is None
+                and kind == "semantic_model"
+                and isinstance(entry["name"], str)
+            ):
+                # One of dbt's latest spec, under `models:` (#1790): anchored at
+                # its name, so its elements are found below it rather than taken
+                # from the metrics that share their names.
+                at = lines.take(entry["name"])
             if kind == "semantic_model":
                 self._scan_semantic_model(
                     entry, path, lines, node_kinds, package=package, at=at
@@ -2121,6 +2130,14 @@ class ReferenceIndex:
             if isinstance(name, str) and name and _enabled(entry)
             else None
         )
+        # dbt's latest spec writes no `model:` (the entry is built from the
+        # model it sits under), so its line is the entry's own.
+        written_model = str(entry.get("model"))
+        model_line = (
+            lines.peek(written_model)
+            if lines.has(written_model)
+            else at or lines.peek(name if isinstance(name, str) else None)
+        )
         versions = None
         if target is not None and "." not in target and package is None:
             version = mv.written_ref_version(str(entry.get("model")))
@@ -2130,9 +2147,7 @@ class ReferenceIndex:
             if version == mv.UNREAD_VERSION and model is not None:
                 # An unread pin reads some version: every version question
                 # names it, and the semantic model's edge lands on none.
-                self._unread_pins[model.base].append(
-                    f"{path}:{lines.peek(str(entry.get('model')))}"
-                )
+                self._unread_pins[model.base].append(f"{path}:{model_line}")
         if node is not None:
             self._record(
                 Reference(
@@ -2167,7 +2182,7 @@ class ReferenceIndex:
             self._record(
                 Reference(
                     path=path,
-                    line=lines.peek(str(entry.get("model"))),
+                    line=model_line,
                     form="semantic_model_ref",
                     kind="source" if "." in target else node_kinds.get(target, "model"),
                     name=target,
@@ -2472,6 +2487,11 @@ class _ScalarLines:
             return 1
         found = self._all.get(value)
         return found[0] if found else 1
+
+    def has(self, value: str) -> bool:
+        """Whether ``value`` is written in the file at all."""
+
+        return value in self._all
 
     def peek_key(self, value: str) -> int:
         return self._keys.get(value, self.peek(value))

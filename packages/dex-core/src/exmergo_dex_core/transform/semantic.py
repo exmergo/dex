@@ -39,6 +39,7 @@ from ..dbt_project import (
     EditOp,
     SourceFile,
     content_hash,
+    document_semantic_entries,
     metric_inputs,
 )
 from ..yaml_spans import uses_anchors_or_aliases
@@ -136,10 +137,9 @@ def collect_namespace(documents: Iterable[Any]) -> SemanticNamespace:
     metrics: set[str] = set()
     measures: set[str] = set()
     for parsed in documents:
-        if not isinstance(parsed, dict):
-            continue
-        for entry in parsed.get("semantic_models") or []:
-            if not isinstance(entry, dict) or not entry.get("name"):
+        for kind, entry in document_semantic_entries(parsed):
+            if kind == "metric":
+                metrics.add(entry["name"])
                 continue
             semantic_models.add(entry["name"])
             for measure in entry.get("measures") or []:
@@ -148,9 +148,6 @@ def collect_namespace(documents: Iterable[Any]) -> SemanticNamespace:
                 measures.add(measure["name"])
                 if measure.get("create_metric"):
                     metrics.add(measure["name"])
-        for entry in parsed.get("metrics") or []:
-            if isinstance(entry, dict) and entry.get("name"):
-                metrics.add(entry["name"])
     return SemanticNamespace(semantic_models, metrics, measures)
 
 
@@ -242,12 +239,8 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
                 SkippedSemanticFile(source.path, f"does not parse as YAML{where}")
             )
             continue
-        if not isinstance(parsed, dict):
-            continue
-        for kind, key in (("semantic_model", "semantic_models"), ("metric", "metrics")):
-            for entry in parsed.get(key) or []:
-                if isinstance(entry, dict) and entry.get("name"):
-                    definitions[(kind, entry["name"])] = (source.path, entry)
+        for kind, entry in document_semantic_entries(parsed):
+            definitions[(kind, entry["name"])] = (source.path, entry)
     return SemanticDefinitions(definitions, skipped)
 
 

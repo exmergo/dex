@@ -132,6 +132,77 @@ def test_each_metric_edge_is_the_one_dbt_states(tmp_path: Path):
     }
 
 
+# The same layer in dbt's latest YAML spec (#1790): the semantic model and its
+# simple metrics sit under the model, entities and dimensions on its columns,
+# and the advanced metrics at the top level with no `type_params`.
+LATEST_SEMANTIC = """\
+version: 2
+models:
+  - name: fct_orders
+    semantic_model:
+      enabled: true
+      name: orders
+    agg_time_dimension: ordered_at
+    columns:
+      - name: order_id
+        entity: {type: primary, name: order}
+      - name: customer_id
+        entity: {type: foreign, name: customer}
+      - name: ordered_at
+        granularity: day
+        dimension: time
+    metrics:
+      - {name: revenue, label: Revenue, type: simple, agg: sum, expr: amount}
+      - {name: orders, label: Orders, type: simple, agg: count, expr: order_id}
+metrics:
+  - name: average_order_value
+    label: AOV
+    type: ratio
+    numerator: revenue
+    denominator: orders
+  - name: revenue_doubled
+    label: Revenue x2
+    type: derived
+    expr: revenue * 2
+    input_metrics: [{name: revenue}]
+"""
+
+
+def test_the_latest_yaml_spec_gives_the_same_metric_edges(tmp_path: Path):
+    index = _index(_project(tmp_path, **{"models/semantic.yml": LATEST_SEMANTIC}))
+
+    edges = {(parent, child, kind) for parent, child, kind, _ in index.semantic_edges()}
+    assert edges == {
+        ("fct_orders", "semantic_model:orders", "semantic_model"),
+        # A simple metric aggregates the model it sits under.
+        ("semantic_model:orders", "metric:revenue", "metric_input"),
+        ("semantic_model:orders", "metric:orders", "metric_input"),
+        ("metric:revenue", "metric:average_order_value", "metric_input"),
+        ("metric:orders", "metric:average_order_value", "metric_input"),
+        ("metric:revenue", "metric:revenue_doubled", "metric_input"),
+    }
+    assert "metric:revenue_doubled" in index.below("fct_orders").nodes
+
+
+def test_latest_spec_definitions_point_at_the_lines_that_wrote_them(tmp_path: Path):
+    index = _index(_project(tmp_path, **{"models/semantic.yml": LATEST_SEMANTIC}))
+
+    def line(name: str, kind: str, form: str) -> int:
+        (hit,) = [
+            ref
+            for ref in index.references_to(name, kind)[0]
+            if ref.path == "models/semantic.yml" and ref.form == form
+        ]
+        return hit.line
+
+    assert line("orders", "semantic_model", "definition") == 6
+    # No `model:` is written, so the model it reads is the entry's own line.
+    assert line("fct_orders", "model", "semantic_model_ref") == 6
+    assert line("revenue", "metric", "definition") == 17
+    assert line("orders", "metric", "definition") == 18
+    assert line("average_order_value", "metric", "definition") == 20
+
+
 def test_every_node_carries_its_kind(tmp_path: Path):
     root = _project(
         tmp_path,

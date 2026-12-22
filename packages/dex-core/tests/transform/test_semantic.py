@@ -1783,6 +1783,38 @@ def test_removing_a_definition_the_project_does_not_declare_is_refused(
     assert "nothing to remove" in envelope["errors"][0]
 
 
+def test_a_latest_spec_definition_is_read_but_not_edited_in_place(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """dbt's latest spec nests a metric under its model (#1790). The read sees
+    it, so a removal names the file that declares it rather than saying the
+    project has none; the editor writes the top-level spelling only, so it
+    refuses to lift the metric out instead of guessing."""
+
+    (dbt_project_dir / "models" / "staging" / "semantic.yml").write_text(
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    columns:\n"
+        "      - name: order_id\n"
+        "        entity: primary\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "metric", "name": "revenue", "op": "delete"}],
+        "latest.json",
+    )
+    assert rc == 1
+    assert "nothing to remove" not in envelope["errors"][0]
+    assert "models/staging/semantic.yml" in envelope["errors"][0]
+    assert "editor can lift out" in envelope["errors"][0]
+
+
 def test_a_delete_entry_is_a_name_and_no_content(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):
