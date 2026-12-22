@@ -2490,7 +2490,10 @@ class _ScalarLines:
         name = fields.get("name")
         if not isinstance(name, yaml.ScalarNode) or not name.value:
             return
-        own = anchor = name.start_mark.line + 1
+        # The entry's first line, not its `name:`: a `semantic_model:` block
+        # written above the name is still inside the model.
+        own = item.start_mark.line + 1
+        anchor = name.start_mark.line + 1
         semantic = fields.get("semantic_model")
         if isinstance(semantic, yaml.MappingNode):
             anchor = _entry_line(semantic) or anchor
@@ -2514,7 +2517,7 @@ class _ScalarLines:
         return found[1] if metric is None else found[2].get(metric)
 
     def model_line(self, model: str) -> int | None:
-        """The line of ``model``'s own ``name`` under ``models:``."""
+        """The first line of ``model``'s entry under ``models:``."""
 
         found = self._models.get(model)
         return found[0] if found is not None else None

@@ -1869,6 +1869,43 @@ def test_a_nested_refusal_names_the_file_that_nests_it(
     )
 
 
+def test_a_nested_simple_metric_does_not_read_a_removed_measure(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A latest-spec simple metric reads its own model's lineage measure (#1790),
+    so removing a top-level measure of the same name orphans nothing."""
+
+    two_models = _VALID_SEMANTIC_YAML.replace(
+        "\nmetrics:\n",
+        "  - name: orders\n"
+        "    model: ref('stg_orders')\n"
+        "    entities:\n"
+        "      - {name: order, type: primary, expr: id}\n"
+        "    measures:\n"
+        "      - {name: revenue, agg: sum, expr: amount}\n"
+        "\nmetrics:\n",
+    )
+    _land_baseline(tmp_path, capsys, two_models)
+    (dbt_project_dir / "models" / "staging" / "nested.yml").write_text(
+        "models:\n"
+        "  - name: stg_payments\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "semantic_model", "name": "orders", "op": "delete"}],
+        "orders-gone.json",
+    )
+
+    assert rc == 0, envelope
+    assert envelope["data"]["removed"] == ["orders"]
+
+
 def test_a_nested_simple_metric_is_no_measure_to_a_new_metric(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):

@@ -622,12 +622,15 @@ def check_removals(
         return
 
     problems: list[str] = []
-    for (kind, name), (path, body) in sorted(
-        project_definitions(after).definitions.items()
-    ):
+    remaining = project_definitions(after)
+    for (kind, name), (path, body) in sorted(remaining.definitions.items()):
         if kind != "metric":
             continue
         measures, metrics = metric_inputs(body)
+        if (kind, name) in remaining.nested:
+            # A latest-spec simple metric reads its own model's lineage measure
+            # (#1790), never a measure a payload can remove.
+            measures = []
         for role, reads in (("measure", measures), ("metric", metrics)):
             problems.extend(
                 f"metric '{name}' in {path} still reads {role} '{read}'"

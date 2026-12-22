@@ -275,6 +275,32 @@ models:
     assert lines_of("order_id", "column", "semantic_expr") == [15]
 
 
+def test_latest_spec_lines_hold_for_keys_written_before_the_name(tmp_path: Path):
+    # The second model writes its columns and semantic_model above its name;
+    # its entity's column must still be its own, not the first model's.
+    semantic = """\
+version: 2
+models:
+  - name: stg_orders
+    columns:
+      - name: order_id
+  - columns:
+      - name: order_id
+        entity: primary
+    semantic_model:
+      enabled: true
+    name: fct_orders
+"""
+    index = _index(_project(tmp_path, **{"models/semantic.yml": semantic}))
+
+    lines = sorted(
+        ref.line
+        for ref in index.references_to("order_id", "column")[0]
+        if ref.path == "models/semantic.yml" and ref.form == "semantic_expr"
+    )
+    assert lines == [7]
+
+
 def test_every_node_carries_its_kind(tmp_path: Path):
     root = _project(
         tmp_path,
