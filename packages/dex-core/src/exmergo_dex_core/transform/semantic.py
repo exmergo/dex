@@ -29,7 +29,8 @@ omission would turn that promise inside out.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 import yaml
@@ -208,13 +209,14 @@ class SemanticDefinitions(NamedTuple):
 
     ``definitions`` is keyed by role and name; ``skipped`` lists every YAML
     file that did not parse, so a name that reads as absent can be told apart
-    from one the read could not see. ``nested`` names the definitions written
-    under a model in dbt's latest YAML spec, which this editor cannot address.
+    from one the read could not see. ``nested`` maps each definition written
+    under a model in dbt's latest YAML spec, which this editor cannot address,
+    to the file that writes it.
     """
 
     definitions: dict[DefinitionKey, tuple[str, dict[str, Any]]]
     skipped: list[SkippedSemanticFile]
-    nested: frozenset[DefinitionKey] = frozenset()
+    nested: Mapping[DefinitionKey, str] = MappingProxyType({})
 
 
 def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
@@ -238,7 +240,7 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
 
     definitions: dict[DefinitionKey, tuple[str, dict[str, Any]]] = {}
     skipped: list[SkippedSemanticFile] = []
-    nested: set[DefinitionKey] = set()
+    nested: dict[DefinitionKey, str] = {}
     for source in view.files.values():
         if not source.path.endswith((".yml", ".yaml")):
             continue
@@ -253,10 +255,9 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
             continue
         for kind, entry in document_semantic_entries(parsed):
             definitions[(kind, entry["name"])] = (source.path, entry)
-        nested.update(
-            (kind, entry["name"]) for kind, entry in latest_spec_entries(parsed)
-        )
-    return SemanticDefinitions(definitions, skipped, frozenset(nested))
+        for kind, entry in latest_spec_entries(parsed):
+            nested[(kind, entry["name"])] = source.path
+    return SemanticDefinitions(definitions, skipped, MappingProxyType(nested))
 
 
 def _unreadable_note(skipped: Sequence[SkippedSemanticFile]) -> str:
@@ -871,13 +872,14 @@ def splice_definitions(
     targets: list[tuple[str, DefinitionEdit]] = []
     for definition in definitions:
         current = on_disk.definitions.get((definition.kind, definition.name))
-        if current is not None and (definition.kind, definition.name) in on_disk.nested:
+        nested_in = on_disk.nested.get((definition.kind, definition.name))
+        if current is not None and nested_in is not None:
             # dbt's latest spec (#1790): written under a model, where neither a
             # removal nor a replacement can reach it, and a top-level copy would
             # declare the name twice.
             raise EditValidationError(
                 f"{definition.kind} '{definition.name}' is written under a model in "
-                f"'{current[0]}' (dbt's latest YAML spec), and this editor writes "
+                f"'{nested_in}' (dbt's latest YAML spec), and this editor writes "
                 "only top-level semantic_models and metrics; change it there with "
                 "--edits-file"
             )

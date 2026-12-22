@@ -1835,6 +1835,40 @@ def test_a_latest_spec_definition_is_read_but_not_edited_in_place(
         assert "written under a model" in envelope["errors"][0]
 
 
+def test_a_nested_refusal_names_the_file_that_nests_it(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """With a top-level copy of the name elsewhere, which the project's own
+    duplicate makes the read's winner, the refusal still names the nested file."""
+
+    staging = dbt_project_dir / "models" / "staging"
+    (staging / "z_top.yml").write_text(
+        "metrics:\n  - name: revenue\n    type: simple\n"
+        "    type_params: {measure: order_total}\n",
+        encoding="utf-8",
+    )
+    (staging / "a_nested.yml").write_text(
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "metric", "name": "revenue", "op": "delete"}],
+        "both.json",
+    )
+    assert rc == 1
+    assert (
+        "written under a model in 'models/staging/a_nested.yml'"
+        in (envelope["errors"][0])
+    )
+
+
 def test_a_nested_simple_metric_is_no_measure_to_a_new_metric(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):

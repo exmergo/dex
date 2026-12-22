@@ -239,6 +239,42 @@ models:
     assert line("revenue_doubled", "metric") == 3
 
 
+def test_latest_spec_lines_stay_inside_their_own_model(tmp_path: Path):
+    # A test that writes ref('fct_orders') elsewhere in the file must not hide
+    # the nested entry, and each model's column is found under that model.
+    semantic = """\
+version: 2
+models:
+  - name: stg_orders
+    columns:
+      - name: order_id
+        tests:
+          - relationships: {to: ref('fct_orders'), field: order_id}
+    semantic_model:
+      enabled: true
+  - name: fct_orders
+    semantic_model:
+      enabled: true
+      name: fct_orders
+    columns:
+      - name: order_id
+        entity: primary
+"""
+    index = _index(_project(tmp_path, **{"models/semantic.yml": semantic}))
+
+    def lines_of(name: str, kind: str, form: str) -> list[int]:
+        return sorted(
+            ref.line
+            for ref in index.references_to(name, kind)[0]
+            if ref.path == "models/semantic.yml" and ref.form == form
+        )
+
+    assert lines_of("fct_orders", "semantic_model", "definition") == [13]
+    assert lines_of("fct_orders", "model", "semantic_model_ref") == [13]
+    # stg_orders has no entity; fct_orders' entity reads its own order_id.
+    assert lines_of("order_id", "column", "semantic_expr") == [15]
+
+
 def test_every_node_carries_its_kind(tmp_path: Path):
     root = _project(
         tmp_path,
