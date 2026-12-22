@@ -275,6 +275,14 @@ def test_a_refused_mutation_run_records_nothing(tmp_path: Path, duckdb_file: Pat
     assert engine.store.load_mutation_records() == {}
 
 
+def test_last_run_counts_include_zero_when_no_sla_passed_early():
+    found = coverage_mod.inventory(_manifest(), statuses={})
+    assert found.summary["tests"]["by_last_run"]["before_deadline"] == 0
+    models = found.sections["models"]
+    assert models
+    assert all(model["last_run"]["before_deadline"] == 0 for model in models)
+
+
 def test_a_singular_test_on_two_models_counts_once_in_the_status_summary():
     manifest = _manifest()
     manifest["nodes"]["test.shop.both"] = {

@@ -67,7 +67,15 @@ DOWNSTREAM_CAP = 10
 
 #: A test's status in the latest run results (#1285); ``not_run`` where the
 #: run did not include it.
-RUN_STATUSES = ("pass", "fail", "warn", "error", "skipped", "not_run")
+RUN_STATUSES = (
+    "pass",
+    "fail",
+    "warn",
+    "error",
+    "skipped",
+    "not_run",
+    "before_deadline",
+)
 
 #: What a recorded mutation score is called against the project (#1284).
 STRENGTH_STATUSES = ("fresh", "stale", "missing", "untestable")

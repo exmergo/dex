@@ -202,7 +202,15 @@ def test_a_test_added_after_the_run_is_absent(project: Path) -> None:
     assert added not in found.statuses
     assert coverage_runs.counts(
         [found.statuses.get(uid, "not_run") for uid in (NOT_NULL, added)]
-    ) == {"pass": 1, "fail": 0, "warn": 0, "error": 0, "skipped": 0, "not_run": 1}
+    ) == {
+        "pass": 1,
+        "fail": 0,
+        "warn": 0,
+        "error": 0,
+        "skipped": 0,
+        "not_run": 1,
+        "before_deadline": 0,
+    }
 
 
 def test_a_skipped_test_is_skipped(project: Path) -> None:

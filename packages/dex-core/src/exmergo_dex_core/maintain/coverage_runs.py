@@ -37,11 +37,9 @@ from typing import Any
 
 from ..transform.artifact_runtime import BuildingRun, building_runs, run_is_logged
 from ..transform.elementary import before_deadline
+from .coverage import RUN_STATUSES as STATUSES
 
-#: The statuses a test result is reported with, in the order counts print them.
-STATUSES: tuple[str, ...] = ("pass", "fail", "warn", "error", "skipped", "not_run")
-
-#: dbt's own statuses, normalized to the ones above. ``runtime error`` is the
+#: dbt's own statuses, normalized for the inventory. ``runtime error`` is the
 #: spelling older releases wrote for an error. Shared with the incident adapter
 #: over the same files (:mod:`.run_results_incidents`, #1468).
 DBT_STATUSES: dict[str, str] = {
@@ -74,8 +72,6 @@ def counts(statuses_for_resource: Iterable[str]) -> dict[str, int]:
 
     tally = dict.fromkeys(STATUSES, 0)
     for status in statuses_for_resource:
-        if status == "before_deadline":
-            tally.setdefault(status, 0)
         if status in tally:
             tally[status] += 1
     return tally
