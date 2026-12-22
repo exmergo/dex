@@ -1906,6 +1906,52 @@ def test_a_nested_simple_metric_does_not_read_a_removed_measure(
     assert envelope["data"]["removed"] == ["orders"]
 
 
+def test_a_nested_duplicate_does_not_hide_a_real_reader(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A top-level metric that reads a removed measure is reported even where a
+    nested metric elsewhere repeats its name: only the nested one is exempt."""
+
+    _land_baseline(
+        tmp_path,
+        capsys,
+        _VALID_SEMANTIC_YAML.replace(
+            "\nmetrics:\n",
+            "  - name: orders\n"
+            "    model: ref('stg_orders')\n"
+            "    entities:\n"
+            "      - {name: order, type: primary, expr: id}\n"
+            "    measures:\n"
+            "      - {name: order_total, agg: sum, expr: amount}\n"
+            "\nmetrics:\n",
+        ),
+    )
+    staging = dbt_project_dir / "models" / "staging"
+    (staging / "a_nested.yml").write_text(
+        "models:\n"
+        "  - name: stg_payments\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    (staging / "z_top.yml").write_text(
+        "metrics:\n  - name: revenue\n    type: simple\n"
+        "    type_params: {measure: order_total}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "semantic_model", "name": "orders", "op": "delete"}],
+        "orders-read.json",
+    )
+
+    assert rc == 1, envelope
+    assert "still reads measure 'order_total'" in envelope["errors"][0]
+
+
 def test_a_nested_simple_metric_is_no_measure_to_a_new_metric(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):

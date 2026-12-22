@@ -301,6 +301,48 @@ models:
     assert lines == [7]
 
 
+def test_latest_spec_elements_are_found_at_the_entry_that_writes_them(tmp_path: Path):
+    # `agg_time_dimension` names the column before it is declared, and a column
+    # shares its name with the expression of a metric further down.
+    semantic = """\
+version: 2
+models:
+  - name: fct_orders
+    semantic_model:
+      enabled: true
+    agg_time_dimension: ordered_at
+    columns:
+      - name: amount
+      - name: ordered_at
+        granularity: day
+        dimension: time
+    derived_semantics:
+      dimensions:
+        - name: ordered_on
+          type: time
+          expr: ordered_at
+    metrics:
+      - name: revenue
+        type: simple
+        agg: sum
+        expr: amount
+"""
+    index = _index(_project(tmp_path, **{"models/semantic.yml": semantic}))
+
+    def lines_of(name: str, kind: str, form: str) -> list[int]:
+        return sorted(
+            ref.line
+            for ref in index.references_to(name, kind)[0]
+            if ref.path == "models/semantic.yml" and ref.form == form
+        )
+
+    assert lines_of("ordered_at", "dimension", "semantic_definition") == [9]
+    assert lines_of("ordered_at", "column", "semantic_expr") == [9, 16]
+    assert lines_of("ordered_on", "dimension", "semantic_definition") == [14]
+    assert lines_of("revenue", "measure", "semantic_definition") == [18]
+    assert lines_of("amount", "column", "semantic_expr") == [21]
+
+
 def test_every_node_carries_its_kind(tmp_path: Path):
     root = _project(
         tmp_path,

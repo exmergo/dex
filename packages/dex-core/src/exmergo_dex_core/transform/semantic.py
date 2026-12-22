@@ -627,9 +627,10 @@ def check_removals(
         if kind != "metric":
             continue
         measures, metrics = metric_inputs(body)
-        if (kind, name) in remaining.nested:
+        if remaining.nested.get((kind, name)) == path:
             # A latest-spec simple metric reads its own model's lineage measure
-            # (#1790), never a measure a payload can remove.
+            # (#1790), never a measure a payload can remove. The path tells it
+            # from a top-level metric of the same name that won the read.
             measures = []
         for role, reads in (("measure", measures), ("metric", metrics)):
             problems.extend(

@@ -2225,8 +2225,13 @@ class ReferenceIndex:
                 name = item.get("name")
                 if not isinstance(name, str):
                     continue
-                if scope is not None:
-                    element_line = lines.after(name, scope)
+                # Searched from the entry that writes the element, since the
+                # model can name it earlier (`agg_time_dimension: ordered_at`).
+                bound = scope
+                if scope is not None and target is not None:
+                    bound = lines.element_entry(target, role, name) or scope
+                if bound is not None:
+                    element_line = lines.after(name, bound)
                 elif at:
                     element_line = lines.after(name, at + 1)
                 else:
@@ -2250,8 +2255,8 @@ class ReferenceIndex:
                     Reference(
                         path=path,
                         line=(
-                            lines.after(column or name, scope)
-                            if scope is not None
+                            lines.after(column or name, bound)
+                            if bound is not None
                             else lines.peek(column)
                             if column
                             else lines.peek(name)
@@ -2463,6 +2468,9 @@ class _ScalarLines:
         #: model's own ``name``, the semantic model's ``name`` (or the model's)
         #: and each nested metric's.
         self._models: dict[str, tuple[int, int, dict[str, int]]] = {}
+        #: (model name, role, element name) -> the first line of the entry that
+        #: writes that element: a column, a derived element or a metric.
+        self._elements: dict[tuple[str, str, str], int] = {}
         try:
             root = yaml.compose(content)
         except yaml.YAMLError:
@@ -2505,7 +2513,17 @@ class _ScalarLines:
                 metric_name = _mapping_name(metric)
                 if line is not None and metric_name is not None:
                     nested.setdefault(metric_name, line)
-        self._models.setdefault(name.value, (own, anchor, nested))
+        if name.value in self._models:
+            return
+        self._models[name.value] = (own, anchor, nested)
+        for role, element, line in _model_elements(fields):
+            self._elements.setdefault((name.value, role, element), line)
+
+    def element_entry(self, model: str, role: str, name: str) -> int | None:
+        """The first line of the entry under ``model`` that writes ``name`` as
+        one of its ``role`` (``entities``, ``dimensions`` or ``measures``)."""
+
+        return self._elements.get((model, role, name))
 
     def model_entry(self, model: str, metric: str | None = None) -> int | None:
         """The line of the semantic model dbt's latest spec writes on ``model``,
@@ -2631,6 +2649,40 @@ def _tests_of(entry: dict[str, Any]) -> list[Any]:
     """
 
     return [test for key in ("tests", "data_tests") for test in (entry.get(key) or [])]
+
+
+def _model_elements(fields: dict[str, Any]) -> list[tuple[str, str, int]]:
+    """Each semantic element a latest-spec ``models:`` entry writes, as its role,
+    its name and the first line of the list item that writes it."""
+
+    def items(node: Any) -> list[yaml.MappingNode]:
+        if not isinstance(node, yaml.SequenceNode):
+            return []
+        return [item for item in node.value if isinstance(item, yaml.MappingNode)]
+
+    def keys(node: Any) -> dict[str, Any]:
+        if not isinstance(node, yaml.MappingNode):
+            return {}
+        return {k.value: v for k, v in node.value if isinstance(k, yaml.ScalarNode)}
+
+    found: list[tuple[str, str | None, int]] = []
+    for column in items(fields.get("columns")):
+        written = keys(column)
+        for key, role in (("entity", "entities"), ("dimension", "dimensions")):
+            if key in written:
+                name = _mapping_name(written[key]) or _mapping_name(column)
+                found.append((role, name, column.start_mark.line + 1))
+    derived = keys(fields.get("derived_semantics"))
+    for role, node in (
+        ("entities", derived.get("entities")),
+        ("dimensions", derived.get("dimensions")),
+        ("measures", fields.get("metrics")),
+    ):
+        found.extend(
+            (role, _mapping_name(item), item.start_mark.line + 1)
+            for item in items(node)
+        )
+    return [(role, name, line) for role, name, line in found if name is not None]
 
 
 def _mapping_name(item: Any) -> str | None:
