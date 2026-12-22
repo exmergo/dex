@@ -68,8 +68,15 @@ def whole_range(definitions: Any, name: str) -> tuple[str, str]:
     return definition.get_first_partition_key(), definition.get_last_partition_key()
 
 
-def partition_count(definitions: Any, name: str) -> int:
-    return len(assets_def(definitions, name).partitions_def.get_partition_keys())
+def partition_count(definitions: Any, name: str, first: str, last: str) -> int:
+    """How many partitions lie in the closed range ``first``..``last``."""
+
+    import dagster as dg
+
+    definition = assets_def(definitions, name).partitions_def
+    return len(
+        definition.get_partition_keys_in_range(dg.PartitionKeyRange(first, last))
+    )
 
 
 def run(
