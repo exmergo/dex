@@ -1165,20 +1165,19 @@ def _utc(value: Any) -> datetime | None:
 
 def before_deadline(
     manifest: Mapping[str, Any], row: Mapping[str, Any], generated_at: str | None
-) -> bool:
-    """Whether this run recorded a pass while Elementary still allowed late data."""
+) -> bool | None:
+    """Whether this run recorded a pass while Elementary still allowed late data.
+
+    Return None when the recorded SQL and timing indicate an early pass
+    but the supplied manifest cannot confirm the freshness SLA macro.
+    """
 
     sql = row.get("compiled_code")
-    if row.get("status") != "pass" or not isinstance(sql, str):
+    if str(row.get("status")).strip().lower() != "pass" or not isinstance(sql, str):
         return False
     match = _DEADLINE.search(sql)
     if not match:
         return False
-    node = (manifest.get("nodes") or {}).get(row.get("unique_id")) or {}
-    deps = (node.get("depends_on") or {}).get("macros") or []
-    if "macro.elementary.test_data_freshness_sla" not in _test_macros(manifest, deps):
-        return False
-
     # The build may finish after the deadline even if this test did not.
     recorded = None
     timings = row.get("timing", [])
@@ -1190,7 +1189,14 @@ def before_deadline(
             break
     recorded = recorded or _utc(generated_at)
     deadline = _utc(match[1])
-    return recorded is not None and deadline is not None and recorded <= deadline
+    if recorded is None or deadline is None or recorded > deadline:
+        return False
+
+    node = (manifest.get("nodes") or {}).get(row.get("unique_id")) or {}
+    deps = (node.get("depends_on") or {}).get("macros") or []
+    if "macro.elementary.test_data_freshness_sla" not in _test_macros(manifest, deps):
+        return None
+    return True
 
 
 def unchecked_tests(

@@ -118,6 +118,46 @@ def test_last_run_distinguishes_a_pass_before_the_sla_deadline(project: Path):
     assert coverage_runs.counts(found.statuses.values())["before_deadline"] == 1
 
 
+@pytest.mark.parametrize("hour, status", [("11", "pass"), ("12", " PASS ")])
+def test_last_run_notes_when_a_fresh_parse_loses_the_sla_macro(
+    project: Path, hour: str, status: str
+):
+    directory = _dex_dir(project)
+    _write_results(directory, {NOT_NULL: status, UNIQUE: "pass", SINGULAR: "fail"})
+    path = directory / "run_results.json"
+    document = json.loads(path.read_text())
+    for row in document["results"]:
+        row["compiled_code"] = (
+            "with sla_deadline as (select timestamp('2026-11-15 12:00:00') "
+            "as deadline_utc) select secret_value from sla_deadline"
+        )
+        # Only the first pass finished by the deadline, even though
+        # the run itself finished later.
+        finished = "13" if row["unique_id"] == UNIQUE else hour
+        row["timing"] = [
+            {"name": "execute", "completed_at": f"2026-11-15T{finished}:00:00Z"}
+        ]
+    document["metadata"]["generated_at"] = "2026-11-15T13:00:00Z"
+    path.write_text(json.dumps(document))
+
+    manifest = _manifest()
+    manifest["nodes"][NOT_NULL]["depends_on"] = {
+        "macros": ["macro.elementary.test_data_freshness_sla"]
+    }
+    assert (
+        coverage_runs.last_run(project, manifest).statuses[NOT_NULL]
+        == "before_deadline"
+    )
+    del manifest["nodes"][NOT_NULL]["depends_on"]
+    found = coverage_runs.last_run(project, manifest)
+    assert found.statuses == {NOT_NULL: "pass", UNIQUE: "pass", SINGULAR: "fail"}
+    notes = [note for note in found.notes if "before_deadline" in note]
+    assert len(notes) == 1
+    assert "unavailable for 1" in notes[0]
+    assert all(uid not in notes[0] for uid in found.statuses)
+    assert "secret_value" not in notes[0]
+
+
 def test_reads_a_dex_build(project: Path) -> None:
     _write_results(
         _dex_dir(project),

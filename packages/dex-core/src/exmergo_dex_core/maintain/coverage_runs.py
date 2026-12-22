@@ -167,6 +167,7 @@ def last_run(
     current = current_tests(manifest)
     dropped = 0
     unrecognized = 0
+    unconfirmed_sla = 0
     for row in newest.document.get("results") or []:
         if not isinstance(row, dict) or not row.get("unique_id"):
             continue
@@ -180,8 +181,12 @@ def last_run(
         if status is None:
             unrecognized += 1
             continue
-        if status == "pass" and before_deadline(manifest, row, newest.generated_at):
-            status = "before_deadline"
+        if status == "pass":
+            early = before_deadline(manifest, row, newest.generated_at)
+            if early is None:
+                unconfirmed_sla += 1
+            elif early:
+                status = "before_deadline"
         result.statuses[unique_id] = status
 
     age = run.get("age_seconds")
@@ -192,6 +197,14 @@ def last_run(
         + (f", {age} second(s) before this read" if age is not None else "")
         + "; it describes that run only. A test it did not run is not_run"
     )
+    if unconfirmed_sla:
+        # dbt test IDs can contain argument values. Report only the count.
+        result.notes.append(
+            f"before_deadline classification is unavailable for {unconfirmed_sla} "
+            "pass(es) recorded at or before the compiled deadline. The manifest "
+            "does not confirm the Elementary freshness SLA macro for those "
+            "results, so they retain dbt's pass status."
+        )
     if dropped:
         result.notes.append(
             f"{dropped} test result(s) in that run belong to tests the project "
