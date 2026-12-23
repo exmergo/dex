@@ -3260,6 +3260,22 @@ def test_a_dev_schema_that_cannot_be_listed_is_priced_without_it(
     assert any("could not be listed" in n for n in estimate.notes)
 
 
+def test_a_failed_source_listing_is_not_blamed_on_the_dev_namespace(
+    fake_pg_connection,
+):
+    from adapters.test_connect_postgres import make_adapter
+
+    from exmergo_dex_core.config import PostgresTarget
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+    adapter = make_adapter(fake_pg_connection, target=PostgresTarget(schemas=["typo"]))
+    adapter.read_dev_target("dexdb.dev")
+
+    (note,) = build_mod._drop_unlistable_dev_reads(adapter)
+
+    assert note.startswith("the catalog could not be listed")
+
+
 def test_compile_estimate_without_compile_artifacts_is_not_complete(
     dbt_project_dir: Path, monkeypatch
 ):

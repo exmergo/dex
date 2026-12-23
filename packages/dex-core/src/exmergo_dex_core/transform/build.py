@@ -2521,8 +2521,8 @@ def _drop_unlistable_dev_reads(adapter: Any) -> list[str]:
     except Exception:
         read_dev_target(None)
         return [
-            "the dev namespace could not be listed, so the build is priced "
-            "without the relations it holds"
+            "the catalog could not be listed, so the build is priced without "
+            "the relations the dev namespace holds"
         ]
     return []
 
