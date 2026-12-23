@@ -891,7 +891,9 @@ dex maintain snapshot [--project-only]
                                      data.baseline.profile_check;
                                      each model's declaration (descriptions and config.meta.dex, per model
                                      and per column) is fingerprinted as one hash per field, counted in
-                                     transform_layer.declared_model_count
+                                     transform_layer.declared_model_count;
+                                     allowed in values-free mode, where the baseline is stored with
+                                     no value read from a table (data.baseline.values: none)
 dex maintain check                -> sweep every drift axis vs the snapshot; ranked report (read-only;
                                      two-phase on billed connectors: free axes now, one estimate for scans)
   [<objects>]                        narrows every axis; a relation named here is checked whatever it is
@@ -905,8 +907,12 @@ dex maintain schema [<objects>]   -> structural drift: columns/tables added, dro
                                      by SLayer's own validate-models rules on dex's metadata; under
                                      semantic.vendor: cube, the cubes and views held to it by dex's
                                      own rules (declared_column_missing|type_conflict|
-                                     relation_missing|dependency_dropped)
-dex maintain volume [<objects>]   -> freshness drift: row counts that collapsed, emptied, or spiked (free)
+                                     relation_missing|dependency_dropped); allowed in values-free
+                                     mode: data.baseline.values says whether the stored baseline
+                                     holds values (none|withheld), and a finding names what it left
+                                     out in data.withheld_fields
+dex maintain volume [<objects>]   -> freshness drift: row counts that collapsed, emptied, or spiked (free);
+                                     allowed in values-free mode, as maintain schema is
 dex maintain grain [<objects>]    -> cardinality/identity drift: lost key uniqueness, changed grain, join
                                      fanout, the grains the project declares re-verified, and declared
                                      join arity (SLayer cardinality, Cube relationship) measured
@@ -3375,6 +3381,110 @@ Two rules make it a cost control rather than a hint, both in
 honored or named in an error, never dropped. `--project` and `--dataset` are
 BigQuery vocabulary and error on any other connector; DuckDB has no namespace to
 scope and refuses all three (its target is `--path`).
+
+## Maintain finding codes
+
+Use `code` to route built-in findings in `data.findings` and
+`data.axes.<axis>.findings`. It identifies the kind of finding. Multiple
+findings can share a code, and severity, measurements and wording can change.
+Python hosts can iterate `exmergo_dex_core.maintain.drift_codes.DriftCode`
+for each string value, category and description.
+
+Dex adds codes only in minor releases and lists each addition in the
+changelog. A code keeps its meaning. Renaming or removing one is a breaking
+change. Dex announces the deprecation in the contract and changelog, keeps
+emitting the old spelling for at least two full minor releases, and makes the
+change only in a subsequent major release. Retired codes are never reused.
+
+Keep and surface unknown codes for review. A newer engine or a third-party
+semantic provider may supply codes outside the host's vocabulary. This table
+covers built-in drift and verification findings, including those shared with
+build verification. Build-only checks, incident causes, proposal metadata and
+refusal reasons have separate vocabularies.
+
+<!-- drift-codes:begin -->
+
+| Category | Code | Meaning |
+|---|---|---|
+| Schema and volume | `table_added` | A warehouse relation appeared. |
+| Schema and volume | `table_dropped` | A baseline relation disappeared. |
+| Schema and volume | `orphan_relation` | A previously built relation remains without a backing model or source. |
+| Schema and volume | `column_added` | A relation gained a column. |
+| Schema and volume | `column_dropped` | A relation lost a column. |
+| Schema and volume | `possible_rename` | A dropped column has a plausible replacement. |
+| Schema and volume | `column_retyped` | A column's reported type changed. |
+| Schema and volume | `nullability_changed` | A column's nullability changed. |
+| Schema and volume | `dangling_source` | A dbt source no longer resolves in the warehouse. |
+| Schema and volume | `model_added` | A dbt model appeared. |
+| Schema and volume | `model_removed` | A dbt model disappeared. |
+| Schema and volume | `model_changed` | A model's fingerprint changed. |
+| Schema and volume | `row_count_changed` | A relation's row count crossed a drift threshold. |
+| Schema and volume | `declared_column_missing` | A native semantic declaration names a missing column. |
+| Schema and volume | `declared_dependency_dropped` | A dependency of a native declaration disappeared. |
+| Schema and volume | `declared_relation_missing` | A native semantic declaration names a missing relation. |
+| Schema and volume | `declared_type_conflict` | A native declaration and warehouse column have incompatible types. |
+| Grain and completeness | `key_lost_uniqueness` | A previously unique key now has duplicates. |
+| Grain and completeness | `declared_grain_not_unique` | Rows repeat at the declared grain. |
+| Grain and completeness | `join_cardinality_exceeded` | Join keys repeat on a side declared unique by the relationship cardinality. |
+| Grain and completeness | `join_orphans_increased` | The unmatched share of a join rose by any amount over its baseline. |
+| Grain and completeness | `declared_join_orphans` | A declared join has too many unmatched keys. |
+| Grain and completeness | `no_rows` | An empty relation prevents measuring null fractions. |
+| Grain and completeness | `fully_null_column` | Every row has a null in the column. |
+| Grain and completeness | `mostly_null_column` | The column's null fraction crosses the warning threshold. |
+| Semantic definitions and declarations | `definition_added` | A semantic definition appeared. |
+| Semantic definitions and declarations | `definition_removed` | A baseline definition is absent from the current read. Check reader warnings before inferring deletion. |
+| Semantic definitions and declarations | `definition_changed` | An existing semantic definition changed. |
+| Semantic definitions and declarations | `compiled_only_changed` | A compiled definition changed and its structure cannot be compared. |
+| Semantic definitions and declarations | `dangling_reference` | A semantic reference no longer resolves. |
+| Semantic definitions and declarations | `broken_relationship` | A semantic relationship names a missing model or column. |
+| Semantic definitions and declarations | `semantic_vendor_changed` | The semantic provider changed across snapshots. |
+| Semantic definitions and declarations | `semantic_format_changed` | The semantic representation changed and prevents direct comparison. |
+| Semantic definitions and declarations | `dimension_cardinality_changed` | A dimension's distinct count crossed a drift threshold. |
+| Semantic definitions and declarations | `declaration_added` | A model or column gained a declaration. |
+| Semantic definitions and declarations | `declaration_removed` | A model or column lost a declaration. |
+| Semantic definitions and declarations | `declaration_changed` | A declaration field was added, removed or changed. |
+| Project verification | `project_does_not_compile` | dbt could not compile the project. |
+| Project verification | `node_failed` | A dbt node failed. |
+| Project verification | `node_skipped` | A node was skipped during execution. |
+| Project verification | `node_warned` | A dbt node finished with a warning. |
+| Project verification | `no_relation` | A model has no corresponding warehouse relation. |
+| Project verification | `column_missing` | A documented column is absent from the built relation. |
+| Project verification | `column_undeclared` | A built column is absent from the column declaration. |
+| Project verification | `column_type_mismatch` | A built column's type disagrees with its declaration. |
+| Project verification | `grain_broken` | A model violates its expected grain. |
+| Project verification | `row_loss` | A model lost rows relative to its driving input. |
+| Project verification | `row_fanout` | A model multiplied rows relative to its driving input. |
+| Project verification | `foreign_key_orphans` | A foreign key has unmatched references. |
+| Project verification | `join_no_match` | No eligible row matched the join. |
+| Project verification | `join_zero_overlap` | The unmatched share reached the severe join threshold. |
+| Project verification | `join_orphans` | Unmatched rows violate the join policy or warning threshold. |
+| Project verification | `join_field_all_null` | A field supplied by a join is entirely null. |
+| Project verification | `join_field_newly_null` | A joined field is entirely null after a previous profile found values. |
+| Declared facts and history | `additivity_contradicted` | A declared additive measure behaves like a balance or running total. |
+| Declared facts and history | `unit_out_of_range` | A fraction falls outside 0 to 1, or all observed percentages fall within 0 to 1 and may use the wrong scale. |
+| Declared facts and history | `population_contradicted` | Rows violate a declared population filter. |
+| Declared facts and history | `parent_population_missing` | Expected parent keys are absent from the model. |
+| Declared facts and history | `parent_population_unexpected` | Model keys are absent from the declared parent. |
+| Declared facts and history | `population_delta` | Comparison with an inferred parent found a population difference to resolve. |
+| Declared facts and history | `freshness_exceeded` | The latest observation exceeds the allowed lag. |
+| Declared facts and history | `deadline_missed` | The model missed its declared freshness deadline. |
+| Declared facts and history | `temporal_transition_count_mismatch` | A transition count disagrees with the declared history. |
+| Declared facts and history | `temporal_latest_transition_mismatch` | The latest target transition time disagrees with history. |
+| Declared facts and history | `temporal_first_attainment_mismatch` | The first target attainment time disagrees with history. |
+| Declared facts and history | `temporal_population_missing` | Expected history entities are missing from the model. |
+| Declared facts and history | `temporal_population_unexpected` | The model includes entities outside the history population. |
+| Declared facts and history | `temporal_provenance_contradicted` | The timestamp source conflicts with the declared time basis. |
+| Orchestration | `deadline_unreachable` | The schedule cannot meet a declared deadline. |
+| Orchestration | `orchestration_unloadable` | The orchestration code location failed to load. |
+| Orchestration | `root_untriggered` | A root asset lacks a trigger. |
+| Orchestration | `schedule_entry_dangling` | A schedule entry references a missing target. |
+| Orchestration | `deadline_at_risk` | The observed timing puts a deadline at risk. |
+| Orchestration | `deadline_unchecked` | A deadline risk assessment could not be completed. |
+| Orchestration | `orchestration_definition_changed` | An orchestration definition changed since the snapshot. |
+| Orchestration | `orchestration_stale` | The schedule no longer matches the declarations. |
+| Orchestration | `schedule_hand_edited` | A generated schedule entry was edited by hand. |
+
+<!-- drift-codes:end -->
 
 ## The query firewall
 

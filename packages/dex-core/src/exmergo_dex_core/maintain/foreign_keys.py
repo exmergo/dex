@@ -36,6 +36,7 @@ from ..envelope import failure_text
 from ..node_ids import NodeIds
 from ..project_definitions import DeclaredForeignKey, ProjectDefinitions
 from .drift import DriftFinding
+from .drift_codes import DriftCode
 
 if TYPE_CHECKING:
     from ..results import ConfirmationRequest
@@ -376,9 +377,9 @@ def _judge(record: dict, rel: Relationship, counts) -> DriftFinding | None:
     )
     if counts.null_key_rows:
         detail += f"; {counts.null_key_rows} NULL row(s) are not constrained"
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis=CLASS,
-        code="foreign_key_orphans",
+        code=DriftCode.FOREIGN_KEY_ORPHANS,
         identifier=record["model"],
         column=record["column"],
         severity="high",

@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any
 from ..adapters import fold_identifier
 from ..cache import match_identifier
 from ..maintain.drift import DriftFinding
+from ..maintain.drift_codes import DriftCode
 from ..semantic_types import bucket
 from .model import DERIVED, METRIC, TIME_DIMENSION, Member, SemanticView
 from .removal import pruned
@@ -336,7 +337,7 @@ def declared_schema_drift(
                     spelled = target.column if read.quoted else fold(target.column)
                     if live.find(spelled) is None:
                         state.members[_key(member)] = _Cause(
-                            code="declared_column_missing",
+                            code=DriftCode.DECLARED_COLUMN_MISSING,
                             column=spelled,
                             identifier=live.identifier,
                         )
@@ -371,7 +372,7 @@ def declared_schema_drift(
                     continue
                 if live.find(fold(column)) is None:
                     state.relationships[rel.name.lower()] = _Cause(
-                        code="declared_column_missing",
+                        code=DriftCode.DECLARED_COLUMN_MISSING,
                         column=fold(column),
                         identifier=live.identifier,
                     )
@@ -416,7 +417,7 @@ def _type_conflict(
     if needs is None:
         return None
     return _Cause(
-        code="declared_type_conflict",
+        code=DriftCode.DECLARED_TYPE_CONFLICT,
         column=spelled,
         identifier=live.identifier,
         warehouse_type=warehouse_type,
@@ -449,7 +450,7 @@ def _data_type_conflict(
     if declared is None or actual is None or declared == actual:
         return None
     return _Cause(
-        code="declared_type_conflict",
+        code=DriftCode.DECLARED_TYPE_CONFLICT,
         column=spelled,
         identifier=live.identifier,
         warehouse_type=warehouse_type,
@@ -491,7 +492,7 @@ def _cascade(state: _ViewState) -> None:
                 lost = next((k for k in reads.get(key, ()) if k in state.members), None)
                 if lost is not None:
                     state.members[key] = _Cause(
-                        code="declared_dependency_dropped",
+                        code=DriftCode.DECLARED_DEPENDENCY_DROPPED,
                         reason=f"it reads `{_token(before[lost])}`, which goes",
                         identifier=state.members[lost].identifier,
                     )
@@ -513,7 +514,7 @@ def _cascade(state: _ViewState) -> None:
             if key in after or key in state.members:
                 continue
             state.members[key] = _Cause(
-                code="declared_dependency_dropped",
+                code=DriftCode.DECLARED_DEPENDENCY_DROPPED,
                 reason=why.get(
                     _element(member), "the reader refuses it once the rest goes"
                 ),
@@ -524,7 +525,7 @@ def _cascade(state: _ViewState) -> None:
         for name in relationships - kept - set(state.relationships):
             relationship = view.relationship(name)
             state.relationships[name] = _Cause(
-                code="declared_dependency_dropped",
+                code=DriftCode.DECLARED_DEPENDENCY_DROPPED,
                 reason=why.get(
                     f"relationships['{name}']",
                     "the reader refuses it once the rest goes",
@@ -648,9 +649,9 @@ def _view_findings(
         reason = held.get("reason")
         if reason == "table_relation_missing":
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="schema",
-                    code="declared_relation_missing",
+                    code=DriftCode.DECLARED_RELATION_MISSING,
                     identifier=held["identifier"],
                     severity="high",
                     detail=(
@@ -730,9 +731,9 @@ def _view_findings(
             findings.append(_type_finding(view, member, element, cause, member_context))
     for identifier, reasons in cascaded.items():
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="schema",
-                code="declared_dependency_dropped",
+                code=DriftCode.DECLARED_DEPENDENCY_DROPPED,
                 identifier=identifier,
                 severity="medium",
                 detail=(
@@ -754,9 +755,9 @@ def _column_finding(
     context: dict[str, Any],
     consequence: str,
 ) -> DriftFinding:
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="schema",
-        code="declared_column_missing",
+        code=DriftCode.DECLARED_COLUMN_MISSING,
         identifier=identifier,
         column=column,
         severity="high",
@@ -806,9 +807,9 @@ def _type_finding(
             ". Snowflake creates the view and fails every query that reads it; "
             f"the {member.kind.replace('_', ' ')} would be removed"
         )
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="schema",
-        code="declared_type_conflict",
+        code=DriftCode.DECLARED_TYPE_CONFLICT,
         identifier=cause.identifier,
         column=cause.column,
         severity=severity,

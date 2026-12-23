@@ -9,7 +9,7 @@ axis means something quite different from "no findings" from a full sweep.
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field
 
@@ -85,6 +85,10 @@ class SnapshotResult(Result):
     profile_check: dict[str, Any] | None = None
     transform_layer: LayerFingerprint | None = None
     semantic_layer: LayerFingerprint | None = None
+    #: ``none`` on a baseline pinned in values-free mode (#2047): it holds no
+    #: value read from a table. ``None`` outside the mode, where nothing is
+    #: claimed and the key is left out.
+    baseline_values: Literal["none"] | None = None
 
     def _orchestration_data(self) -> dict[str, Any] | None:
         """The orchestration layer pinned (#1736), as counts: ``None`` where
@@ -114,6 +118,11 @@ class SnapshotResult(Result):
                 "cache_updated_at": self.cache_updated_at,
                 "carried_forward": self.warehouse_carried_forward,
                 "profile_check": self.profile_check,
+                **(
+                    {"values": self.baseline_values}
+                    if self.baseline_values is not None
+                    else {}
+                ),
             },
             "transform_layer": (
                 self.transform_layer.transform_data()
@@ -154,9 +163,13 @@ class DriftResult(Result):
     #: warehouse axis (``maintain semantic``), which leaves the key out; every
     #: other drift command carries it, ``count: 0`` when nothing was left out.
     excluded: ExcludedObjects | None = None
+    #: In values-free mode (#2047), whether the stored baseline holds values:
+    #: ``none``, or ``withheld`` where it does and this run left them out of what
+    #: it read. ``None`` outside the mode, which leaves the key out.
+    baseline_values: Literal["none", "withheld"] | None = None
 
     def data(self) -> dict[str, Any]:
-        payload = {
+        payload: dict[str, Any] = {
             "findings": [f.model_dump(mode="json") for f in self.findings],
             "finding_count": len(self.findings),
             "axes_run": sorted(self.by_axis),
@@ -173,6 +186,8 @@ class DriftResult(Result):
             },
             "drift_path": self.drift_path,
         }
+        if self.baseline_values is not None:
+            payload["baseline"]["values"] = self.baseline_values
         if self.declaration_drift is not None:
             payload["declaration_drift"] = self.declaration_drift
         if self.excluded is not None:

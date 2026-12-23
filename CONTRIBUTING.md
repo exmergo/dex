@@ -1470,3 +1470,13 @@ credentials:
   `scripts/setup_databricks_ci.sh`; background in `CONTRIBUTING.md` under
   "Live Databricks integration tests". The budget-alert backstop is manual
   (account console, Usage > Budgets).
+
+## Maintain finding codes
+
+For a new built-in finding, add a member with a category and meaning to
+`maintain/drift_codes.py`, use `DriftFinding.builtin` in the detector and name
+the code in a changelog fragment for a minor release. Refresh the table from
+the repository root with
+`uv run --project packages/dex-core python scripts/render_drift_codes.py`.
+Follow the [stability policy](references/command-contract.md#maintain-finding-codes)
+before changing an existing code.

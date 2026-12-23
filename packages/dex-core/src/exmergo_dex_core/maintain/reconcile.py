@@ -346,6 +346,25 @@ def _run_operation_args(identifiers: list[str]) -> str:
     return f"{{relations: [{relations}], dry_run: false}}"
 
 
+def withheld_advisory(finding: DriftFinding) -> Proposal:
+    """A finding recorded in values-free mode without the fields an edit is built
+    from (#2047): how to get them, rather than an edit from what is left."""
+
+    return Proposal(
+        axis=finding.axis,
+        kind="advisory",
+        finding_code=finding.code,
+        identifier=finding.identifier,
+        column=finding.column,
+        action=(
+            "this finding was recorded in values-free mode, which left out "
+            f"{', '.join(finding.data['withheld_fields'])}; re-run `maintain "
+            f"{finding.axis}` outside the mode, then reconcile"
+        ),
+        finding=finding,
+    )
+
+
 def _advisory(
     finding: DriftFinding,
     *,
@@ -938,7 +957,10 @@ def _added_column(
 
     data_type = str(finding.data.get("data_type", ""))
     column = finding.column or ""
-    flag = detect_pii(column, data_type)
+    # A type recorded as a digest (#2047) no longer says whether text sits beside
+    # the values it spelled out, so it is judged as text: the flag stands until a
+    # profile outside the mode, or a person, settles it.
+    flag = detect_pii(column, "VARCHAR" if "(sha256:" in data_type else data_type)
     overridden = f"{identifier}.{column}".lower() in (pii_overrides or set())
     return ColumnProfile(
         name=column,
