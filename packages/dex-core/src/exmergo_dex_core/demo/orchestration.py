@@ -401,7 +401,7 @@ def rollback(files: list[Path], directories: list[Path]) -> list[Path]:
     return left
 
 
-def _dg(install_pending: bool) -> Path:
+def _dg(install_pending: bool = False) -> Path:
     """The ``dg`` the printed command runs: the one beside this interpreter,
     else the one on ``PATH`` (a ``pip install --user`` puts its scripts apart
     from the interpreter). With neither, where the install would put it."""
