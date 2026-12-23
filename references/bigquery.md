@@ -75,8 +75,11 @@ provisional figure, not an upper bound: a dry run can report lower-bound or
 unknown accuracy and BigQuery rounds billed bytes up, so it can differ from the
 eventual bill in either direction. It still keeps a stopped job from being
 booked as zero, and a cancelled job can still incur costs, so it is never
-recorded as free. A statement BigQuery refuses before it inserts a job books
-nothing.
+recorded as free. A ledger append that fails does not replace the timeout,
+interrupt, dropped connection or typed refusal with a storage error: the
+booking failure is attached as a note, and the reservation stays standing
+rather than being released, so the day still holds the estimated spend. A
+statement BigQuery refuses before it inserts a job books nothing.
 
 BigQuery bills a 10 MB minimum per query; a remaining budget below that is
 refused with the math rather than letting the job fail server-side. Query-cache

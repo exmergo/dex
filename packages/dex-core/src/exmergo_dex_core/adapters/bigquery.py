@@ -1667,30 +1667,32 @@ class BigQueryAdapter:
             if isinstance(
                 exc, (self._api_exceptions.BadRequest, self._api_exceptions.NotFound)
             ):
-                self._book_stopped_job(job, dry_run_estimate, sql)
-                raise warehouse_refusal(
+                refusal = warehouse_refusal(
                     _api_error_message(exc), stage=StatementStage.RUN
-                ) from exc
+                )
+                self._book_stopped_job_keeping(refusal, job, dry_run_estimate, sql)
+                raise refusal from exc
             # Book before asking BigQuery to cancel: `cancel_job` is a network
             # call, and an interrupt arriving during it must not skip the
             # ledger row the stopped job owes (issue #2060).
-            self._book_and_cancel(job, dry_run_estimate, sql)
+            self._book_and_cancel(job, dry_run_estimate, sql, primary=exc)
             raise
         except TimeoutError as exc:
             # concurrent.futures.TimeoutError is the builtin on Python 3.11+.
-            self._book_and_cancel(job, dry_run_estimate, sql)
-            raise TimeoutError(
+            timeout = TimeoutError(
                 f"query exceeded {timeout_seconds:g}s and was cancelled; "
                 "narrow it (tighter filter, fewer columns) and retry"
-            ) from exc
+            )
+            self._book_and_cancel(job, dry_run_estimate, sql, primary=timeout)
+            raise timeout from exc
         # An interrupt (KeyboardInterrupt is not an Exception), a dropped
         # connection or any other way out of result() stops waiting while the
         # job may still run and bill. Book what it cost and ask BigQuery to
         # cancel it; falling through let settle() release the whole reservation
         # and the ledger read the statement as free (issue #2060). Booked
         # first for the same reason as the handler above.
-        except BaseException:
-            self._book_and_cancel(job, dry_run_estimate, sql)
+        except BaseException as exc:
+            self._book_and_cancel(job, dry_run_estimate, sql, primary=exc)
             raise
         self.cost_gate.record_billed(
             float(getattr(job, "total_bytes_billed", 0) or 0),
@@ -1726,17 +1728,42 @@ class BigQueryAdapter:
             statement=sql,
         )
 
-    def _book_and_cancel(self, job: Any, dry_run_estimate: float, sql: str) -> None:
+    def _book_stopped_job_keeping(
+        self, primary: BaseException, job: Any, dry_run_estimate: float, sql: str
+    ) -> None:
+        """Book a stopped job without replacing the failure that stopped it.
+
+        A ledger append can fail (a full disk, an unreachable store). That
+        failure is attached to ``primary`` as a note and stays visible, but
+        the timeout, interrupt, dropped connection or typed refusal the caller
+        is answering with remains the error it raises, and the hold is kept
+        rather than released (see ``CostGate.record_billed``).
+        """
+
+        try:
+            self._book_stopped_job(job, dry_run_estimate, sql)
+        except Exception as booking_error:
+            primary.add_note(f"booking the stopped job also failed: {booking_error!r}")
+
+    def _book_and_cancel(
+        self,
+        job: Any,
+        dry_run_estimate: float,
+        sql: str,
+        *,
+        primary: BaseException,
+    ) -> None:
         """Book a stopped job, then ask BigQuery to cancel it.
 
         Booking first keeps an interrupt during the ``cancel_job`` network call
         from skipping the ledger row the stopped job owes (issue #2060);
         cancelling from ``finally`` keeps a failed ledger append from leaving
-        the job running and accruing costs.
+        the job running and accruing costs. A booking failure is recorded on
+        ``primary`` instead of masking it.
         """
 
         try:
-            self._book_stopped_job(job, dry_run_estimate, sql)
+            self._book_stopped_job_keeping(primary, job, dry_run_estimate, sql)
         finally:
             self._cancel(job)
 

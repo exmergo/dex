@@ -1444,8 +1444,11 @@ def test_a_cancelled_stopped_job_is_booked_before_cancel_can_be_interrupted(
     ids=["timeout", "interrupt", "connection"],
 )
 def test_a_stopped_job_is_cancelled_even_when_booking_fails(fake_bq_client, error):
-    """A ledger append that raises must not leave the stopped job running: the
-    cancel request is still attempted, and the ledger error propagates."""
+    """A ledger append that raises must not leave the stopped job running and
+    must not replace the failure that stopped it: the cancel request is still
+    attempted, the original error is raised with the ledger failure attached as
+    a note, and the reservation stands because its settlement never reached the
+    ledger."""
 
     entries: list[dict] = []
 
@@ -1463,14 +1466,63 @@ def test_a_stopped_job_is_cancelled_even_when_booking_fails(fake_bq_client, erro
     adapter.cost_gate.preflight_command(50 * MB)
     fake_bq_client.result_billed_bytes = 7_000
     fake_bq_client.result_error = error
-    with pytest.raises(OSError, match="ledger disk full"):
+    with pytest.raises(type(error)) as exc_info:
         adapter.run_query(
             "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`",
             max_rows=10,
             timeout_seconds=1,
         )
+    assert any(
+        "ledger disk full" in note for note in getattr(exc_info.value, "__notes__", [])
+    )
     assert len(fake_bq_client.cancelled_jobs) == 1
     assert [e for e in entries if e["entry"] == "settlement"] == []
+    adapter.cost_gate.settle()
+    assert [e for e in entries if e["entry"] == "release"] == []
+    assert adapter.cost_gate.spend_summary()["reserved"] == 50 * MB
+
+
+def test_a_refused_job_keeps_the_refusal_when_booking_fails(fake_bq_client):
+    """A booking failure on the run-stage refusal path must not replace the
+    typed warehouse refusal with a ledger error, and its hold must stand."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.errors import WarehouseQueryError
+
+    entries: list[dict] = []
+
+    def broken_ledger(entry: dict) -> None:
+        if entry["entry"] == "settlement":
+            raise OSError("ledger disk full")
+        entries.append(entry)
+
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=broken_ledger,
+    )
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.result_error = api_exceptions.BadRequest(
+        "Query error: division by zero: 1 / 0 at [1:8]"
+    )
+    with pytest.raises(WarehouseQueryError) as exc_info:
+        adapter.run_query(
+            "SELECT 1 / id AS r FROM `test-proj`.`shop`.`customers`",
+            max_rows=10,
+            timeout_seconds=1,
+        )
+    assert "division by zero" in str(exc_info.value)
+    assert any(
+        "ledger disk full" in note for note in getattr(exc_info.value, "__notes__", [])
+    )
+    assert fake_bq_client.cancelled_jobs == []
+    assert [e for e in entries if e["entry"] == "settlement"] == []
+    adapter.cost_gate.settle()
+    assert [e for e in entries if e["entry"] == "release"] == []
+    assert adapter.cost_gate.spend_summary()["reserved"] == 50 * MB
 
 
 def test_a_job_bigquery_failed_at_run_records_what_it_billed(fake_bq_client):
