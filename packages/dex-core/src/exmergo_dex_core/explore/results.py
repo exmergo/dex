@@ -464,6 +464,7 @@ class LineageResult(Result):
 
     always_reports_notes: ClassVar[bool] = True
 
+    warning_codes: list[dict[str, Any]] = Field(default_factory=list)
     schema_name: str = ""
     schema_version: int = 0
     manifest: dict[str, Any] = Field(default_factory=dict)
@@ -487,6 +488,7 @@ class LineageResult(Result):
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
+            "warning_codes": [dict(entry) for entry in self.warning_codes],
             "schema": self.schema_name,
             "schema_version": self.schema_version,
             "manifest": dict(self.manifest),
