@@ -922,6 +922,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         ".unmatched[]",
         ".selected_count",
     )
+    | _under("warning_codes", "[]", "[].code", "[].count", "[].leaves_out")
     | _under("schedule", ".read", ".reason_code")
     | _under(
         "nodes",
@@ -1625,12 +1626,18 @@ class ValuesFreeContract:
         )
         result = compose(
             manifest,
+            newer_files=2,
             plan=PlanInput("p1", [edit]),
             full=True,
             result_mode=ResultMode.VALUES_FREE,
         )
         envelope = to_envelope(result)
         self.assert_no_sentinel(envelope.model_dump(mode="json"))
+        assert {
+            "code": "manifest_stale",
+            "count": 2,
+            "leaves_out": True,
+        } in envelope.data["warning_codes"]
         assert _unknown_paths("lineage", envelope.data) == []
         roles = {node["id"]: node["plan"]["role"] for node in envelope.data["nodes"]}
         assert roles[model] == "edited"

@@ -124,6 +124,12 @@ Lineage omits the expressions. Unit tests have `null` severity and source
 freshness reports the strongest configured policy. Both use `null` for
 `thresholds`. Use `--full` for more than 12 tests per node.
 
+Check `data.warning_codes` before publishing a graph. For example,
+`{"code": "manifest_stale", "count": 2, "leaves_out": true}` means two files
+changed after the manifest was written. Run `dbt parse` and check again.
+An unresolved metric input remains listed with a reason, so its warning has
+`leaves_out: false`. Check the `elided_*` counts separately for capped lists.
+
 Add `--for-plan <plan-id>` to see which nodes a plan edited and
 reached, and whether each one was compared or built. A node nothing checked is
 marked `unchecked`, with the reason.
