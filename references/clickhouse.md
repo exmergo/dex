@@ -336,6 +336,7 @@ recomputes the chain beneath it, and it is priced into the same single estimate:
 each mutant's line grows by the downstream tests it will run.
 
 
+`transform build` reads the dev database to price the build, `--verify` or not.
 `--verify` also reads `clickhouse.dev_database` for the length of that one
 command, because dbt writes the relations it is judging there and that database
 is refused as a source everywhere else. The database need not exist yet:

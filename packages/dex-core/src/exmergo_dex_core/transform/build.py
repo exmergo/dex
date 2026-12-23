@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import functools
 import hashlib
 import json
 import os
@@ -37,6 +38,8 @@ from typing import Any, NamedTuple
 import yaml
 from pydantic import BaseModel
 
+from ..config import DexConfig
+from ..connect import widen_dev_reads
 from ..dbt_project import (
     PROFILES_FILE,
     DbtProjectError,
@@ -2294,8 +2297,9 @@ _PRICED_RESOURCE_TYPES = {"model", "snapshot", "test"}
 
 #: The ``cost.unpriced`` codes a build's own pricing names (#1099), beside the
 #: Elementary package's (#1309). ``build_nodes``: compiled nodes the connector
-#: could not price, usually because a cold dev target does not hold their
-#: inputs yet, or every node where the connector exposes no estimator.
+#: could not price, or priced without catalog metadata for a relation they
+#: read, usually because a cold dev target does not hold their inputs yet, or
+#: every node where the connector exposes no estimator.
 #: ``verification``: ``--verify`` statements that could not be priced upfront,
 #: which the build prices again after it runs and offers if they do not fit.
 UNPRICED_BUILD_NODES = "build_nodes"
@@ -2307,9 +2311,10 @@ class BuildEstimate(NamedTuple):
 
     ``total``, ``per_node`` and ``notes`` are what they always were.
     ``complete`` is false where any node the build runs is missing from
-    ``total``, and ``excluded`` names each node the connector could not price,
-    so a caller learns the estimate is a floor without reading the note that
-    says so (#1099).
+    ``total``, or is in it at a floor because the catalog does not list a
+    relation it reads (#1652). ``excluded`` names each node the connector could
+    not price, so a caller learns the estimate is a floor without reading the
+    note that says so (#1099).
     """
 
     total: float
@@ -2332,6 +2337,8 @@ def compile_estimate(
     overhead: float = 0.0,
     artifact_directory: Path | str | None = None,
     full_refresh: bool = False,
+    dev_config: DexConfig | None = None,
+    require_dev_reads: bool = False,
 ) -> BuildEstimate:
     """Price a ``dbt build`` upfront, for free, by dry-running its compiled SQL.
 
@@ -2368,7 +2375,11 @@ def compile_estimate(
     resolves for the isolated policy. ``full_refresh`` compiles with
     ``--full-refresh``, so ``is_incremental()`` renders false and each
     incremental node is priced as the full rebuild the build will run rather
-    than as a batch (issue #1015).
+    than as a batch (issue #1015). ``dev_config`` also has the adapter read the
+    namespaces dbt derived from the dev one (a ``+schema``), so a relation built
+    there is not taken for one the target does not hold (#1652). Where the dev
+    namespace is visible but cannot be listed, pricing goes on without it, unless
+    ``require_dev_reads`` (a ``--verify`` build, which judges those relations).
 
     Raises :class:`DbtRunError` when ``dbt compile`` itself fails: that same
     failure would sink the build, and the caller degrades to no-estimate so dbt's
@@ -2400,6 +2411,11 @@ def compile_estimate(
     if estimator is None:
         return _unestimated()
 
+    dev_notes: list[str] = []
+    if dev_config is not None:
+        widen_dev_reads(adapter, dev_config, _relation_names(artifacts))
+        if not require_dev_reads:
+            dev_notes = _drop_unlistable_dev_reads(adapter)
     compiled = _compiled_nodes(artifacts)
     if compiled is None:
         lines = {UPTIME_LINE: overhead} if overhead > 0 else {}
@@ -2415,13 +2431,26 @@ def compile_estimate(
     total = 0.0
     per_node: dict[str, float] = {}
     skipped: list[str] = []
+    floored: list[str] = []
+    uncataloged = _uncataloged_reader(adapter)
     for name, code in compiled:
         try:
             per_node[name] = estimator(code)
             total += per_node[name]
         except Exception:  # a node dbt could compile but the connector cannot price
             skipped.append(name)
-    notes: list[str] = []
+            continue
+        # A plan that sized every relation it reads found them, listed or not.
+        # Set by every estimate that returns, so it is this node's own.
+        if getattr(adapter, "planned_last_estimate", False):
+            continue
+        try:
+            listed = not uncataloged(code)
+        except Exception:  # the price stands, but nothing vouches for it
+            listed = False
+        if not listed:
+            floored.append(name)
+    notes: list[str] = dev_notes
     if skipped:
         shown = ", ".join(skipped[:_MESSAGE_CAP])
         more = (
@@ -2433,6 +2462,20 @@ def compile_estimate(
             f"{len(skipped)} node(s) could not be priced and are excluded from the "
             "estimate (their inputs may not exist in the dev target until an earlier "
             f"layer is built): {shown}{more}; the total is a partial floor"
+        )
+    if floored:
+        shown = ", ".join(floored[:_MESSAGE_CAP])
+        more = (
+            f", and {len(floored) - _MESSAGE_CAP} more"
+            if len(floored) > _MESSAGE_CAP
+            else ""
+        )
+        notes.append(
+            f"{len(floored)} node(s) read a relation the catalog does not list (a "
+            "cold dev target does not hold it until an earlier layer is built, or "
+            "it is outside the configured scope), or could not be checked because "
+            f"the catalog could not be read: {shown}{more}; their prices may leave "
+            "that relation's size out, so the total is a partial floor"
         )
     if not per_node and not skipped and overhead <= 0:
         notes.append("no scanning build nodes to price; the estimate is zero")
@@ -2451,8 +2494,101 @@ def compile_estimate(
         per_node[UPTIME_LINE] = overhead
         total += overhead
     return BuildEstimate(
-        total, per_node, notes, complete=not skipped, excluded=tuple(skipped)
+        total,
+        per_node,
+        notes,
+        complete=not skipped and not floored,
+        excluded=tuple(skipped),
     )
+
+
+def _drop_unlistable_dev_reads(adapter: Any) -> list[str]:
+    """Stop reading a dev namespace that cannot be listed, and say so.
+
+    A size heuristic loads the whole catalog before it prices, so one refused
+    listing there would leave every node unpriced (#1652). BigQuery's dry run
+    needs no listing, so it is not asked for one.
+    """
+
+    read_dev_target = getattr(adapter, "read_dev_target", None)
+    if read_dev_target is None or getattr(adapter, "paradigm", None) not in (
+        Paradigm.COMPUTE_TIME,
+        Paradigm.DB_LOAD,
+    ):
+        return []
+    try:
+        adapter.list_objects()
+    except Exception:
+        read_dev_target(None)
+        return [
+            "the catalog could not be listed, so the build is priced without "
+            "the relations the dev namespace holds"
+        ]
+    return []
+
+
+def _uncataloged_reader(adapter: Any) -> Callable[[str], bool]:
+    """Whether a statement reads a relation the adapter's catalog does not list.
+
+    A size heuristic, and a planner's fallback to one, prices such a relation at
+    its floor rather than refusing it, so the estimate alone cannot say (#1652).
+    A dry run (BigQuery) refuses instead, and is never asked here.
+    """
+
+    if getattr(adapter, "paradigm", None) not in (
+        Paradigm.COMPUTE_TIME,
+        Paradigm.DB_LOAD,
+    ):
+        return lambda _sql: False
+
+    import sqlglot
+    from sqlglot import expressions as exp
+    from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+    from sqlglot.optimizer.scope import traverse_scope
+
+    # A catalog name is exact, so it folds as a quoted identifier would.
+    def as_stored(part: str) -> str:
+        quoted = exp.to_identifier(part, quoted=True)
+        return normalize_identifiers(quoted, dialect=adapter.dialect).name
+
+    # Listed only once a statement has been priced. A failure is kept as well as
+    # a listing, so an unreadable catalog is asked once rather than per node.
+    @functools.cache
+    def listing() -> set[str] | Exception:
+        names: set[str] = set()
+        try:
+            for listed in adapter.list_objects():
+                parts = [as_stored(part) for part in listed.identifier.split(".")]
+                # Compiled SQL may leave the database, or the schema too, unsaid.
+                names.update(".".join(parts[start:]) for start in range(len(parts)))
+        except Exception as exc:
+            return exc
+        return names
+
+    def reads_uncataloged(sql: str) -> bool:
+        known = listing()
+        if isinstance(known, Exception):
+            raise known
+        # Folded as the warehouse folds them, so `"Orders"` is not `orders`.
+        tree = normalize_identifiers(
+            sqlglot.parse_one(sql, read=adapter.dialect), dialect=adapter.dialect
+        )
+        # A CTE name stands for the CTE only where that CTE is in scope.
+        from_cte = {
+            id(table)
+            for scope in traverse_scope(tree)
+            for table in scope.tables
+            if not table.db and table.name in scope.cte_sources
+        }
+        for table in tree.find_all(exp.Table):
+            parts = (table.catalog, table.db, table.name)
+            name = ".".join(part for part in parts if part)
+            # A table function is a `Table` with no name.
+            if table.name and id(table) not in from_cte and name not in known:
+                return True
+        return False
+
+    return reads_uncataloged
 
 
 def _unestimated() -> BuildEstimate:
@@ -2747,6 +2883,20 @@ def _compiled_nodes(artifacts: Path) -> list[tuple[str, str]] | None:
     if not _compile_artifacts_present(artifacts):
         return None
     return [(label, code) for label, _node, code in _priced_manifest_nodes(artifacts)]
+
+
+def _relation_names(artifacts: Path) -> list[str]:
+    """Every relation the compiled manifest names."""
+
+    manifest = artifact_paths(artifacts).manifest
+    nodes: dict[str, Any] = {}
+    with contextlib.suppress(OSError, json.JSONDecodeError, AttributeError):
+        nodes = json.loads(manifest.read_text(encoding="utf-8")).get("nodes") or {}
+    return [
+        node["relation_name"]
+        for node in nodes.values()
+        if isinstance(node, dict) and isinstance(node.get("relation_name"), str)
+    ]
 
 
 def _compile_artifacts_present(artifacts: Path) -> bool:

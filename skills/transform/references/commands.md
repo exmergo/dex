@@ -693,8 +693,9 @@ built under `data.completion.orchestration`
   `budget.session_ceiling`, a build is confirmed with `--confirm` alone and needs
   no number from anyone.
 - `cost.unpriced` also names the build's own gaps: `build_nodes` where a
-  compiled node could not be priced (on a cold dev target, the tests and models
-  whose inputs the build has not created yet), and `verification` where a
+  compiled node could not be priced, or was priced without catalog metadata or a
+  query plan's size for a relation it reads (on a cold dev target, the tests and models whose inputs
+  the build has not created yet), and `verification` where a
   `--verify` phase could not be priced before the build. `cost.estimate_quality`
   follows: while the list is not empty, `exact` becomes `approximate` (an
   `unknown` stays `unknown`), and a total of zero becomes `unknown`. With the

@@ -193,6 +193,7 @@ large source it can settle above its line; the stop rule counts settled
 seconds, so the confirmed budget still binds.
 
 
+`transform build` reads the dev schema to price the build, `--verify` or not.
 `--verify` also reads the dev schema (`snowflake.dev_database` /
 `snowflake.dev_schema`) for the length of that one command, because dbt writes
 the relations it is judging there and that schema is refused as a source

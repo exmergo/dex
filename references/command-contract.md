@@ -2265,8 +2265,11 @@ default, or a filter or operator after it is refused. A key naming a location
   package's own tests among the extras), a default `days_back` is `unknown`,
   and one more warning names the release and the newest tested.
   The build's own pricing names its gaps in the same list (#1099):
-  `build_nodes` where a compiled node's dry run failed (the warning naming the
-  nodes and calling the total a partial floor stays), and `verification` where
+  `build_nodes` where a compiled node's dry run failed, or where a heuristic or
+  planner connector priced a node that reads a relation its catalog does not
+  list and no query plan sized (the warning naming the nodes and calling the total a partial floor
+  stays; pricing reads the dev namespace, so a relation a previous build left
+  there is listed), and `verification` where
   a `--verify` phase could not be priced upfront. `cost.estimate_quality` follows
   the list: `exact` becomes `approximate` (an `unknown` stays `unknown`), a total
   of zero becomes `unknown`, and neither is ever `exact`. `data.unpriced` stays the Elementary record and is absent
@@ -2614,9 +2617,10 @@ default, or a filter or operator after it is refused. A key naming a location
 
   **Read scope.** Every other command refuses the namespace dbt writes to as a
   source, so exploration can never mistake a built model for a source table.
-  `--verify` also reads that namespace for the length of the command, because
-  the relations dbt just wrote are its subject. It is held apart from the
-  committed allowlist and bounded by its own rules:
+  `transform build` also reads that namespace for the length of the command, to
+  price the build against the relations it already holds (#1652), and
+  `--verify` because the relations dbt just wrote are its subject. It is held
+  apart from the committed allowlist and bounded by its own rules:
 
   - It need not exist. dbt creates it on a first build, so before that build it
     reads as empty, and the build is priced on its sources as usual. A committed
@@ -2628,14 +2632,16 @@ default, or a filter or operator after it is refused. A key naming a location
     namespace nor drop it from the build that is judging it.
   - An allowlist that already covers it (the whole dev database, or an empty
     allowlist) reads it once.
+  - Where it is visible but cannot be listed, a build without `--verify` is
+    priced without it, and a note says so.
 
   The dev namespace shows in the envelope's `connection.target` while it is
   read, and nothing is written back to `.dex/config.yml`. A model or package
   that sets `+schema` builds into `<dev schema>_<name>` under dbt's default
   schema naming; the manifest's relations in such a namespace, in the dev
-  namespace's own container, are this target's output, so `--verify` (and
-  `maintain verify --target dev`) reads those namespaces too and says so in
-  `notes` (#1155). Where the built relations still cannot be seen (a custom
+  namespace's own container, are this target's output, so build pricing,
+  `--verify` and `maintain verify --target dev` read those namespaces too
+  (#1155); the last two say so in `notes`. Where the built relations still cannot be seen (a custom
   `generate_schema_name` that lands outside the dev namespace's naming), row
   population is suppressed with a reason that names the gap rather than
   comparing nothing and reporting clean.
@@ -3648,8 +3654,10 @@ is every command but a `transform build` on a billed connector that left work ou
 of its estimate. A build names three kinds:
 
 - the Elementary package's hooks or tests (#1309);
-- `build_nodes`: compiled nodes the connector could not price, usually tests and
-  models whose inputs a cold dev target does not hold yet (#1099);
+- `build_nodes`: compiled nodes the connector could not price, or priced
+  without catalog metadata or a query plan's size for a relation they read,
+  usually tests and models
+  whose inputs a cold dev target does not hold yet (#1099, #1652);
 - `verification`: `--verify` statements that could not be priced before the
   build (#1099). They are priced again after the build against the confirmed
   reservation and offered if they do not fit.

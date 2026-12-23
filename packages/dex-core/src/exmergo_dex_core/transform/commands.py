@@ -8739,10 +8739,10 @@ def _price_build(
     cloud_capacity_proved = False
     adapter = None
     try:
-        # A verified build reads the dev namespace while pricing too: on a
-        # rebuild its relations exist, and the downstream nodes and the counts
-        # that judge them price against their real sizes.
-        adapter = engine._adapter("transform build", reads_dev_target=verify)
+        # Pricing reads the dev namespace: on a rebuild its relations exist, so
+        # the nodes and counts that read them price against their real sizes,
+        # and only a relation the target does not hold yet lacks them (#1652).
+        adapter = engine._adapter("transform build", reads_dev_target=True)
         if cloud_capacity_required:
             # Unlike the other build translations, ClickHouse Cloud's rate is
             # discovered live rather than configured. Prove and cache it before
@@ -8782,6 +8782,8 @@ def _price_build(
             overhead=uptime.quote() if uptime is not None else 0.0,
             artifact_directory=artifact_directory,
             full_refresh=full_refresh,
+            dev_config=engine.config,
+            require_dev_reads=verify,
             **guard_options,
         )
         estimate, per_node, notes = priced.total, priced.per_node, priced.notes
