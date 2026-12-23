@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, Any
 from ..adapters import fold_identifier
 from ..cache import match_identifier
 from ..maintain.drift import DriftFinding
+from ..maintain.drift_codes import DriftCode
 from ..semantic_types import bucket
 from .model import FIELD, MEASURE, Join, Member, MetricView
 
@@ -232,7 +233,7 @@ def declared_schema_drift(
                         state.whole = gone[0]
                     else:
                         state.joins[_lower(path)] = _Cause(
-                            code="declared_relation_missing", identifier=gone[0]
+                            code=DriftCode.DECLARED_RELATION_MISSING, identifier=gone[0]
                         )
                 else:
                     notes.append(
@@ -292,7 +293,7 @@ def declared_schema_drift(
             if live.find(through) is None:
                 return (
                     _Cause(
-                        code="declared_column_missing",
+                        code=DriftCode.DECLARED_COLUMN_MISSING,
                         column=through,
                         identifier=live.identifier,
                     ),
@@ -536,7 +537,7 @@ def _type_conflict(
     if needs is None:
         return None
     return _Cause(
-        code="declared_type_conflict",
+        code=DriftCode.DECLARED_TYPE_CONFLICT,
         column=spelled,
         identifier=live.identifier,
         warehouse_type=warehouse_type,
@@ -559,7 +560,7 @@ def _cascade(state: _ViewState, reads_of: Mapping[str, _Reads]) -> None:
             gone = state.path_gone(join.parent) if join.parent else None
             if gone is not None:
                 state.joins[path_key] = _Cause(
-                    code="declared_dependency_dropped",
+                    code=DriftCode.DECLARED_DEPENDENCY_DROPPED,
                     reason=f"it hangs off the join {'.'.join(gone)}, which goes",
                 )
                 changed = True
@@ -586,7 +587,7 @@ def _cascade(state: _ViewState, reads_of: Mapping[str, _Reads]) -> None:
                     reason = f"it reads MEASURE({lost[0]}), which goes"
             if reason is not None:
                 state.members[key] = _Cause(
-                    code="declared_dependency_dropped", reason=reason
+                    code=DriftCode.DECLARED_DEPENDENCY_DROPPED, reason=reason
                 )
                 changed = True
 
@@ -599,9 +600,9 @@ def _element(view: MetricView, member: Member) -> str:
 
 
 def _whole_finding(view: MetricView, identifier: str) -> DriftFinding:
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="schema",
-        code="declared_relation_missing",
+        code=DriftCode.DECLARED_RELATION_MISSING,
         identifier=identifier,
         severity="high",
         detail=(
@@ -748,9 +749,9 @@ def _view_findings(
             )
         elif cause.code == "declared_relation_missing":
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="schema",
-                    code="declared_relation_missing",
+                    code=DriftCode.DECLARED_RELATION_MISSING,
                     identifier=cause.identifier,
                     severity="high",
                     detail=(
@@ -792,9 +793,9 @@ def _view_findings(
             findings.append(_type_finding(view, member, element, cause, context))
     if cascaded:
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="schema",
-                code="declared_dependency_dropped",
+                code=DriftCode.DECLARED_DEPENDENCY_DROPPED,
                 identifier=source.identifier if source else None,
                 severity="medium",
                 detail=(
@@ -816,9 +817,9 @@ def _column_finding(
     context: dict[str, Any],
     consequence: str,
 ) -> DriftFinding:
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="schema",
-        code="declared_column_missing",
+        code=DriftCode.DECLARED_COLUMN_MISSING,
         identifier=identifier,
         column=column,
         severity="high",
@@ -847,9 +848,9 @@ def _type_finding(
         if format_only
         else "; the measure would be removed"
     )
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="schema",
-        code="declared_type_conflict",
+        code=DriftCode.DECLARED_TYPE_CONFLICT,
         identifier=cause.identifier,
         column=cause.column,
         severity="high",

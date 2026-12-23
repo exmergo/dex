@@ -30,6 +30,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from .drift import DriftFinding
+from .drift_codes import DriftCode
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
@@ -87,9 +88,9 @@ def _stale(row: dict[str, Any], path: str) -> DriftFinding:
             detail += f"; the probe would now take rung {row['rung']}"
             if row.get("probe_reason"):
                 detail += f" ({row['probe_reason']})"
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis=AXIS,
-        code="orchestration_stale",
+        code=DriftCode.ORCHESTRATION_STALE,
         identifier=row["name"],
         severity="medium",
         detail=detail,
@@ -106,9 +107,9 @@ def _hand(row: dict[str, Any], path: str) -> DriftFinding:
     }[row["reason"]]
     if row.get("fields"):
         what += f" and differs from its derivation in {_fields(row)}"
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis=AXIS,
-        code="schedule_hand_edited",
+        code=DriftCode.SCHEDULE_HAND_EDITED,
         identifier=row["name"],
         severity="low",
         detail=f"{path}: {what}; reconcile keeps it as written",
@@ -138,9 +139,9 @@ def _definitions(
             continue
         change = "added" if old is None else "removed" if new is None else "changed"
         found.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis=AXIS,
-                code="orchestration_definition_changed",
+                code=DriftCode.ORCHESTRATION_DEFINITION_CHANGED,
                 identifier=path,
                 severity="low",
                 detail=f"{path} was {change} since the snapshot",
@@ -193,9 +194,9 @@ def _risk_finding(engine: DexEngine, risk: Any, path: str) -> DriftFinding:
 
     data = {**risk.to_json(), "schedule": path}
     if not risk.transit.measured:
-        return DriftFinding(
+        return DriftFinding.builtin(
             axis=AXIS,
-            code="deadline_unchecked",
+            code=DriftCode.DEADLINE_UNCHECKED,
             identifier=risk.model,
             severity="low",
             detail=(
@@ -228,9 +229,9 @@ def _risk_finding(engine: DexEngine, risk: Any, path: str) -> DriftFinding:
             f"revisit {_declaration(engine, risk.model)}, or make the run faster"
         )
         data["declaration"] = _declaration(engine, risk.model)
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis=AXIS,
-        code="deadline_at_risk",
+        code=DriftCode.DEADLINE_AT_RISK,
         identifier=risk.model,
         severity=risk.severity,
         detail=detail,
