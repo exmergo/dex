@@ -385,8 +385,6 @@ def build(
         )
     except (OSError, ValueError) as exc:
         target_warnings = [*target_warnings, f"could not read seed type history: {exc}"]
-    clear_run_results(artifacts)
-
     # cwd is pinned to the project dir so relative paths in profiles.yml (for
     # example a DuckDB `path: ./dev.duckdb`) resolve against the project, never
     # against whatever directory the caller happened to launch from.
@@ -406,6 +404,22 @@ def build(
             timeout, run_cwd or project, env=_build_env(connector, paradigm, ceiling)
         )
     )
+    if guarded_subset or approved_functions:
+        from ..adapters import get_dialect
+
+        with compile_directory(artifacts, guarded_subset) as checked:
+            _compile_checked(
+                project,
+                target=target,
+                select=select,
+                runner=run,
+                artifacts=checked,
+                full_refresh=full_refresh,
+                dialect=get_dialect(connector or "duckdb"),
+                guarded_subset=guarded_subset,
+                approved_functions=approved_functions,
+            )
+    clear_run_results(artifacts)
     stale: list[dict[str, Any]] = []
     # A requested full refresh rebuilds every seed the build selects, stale or
     # not, so the pre-step would only drop the same tables twice.
@@ -430,22 +444,6 @@ def build(
                 "fails as dbt reports it, and a changed column_types entry "
                 "may not apply",
             ]
-    if guarded_subset or approved_functions:
-        from ..adapters import get_dialect
-
-        _compile_checked(
-            project,
-            target=target,
-            select=select,
-            runner=run,
-            artifacts=artifacts,
-            full_refresh=full_refresh,
-            dialect=get_dialect(connector or "duckdb"),
-            guarded_subset=guarded_subset,
-            approved_functions=approved_functions,
-        )
-        # Compilation also writes run_results; it is not build evidence.
-        clear_run_results(artifacts)
     # After every gate above, so a refused build has dropped nothing.
     refreshed: list[str] = []
     if stale:
@@ -2630,6 +2628,16 @@ def _compile_project(
         raise DbtRunError(messages[0] if messages else "dbt compile failed")
 
 
+@contextlib.contextmanager
+def compile_directory(artifacts: Path, strict: bool) -> Iterator[Path]:
+    """Bind the entire guarded compile and its readers to a private target."""
+    if strict:
+        with tempfile.TemporaryDirectory(prefix="dex-guard-") as directory:
+            yield Path(directory)
+    else:
+        yield artifacts
+
+
 def _compile_checked(
     project: Path,
     *,
@@ -2642,20 +2650,13 @@ def _compile_checked(
     from ..guards.sql_guard import GuardedBuildError
 
     try:
-        if guarded_subset:
-            artifact_paths(artifacts).manifest.unlink(missing_ok=True)
         _compile_project(project, artifacts=artifacts, **kwargs)
     except (DbtRunError, OSError) as exc:
         if not guarded_subset:
             raise
-        clear_run_results(artifacts)
         raise GuardedBuildError("compilation_failed", node=None) from exc
     if guarded_subset:
-        try:
-            _check_subset(artifacts, dialect, approved_functions or frozenset())
-        except Exception:
-            clear_run_results(artifacts)
-            raise
+        _check_subset(artifacts, dialect, approved_functions or frozenset())
     elif approved_functions:
         _assert_compiled_functions(
             artifacts, dialect=dialect, approved_functions=approved_functions
@@ -2692,12 +2693,22 @@ def _check_subset(artifacts: Path, dialect: str, approved: frozenset[str]) -> No
     try:
         paths = artifact_paths(artifacts)
         results = json.loads(paths.run_results.read_text(encoding="utf-8"))["results"]
-        nodes = json.loads(paths.manifest.read_text(encoding="utf-8"))["nodes"]
+        manifest = json.loads(paths.manifest.read_text(encoding="utf-8"))
+        nodes = manifest["nodes"]
         if not isinstance(results, list) or not results or not isinstance(nodes, dict):
             raise ValueError
         for uid, node in nodes.items():
             if node.get("resource_type") == "operation":
                 check(uid, node.get("raw_code"), "run")
+        # dbt build executes unit tests with their model, but dbt compile
+        # omits unit test IDs. SQL fixtures carry executable statements.
+        selected = {result["unique_id"] for result in results}
+        for uid, test in manifest.get("unit_tests", {}).items():
+            if not selected.intersection(test["depends_on"]["nodes"]):
+                continue
+            for fixture in [*test["given"], test["expect"]]:
+                if fixture.get("format") == "sql":
+                    check(uid, fixture.get("rows"))
         for result in results:
             uid = result["unique_id"]
             node = nodes[uid]

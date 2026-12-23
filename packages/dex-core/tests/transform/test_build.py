@@ -2517,7 +2517,7 @@ def _guard_compile_runner(monkeypatch, project, code, *, mode="ok"):
                 if mode == "failed":
                     return subprocess.CompletedProcess(argv, 1, "", "")
                 if mode != "absent":
-                    target = dex_target(project)
+                    target = Path(argv[argv.index("--target-path") + 1])
                     target.mkdir(parents=True, exist_ok=True)
                     uid = "model.dex_test.guarded"
                     (target / "run_results.json").write_text(
@@ -5186,11 +5186,14 @@ def test_strict_build_refuses_before_pricing(
 ):
     from types import SimpleNamespace
 
-    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core import DexEngine, GuardedBuildError
     from exmergo_dex_core.envelope import Paradigm, error_for
-    from exmergo_dex_core.guards.sql_guard import GuardedBuildError
     from exmergo_dex_core.transform import dev_target
 
+    shared = dex_target(dbt_project_dir)
+    shared.mkdir(parents=True, exist_ok=True)
+    evidence = shared / "run_results.json"
+    evidence.write_text('{"results":[]}')
     calls = _guard_compile_runner(monkeypatch, dbt_project_dir, code)
     monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
     adapter = SimpleNamespace(
@@ -5205,6 +5208,7 @@ def test_strict_build_refuses_before_pricing(
             engine.build(select="guarded")
     assert error_for(caught.value).data["reason_code"] == reason
     assert caught.value.node == "model.dex_test.guarded"
+    assert evidence.read_text() == '{"results":[]}'
     assert calls == ["compile"]
 
 
@@ -5238,3 +5242,25 @@ def test_strict_real_hooks(dbt_project_dir, where):
         engine.config.guards.guarded_subset = True
         with pytest.raises(host.NotSelectOnlyError, match="stored_procedure_or_call"):
             engine.build()
+
+
+def test_strict_unit_fixture_sql(dbt_project_dir):
+    from exmergo_dex_core import DexEngine, GuardedBuildError
+
+    models = dbt_project_dir / "models"
+    (models / "probe.sql").write_text("select id from {{ ref('stg_customers') }}")
+    (models / "probe.yml").write_text("""version: 2
+unit_tests:
+  - name: probe_fixture
+    model: probe
+    given:
+      - input: ref('stg_customers')
+        format: sql
+        rows: select unchecked_function(1) as id
+    expect:
+      rows: [{id: 1}]
+""")
+    with DexEngine.from_repo(dbt_project_dir.parent, connector="duckdb") as engine:
+        engine.config.guards.guarded_subset = True
+        with pytest.raises(GuardedBuildError, match="unapproved_function"):
+            engine.build(select="probe")

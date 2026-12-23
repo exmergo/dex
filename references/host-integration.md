@@ -557,13 +557,15 @@ the host must still account for. These fields are independent of spend controls.
 | Snowflake | Stages, Cortex calls, `IDENTIFIER` and `TO_QUERY` |
 
 Before estimating statements and before executing the build, Dex checks the
-selected compiled SQL and pre/post hooks, including seed hooks. It checks
+selected compiled SQL and pre/post hooks, including seed hooks. Each guard
+compile uses a private target directory. Dex also checks SQL fixtures for unit
+tests associated with selected models. It checks
 run-start and run-end hooks across the project and packages regardless of
 selection. Hooks must be static single queries. Dynamic rendering is refused.
 External reads return `external_access`. The structural reasons above still
 apply, including `dynamic_sql` and `stored_procedure_or_call`.
 
-Catch `host.NotSelectOnlyError` on a guarded build. The CLI reports
+Catch `exmergo_dex_core.GuardedBuildError` on a guarded build. The CLI reports
 `reason: guard` with `data.reason_code`, `data.node` and `data.hook` where
 available. Build-level failures include `unsupported_connector`,
 `compilation_failed`, `missing_compiled_sql` and `unreadable_hook`.

@@ -6901,14 +6901,6 @@ def build(
         has_package_spec,
     )
 
-    if getattr(engine.config.guards, "guarded_subset", False):
-        from ..guards.sql_guard import GuardedBuildError
-        from ..guards.subset import classification
-
-        connector = engine.connector or engine.config.connector
-        if not classification(connector, True)["covered"]:
-            raise GuardedBuildError("unsupported_connector", node=None)
-
     # An empty `--for-plan` read as absent builds with no coverage at all, and
     # the caller who meant to name a plan never learns it was dropped (#1103).
     _reject_blank(
@@ -7117,6 +7109,14 @@ def _build_project(
         build as run_build,
     )
 
+    if getattr(engine.config.guards, "guarded_subset", False):
+        from ..guards.sql_guard import GuardedBuildError
+        from ..guards.subset import classification
+
+        connector = engine.connector or engine.config.connector
+        if not classification(connector, True)["covered"]:
+            raise GuardedBuildError("unsupported_connector", node=None)
+
     engine._last_spend = None
     store = engine.store
     config = engine.config
@@ -7309,32 +7309,38 @@ def _build_project(
         if verify
         else None
     )
-    estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
-        engine,
-        checkout,
-        target,
-        run_select,
-        verify=verify,
-        artifact_directory=artifacts_dir,
-        full_refresh=full_refresh,
-        focus=(
-            plan_models(_plan_edits(engine, for_plan, for_plan_document))
-            if verify
-            else None
-        ),
-        impact=impact,
-    )
-    unpriced = None
-    # Every code the estimate leaves out (#1099): the nodes and the --verify
-    # phases pricing could not reach, then the Elementary package's work.
-    unpriced_codes: list[str] = list(gaps)
-    if estimate is not None:
-        # The estimate prices compiled nodes, and the Elementary package runs
-        # work no node shows (#1309); read off the pricing compile's artifacts,
-        # so it answers for the build's own target and selection.
-        from .build import unpriced_elementary_work
+    from .build import compile_directory
 
-        unpriced = unpriced_elementary_work(checkout, artifacts_dir)
+    with compile_directory(
+        artifacts_dir, getattr(config.guards, "guarded_subset", False)
+    ) as pricing_dir:
+        estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
+            engine,
+            checkout,
+            target,
+            run_select,
+            verify=verify,
+            artifact_directory=pricing_dir,
+            full_refresh=full_refresh,
+            focus=(
+                plan_models(_plan_edits(engine, for_plan, for_plan_document))
+                if verify
+                else None
+            ),
+            impact=impact,
+        )
+        unpriced = None
+        # Every code the estimate leaves out (#1099): the nodes and the --verify
+        # phases pricing could not reach, then the Elementary package's work.
+        unpriced_codes: list[str] = list(gaps)
+        if estimate is not None:
+            # The estimate prices compiled nodes, and the Elementary package runs
+            # work no node shows (#1309); read off the pricing compile's artifacts,
+            # so it answers for the build's own target and selection.
+            from .build import unpriced_elementary_work
+
+            unpriced = unpriced_elementary_work(checkout, pricing_dir)
+    if estimate is not None:
         price_notes = [*price_notes, *unpriced.warnings()]
         unpriced_codes = [*unpriced_codes, *unpriced.codes]
         command_args.billed_handshake(
