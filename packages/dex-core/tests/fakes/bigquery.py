@@ -161,6 +161,9 @@ class FakeBigQueryClient:
         # default (every byte it processed); 0 models a job whose bill BigQuery
         # could not state yet when dex stopped waiting for it (e.g. cancelled).
         self.result_billed_bytes: int | None = None
+        # Raised from cancel_job after the call is recorded, modelling an
+        # interrupt or transport failure while asking BigQuery to cancel.
+        self.cancel_error: BaseException | None = None
 
     # --- metadata surface (free API calls) ------------------------------------
 
@@ -265,6 +268,8 @@ class FakeBigQueryClient:
 
     def cancel_job(self, job_id: str, location: str | None = None):
         self.cancelled_jobs.append(job_id)
+        if self.cancel_error is not None:
+            raise self.cancel_error
 
     def close(self):
         self.closed = True

@@ -1671,25 +1671,29 @@ class BigQueryAdapter:
                 raise warehouse_refusal(
                     _api_error_message(exc), stage=StatementStage.RUN
                 ) from exc
-            self._cancel(job)
+            # Book before asking BigQuery to cancel: `cancel_job` is a network
+            # call, and an interrupt arriving during it must not skip the
+            # ledger row the stopped job owes (issue #2060).
             self._book_stopped_job(job, dry_run_estimate, sql)
+            self._cancel(job)
             raise
         except TimeoutError as exc:
             # concurrent.futures.TimeoutError is the builtin on Python 3.11+.
-            self._cancel(job)
             self._book_stopped_job(job, dry_run_estimate, sql)
+            self._cancel(job)
             raise TimeoutError(
                 f"query exceeded {timeout_seconds:g}s and was cancelled; "
                 "narrow it (tighter filter, fewer columns) and retry"
             ) from exc
         # An interrupt (KeyboardInterrupt is not an Exception), a dropped
         # connection or any other way out of result() stops waiting while the
-        # job may still run and bill. Cancel it and book what it cost; falling
-        # through let settle() release the whole reservation and the ledger
-        # read the statement as free (issue #2060).
+        # job may still run and bill. Book what it cost and ask BigQuery to
+        # cancel it; falling through let settle() release the whole reservation
+        # and the ledger read the statement as free (issue #2060). Booked
+        # first for the same reason as the handler above.
         except BaseException:
-            self._cancel(job)
             self._book_stopped_job(job, dry_run_estimate, sql)
+            self._cancel(job)
             raise
         self.cost_gate.record_billed(
             float(getattr(job, "total_bytes_billed", 0) or 0),
@@ -1707,14 +1711,19 @@ class BigQueryAdapter:
         and BigQuery says cancelled jobs can still incur costs. Recording zero
         let ``settle`` release the whole reservation and made the day's total
         read as if the statement were free (issue #2060). When the job reports
-        a positive figure, book it; otherwise book the dry-run estimate rather
-        than zero, and keep the job id on the row so the bill can be looked up
-        later.
+        a positive figure, book it; otherwise book the dry-run estimate,
+        floored at BigQuery's per-table billing minimum so a zero dry run still
+        books positive spend, and keep the job id on the row so the bill can be
+        looked up later. The dry run is the bytes the statement would scan, an
+        upper bound on what a stopped job can be billed; booking it can count
+        spend early but never hides it, which is the safe direction for a spend
+        guard.
         """
 
         billed = float(getattr(job, "total_bytes_billed", 0) or 0)
+        fallback = max(float(dry_run_estimate), self._min_billed_floor(sql))
         self.cost_gate.record_billed(
-            billed if billed > 0 else float(dry_run_estimate),
+            billed if billed > 0 else fallback,
             job_id=getattr(job, "job_id", None),
             statement=sql,
         )

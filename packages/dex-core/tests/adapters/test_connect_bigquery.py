@@ -5,6 +5,7 @@ client and the (simulated) server."""
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import re
 from pathlib import Path
 
@@ -1301,19 +1302,21 @@ def test_a_started_job_that_stops_being_waited_for_is_cancelled_and_booked(
         session_ceiling=2_000 * MB,
         record=entries.append,
     )
+    sql = "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`"
     adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_billed_bytes = 7_000
     fake_bq_client.result_error = error
     with pytest.raises(type(error)):
-        adapter.run_query(
-            "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`",
-            max_rows=10,
-            timeout_seconds=1,
-        )
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
     assert len(fake_bq_client.cancelled_jobs) == 1
     adapter.cost_gate.settle()
     settlements = [e for e in entries if e["entry"] == "settlement"]
     assert len(settlements) == 1
-    assert settlements[0]["billed_bytes"] > 0
+    assert settlements[0]["billed_bytes"] == 7_000
+    assert (
+        settlements[0]["statement_sha256"]
+        == hashlib.sha256(sql.encode("utf-8")).hexdigest()[:16]
+    )
     assert settlements[0]["job_id"] == fake_bq_client.cancelled_jobs[0]
     assert sum(e["billed_bytes"] for e in entries) > 0
 
@@ -1323,7 +1326,7 @@ def test_a_stopped_job_without_a_billed_figure_is_booked_at_its_estimate(
 ):
     """BigQuery can report no bytes billed for a cancelled job even though it
     may still incur costs, so an unknown bill is booked at the dry-run estimate
-    rather than as zero."""
+    floored at BigQuery's per-table billing minimum rather than as zero."""
 
     entries: list[dict] = []
     adapter = make_adapter(
@@ -1341,9 +1344,38 @@ def test_a_stopped_job_without_a_billed_figure_is_booked_at_its_estimate(
     adapter.cost_gate.settle()
     settlements = [e for e in entries if e["entry"] == "settlement"]
     assert len(settlements) == 1
-    assert settlements[0]["billed_bytes"] == 5_000
+    assert settlements[0]["billed_bytes"] == 10 * MB
     assert settlements[0]["job_id"] == fake_bq_client.cancelled_jobs[0]
     assert sum(e["billed_bytes"] for e in entries) > 0
+
+
+def test_a_cancelled_stopped_job_is_booked_before_cancel_can_be_interrupted(
+    fake_bq_client,
+):
+    """Booking runs before the cancel call, so an interrupt during that network
+    request cannot leave the stopped job unbooked and read as free."""
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_error = TimeoutError("deadline")
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.cancel_error = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        adapter.run_query(
+            "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`",
+            max_rows=10,
+            timeout_seconds=1,
+        )
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 7_000
+    assert fake_bq_client.cancelled_jobs
 
 
 def test_a_job_bigquery_failed_at_run_records_what_it_billed(fake_bq_client):
@@ -1356,18 +1388,20 @@ def test_a_job_bigquery_failed_at_run_records_what_it_billed(fake_bq_client):
 
     entries: list[dict] = []
     adapter = make_adapter(fake_bq_client, ceiling=1_000 * MB, record=entries.append)
+    sql = "SELECT 1 / id AS r FROM `test-proj`.`shop`.`customers`"
+    fake_bq_client.result_billed_bytes = 7_000
     fake_bq_client.result_error = api_exceptions.BadRequest(
         "Query error: division by zero: 1 / 0 at [1:8]"
     )
     with pytest.raises(WarehouseQueryError):
-        adapter.run_query(
-            "SELECT 1 / id AS r FROM `test-proj`.`shop`.`customers`",
-            max_rows=10,
-            timeout_seconds=1,
-        )
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
     settlements = [e for e in entries if e["entry"] == "settlement"]
     assert len(settlements) == 1
-    assert settlements[0]["billed_bytes"] == 5_000
+    assert settlements[0]["billed_bytes"] == 7_000
+    assert (
+        settlements[0]["statement_sha256"]
+        == hashlib.sha256(sql.encode("utf-8")).hexdigest()[:16]
+    )
     assert fake_bq_client.cancelled_jobs == []
 
 
