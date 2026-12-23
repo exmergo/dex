@@ -647,7 +647,7 @@ def test_a_billed_build_folds_the_impact_into_its_one_estimate(monkeypatch, tmp_
             connector="bigquery",
             clickhouse=None,
             budget=SimpleNamespace(ceiling=1000.0),
-            guards=SimpleNamespace(approved_functions=[]),
+            guards=SimpleNamespace(approved_functions=[], guarded_subset=False),
         ),
         _adapter=lambda *a, **k: adapter,
     )
