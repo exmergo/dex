@@ -3329,6 +3329,32 @@ def test_a_failed_source_listing_is_not_blamed_on_the_dev_namespace(
     assert note.startswith("the catalog could not be listed")
 
 
+def test_a_warm_databricks_relation_is_listed_and_still_priced_at_the_floor(
+    dbt_project_dir: Path, monkeypatch, fake_databricks
+):
+    """A Unity Catalog listing carries no byte size, so a warm target changes
+    what counts as listed, not the figure."""
+
+    from adapters.test_connect_databricks import make_adapter, warm
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+    warm(fake_databricks)
+    adapter = make_adapter(fake_databricks)
+    (listed, *_) = adapter.list_objects()
+    assert listed.byte_size is None
+
+    estimate = _estimate_statements(
+        build_mod,
+        dbt_project_dir,
+        monkeypatch,
+        adapter,
+        {"a": f"select 1 from {listed.identifier}"},  # noqa: S608
+    )
+
+    assert estimate.per_node == {"a": 5.0}  # the statement floor
+    assert estimate.complete is True
+
+
 def test_compile_estimate_without_compile_artifacts_is_not_complete(
     dbt_project_dir: Path, monkeypatch
 ):
