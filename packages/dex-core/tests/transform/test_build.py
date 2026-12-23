@@ -3140,6 +3140,33 @@ def test_a_heuristic_estimate_names_nodes_over_relations_it_has_no_metadata_for(
     assert "cold, half_cold;" in note
 
 
+@pytest.mark.parametrize(
+    ("dialect", "listed", "sql", "uncataloged"),
+    [
+        ("postgres", "db.app.Orders", "select 1 from app.orders", True),
+        ("postgres", "db.app.orders", 'select 1 from app."Orders"', True),
+        ("postgres", "db.app.Orders", 'select 1 from db.app."Orders"', False),
+        ("postgres", "db.app.orders", "select 1 from APP.Orders", False),
+        ("snowflake", "DB.APP.ORDERS", "select 1 from db.app.orders", False),
+        ("snowflake", "DB.APP.orders", "select 1 from app.orders", True),
+        ("clickhouse", "app.Orders", "select 1 from app.orders", True),
+        ("databricks", "db.app.orders", "select 1 from App.`Orders`", False),
+    ],
+)
+def test_a_listed_name_matches_only_as_the_warehouse_folds_it(
+    dialect, listed, sql, uncataloged
+):
+    from types import SimpleNamespace
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+    adapter = SimpleNamespace(
+        paradigm=Paradigm.DB_LOAD,
+        dialect=dialect,
+        list_objects=lambda: [SimpleNamespace(identifier=listed)],
+    )
+    assert build_mod._uncataloged_reader(adapter)(sql) is uncataloged
+
+
 @pytest.mark.parametrize("schema", ["DEV", "DEV_STAGING"], ids=["dev", "derived"])
 @pytest.mark.parametrize("built", [True, False], ids=["warm", "cold"])
 def test_build_pricing_reads_the_dev_target_to_tell_warm_from_cold(

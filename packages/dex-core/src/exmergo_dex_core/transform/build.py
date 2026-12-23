@@ -2543,6 +2543,12 @@ def _uncataloged_reader(adapter: Any) -> Callable[[str], bool]:
 
     import sqlglot
     from sqlglot import expressions as exp
+    from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+
+    # A catalog name is exact, so it folds as a quoted identifier would.
+    def as_stored(part: str) -> str:
+        quoted = exp.to_identifier(part, quoted=True)
+        return normalize_identifiers(quoted, dialect=adapter.dialect).name
 
     # Listed only once a statement has been priced. A failure is kept as well as
     # a listing, so an unreadable catalog is asked once rather than per node.
@@ -2551,7 +2557,7 @@ def _uncataloged_reader(adapter: Any) -> Callable[[str], bool]:
         names: set[str] = set()
         try:
             for listed in adapter.list_objects():
-                parts = listed.identifier.lower().split(".")
+                parts = [as_stored(part) for part in listed.identifier.split(".")]
                 # Compiled SQL may leave the database, or the schema too, unsaid.
                 names.update(".".join(parts[start:]) for start in range(len(parts)))
         except Exception as exc:
@@ -2562,11 +2568,14 @@ def _uncataloged_reader(adapter: Any) -> Callable[[str], bool]:
         known = listing()
         if isinstance(known, Exception):
             raise known
-        tree = sqlglot.parse_one(sql, read=adapter.dialect)
-        ctes = {cte.alias.lower() for cte in tree.find_all(exp.CTE)}
+        # Folded as the warehouse folds them, so `"Orders"` is not `orders`.
+        tree = normalize_identifiers(
+            sqlglot.parse_one(sql, read=adapter.dialect), dialect=adapter.dialect
+        )
+        ctes = {cte.alias for cte in tree.find_all(exp.CTE)}
         for table in tree.find_all(exp.Table):
             parts = (table.catalog, table.db, table.name)
-            name = ".".join(part for part in parts if part).lower()
+            name = ".".join(part for part in parts if part)
             # A table function is a `Table` with no name.
             if table.name and name not in ctes and name not in known:
                 return True
