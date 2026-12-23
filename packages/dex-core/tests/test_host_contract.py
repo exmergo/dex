@@ -112,6 +112,7 @@ def test_the_vectors_ship_and_describe_themselves():
             "classification",
             "grounding",
             "build-evidence",
+            "guarded-subset",
         }
 
 
@@ -698,3 +699,26 @@ def test_host_boundary_evaluates_test_only_plans(tmp_path):
     completion = host.summarize_completion(evidence, None)
     assert completion.outcome == "validated"
     assert completion.deliverables.built.names == ["assert_positive"]
+
+
+@pytest.mark.parametrize("connector", ["duckdb", "bigquery", "snowflake"])
+def test_subset_vectors_cover_declared_forms(connector):
+    from exmergo_dex_core.adapters import adapter_declarations
+    from exmergo_dex_core.config import DexConfig
+
+    config = DexConfig()
+    config.guards.guarded_subset = True
+    report = host.guarded_execution_preflight(
+        adapter_declarations(connector), config=config
+    )
+    policy = report.data()["statement_classification"]
+    assert policy["enforced"] and policy["covered"]
+    reasons = set()
+    for vector in vectors_for("guarded-subset"):
+        if vector["payload"]["dialect"] != connector:
+            continue
+        verdict = host.guarded_statement_verdict(**vector["payload"])
+        assert verdict.allowed == vector["expect"]["allowed"], vector["name"]
+        assert verdict.reason == vector["expect"]["reason"], vector["name"]
+        reasons.add(verdict.reason)
+    assert reasons == set(policy["forms"]) | {None}

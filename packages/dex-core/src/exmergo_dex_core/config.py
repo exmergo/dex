@@ -2369,9 +2369,12 @@ class GuardConfig(BaseModel):
     any surface that applies it, because this file may be one an agent wrote.
     """
 
+    #: Require declared statement coverage including hooks and unknown calls.
+    guarded_subset: bool = False
+
     #: Function names a guarded build may call beyond the dialect's own builtins.
-    #: Compared case-insensitively. An empty list leaves the check off entirely
-    #: rather than allowing nothing, because a list nobody wrote is not a policy.
+    #: Compared case-insensitively. An empty list leaves the check off
+    #: unless guarded_subset is enabled, when it approves no additional calls.
     approved_functions: list[str] = Field(default_factory=list)
 
 

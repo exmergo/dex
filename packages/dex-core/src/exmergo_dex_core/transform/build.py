@@ -211,6 +211,7 @@ def build(
     runner: Runner | None = None,
     timeout: float = _DBT_TIMEOUT_SECONDS,
     dependencies: DependencyPolicy = DependencyPolicy.INSTALL,
+    guarded_subset: bool = False,
     approved_functions: frozenset[str] | None = None,
     runtime_key: str | None = None,
     artifact_directory: Path | str | None = None,
@@ -429,20 +430,18 @@ def build(
                 "fails as dbt reports it, and a changed column_types entry "
                 "may not apply",
             ]
-    if approved_functions:
+    if guarded_subset or approved_functions:
         from ..adapters import get_dialect
 
-        _compile_project(
+        _compile_checked(
             project,
             target=target,
             select=select,
             runner=run,
             artifacts=artifacts,
             full_refresh=full_refresh,
-        )
-        _assert_compiled_functions(
-            artifacts,
             dialect=get_dialect(connector or "duckdb"),
+            guarded_subset=guarded_subset,
             approved_functions=approved_functions,
         )
         # Compilation also writes run_results; it is not build evidence.
@@ -2328,7 +2327,9 @@ def compile_estimate(
     runner: Runner | None = None,
     env: dict[str, str] | None = None,
     timeout: float = _COMPILE_TIMEOUT_SECONDS,
+    guarded_subset: bool = False,
     approved_functions: frozenset[str] | None = None,
+    quote_overhead: Callable[[], float] | None = None,
     overhead: float = 0.0,
     artifact_directory: Path | str | None = None,
     full_refresh: bool = False,
@@ -2382,21 +2383,22 @@ def compile_estimate(
         else resolve_build_artifact_dir(project)
     )
     estimator = getattr(adapter, "query_estimate", None)
-    if estimator is None and not approved_functions:
+    if estimator is None and not (approved_functions or guarded_subset):
         return _unestimated()
 
-    _compile_project(
+    _compile_checked(
         project,
         target=target,
         select=select,
         runner=runner or _default_runner(timeout, project, env),
         artifacts=artifacts,
         full_refresh=full_refresh,
+        dialect=adapter.dialect if guarded_subset or approved_functions else "",
+        guarded_subset=guarded_subset,
+        approved_functions=approved_functions,
     )
-    if approved_functions:
-        _assert_compiled_functions(
-            artifacts, dialect=adapter.dialect, approved_functions=approved_functions
-        )
+    if quote_overhead is not None:
+        overhead = quote_overhead()
     if estimator is None:
         return _unestimated()
 
@@ -2626,6 +2628,105 @@ def _compile_project(
     if completed.returncode != 0:
         messages = _collect_messages(completed, log_hint=project / "logs" / "dbt.log")
         raise DbtRunError(messages[0] if messages else "dbt compile failed")
+
+
+def _compile_checked(
+    project: Path,
+    *,
+    artifacts: Path,
+    dialect: str,
+    guarded_subset: bool,
+    approved_functions: frozenset[str] | None,
+    **kwargs: Any,
+) -> None:
+    from ..guards.sql_guard import GuardedBuildError
+
+    try:
+        if guarded_subset:
+            artifact_paths(artifacts).manifest.unlink(missing_ok=True)
+        _compile_project(project, artifacts=artifacts, **kwargs)
+    except (DbtRunError, OSError) as exc:
+        if not guarded_subset:
+            raise
+        clear_run_results(artifacts)
+        raise GuardedBuildError("compilation_failed", node=None) from exc
+    if guarded_subset:
+        try:
+            _check_subset(artifacts, dialect, approved_functions or frozenset())
+        except Exception:
+            clear_run_results(artifacts)
+            raise
+    elif approved_functions:
+        _assert_compiled_functions(
+            artifacts, dialect=dialect, approved_functions=approved_functions
+        )
+
+
+def _check_subset(artifacts: Path, dialect: str, approved: frozenset[str]) -> None:
+    """Check selected nodes plus run hooks, which ignore dbt selection."""
+    from ..guards.execution import guarded_statement_verdict
+    from ..guards.sql_guard import GuardedBuildError
+
+    def check(uid: str, sql: Any, hook: str | None = None) -> None:
+        if (
+            not isinstance(sql, str)
+            or not sql.strip()
+            or (hook and any(t in sql for t in ("{{", "{%", "{#")))
+        ):
+            raise GuardedBuildError(
+                "unreadable_hook" if hook else "missing_compiled_sql",
+                node=uid,
+                hook=hook,
+            )
+        verdict = guarded_statement_verdict(
+            sql,
+            node=uid,
+            dialect=dialect,
+            approved_functions=approved,
+            guarded_subset=True,
+        )
+        if verdict.reason:
+            raise GuardedBuildError(verdict.reason, node=uid, hook=hook)
+
+    uid = None
+    try:
+        paths = artifact_paths(artifacts)
+        results = json.loads(paths.run_results.read_text(encoding="utf-8"))["results"]
+        nodes = json.loads(paths.manifest.read_text(encoding="utf-8"))["nodes"]
+        if not isinstance(results, list) or not results or not isinstance(nodes, dict):
+            raise ValueError
+        for uid, node in nodes.items():
+            if node.get("resource_type") == "operation":
+                check(uid, node.get("raw_code"), "run")
+        for result in results:
+            uid = result["unique_id"]
+            node = nodes[uid]
+            kind = node["resource_type"]
+            if kind == "operation":
+                continue
+            config = node["config"]
+            for key in ("pre-hook", "post-hook", "pre_hook", "post_hook"):
+                hooks = config.get(key, [])
+                if not isinstance(hooks, list):
+                    hooks = [hooks]
+                for index, hook in enumerate(hooks):
+                    check(
+                        uid,
+                        hook.get("sql") if isinstance(hook, dict) else hook,
+                        f"{key}[{index}]",
+                    )
+            if kind == "seed":
+                continue
+            if (
+                kind not in {"model", "test", "snapshot", "analysis"}
+                or node.get("language", "sql") != "sql"
+            ):
+                raise GuardedBuildError("not_a_query", node=uid)
+            check(uid, node.get("compiled_code"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise GuardedBuildError(
+            "missing_compiled_sql", node=uid if isinstance(uid, str) else None
+        ) from exc
 
 
 def _assert_compiled_functions(

@@ -252,3 +252,37 @@ def test_snowflake_names_the_uptime_it_bills_outside_any_statement(
         "60-second minimum each time it resumes" in u and "AUTO_SUSPEND" in u
         for u in report.unsupported
     )
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sql", "expected"),
+    [
+        ("duckdb", "select * from 'orders.parquet'", "external_access"),
+        ("duckdb", "select * from query_table('orders')", "dynamic_sql"),
+        ("duckdb", "select * from read_csv('orders.csv')", "external_access"),
+        ("duckdb", "select 1 /* CALL score() */ as x, 'query(1)' as y", None),
+        ("duckdb", "select sum(score(x)) from orders", "unapproved_function"),
+        ("bigquery", "select * from external_query('c','select 1')", "external_access"),
+        ("bigquery", "select dev.remote_score(1)", "unapproved_function"),
+        ("bigquery", "begin select 1; end", "dynamic_sql"),
+        ("snowflake", "select $1 from @landing/orders.csv", "external_access"),
+        ("snowflake", "select * from identifier($relation)", "dynamic_sql"),
+        ("snowflake", "select SNOWFLAKE.CORTEX.COMPLETE('m','p')", "external_access"),
+        ("snowflake", "EXEC procedure_name", "stored_procedure_or_call"),
+    ],
+)
+def test_subset_precedence(dialect, sql, expected):
+    verdict = guarded_statement_verdict(
+        sql,
+        node="model.p.m",
+        dialect=dialect,
+        guarded_subset=True,
+        approved_functions={
+            "read_csv",
+            "external_query",
+            "remote_score",
+            "snowflake.cortex.complete",
+            "query_table",
+        },
+    )
+    assert verdict.reason == expected

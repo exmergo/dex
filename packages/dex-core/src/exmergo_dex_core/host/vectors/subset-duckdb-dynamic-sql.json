@@ -1,0 +1,16 @@
+{
+  "name": "subset-duckdb-dynamic-sql",
+  "contract": "guarded-subset",
+  "description": "duckdb guarded statement, expecting dynamic_sql.",
+  "payload": {
+    "dialect": "duckdb",
+    "node": "model.demo.orders",
+    "sql": "PREPARE stmt AS SELECT 1",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "dynamic_sql"
+  }
+}

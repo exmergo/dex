@@ -506,6 +506,73 @@ macros. dbt compilation and the subsequent build still execute repository code
 and must run in the host's intended sandbox. The check does not freeze the
 repository or guarantee that nondeterministic templates render identically twice.
 
+### Opting into guarded statements
+
+A host building an unfamiliar project can require the version 1
+`guarded-subset` contract. Supply trusted configuration to the engine. A
+repository under review must never choose its own policy or approvals.
+
+```yaml
+guards:
+  guarded_subset: true
+  approved_functions: [analytics.score]
+```
+
+With this switch on, an empty list approves no additional functions. Dex
+accepts dialect builtins recognized by the parser. Other calls need an exact,
+case-insensitive name, including any qualification. Approving `score` alone
+does not authorize `analytics.score`. A builtin the parser cannot recognize
+may need explicit approval. The switch defaults to false and leaves existing
+allowlist-only builds unchanged. Neither setting affects `explore query`.
+
+```python
+from exmergo_dex_core import host
+from exmergo_dex_core.adapters import adapter_declarations
+
+report = host.guarded_execution_preflight(
+    adapter_declarations("duckdb"), config=engine.config
+)
+policy = report.data()["statement_classification"]
+if not (policy["covered"] and policy["enforced"]):
+    raise RuntimeError("unattended builds disabled")
+verdict = host.guarded_statement_verdict(
+    "select sum(amount) from orders", node="model.shop.orders",
+    dialect="duckdb", guarded_subset=True,
+    approved_functions=set(engine.config.guards.approved_functions),
+)
+```
+
+`transform preflight` reports the same contract and version. `requested`
+reflects configuration, `covered` identifies connector support, and `enforced`
+requires both. Without configuration the helper reports coverage only.
+`forms` groups recognized constructs by reason. `limitations` lists what
+the host must still account for. These fields are independent of spend controls.
+
+| Connector | Examples refused even with approval |
+| --- | --- |
+| DuckDB | File and URL relations, external scans, `query` and `query_table` |
+| BigQuery | `EXTERNAL_QUERY`, `ML.*` and `AI.*` |
+| Snowflake | Stages, Cortex calls, `IDENTIFIER` and `TO_QUERY` |
+
+Before estimating statements and before executing the build, Dex checks the
+selected compiled SQL and pre/post hooks, including seed hooks. It checks
+run-start and run-end hooks across the project and packages regardless of
+selection. Hooks must be static single queries. Dynamic rendering is refused.
+External reads return `external_access`. The structural reasons above still
+apply, including `dynamic_sql` and `stored_procedure_or_call`.
+
+Catch `host.NotSelectOnlyError` on a guarded build. The CLI reports
+`reason: guard` with `data.reason_code`, `data.node` and `data.hook` where
+available. Build-level failures include `unsupported_connector`,
+`compilation_failed`, `missing_compiled_sql` and `unreadable_hook`.
+A refusal never falls back to unchecked execution.
+
+Sandbox compilation as well as execution. Macros may issue statements during
+compilation or materialization, templates can change between invocations,
+and static SQL cannot reveal builtin shadowing, remote behavior inside
+approved functions or the backing storage of views. Restrict credentials,
+filesystem access and network access accordingly.
+
 ### Which door a warehouse refusal came through
 
 A statement the warehouse itself refused reads `reason: execution_failure` on
@@ -592,7 +659,7 @@ then, because there is no figure to append.
 from exmergo_dex_core.host import conformance_vectors
 
 for vector in conformance_vectors():
-    vector["contract"]  # portable-plan | classification | grounding | build-evidence
+    vector["contract"]  # portable-plan | classification | grounding | build-evidence | guarded-subset
     vector["payload"]  # what a host will be handed
     vector["expect"]  # the verdict it should reach
 ```
