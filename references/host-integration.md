@@ -298,6 +298,24 @@ withholds the binding, including when a cold checkout rewrites a package path.
 Use an exclusive checkout and trusted artifacts. These checks cannot detect a
 concurrent edit reverted during execution.
 
+Before publishing, check the lineage warnings for the requested selection.
+Shared CLI notices can precede the corresponding sentences in `warnings`.
+Read the records directly so a new code or a wording change needs no update.
+
+```python
+# data is the successful lineage payload, or engine.lineage(...).data()
+records = data.get("warning_codes")
+if records is None:
+    raise ValueError("This producer predates structured warning reporting")
+if any(record["leaves_out"] for record in records):
+    raise ValueError("Lineage may be incomplete")
+if any(value for key, value in data.items() if key.startswith("elided_")):
+    raise ValueError("Request full lineage to lift the caps")
+```
+
+These checks cover warnings and caps. Check `selection.unmatched` separately
+when every requested selector must resolve.
+
 For each edited or reached node, lineage reads the latest attempt
 still visible in the artifacts. A direct dbt invocation can overwrite another
 direct run's results, leaving only an older Dex record. This is a snapshot of

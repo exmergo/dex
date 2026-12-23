@@ -257,7 +257,10 @@ dex explore lineage               -> the project graph from the dbt manifest on 
                                      node edited, reached or outside, with comparison and
                                      build evidence per node, unchecked with a reason code
                                      where nothing checked it; budgeted (200 nodes, 400
-                                     edges), every cut counted; --full lifts the caps
+                                     edges), every cut counted; --full lifts the caps.
+                                     data.warning_codes lists lineage warnings in order
+                                     (code, leaves_out and count when stated). Shared CLI
+                                     notices may precede them in warnings
 dex explore query "<SELECT ...>"  -> firewall-approved SELECTs, capped and row-major
   [more...] | --sql-file <path>      (variadic: one call answers several questions; a file takes
   [--across <ds,ds>]                 one statement per line or semicolon-separated statements;

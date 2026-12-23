@@ -1420,6 +1420,17 @@ def compose(
     notes: list[str] = []
     warnings: list[str] = []
 
+    warning_codes: list[dict[str, Any]] = []
+
+    def warn(
+        code: str, message: str, *, leaves_out: bool, count: int | None = None
+    ) -> None:
+        entry: dict[str, Any] = {"code": code, "leaves_out": leaves_out}
+        if count is not None:
+            entry["count"] = count
+        warnings.append(message)
+        warning_codes.append(entry)
+
     if terms:
         selected, unmatched = select_mod.evaluate(
             terms, graph.nodes, graph.parents, graph.children
@@ -1429,10 +1440,12 @@ def compose(
             included |= select_mod.walk(selected, graph.parents, up)
         if down is not None:
             included |= select_mod.walk(selected, graph.children, down)
-        warnings.extend(
-            f"the selector `{part}` matched no node in the manifest"
-            for part in unmatched
-        )
+        for part in unmatched:
+            warn(
+                "selector_unmatched",
+                f"the selector `{part}` matched no node in the manifest",
+                leaves_out=False,
+            )
     else:
         selected, unmatched = set(), []
         included = set(graph.nodes)
@@ -1450,17 +1463,23 @@ def compose(
         )
         notes.extend(overlay.notes)
         if overlay.unplaced:
-            warnings.append(
+            warn(
+                "plan_files_unplaced",
                 f"{len(overlay.unplaced)} file(s) the plan writes have no node in the "
                 "manifest yet (a model it creates, or a manifest older than the "
                 "plan): they are listed under plan.unplaced, not drawn; run `dbt "
-                "parse` after applying the plan to place them"
+                "parse` after applying the plan to place them",
+                leaves_out=True,
+                count=len(overlay.unplaced),
             )
 
     if newer_files:
-        warnings.append(
+        warn(
+            "manifest_stale",
             f"{newer_files} project file(s) changed after the manifest was written, "
-            "so the graph may be out of date: run `dbt parse` to refresh it"
+            "so the graph may be out of date: run `dbt parse` to refresh it",
+            leaves_out=True,
+            count=newer_files,
         )
     if graph.dangling:
         notes.append(
@@ -1542,8 +1561,11 @@ def compose(
         "additional columns in the warehouse."
     )
     if unreadable_columns:
-        warnings.append(
-            f"Skipped {unreadable_columns} unreadable column entries or collections"
+        warn(
+            "column_entries_unreadable",
+            f"Skipped {unreadable_columns} unreadable column entries or collections",
+            leaves_out=True,
+            count=unreadable_columns,
         )
     for collection, count in cuts.items():
         if count:
@@ -1552,8 +1574,11 @@ def compose(
                 "were left out. --full lists them all"
             )
     if unreadable:
-        warnings.append(
-            f"Skipped {unreadable} unreadable semantic model entries or collections"
+        warn(
+            "semantic_model_entries_unreadable",
+            f"Skipped {unreadable} unreadable semantic model entries or collections",
+            leaves_out=True,
+            count=unreadable,
         )
 
     edges = [
@@ -1575,10 +1600,13 @@ def compose(
         if count:
             notes.append(f"{count} {what} were left out; --full lists them all")
     if unresolved_inputs:
-        warnings.append(
+        warn(
+            "metric_inputs_unplaced",
             f"{unresolved_inputs} metric input(s) name no node lineage could place "
             "among the metric's parents: each is listed under metric.inputs with "
-            "node null and its reason_code"
+            "node null and its reason_code",
+            leaves_out=False,
+            count=unresolved_inputs,
         )
     if unread_types:
         notes.append(
@@ -1627,6 +1655,7 @@ def compose(
         full=full,
         notes=notes,
         warnings=warnings,
+        warning_codes=warning_codes,
         result_mode=mode,
     )
 
