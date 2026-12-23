@@ -3140,6 +3140,64 @@ def test_a_heuristic_estimate_names_nodes_over_relations_it_has_no_metadata_for(
     assert "cold, half_cold;" in note
 
 
+@pytest.mark.parametrize("built", [True, False], ids=["warm", "cold"])
+def test_build_pricing_reads_the_dev_target_to_tell_warm_from_cold(
+    dbt_project_dir: Path, monkeypatch, fake_sf_connection, built
+):
+    """The dev namespace is outside the source allowlist, so pricing has to read
+    it, or a relation the last build left there reads as unbuilt (#1652)."""
+
+    from fakes.snowflake import FakeSnowflakeTable
+
+    from exmergo_dex_core import connect
+    from exmergo_dex_core.config import DexConfig, SnowflakeTarget
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.transform import commands
+
+    if built:
+        fake_sf_connection.tables.append(
+            FakeSnowflakeTable(
+                database="SHOP",
+                schema="DEV",
+                name="STG_CUSTOMERS",
+                columns=[("ID", "FIXED", False)],
+                rows=100,
+                bytes=1_000,
+            )
+        )
+    target = {
+        "databases": ["SHOP.PUBLIC"],
+        "dev_database": "SHOP",
+        "dev_schema": "DEV",
+    }
+    monkeypatch.setattr(
+        connect,
+        "open_adapter",
+        lambda **kw: _snowflake_adapter(fake_sf_connection, **target),
+    )
+    nodes = {
+        "test.p.nn": {
+            "resource_type": "test",
+            "name": "not_null_stg_customers",
+            "compiled_code": "select id from shop.dev.stg_customers",
+            "config": {},
+        }
+    }
+    _write_manifest(dbt_project_dir, nodes)
+    _compile_runner(
+        monkeypatch,
+        dbt_project_dir,
+        {"results": [{"unique_id": uid} for uid in nodes]},
+    )
+    engine = DexEngine(
+        connector="snowflake",
+        config=DexConfig(snowflake=SnowflakeTarget(**target)),
+        repo_root=dbt_project_dir.parent,
+    )
+    priced = commands._price_build(engine, dbt_project_dir, "dev", None)
+    assert priced.unpriced == (() if built else ("build_nodes",))
+
+
 def test_compile_estimate_without_compile_artifacts_is_not_complete(
     dbt_project_dir: Path, monkeypatch
 ):
