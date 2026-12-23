@@ -1674,13 +1674,11 @@ class BigQueryAdapter:
             # Book before asking BigQuery to cancel: `cancel_job` is a network
             # call, and an interrupt arriving during it must not skip the
             # ledger row the stopped job owes (issue #2060).
-            self._book_stopped_job(job, dry_run_estimate, sql)
-            self._cancel(job)
+            self._book_and_cancel(job, dry_run_estimate, sql)
             raise
         except TimeoutError as exc:
             # concurrent.futures.TimeoutError is the builtin on Python 3.11+.
-            self._book_stopped_job(job, dry_run_estimate, sql)
-            self._cancel(job)
+            self._book_and_cancel(job, dry_run_estimate, sql)
             raise TimeoutError(
                 f"query exceeded {timeout_seconds:g}s and was cancelled; "
                 "narrow it (tighter filter, fewer columns) and retry"
@@ -1692,8 +1690,7 @@ class BigQueryAdapter:
         # and the ledger read the statement as free (issue #2060). Booked
         # first for the same reason as the handler above.
         except BaseException:
-            self._book_stopped_job(job, dry_run_estimate, sql)
-            self._cancel(job)
+            self._book_and_cancel(job, dry_run_estimate, sql)
             raise
         self.cost_gate.record_billed(
             float(getattr(job, "total_bytes_billed", 0) or 0),
@@ -1714,10 +1711,11 @@ class BigQueryAdapter:
         a positive figure, book it; otherwise book the dry-run estimate,
         floored at BigQuery's per-table billing minimum so a zero dry run still
         books positive spend, and keep the job id on the row so the bill can be
-        looked up later. The dry run is the bytes the statement would scan, an
-        upper bound on what a stopped job can be billed; booking it can count
-        spend early but never hides it, which is the safe direction for a spend
-        guard.
+        looked up later. That fallback is a provisional figure: a dry run can
+        report lower-bound or unknown accuracy and BigQuery rounds billed bytes
+        up, so it can differ from the eventual bill in either direction. Booking
+        it can count spend early or low but never books a stopped job as zero,
+        which is the safe direction for a spend guard.
         """
 
         billed = float(getattr(job, "total_bytes_billed", 0) or 0)
@@ -1727,6 +1725,20 @@ class BigQueryAdapter:
             job_id=getattr(job, "job_id", None),
             statement=sql,
         )
+
+    def _book_and_cancel(self, job: Any, dry_run_estimate: float, sql: str) -> None:
+        """Book a stopped job, then ask BigQuery to cancel it.
+
+        Booking first keeps an interrupt during the ``cancel_job`` network call
+        from skipping the ledger row the stopped job owes (issue #2060);
+        cancelling from ``finally`` keeps a failed ledger append from leaving
+        the job running and accruing costs.
+        """
+
+        try:
+            self._book_stopped_job(job, dry_run_estimate, sql)
+        finally:
+            self._cancel(job)
 
     def _widen_and_retry(
         self,

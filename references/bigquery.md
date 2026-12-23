@@ -70,10 +70,13 @@ Once a query job exists, a timeout, an interrupt or a lost connection requests
 cancellation (best effort) and still books its spend: the bytes BigQuery
 reports billed when it has them, otherwise the dry-run estimate floored at
 BigQuery's 10 MB-per-table billing minimum, with the job id on the row so the
-bill and the job's terminal state can be looked up later. The dry-run figure is
-an upper bound, so an unknown bill can be booked early but never as zero. A
-cancelled job can still incur costs, so it is never recorded as free. A
-statement BigQuery refuses before it inserts a job books nothing.
+bill and the job's terminal state can be looked up later. That fallback is a
+provisional figure, not an upper bound: a dry run can report lower-bound or
+unknown accuracy and BigQuery rounds billed bytes up, so it can differ from the
+eventual bill in either direction. It still keeps a stopped job from being
+booked as zero, and a cancelled job can still incur costs, so it is never
+recorded as free. A statement BigQuery refuses before it inserts a job books
+nothing.
 
 BigQuery bills a 10 MB minimum per query; a remaining budget below that is
 refused with the math rather than letting the job fail server-side. Query-cache

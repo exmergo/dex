@@ -1349,6 +1349,66 @@ def test_a_stopped_job_without_a_billed_figure_is_booked_at_its_estimate(
     assert sum(e["billed_bytes"] for e in entries) > 0
 
 
+def test_a_stopped_multi_table_job_books_the_per_table_floor(fake_bq_client):
+    """The fallback floor is per referenced table: a two-table join that stops
+    being waited for books twice BigQuery's 10 MB minimum, not one floor."""
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    sql = (
+        "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers` c "
+        "JOIN `test-proj`.`shop`.`events` e ON c.id = e.id"
+    )
+    adapter.cost_gate.preflight_command(adapter.query_estimate(sql))
+    fake_bq_client.result_error = TimeoutError("deadline")
+    fake_bq_client.result_billed_bytes = 0
+    with pytest.raises(TimeoutError):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    adapter.cost_gate.settle()
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 2 * 10 * MB
+
+
+def test_a_stopped_job_books_its_dry_run_when_above_the_floor():
+    """When the dry-run estimate exceeds the billing floor, a stopped job with
+    no reported bytes books the estimate rather than the floor."""
+
+    from fakes.bigquery import FakeBigQueryClient, FakeTable
+
+    big = FakeTable(
+        project="test-proj",
+        dataset_id="shop",
+        table_id="huge",
+        schema=[bigquery.SchemaField("id", "INTEGER")],
+        num_rows=1,
+        num_bytes=20 * MB,
+    )
+    client = FakeBigQueryClient(project="test-proj", tables=[big])
+    entries: list[dict] = []
+    adapter = make_adapter(
+        client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    sql = "SELECT COUNT(*) FROM `test-proj`.`shop`.`huge`"
+    adapter.cost_gate.preflight_command(adapter.query_estimate(sql))
+    client.result_error = TimeoutError("deadline")
+    client.result_billed_bytes = 0
+    with pytest.raises(TimeoutError):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    adapter.cost_gate.settle()
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 20 * MB
+
+
 def test_a_cancelled_stopped_job_is_booked_before_cancel_can_be_interrupted(
     fake_bq_client,
 ):
@@ -1376,6 +1436,41 @@ def test_a_cancelled_stopped_job_is_booked_before_cancel_can_be_interrupted(
     assert len(settlements) == 1
     assert settlements[0]["billed_bytes"] == 7_000
     assert fake_bq_client.cancelled_jobs
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError("deadline"), KeyboardInterrupt(), ConnectionError("reset")],
+    ids=["timeout", "interrupt", "connection"],
+)
+def test_a_stopped_job_is_cancelled_even_when_booking_fails(fake_bq_client, error):
+    """A ledger append that raises must not leave the stopped job running: the
+    cancel request is still attempted, and the ledger error propagates."""
+
+    entries: list[dict] = []
+
+    def broken_ledger(entry: dict) -> None:
+        if entry["entry"] == "settlement":
+            raise OSError("ledger disk full")
+        entries.append(entry)
+
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=broken_ledger,
+    )
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.result_error = error
+    with pytest.raises(OSError, match="ledger disk full"):
+        adapter.run_query(
+            "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`",
+            max_rows=10,
+            timeout_seconds=1,
+        )
+    assert len(fake_bq_client.cancelled_jobs) == 1
+    assert [e for e in entries if e["entry"] == "settlement"] == []
 
 
 def test_a_job_bigquery_failed_at_run_records_what_it_billed(fake_bq_client):
