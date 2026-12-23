@@ -4856,6 +4856,8 @@ def test_maintain_verify_target_dev_reads_dev_namespace(tmp_path: Path):
     assert data_dev["target"] == "dev"
     assert data_dev["manifest_target"] == "dev"
     assert data_dev["judged_namespace"] == "dbt_dev"
+    assert data_dev["model_relations"] == {"stg_orders": "dexdb.dbt_dev.stg_orders"}
+    assert data_no_target["model_relations"] == {"stg_orders": None}
 
 
 def test_maintain_verify_target_dev_reads_a_package_seed_parents_namespace(

@@ -250,3 +250,10 @@ drift fingerprints are unchanged. Use `explore profile|map --use-project` for th
 structured population, screened by the declaration withholding policy. A
 description with no `dex.population` metadata is never edited, even when it says
 `Population:`. The hosted dbt Cloud catalog is not covered.
+
+### Production verification
+
+The reduced `DexEngine.verify_codes` API returns a constrained warehouse
+identifier in `relation` for measured claims. Free text is withheld
+(`invalid_identifier`). Unchecked and inapplicable claims carry null.
+See [checking production](host-integration.md#check-production-from-a-host-application).

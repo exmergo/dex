@@ -1,0 +1,1 @@
+Verification names the warehouse relation behind each measured claim. Hosts reading Dagster metadata should accept `dex.dagster.verify` version 2 and use `schema(1)` for archived version 1 results. `maintain verify` reports model relations even for clean models.

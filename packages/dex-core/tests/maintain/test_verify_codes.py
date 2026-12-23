@@ -328,6 +328,7 @@ def test_a_model_never_built_fails_its_relation_and_never_passes_the_rest(
     con.execute("DROP TABLE main.fct_items")
     con.close()
     found = _run(root, warehouse, manifest, Cadence.MATERIALIZATION)
+    assert all(e.relation is None and e.reason for e in found.values())
     assert found[("relation", None)].status is vc.CheckStatus.FAILED
     assert [f.code for f in found[("relation", None)].findings] == ["no_relation"]
     for key in (("columns", None), ("row_population", None)):
@@ -374,6 +375,7 @@ def test_a_claim_the_judged_manifest_no_longer_states_is_unchecked(tmp_path: Pat
     stale = verify_claims(_manifest(share_unit="percent"))
     entries = _engine(root, warehouse).verify_codes(stale, cadence=Cadence.SCHEDULED)
     unit = next(e for e in entries if e.kind is ClaimKind.UNIT)
+    assert unit.relation is None
     assert (unit.status, unit.reason) == (vc.CheckStatus.UNCHECKED, "claim_changed")
     # The pair: the claims the manifest states are judged.
     held = _engine(root, warehouse).verify_codes(
@@ -849,7 +851,8 @@ def test_the_schema_s_measurement_maps_take_codes_alone():
     jsonschema = pytest.importorskip("jsonschema")
     entry = {
         "schema": "dex.dagster.verify",
-        "version": 1,
+        "version": 2,
+        "relation": None,
         "model": "fct_items",
         "claim": "0123456789abcdef",
         "kind": "unit",
@@ -882,3 +885,66 @@ def test_an_artifact_folder_the_worker_cannot_list_finds_no_directory(
 
     monkeypatch.setattr(Path, "iterdir", refuse)
     assert invocation_directory(target, "abcdef1xyz") is None
+
+
+def test_pinned_schema_identifies_same_claim(tmp_path: Path):
+    manifest = _manifest()
+    root, warehouse = _project(tmp_path, manifest)
+    with duckdb.connect(str(warehouse)) as db:
+        db.execute("create schema prod")
+        db.execute(
+            "create table prod.alias as select * from main.fct_items "
+            "union all select * from main.fct_items"
+        )
+    claims = verify_claims(manifest)
+    for schema, name in (("main", "fct_items"), ("prod", "alias")):
+        next(iter(manifest["nodes"].values()))["relation_name"] = _relation(
+            name, schema
+        )
+        directory = tmp_path / schema
+        directory.mkdir()
+        (directory / "manifest.json").write_text(json.dumps(manifest))
+        for cadence in Cadence:
+            entries = _engine(root, warehouse).verify_codes(
+                claims, cadence=cadence, artifacts=directory
+            )
+            for entry in entries:
+                if entry.status in (vc.CheckStatus.PASSED, vc.CheckStatus.FAILED):
+                    assert entry.relation == f"warehouse.{schema}.{name}"
+                else:
+                    assert entry.relation is None
+            if cadence is Cadence.SCHEDULED:
+                grain = next(e for e in entries if e.kind is ClaimKind.GRAIN)
+                assert grain.passed == (schema == "main")
+
+
+def test_verify_schema_backwards_compatibility():
+    assert vc.schema(1)["properties"]["version"]["const"] == 1
+    assert "relation" not in vc.schema(1)["properties"]
+    assert "relation" in vc.schema()["required"]
+    with pytest.raises(ValueError):
+        vc.schema(3)
+
+
+def test_ambiguous_relation_never_passes(tmp_path: Path):
+    manifest = _manifest()
+    next(iter(manifest["nodes"].values()))["relation_name"] = "fct_items"
+    root, warehouse = _project(tmp_path, manifest)
+    with duckdb.connect(str(warehouse)) as db:
+        db.execute("create table raw.fct_items as select * from main.fct_items")
+    entry = _run(root, warehouse, manifest, Cadence.MATERIALIZATION)[("relation", None)]
+    assert entry.status is vc.CheckStatus.UNCHECKED
+    assert entry.reason == "ambiguous"
+    assert entry.relation is None
+
+
+def test_free_text_in_relation_is_withheld(tmp_path: Path):
+    manifest = _manifest()
+    next(iter(manifest["nodes"].values()))["relation_name"] = _relation("unsafe name")
+    root, warehouse = _project(tmp_path, manifest)
+    with duckdb.connect(str(warehouse)) as db:
+        db.execute('alter table main.fct_items rename to "unsafe name"')
+    entry = _run(root, warehouse, manifest, Cadence.MATERIALIZATION)[("relation", None)]
+    assert entry.status is vc.CheckStatus.UNCHECKED
+    assert entry.reason == "invalid_identifier"
+    assert entry.relation is None

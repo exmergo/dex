@@ -1891,6 +1891,10 @@ class ValuesFreeContract:
 
         codes = {f.code for e in entries for f in e.findings}
         assert {"unit_out_of_range", "column_missing"} <= codes, codes
+        assert {e.relation for e in entries if e.findings} == {
+            f"sentinel.main.{SENTINEL_TABLE}"
+        }
+        assert all("relation" in e.metadata() for e in entries)
         self.assert_no_sentinel([e.metadata() for e in entries])
         self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
 

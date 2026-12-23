@@ -1475,8 +1475,21 @@ def verify(
                     )
                 ) or None
 
-            found["live"] = [o.identifier for o in live]
-            found["model_relations"] = dict(model_relations)
+            from ..cache import match_identifier
+
+            # Attribute only models in this verification, never their inputs.
+            identifiers = [o.identifier for o in live]
+            resolved: dict[str, str | None] = {}
+            ambiguous: set[str] = set()
+            for label, relation in model_relations.items():
+                if wanted and label.lower() not in wanted:
+                    continue
+                matches = match_identifier(relation, identifiers)
+                resolved[label] = matches[0] if len(matches) == 1 else None
+                if len(matches) > 1:
+                    ambiguous.add(label.lower())
+            found["resolved"] = resolved
+            found["ambiguous"] = ambiguous
             relation_findings, relation_notes = (
                 verify_mod.missing_relation_findings(
                     model_relations,
@@ -1759,6 +1772,7 @@ def verify(
         freshness=freshness,
         grain_coverage=grain_coverage,
         foreign_key_coverage=foreign_key_coverage,
+        model_relations=found.get("resolved", {}),
         build_status_runs=build_status_runs,
     )
     if cost is not None:

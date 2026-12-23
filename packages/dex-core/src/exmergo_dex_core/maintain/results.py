@@ -196,6 +196,7 @@ class VerifyResult(Result):
 
     always_reports_notes: ClassVar[bool] = True
 
+    model_relations: dict[str, str | None] = Field(default_factory=dict)
     findings: list[DriftFinding] = Field(default_factory=list)
     suppressed: dict[str, str] = Field(default_factory=dict)
     target: str | None = None
@@ -228,6 +229,7 @@ class VerifyResult(Result):
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "findings": [f.model_dump(mode="json") for f in self.findings],
+            "model_relations": self.model_relations,
             "finding_count": len(self.findings),
             "suppressed": self.suppressed,
         }
