@@ -73,6 +73,9 @@ jobs:
     name: test (${{ matrix.python-version }}, ${{ matrix.group }})
     needs: test-groups
     runs-on: ubuntu-latest
+    # So a hung test fails its job in minutes, not at GitHub's 360-minute
+    # default. The slowest groups take about nine.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -143,6 +146,7 @@ jobs:
     name: test (${{ matrix.python-version }}, ${{ matrix.group }})
     needs: test-groups
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:

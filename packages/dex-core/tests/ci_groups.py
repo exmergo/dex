@@ -24,12 +24,14 @@ two groups, which ``tests/test_ci_groups.py`` holds.
 
 Every group runs on the oldest and the newest supported Python on each push to
 a pull request, and on every supported Python in the merge queue (``PYTHONS``,
-``PER_PUSH`` and ``pythons_for`` below). A job is held to five minutes
+``PER_PUSH`` and ``pythons_for`` below). The target for a job is five minutes
 including setup (about a minute of checkout and sync), so each group is cut to
-at most about three minutes of tests on the slowest interpreter. The figures
-beside the groups below are seconds of test time from the 2026-11-09 run, the
-slowest of the four Pythons. Real dbt subprocesses dominate; keep those
-acceptance tests intact and split them rather than trimming them.
+at most about three minutes of tests on the slowest interpreter. CI does not
+check the target: ``timeout-minutes`` in ci.yml is well over it, and is there to
+stop a job that hangs. The figures beside the groups below are seconds of test
+time from the 2026-11-09 run, the slowest of the four Pythons. Real dbt
+subprocesses dominate; keep those acceptance tests intact and split them rather
+than trimming them.
 """
 
 from __future__ import annotations
