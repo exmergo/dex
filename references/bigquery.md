@@ -66,6 +66,13 @@ drifting estimate cannot overrun the budget. Where the billed bytes land
 afterwards, and when a ledger that cannot be read refuses a command, are in
 [`cost-controls.md`](cost-controls.md).
 
+Once a query job exists, a timeout, an interrupt or a lost connection cancels
+it and still books its spend: the bytes BigQuery reports billed when it has
+them, otherwise the dry-run estimate, with the job id on the row so the bill
+can be looked up later. A cancelled job can still incur costs, so it is never
+recorded as free. A statement BigQuery refuses before it inserts a job books
+nothing.
+
 BigQuery bills a 10 MB minimum per query; a remaining budget below that is
 refused with the math rather than letting the job fail server-side. Query-cache
 hits bill zero and are recorded as such.

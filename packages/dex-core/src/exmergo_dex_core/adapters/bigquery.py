@@ -1667,23 +1667,57 @@ class BigQueryAdapter:
             if isinstance(
                 exc, (self._api_exceptions.BadRequest, self._api_exceptions.NotFound)
             ):
+                self._book_stopped_job(job, dry_run_estimate, sql)
                 raise warehouse_refusal(
                     _api_error_message(exc), stage=StatementStage.RUN
                 ) from exc
+            self._cancel(job)
+            self._book_stopped_job(job, dry_run_estimate, sql)
             raise
         except TimeoutError as exc:
             # concurrent.futures.TimeoutError is the builtin on Python 3.11+.
             self._cancel(job)
+            self._book_stopped_job(job, dry_run_estimate, sql)
             raise TimeoutError(
                 f"query exceeded {timeout_seconds:g}s and was cancelled; "
                 "narrow it (tighter filter, fewer columns) and retry"
             ) from exc
+        # An interrupt (KeyboardInterrupt is not an Exception), a dropped
+        # connection or any other way out of result() stops waiting while the
+        # job may still run and bill. Cancel it and book what it cost; falling
+        # through let settle() release the whole reservation and the ledger
+        # read the statement as free (issue #2060).
+        except BaseException:
+            self._cancel(job)
+            self._book_stopped_job(job, dry_run_estimate, sql)
+            raise
         self.cost_gate.record_billed(
             float(getattr(job, "total_bytes_billed", 0) or 0),
             job_id=getattr(job, "job_id", None),
             statement=sql,
         )
         return job, iterator
+
+    def _book_stopped_job(self, job: Any, dry_run_estimate: float, sql: str) -> None:
+        """Book a job dex stopped waiting for, so the ledger never reads it free.
+
+        ``job.result()`` raising after the insert means the statement may have
+        run and billed. A job that finished on BigQuery's side reports
+        ``total_bytes_billed``; one cancelled or abandoned mid-flight may not,
+        and BigQuery says cancelled jobs can still incur costs. Recording zero
+        let ``settle`` release the whole reservation and made the day's total
+        read as if the statement were free (issue #2060). When the job reports
+        a positive figure, book it; otherwise book the dry-run estimate rather
+        than zero, and keep the job id on the row so the bill can be looked up
+        later.
+        """
+
+        billed = float(getattr(job, "total_bytes_billed", 0) or 0)
+        self.cost_gate.record_billed(
+            billed if billed > 0 else float(dry_run_estimate),
+            job_id=getattr(job, "job_id", None),
+            statement=sql,
+        )
 
     def _widen_and_retry(
         self,
