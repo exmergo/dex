@@ -29,7 +29,9 @@ from pydantic import BaseModel, Field
 from ..adapters.base import Adapter, ColumnMeta, TableProbe, distinct_combination_sql
 from ..cache import Dataset, Relationship, RelationshipKind, match_identifier
 from ..dbt_project import ProjectDefinitions
+from ..errors import RequestError
 from ..explore import relationships as rel_mod
+from ..values_free import withheld_type
 from .drift_codes import DriftCode
 from .snapshot import (
     DeclarationFingerprint,
@@ -155,7 +157,7 @@ def resolve_scope(names: list[str], identifiers: Iterable[str]) -> set[str]:
                 continue
             matches = match_identifier(name, known)
             if not matches:
-                raise ValueError(
+                raise RequestError(
                     f"no object named '{name}' in the snapshot or the warehouse"
                 )
             resolved.update(matches)
@@ -172,6 +174,14 @@ def _rename_similarity(old: str, new: str) -> float:
     elif old in new or new in old:
         score += 0.5
     return score
+
+
+def _same_type(old: str, new: str) -> bool:
+    """Whether two column types are one, where either may have been pinned with
+    the values it spells out replaced by a digest (#2047): a baseline taken in
+    values-free mode is then comparable from outside it."""
+
+    return old == new or withheld_type(old) == withheld_type(new)
 
 
 def schema_drift(
@@ -298,7 +308,7 @@ def schema_drift(
             same_type = [
                 came
                 for came in added
-                if old_cols[gone].data_type == new_cols[came].data_type
+                if _same_type(old_cols[gone].data_type, new_cols[came].data_type)
             ]
             if not same_type:
                 continue
@@ -338,7 +348,7 @@ def schema_drift(
             )
         for name in sorted(old_cols.keys() & new_cols.keys()):
             old, new = old_cols[name], new_cols[name]
-            if old.data_type != new.data_type:
+            if not _same_type(old.data_type, new.data_type):
                 findings.append(
                     DriftFinding.builtin(
                         axis="schema",

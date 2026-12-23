@@ -62,6 +62,15 @@ fingerprints of the dbt project and of the semantic layer.
   `warehouse_from`, and `cache_updated_at` forward. It requires an existing
   snapshot and refuses connection-target flags (`--connector`, `--path`,
   `--scope`, `--project`, `--dataset`).
+- `--values-free` stores a baseline that holds no value read from a table: no
+  minimum, maximum or value domain, and an enum's labels as a digest. Use it
+  where `.dex/snapshot.json` is committed and its values may not be public. Every
+  axis still reads it. `--project-only --values-free` strips an existing baseline
+  and keeps its warehouse side.
+- In values-free mode only `snapshot`, `schema` and `volume` of the drift
+  commands run. `data.baseline.values: withheld` means the stored baseline holds
+  values this run left out: relay it. A finding with `data.withheld_fields` has to
+  be run again outside the mode before `reconcile` can propose an edit for it.
 
 ## `maintain check`
 
