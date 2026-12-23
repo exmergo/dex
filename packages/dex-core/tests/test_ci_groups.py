@@ -166,7 +166,7 @@ def test_every_test_job_has_a_time_limit(jobs):
     # Clear of the slowest groups, which take about nine minutes, and far under
     # GitHub's 360-minute default, so a hung test fails in minutes.
     for name, job in _grouped_jobs(jobs):
-        assert 10 <= job.get("timeout-minutes", 360) <= 20, name
+        assert 10 <= job.get("timeout-minutes", 360) <= 30, name
 
 
 def test_each_part_fits_one_matrix_and_together_they_hold_every_group():

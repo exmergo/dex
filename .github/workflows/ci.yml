@@ -146,7 +146,10 @@ jobs:
     name: test (${{ matrix.python-version }}, ${{ matrix.group }})
     needs: test-groups
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Longer than `test`: started just before a UTC midnight, the demo chain
+    # groups wait up to 20 minutes for it to pass (#1927), then run for about
+    # four.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
