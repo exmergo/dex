@@ -3167,6 +3167,32 @@ def test_a_listed_name_matches_only_as_the_warehouse_folds_it(
     assert build_mod._uncataloged_reader(adapter)(sql) is uncataloged
 
 
+@pytest.mark.parametrize(
+    ("sql", "uncataloged"),
+    [
+        (
+            "select 1 from missing where exists "
+            "(with missing as (select 1) select 1 from missing)",
+            True,
+        ),
+        ("with missing as (select * from missing) select * from missing", True),
+        (
+            "with c as (select 1 as x) select * from "
+            "(select * from c where exists (select 1 from c)) as t",
+            False,
+        ),
+    ],
+)
+def test_a_cte_name_hides_a_relation_only_where_the_cte_is_in_scope(sql, uncataloged):
+    from types import SimpleNamespace
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+    adapter = SimpleNamespace(
+        paradigm=Paradigm.DB_LOAD, dialect="postgres", list_objects=lambda: []
+    )
+    assert build_mod._uncataloged_reader(adapter)(sql) is uncataloged
+
+
 @pytest.mark.parametrize("schema", ["DEV", "DEV_STAGING"], ids=["dev", "derived"])
 @pytest.mark.parametrize("built", [True, False], ids=["warm", "cold"])
 def test_build_pricing_reads_the_dev_target_to_tell_warm_from_cold(

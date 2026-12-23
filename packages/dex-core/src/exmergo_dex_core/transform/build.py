@@ -2544,6 +2544,7 @@ def _uncataloged_reader(adapter: Any) -> Callable[[str], bool]:
     import sqlglot
     from sqlglot import expressions as exp
     from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+    from sqlglot.optimizer.scope import traverse_scope
 
     # A catalog name is exact, so it folds as a quoted identifier would.
     def as_stored(part: str) -> str:
@@ -2572,12 +2573,18 @@ def _uncataloged_reader(adapter: Any) -> Callable[[str], bool]:
         tree = normalize_identifiers(
             sqlglot.parse_one(sql, read=adapter.dialect), dialect=adapter.dialect
         )
-        ctes = {cte.alias for cte in tree.find_all(exp.CTE)}
+        # A CTE name stands for the CTE only where that CTE is in scope.
+        from_cte = {
+            id(table)
+            for scope in traverse_scope(tree)
+            for table in scope.tables
+            if not table.db and table.name in scope.cte_sources
+        }
         for table in tree.find_all(exp.Table):
             parts = (table.catalog, table.db, table.name)
             name = ".".join(part for part in parts if part)
             # A table function is a `Table` with no name.
-            if table.name and name not in ctes and name not in known:
+            if table.name and id(table) not in from_cte and name not in known:
                 return True
         return False
 
