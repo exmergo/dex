@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -2046,36 +2047,35 @@ class ValuesFreeContract:
         self.assert_no_sentinel([e.metadata() for e in entries])
         self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
 
-    def _change_the_warehouse(self, warehouse: Path) -> None:
-        """Drift on both free axes: a column gone, one retyped, an enum label
-        added, and a table that lost most of its rows."""
+    def _rebuild(self, warehouse: Path, *, drifted: bool) -> None:
+        """The fixture written again with an enum table beside it, as it is
+        first or ``drifted`` on both free axes: a column gone, one retyped, an
+        enum label added, and a table that lost most of its rows. Rebuilt by the
+        fixture's own writer, since nothing else here may open one to write."""
 
-        import duckdb
-
-        with duckdb.connect(str(warehouse)) as conn:
-            conn.execute(f"alter table {SENTINEL_TABLE} drop column referrer")
-            conn.execute(f"alter table {SENTINEL_TABLE} alter visits type bigint")
-            conn.execute(
-                f"alter table {SENTINEL_ENUM_TABLE} alter tier "
-                "type enum('ZQ7X_GOLD', 'ZQ7X_SILVER', 'ZQ7X_LEAD')"
+        labels = ["ZQ7X_GOLD", "ZQ7X_SILVER", *(["ZQ7X_LEAD"] if drifted else [])]
+        people, orders = sentinel_tables()
+        if drifted:
+            gone = [name for name, _ in people.columns].index("referrer")
+            people = replace(
+                people,
+                columns=tuple(
+                    (name, "BIGINT" if name == "visits" else data_type)
+                    for name, data_type in people.columns
+                    if name != "referrer"
+                ),
+                rows=tuple(row[:gone] + row[gone + 1 :] for row in people.rows),
             )
-            conn.execute(
-                f"delete from {SENTINEL_CHILD_TABLE} "  # noqa: S608
-                "where order_id > 5"
-            )
-
-    def _add_the_enum_table(self, warehouse: Path) -> None:
-        import duckdb
-
-        with duckdb.connect(str(warehouse)) as conn:
-            conn.execute(
-                f"create table {SENTINEL_ENUM_TABLE} "
-                "(id integer, tier enum('ZQ7X_GOLD', 'ZQ7X_SILVER'))"
-            )
-            conn.execute(
-                f"insert into {SENTINEL_ENUM_TABLE} "  # noqa: S608
-                "values (1, 'ZQ7X_GOLD'), (2, 'ZQ7X_SILVER')"
-            )
+            orders = replace(orders, rows=orders.rows[:5])
+        enum = ", ".join(f"'{label}'" for label in labels)
+        members = DemoTable(
+            name=SENTINEL_ENUM_TABLE,
+            columns=(("id", "INTEGER"), ("tier", f"ENUM({enum})")),
+            rows=((1, "ZQ7X_GOLD"), (2, "ZQ7X_SILVER")),
+            note="an enum's type spells its values out",
+        )
+        warehouse.unlink()
+        generate_fixture_warehouse(warehouse, (people, orders, members))
 
     def _assert_drift_found(self, schema: Any, volume: Any) -> None:
         found = {(f.code, f.identifier.rsplit(".", 1)[-1], f.column) for f in schema}
@@ -2095,7 +2095,7 @@ class ValuesFreeContract:
         schema and volume axes (#2047): the baseline the store holds, every
         result and the drift report carry no sentinel, and the drift is found."""
 
-        self._add_the_enum_table(warehouse)
+        self._rebuild(warehouse, drifted=False)
         store = RecordingStore()
         full = self.make_engine(warehouse, store, ResultMode.FULL.value)
         full.map(full=True)
@@ -2107,7 +2107,7 @@ class ValuesFreeContract:
         engine.close()
         assert pinned.baseline_values == "none"
         assert pinned.warehouse_from == "cache"
-        self._change_the_warehouse(warehouse)
+        self._rebuild(warehouse, drifted=True)
         schema = engine.schema_drift()
         volume = engine.volume_drift()
         engine.close()
@@ -2134,7 +2134,7 @@ class ValuesFreeContract:
         """A baseline pinned outside the mode (#2047) is read in it with its
         values left out, and the result says the stored one holds some."""
 
-        self._add_the_enum_table(warehouse)
+        self._rebuild(warehouse, drifted=False)
         store = RecordingStore()
         full = self.make_engine(warehouse, store, ResultMode.FULL.value)
         full.map(full=True)
@@ -2142,7 +2142,7 @@ class ValuesFreeContract:
         full.close()
         assert find_sentinels(store.saved_baselines[-1]), "the baseline holds no value"
 
-        self._change_the_warehouse(warehouse)
+        self._rebuild(warehouse, drifted=True)
         engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
         schema = engine.schema_drift()
         volume = engine.volume_drift()
