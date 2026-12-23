@@ -38,6 +38,8 @@ from typing import Any, NamedTuple
 import yaml
 from pydantic import BaseModel
 
+from ..config import DexConfig
+from ..connect import widen_dev_reads
 from ..dbt_project import (
     PROFILES_FILE,
     DbtProjectError,
@@ -2335,6 +2337,8 @@ def compile_estimate(
     overhead: float = 0.0,
     artifact_directory: Path | str | None = None,
     full_refresh: bool = False,
+    dev_config: DexConfig | None = None,
+    require_dev_reads: bool = False,
 ) -> BuildEstimate:
     """Price a ``dbt build`` upfront, for free, by dry-running its compiled SQL.
 
@@ -2371,7 +2375,11 @@ def compile_estimate(
     resolves for the isolated policy. ``full_refresh`` compiles with
     ``--full-refresh``, so ``is_incremental()`` renders false and each
     incremental node is priced as the full rebuild the build will run rather
-    than as a batch (issue #1015).
+    than as a batch (issue #1015). ``dev_config`` also has the adapter read the
+    namespaces dbt derived from the dev one (a ``+schema``), so a relation built
+    there is not taken for one the target does not hold (#1652). Where the dev
+    namespace is visible but cannot be listed, pricing goes on without it, unless
+    ``require_dev_reads`` (a ``--verify`` build, which judges those relations).
 
     Raises :class:`DbtRunError` when ``dbt compile`` itself fails: that same
     failure would sink the build, and the caller degrades to no-estimate so dbt's
@@ -2403,6 +2411,11 @@ def compile_estimate(
     if estimator is None:
         return _unestimated()
 
+    dev_notes: list[str] = []
+    if dev_config is not None:
+        widen_dev_reads(adapter, dev_config, _relation_names(artifacts))
+        if not require_dev_reads:
+            dev_notes = _drop_unlistable_dev_reads(adapter)
     compiled = _compiled_nodes(artifacts)
     if compiled is None:
         lines = {UPTIME_LINE: overhead} if overhead > 0 else {}
@@ -2437,7 +2450,7 @@ def compile_estimate(
             listed = False
         if not listed:
             floored.append(name)
-    notes: list[str] = []
+    notes: list[str] = dev_notes
     if skipped:
         shown = ", ".join(skipped[:_MESSAGE_CAP])
         more = (
@@ -2487,6 +2500,31 @@ def compile_estimate(
         complete=not skipped and not floored,
         excluded=tuple(skipped),
     )
+
+
+def _drop_unlistable_dev_reads(adapter: Any) -> list[str]:
+    """Stop reading a dev namespace that cannot be listed, and say so.
+
+    A size heuristic loads the whole catalog before it prices, so one refused
+    listing there would leave every node unpriced (#1652). BigQuery's dry run
+    needs no listing, so it is not asked for one.
+    """
+
+    read_dev_target = getattr(adapter, "read_dev_target", None)
+    if read_dev_target is None or getattr(adapter, "paradigm", None) not in (
+        Paradigm.COMPUTE_TIME,
+        Paradigm.DB_LOAD,
+    ):
+        return []
+    try:
+        adapter.list_objects()
+    except Exception:
+        read_dev_target(None)
+        return [
+            "the dev namespace could not be listed, so the build is priced "
+            "without the relations it holds"
+        ]
+    return []
 
 
 def _uncataloged_reader(adapter: Any) -> Callable[[str], bool]:
@@ -2829,6 +2867,20 @@ def _compiled_nodes(artifacts: Path) -> list[tuple[str, str]] | None:
     if not _compile_artifacts_present(artifacts):
         return None
     return [(label, code) for label, _node, code in _priced_manifest_nodes(artifacts)]
+
+
+def _relation_names(artifacts: Path) -> list[str]:
+    """Every relation the compiled manifest names."""
+
+    manifest = artifact_paths(artifacts).manifest
+    nodes: dict[str, Any] = {}
+    with contextlib.suppress(OSError, json.JSONDecodeError, AttributeError):
+        nodes = json.loads(manifest.read_text(encoding="utf-8")).get("nodes") or {}
+    return [
+        node["relation_name"]
+        for node in nodes.values()
+        if isinstance(node, dict) and isinstance(node.get("relation_name"), str)
+    ]
 
 
 def _compile_artifacts_present(artifacts: Path) -> bool:

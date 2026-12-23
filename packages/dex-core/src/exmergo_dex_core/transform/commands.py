@@ -8782,6 +8782,8 @@ def _price_build(
             overhead=uptime.quote() if uptime is not None else 0.0,
             artifact_directory=artifact_directory,
             full_refresh=full_refresh,
+            dev_config=engine.config,
+            require_dev_reads=verify,
             **guard_options,
         )
         estimate, per_node, notes = priced.total, priced.per_node, priced.notes

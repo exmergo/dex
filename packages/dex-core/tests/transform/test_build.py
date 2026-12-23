@@ -3140,9 +3140,10 @@ def test_a_heuristic_estimate_names_nodes_over_relations_it_has_no_metadata_for(
     assert "cold, half_cold;" in note
 
 
+@pytest.mark.parametrize("schema", ["DEV", "DEV_STAGING"], ids=["dev", "derived"])
 @pytest.mark.parametrize("built", [True, False], ids=["warm", "cold"])
 def test_build_pricing_reads_the_dev_target_to_tell_warm_from_cold(
-    dbt_project_dir: Path, monkeypatch, fake_sf_connection, built
+    dbt_project_dir: Path, monkeypatch, fake_sf_connection, built, schema
 ):
     """The dev namespace is outside the source allowlist, so pricing has to read
     it, or a relation the last build left there reads as unbuilt (#1652)."""
@@ -3158,7 +3159,7 @@ def test_build_pricing_reads_the_dev_target_to_tell_warm_from_cold(
         fake_sf_connection.tables.append(
             FakeSnowflakeTable(
                 database="SHOP",
-                schema="DEV",
+                schema=schema,
                 name="STG_CUSTOMERS",
                 columns=[("ID", "FIXED", False)],
                 rows=100,
@@ -3179,15 +3180,20 @@ def test_build_pricing_reads_the_dev_target_to_tell_warm_from_cold(
         "test.p.nn": {
             "resource_type": "test",
             "name": "not_null_stg_customers",
-            "compiled_code": "select id from shop.dev.stg_customers",
+            "compiled_code": f"select id from shop.{schema}.stg_customers",  # noqa: S608
             "config": {},
-        }
+        },
+        "model.p.stg_customers": {
+            "resource_type": "model",
+            "name": "stg_customers",
+            "relation_name": f"SHOP.{schema}.STG_CUSTOMERS",
+        },
     }
     _write_manifest(dbt_project_dir, nodes)
     _compile_runner(
         monkeypatch,
         dbt_project_dir,
-        {"results": [{"unique_id": uid} for uid in nodes]},
+        {"results": [{"unique_id": "test.p.nn"}]},
     )
     engine = DexEngine(
         connector="snowflake",
@@ -3196,6 +3202,62 @@ def test_build_pricing_reads_the_dev_target_to_tell_warm_from_cold(
     )
     priced = commands._price_build(engine, dbt_project_dir, "dev", None)
     assert priced.unpriced == (() if built else ("build_nodes",))
+
+
+def test_a_dev_schema_that_cannot_be_listed_is_priced_without_it(
+    dbt_project_dir: Path, monkeypatch, fake_sf_connection
+):
+    from fakes.snowflake import FakeSnowflakeTable
+
+    from exmergo_dex_core.config import DexConfig, SnowflakeTarget
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+    fake_sf_connection.tables.append(
+        FakeSnowflakeTable(
+            database="SHOP",
+            schema="DEV",
+            name="STG_CUSTOMERS",
+            columns=[("ID", "FIXED", False)],
+        )
+    )
+    target = {
+        "databases": ["SHOP.PUBLIC"],
+        "dev_database": "SHOP",
+        "dev_schema": "DEV",
+    }
+    adapter = _snowflake_adapter(fake_sf_connection, **target)
+    show = adapter._show
+
+    def refusing_show(sql: str):
+        if sql.startswith("SHOW TABLES") and '"DEV"' in sql:
+            raise RuntimeError("insufficient privileges")
+        return show(sql)
+
+    monkeypatch.setattr(adapter, "_show", refusing_show)
+    adapter.read_dev_target("SHOP.DEV")
+    nodes = {
+        "model.p.a": {
+            "resource_type": "model",
+            "name": "a",
+            "compiled_code": "select id from shop.public.customers",
+            "config": {"materialized": "view"},
+        }
+    }
+    _write_manifest(dbt_project_dir, nodes)
+    _compile_runner(
+        monkeypatch,
+        dbt_project_dir,
+        {"results": [{"unique_id": uid} for uid in nodes]},
+    )
+    config = DexConfig(snowflake=SnowflakeTarget(**target))
+    estimate = build_mod.compile_estimate(
+        dbt_project_dir, adapter, target="dev", dev_config=config
+    )
+    # The allowlisted source keeps its size-based price.
+    assert estimate.excluded == ()
+    assert estimate.per_node["a"] > 1.0
+    assert estimate.complete is True
+    assert any("could not be listed" in n for n in estimate.notes)
 
 
 def test_compile_estimate_without_compile_artifacts_is_not_complete(

@@ -2632,14 +2632,16 @@ default, or a filter or operator after it is refused. A key naming a location
     namespace nor drop it from the build that is judging it.
   - An allowlist that already covers it (the whole dev database, or an empty
     allowlist) reads it once.
+  - Where it is visible but cannot be listed, a build without `--verify` is
+    priced without it, and a note says so.
 
   The dev namespace shows in the envelope's `connection.target` while it is
   read, and nothing is written back to `.dex/config.yml`. A model or package
   that sets `+schema` builds into `<dev schema>_<name>` under dbt's default
   schema naming; the manifest's relations in such a namespace, in the dev
-  namespace's own container, are this target's output, so `--verify` (and
-  `maintain verify --target dev`) reads those namespaces too and says so in
-  `notes` (#1155). Where the built relations still cannot be seen (a custom
+  namespace's own container, are this target's output, so build pricing,
+  `--verify` and `maintain verify --target dev` read those namespaces too
+  (#1155); the last two say so in `notes`. Where the built relations still cannot be seen (a custom
   `generate_schema_name` that lands outside the dev namespace's naming), row
   population is suppressed with a reason that names the gap rather than
   comparing nothing and reporting clean.
