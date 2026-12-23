@@ -10,7 +10,7 @@ class DriftCode(StrEnum):
     category: str
     description: str
 
-    def __new__(cls, value: str, category: str, description: str):
+    def __new__(cls, value: str, category: str = "", description: str = ""):
         member = str.__new__(cls, value)
         member._value_ = value
         member.category = category
