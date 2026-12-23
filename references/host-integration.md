@@ -706,7 +706,8 @@ from exmergo_dex_core.verify_claims import Cadence, verify_claims
 artifacts = Path("/runs/production/123/target")
 expected = "analytics-project.production.stg_shipments"
 claims = [
-    c for c in verify_claims(json.loads((artifacts / "manifest.json").read_text()))
+    c
+    for c in verify_claims(json.loads((artifacts / "manifest.json").read_text()))
     if c.model == "stg_shipments"
 ]
 if not claims:
