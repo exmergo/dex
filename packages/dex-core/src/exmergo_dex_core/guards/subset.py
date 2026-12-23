@@ -153,5 +153,5 @@ def refusal(sql: str, dialect: str, approved: set[str]) -> str | None:
                     return "unapproved_function"
                 continue
             else:
-                calls.add(name)
+                calls.add(func.name.lower())
     return "unapproved_function" if calls - approved else None

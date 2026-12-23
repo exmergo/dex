@@ -286,3 +286,14 @@ def test_subset_precedence(dialect, sql, expected):
         },
     )
     assert verdict.reason == expected
+
+
+def test_qualified_approval_matches_bigquery_quoted_path():
+    for spelling in ("dev.score", "`dev.score`"):
+        assert guarded_statement_verdict(
+            f"select {spelling}(1)",
+            node="model.p.m",
+            dialect="bigquery",
+            guarded_subset=True,
+            approved_functions={"dev.score"},
+        ).allowed

@@ -536,8 +536,10 @@ policy = report.data()["statement_classification"]
 if not (policy["covered"] and policy["enforced"]):
     raise RuntimeError("unattended builds disabled")
 verdict = host.guarded_statement_verdict(
-    "select sum(amount) from orders", node="model.shop.orders",
-    dialect="duckdb", guarded_subset=True,
+    "select sum(amount) from orders",
+    node="model.shop.orders",
+    dialect="duckdb",
+    guarded_subset=True,
     approved_functions=set(engine.config.guards.approved_functions),
 )
 ```
@@ -659,7 +661,7 @@ then, because there is no figure to append.
 from exmergo_dex_core.host import conformance_vectors
 
 for vector in conformance_vectors():
-    vector["contract"]  # portable-plan | classification | grounding | build-evidence | guarded-subset
+    vector["contract"]  # for example, guarded-subset
     vector["payload"]  # what a host will be handed
     vector["expect"]  # the verdict it should reach
 ```
