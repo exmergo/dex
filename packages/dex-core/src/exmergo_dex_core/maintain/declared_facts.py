@@ -57,6 +57,7 @@ from ..guards.pii_meta import entry_meta
 from . import freshness as freshness_mod
 from . import temporal_contracts as temporal_mod
 from .drift import DriftFinding
+from .drift_codes import DriftCode
 
 #: The declared-fact finding classes this module owns, as `suppressed` names them.
 CLASSES = (
@@ -1541,9 +1542,9 @@ def _judge_parent(
             else ""
         )
         result.findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="declaration",
-                code="parent_population_missing",
+                code=DriftCode.PARENT_POPULATION_MISSING,
                 identifier=model,
                 severity="medium" if unapplied else "high",
                 detail=(
@@ -1559,9 +1560,9 @@ def _judge_parent(
     if unexpected > 0:
         contradicted = True
         result.findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="declaration",
-                code="parent_population_unexpected",
+                code=DriftCode.PARENT_POPULATION_UNEXPECTED,
                 identifier=model,
                 severity="high",
                 detail=(
@@ -1683,9 +1684,9 @@ def _judge_delta(
         **counts,
     }
     result.findings.append(
-        DriftFinding(
+        DriftFinding.builtin(
             axis="declaration",
-            code="population_delta",
+            code=DriftCode.POPULATION_DELTA,
             identifier=model,
             severity=severity,
             detail=(
@@ -1915,9 +1916,9 @@ def _unit_finding(
         data.update({"min": low, "max": high})
     else:
         data["values_withheld"] = True
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="declaration",
-        code="unit_out_of_range",
+        code=DriftCode.UNIT_OUT_OF_RANGE,
         identifier=model,
         column=column,
         severity="medium",
@@ -1957,9 +1958,9 @@ def _population_finding(
     else:
         data["includes"] = list(rule.includes or ())
         data["null_rows"] = nulls
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="declaration",
-        code="population_contradicted",
+        code=DriftCode.POPULATION_CONTRADICTED,
         identifier=model,
         column=rule.column,
         severity="high",
@@ -2003,9 +2004,9 @@ def _judge_additivity(
         if not verdict:
             continue
         result.findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="declaration",
-                code="additivity_contradicted",
+                code=DriftCode.ADDITIVITY_CONTRADICTED,
                 identifier=model,
                 column=measure,
                 severity="medium",
