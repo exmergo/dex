@@ -224,6 +224,7 @@ recomputes the chain beneath it, and it is priced into the same single estimate:
 each mutant's line grows by the downstream tests it will run.
 
 
+`transform build` reads the dev schema to price the build, `--verify` or not.
 `--verify` also reads `postgres.dev_schema` for the length of that one command,
 because dbt writes the relations it is judging there and that schema is refused
 as a source everywhere else. The schema need not exist yet: dbt creates it on a

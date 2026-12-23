@@ -347,8 +347,8 @@ supported for Iceberg`). Cast in the staging model (`cast(zip as varchar)`,
 right target type depends on the dev catalog's connector: Hive, for one, rejects
 `timestamp(6)` under its default precision.
 
-`transform build --verify` reads `dev_catalog.dev_schema` for that one command.
-Its row counts are priced into the build's own estimate, and since Trino keeps
+`transform build` reads `dev_catalog.dev_schema` for that one command to price
+the build, `--verify` or not. With `--verify`, its row counts are priced into the build's own estimate, and since Trino keeps
 no free count, every relation verified is a count query.
 
 `transform test --mutate` prices its batch as one number and confirms it once.

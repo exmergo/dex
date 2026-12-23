@@ -2614,9 +2614,10 @@ default, or a filter or operator after it is refused. A key naming a location
 
   **Read scope.** Every other command refuses the namespace dbt writes to as a
   source, so exploration can never mistake a built model for a source table.
-  `--verify` also reads that namespace for the length of the command, because
-  the relations dbt just wrote are its subject. It is held apart from the
-  committed allowlist and bounded by its own rules:
+  `transform build` also reads that namespace for the length of the command, to
+  price the build against the relations it already holds (#1652), and
+  `--verify` because the relations dbt just wrote are its subject. It is held
+  apart from the committed allowlist and bounded by its own rules:
 
   - It need not exist. dbt creates it on a first build, so before that build it
     reads as empty, and the build is priced on its sources as usual. A committed

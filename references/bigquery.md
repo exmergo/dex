@@ -229,6 +229,7 @@ count, so a table's count is free metadata; how the counts are priced into
 the build's own estimate is in
 [`cost-controls.md`](cost-controls.md).
 
+`transform build` reads the dev dataset to price the build, `--verify` or not.
 `--verify` also reads `bigquery.dev_dataset` for the length of that one command,
 because dbt writes the relations it is judging there and that dataset is refused
 as a source everywhere else. The dataset need not exist yet: dbt creates it on a
