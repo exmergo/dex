@@ -276,6 +276,19 @@ def read_graph(manifest: Mapping[str, Any]) -> LineageGraph:
     return graph
 
 
+def _test_thresholds(test: Mapping[str, Any], severity: str) -> list[str]:
+    """Report only setting names. dbt skips error_if for warning tests."""
+    config = test.get("config") or {}
+    settings = ("warn_if",) if severity == "warn" else ("warn_if", "error_if")
+    thresholds = []
+    for setting in settings:
+        expression = config.get(setting)
+        # dbt manifests spell the default both "!= 0" and "!=0".
+        if isinstance(expression, str) and "".join(expression.split()) != "!=0":
+            thresholds.append(setting)
+    return thresholds
+
+
 def _attached_tests(
     manifest: Mapping[str, Any], graph: LineageGraph
 ) -> dict[str, list[dict[str, Any]]]:
@@ -317,7 +330,9 @@ def _attached_tests(
                 "test": str(test.get("name") or ""),
                 "column": None,
             }
-        item["severity"] = test_severity(dict(test))
+        severity = test_severity(dict(test))
+        item["severity"] = severity
+        item["thresholds"] = _test_thresholds(test, severity)
         for target in targets:
             if target in graph.nodes:
                 attached.setdefault(target, []).append(item)
@@ -335,6 +350,7 @@ def _attached_tests(
             "test": str(unit.get("name") or ""),
             "column": None,
             "severity": None,
+            "thresholds": None,
         }
         for target in depends.get("nodes") or ():
             if target in graph.nodes and graph.nodes[target].kind == "model":
@@ -348,6 +364,7 @@ def _attached_tests(
                     "test": "freshness",
                     "column": None,
                     "severity": policy,
+                    "thresholds": None,
                 }
             )
     for items in attached.values():

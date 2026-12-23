@@ -293,28 +293,38 @@ def test_tests_are_attached_by_test_and_column_never_by_their_arguments():
         "test": "unique",
         "column": "order_id",
         "severity": "error",
+        "thresholds": [],
     } in items
     assert {
         "kind": "generic",
         "test": "accepted_values",
         "column": "status",
         "severity": "error",
+        "thresholds": [],
     } in items
     assert {
         "kind": "singular",
         "test": "assert_no_negatives",
         "column": None,
         "severity": "error",
+        "thresholds": [],
     } in items
     assert {
         "kind": "unit",
         "test": "test_fct",
         "column": None,
         "severity": None,
+        "thresholds": None,
     } in items
     assert "SENTINEL" not in json.dumps(items)
     assert graph.tests["source.shop.raw.orders"] == [
-        {"kind": "freshness", "test": "freshness", "column": None, "severity": "error"}
+        {
+            "kind": "freshness",
+            "test": "freshness",
+            "column": None,
+            "severity": "error",
+            "thresholds": None,
+        }
     ]
 
 
@@ -920,6 +930,7 @@ def test_a_model_level_test_shows_no_column_from_its_arguments():
         "test": "unique",
         "column": None,
         "severity": "error",
+        "thresholds": [],
     } in items
     assert "SENTINEL" not in json.dumps(items)
 
@@ -2162,7 +2173,11 @@ def test_configured_severity_is_a_code_on_every_attachment(raw, expected):
         ("model.shop.fct_orders", "assert_no_negatives"),
         ("model.shop.stg_orders", "assert_no_negatives"),
     ]:
-        assert [t["severity"] for t in tests[uid] if t["test"] == name] == [expected]
+        [item] = [t for t in tests[uid] if t["test"] == name]
+        assert item["severity"] == expected
+        assert item["thresholds"] == (
+            ["warn_if"] if expected == "warn" else ["warn_if", "error_if"]
+        )
     assert all(t["test"] != "accepted_values" for t in tests["model.shop.fct_orders"])
 
 
@@ -2185,7 +2200,7 @@ def test_test_severity_survives_caps_and_extends_open_v2(demo, capsys):
     nodes = {uid: model}
     for i in range(14):
         key, test = _generic_test("unique", uid, f"c{i}")
-        test["config"]["severity"] = "warn"
+        test["config"].update(severity="warn", error_if=">4")
         nodes[key] = test
     for full in (False, True):
         result = lineage_mod.compose({"nodes": nodes}, full=full)
@@ -2194,6 +2209,7 @@ def test_test_severity_survives_caps_and_extends_open_v2(demo, capsys):
         assert [t["severity"] for t in tests["items"]] == ["warn"] * (
             14 if full else 12
         )
+        assert all(t["thresholds"] == [] for t in tests["items"])
         assert result.elided_test_count == (0 if full else 2)
     data = _lineage(demo, capsys)["data"]
     item = next(
@@ -2209,9 +2225,41 @@ def test_test_severity_survives_caps_and_extends_open_v2(demo, capsys):
     item["severity"] = "future"
     assert validator.is_valid(data) and not strict.is_valid(data)
     del item["severity"]
+    for bad in (None, "warn_if", [1], ["warn_if", "warn_if"]):
+        item["thresholds"] = bad
+        assert not validator.is_valid(data)
+    item["thresholds"] = ["future"]
+    assert validator.is_valid(data) and not strict.is_valid(data)
+    del item["thresholds"]
     assert validator.is_valid(data)
     item["future"] = 1
     assert validator.is_valid(data) and not strict.is_valid(data)
+
+
+def test_threshold_codes_only_in_both_lineage_modes(demo, capsys):
+    path = demo / "demo_project/dbt/target/manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    tests = [n for n in manifest["nodes"].values() if n["resource_type"] == "test"]
+    for test in tests:
+        test["config"].update(warn_if=" != 0 ", error_if="!=0")
+    tests[0]["config"].update(severity="error", error_if="> 87654321")
+    tests[1]["config"].update(
+        severity="warn", warn_if="> 76543210", error_if="> 98765432"
+    )
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    for args in ((), ("--values-free",)):
+        envelope = _lineage(demo, capsys, "--full", *args)
+        _validate(envelope["data"])
+        for literal in ("87654321", "76543210", "98765432", "!=0", "!= 0"):
+            assert literal not in json.dumps(envelope)
+        codes = [
+            t["thresholds"]
+            for node in envelope["data"]["nodes"]
+            for t in node["tests"]["items"]
+            if t["kind"] in ("generic", "singular")
+        ]
+        assert codes.count(["error_if"]) == codes.count(["warn_if"]) == 1
+        assert codes.count([]) == len(tests) - 2
 
 
 def test_warning_codes_follow_lineage_sentences_after_cli_notices(

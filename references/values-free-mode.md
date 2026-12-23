@@ -45,7 +45,8 @@ reviewed what it returns:
 - `explore inventory`, `explore profile`, `explore relationships`, `explore map`,
   `explore diagram`, `explore lineage` (manifest identifiers, codes and counts:
   a population as its shape, never its rule or filter values, and a test by its
-  name and column, never its arguments. Semantic model entities, dimensions
+  name, column, severity and threshold setting names. Test arguments and
+  threshold expressions stay out. Semantic model entities, dimensions
   and measures expose only names and type or aggregation codes)
 - `explore query`, including several statements, `--sql-file` and `--across`
 - `explore semantic list` (it reads repository metadata, not the warehouse)

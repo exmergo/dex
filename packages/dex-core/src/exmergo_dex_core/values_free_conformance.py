@@ -973,6 +973,8 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].tests.items[].test",
         "[].tests.items[].column",
         "[].tests.items[].severity",
+        "[].tests.items[].thresholds",
+        "[].tests.items[].thresholds[]",
         # A metric's type code and its inputs by role, name and node id (#1995):
         # never its expression, a filter or an alias.
         "[].metric",

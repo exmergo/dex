@@ -476,6 +476,27 @@
                         ]
                       }
                     ]
+                  },
+                  "thresholds": {
+                    "description": "Applicable non-default dbt settings in warn_if, error_if order. Warning tests ignore error_if. Defaults give an empty array. Unit and freshness checks use null. Expressions are never included.",
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "uniqueItems": true,
+                    "items": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "warn_if",
+                            "error_if"
+                          ]
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ]
+                    }
                   }
                 },
                 "allOf": [
@@ -512,6 +533,44 @@
                     "then": {
                       "properties": {
                         "severity": {
+                          "type": "null"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "generic",
+                            "singular"
+                          ]
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "thresholds": {
+                          "type": "array"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "unit",
+                            "freshness"
+                          ]
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "thresholds": {
                           "type": "null"
                         }
                       }

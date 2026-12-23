@@ -1450,7 +1450,8 @@ class DexEngine:
         cache (PII flags) and, with a plan, the plan store and the run artifacts.
         Sources, seeds, snapshots and models list declared column names in
         manifest order. Attached tests report their configured severity or
-        freshness policy, with None for unit tests. ``full=True`` lifts the
+        freshness policy, with None for unit tests. Data tests list applicable
+        non-default threshold names without expressions. ``full=True`` lifts the
         limits of 12 names and 12 tests per node.
         ``select`` takes dbt selection syntax (a string or a list); ``upstream``
         and ``downstream`` add the selection's ancestors or descendants, all of
