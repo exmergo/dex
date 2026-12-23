@@ -20,9 +20,11 @@ the physical columns it references. Fingerprinting the definitions themselves
 and independent of whether the project was last compiled.
 
 Like the cache, the snapshot is never truth: the dbt project stays canonical,
-and deleting the snapshot loses only the baseline. No data value is stored here;
-cardinality baselines are distinct counts, and min/max stay whatever the profile
-pass deemed safe to record.
+and deleting the snapshot loses only the baseline. A baseline pinned from the
+cache holds what the cached profiles hold, which outside values-free mode includes
+each column's minimum, maximum and value domain. Pinned in the mode it holds names,
+types, nullability, counts and hashes only
+(:meth:`WarehouseBaseline.without_values`, #2047).
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ from ..dbt_project import (
 )
 from ..guards.pii_meta import entry_meta
 from ..model_versions import entry_variants, version_map
+from ..values_free import COLUMN_VALUE_FIELDS, withheld_type
 
 #: The ``config.meta`` namespace a declaration lives under. The same string as
 #: ``transform.declarations.DEX_META_KEY``, restated rather than imported so
@@ -88,11 +91,105 @@ SNAPSHOT_SCHEMA_VERSION = 1
 SUPPORTED_SNAPSHOT_SCHEMA_VERSIONS = frozenset({SNAPSHOT_SCHEMA_VERSION})
 
 
+#: What a baseline pinned in values-free mode keeps of each dataset, column and
+#: join: names, types, nullability, counts, shares and times. An allowlist, so a
+#: field a later profile adds is left out until someone has reviewed it. No drift
+#: axis reads the fields left out.
+_KEPT_DATASET = frozenset(
+    {
+        "identifier",
+        "object_type",
+        "row_count",
+        "byte_size",
+        "candidate_keys",
+        "grain",
+        "composite_keys",
+        "profiled_at",
+        "semantic_models",
+    }
+)
+_KEPT_COLUMN = frozenset(
+    {
+        "name",
+        "nullable",
+        "null_fraction",
+        "distinct_count",
+        "distinct_count_exact",
+        "is_unique",
+        "temporal_granularity",
+        "temporal_span",
+        "temporal_distinct_periods",
+        "temporal_missing_periods",
+        "temporal_largest_gap",
+    }
+)
+_KEPT_RELATIONSHIP = frozenset(
+    {
+        "from_dataset",
+        "from_columns",
+        "to_dataset",
+        "to_columns",
+        "kind",
+        "confidence",
+        "verified",
+        "orphan_fraction",
+        "declared_by",
+        "declaration_sources",
+    }
+)
+
+
+def _kept(model: BaseModel, fields: frozenset[str]) -> dict[str, Any]:
+    return {name: getattr(model, name) for name in fields}
+
+
+def without_values(dataset: Dataset) -> Dataset:
+    """``dataset`` as a value-free baseline holds it; the original is kept."""
+
+    return Dataset(
+        **_kept(dataset, _KEPT_DATASET),
+        columns=[
+            ColumnProfile(
+                **_kept(column, _KEPT_COLUMN),
+                data_type=withheld_type(column.data_type),
+            )
+            for column in dataset.columns
+        ],
+        values_withheld=True,
+    )
+
+
 class WarehouseBaseline(BaseModel):
     """The warehouse as last mapped: what schema/volume/grain drift diffs against."""
 
     datasets: list[Dataset] = Field(default_factory=list)
     relationships: list[Relationship] = Field(default_factory=list)
+    #: Pinned in values-free mode (#2047), so it holds no value read from a
+    #: table. ``False`` on every baseline pinned before the field existed.
+    values_withheld: bool = False
+
+    def holds_values(self) -> bool:
+        """Whether any column holds a value: a minimum, a maximum, a value
+        domain, or a type that spells values out."""
+
+        return any(
+            withheld_type(column.data_type) != column.data_type
+            or any(getattr(column, name) is not None for name in COLUMN_VALUE_FIELDS)
+            for dataset in self.datasets
+            for column in dataset.columns
+        )
+
+    def without_values(self) -> WarehouseBaseline:
+        """This baseline with every value left out; the original is kept."""
+
+        return WarehouseBaseline(
+            datasets=[without_values(dataset) for dataset in self.datasets],
+            relationships=[
+                Relationship(**_kept(rel, _KEPT_RELATIONSHIP))
+                for rel in self.relationships
+            ],
+            values_withheld=True,
+        )
 
     def without_column_detail(self) -> list[str]:
         """Identifiers whose columns this baseline never captured.
@@ -456,6 +553,23 @@ class Snapshot(BaseModel):
     semantic_layer: SemanticLayerSnapshot | None = None
     #: ``None`` where orchestration is off, or the baseline predates #1736.
     orchestration_layer: OrchestrationLayer | None = None
+
+    def without_values(self) -> Snapshot:
+        """This baseline as values-free mode stores and reads it (#2047).
+
+        The project layers hold names, paths and hashes, so only their ``notes``
+        go: a reader's own sentences, which can quote the file they describe and
+        which no comparison reads.
+        """
+
+        layers: dict[str, Any] = {
+            name: layer.model_copy(update={"notes": []})
+            for name in ("transform_layer", "semantic_layer")
+            if (layer := getattr(self, name)) is not None
+        }
+        return self.model_copy(
+            update={"warehouse": self.warehouse.without_values(), **layers}
+        )
 
 
 #: Folders a ``defs.yaml`` is never looked for in, and how deep it is looked for.

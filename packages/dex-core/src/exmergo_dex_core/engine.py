@@ -1558,10 +1558,22 @@ class DexEngine:
 
     # --- maintain -------------------------------------------------------------
 
-    def snapshot(self, *, project_only: bool = False) -> SnapshotResult:
+    def snapshot(
+        self,
+        *,
+        project_only: bool = False,
+        result_mode: ResultMode | str | None = None,
+    ) -> SnapshotResult:
         from .maintain import commands as maintain
 
-        return maintain.snapshot(self, project_only=project_only)
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.snapshot,
+            self,
+            project_only=project_only,
+            result_mode=mode,
+        )
 
     def check(
         self,
@@ -1578,11 +1590,18 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.schema_drift(
-            self, objects, include_elementary=include_elementary
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.schema_drift,
+            self,
+            objects,
+            include_elementary=include_elementary,
+            result_mode=mode,
         )
 
     def volume_drift(
@@ -1590,11 +1609,18 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.volume_drift(
-            self, objects, include_elementary=include_elementary
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.volume_drift,
+            self,
+            objects,
+            include_elementary=include_elementary,
+            result_mode=mode,
         )
 
     def grain_drift(
@@ -2440,6 +2466,9 @@ _VALUES_FREE_METHODS = frozenset(
         "query_across",
         "semantic_list",
         "coverage",
+        "snapshot",
+        "schema_drift",
+        "volume_drift",
         # Returns codes, counts and manifest identifiers by its type alone
         # (`maintain.diagnosis_codes`, #1730), running `maintain diagnose` inside
         # `values_free.reduced_scope`; the command itself stays refused.

@@ -33,7 +33,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import ValidationError
 
@@ -54,6 +54,7 @@ from ..guards.dialect import DialectDependencyError
 from ..node_ids import NodeIds
 from ..results import ConfirmationRequest, to_envelope
 from ..storage import Document, FilesystemStore, MaintainStore, Store, readable_cache
+from ..values_free import ResultMode
 from . import declared_facts as facts_mod
 from . import drift as drift_mod
 from . import foreign_keys as fk_mod
@@ -62,6 +63,7 @@ from . import package_relations as package_mod
 from . import snapshot as snapshot_mod
 from . import stale_profiles as stale_mod
 from . import verify as verify_mod
+from . import withheld as withheld_mod
 from .coverage_schedule import schedule_not_read
 from .results import (
     CoverageResult,
@@ -428,7 +430,57 @@ _REPLACEMENT_ABSORBS_DRIFT = (
 )
 
 
-def _require_baseline(store: MaintainStore) -> snapshot_mod.Snapshot:
+#: Said in values-free mode in place of text dex did not write (a project
+#: reader's error, a layer's note), which can quote the file it describes.
+_DETAIL_WITHHELD = "detail withheld in values-free mode"
+
+
+def _baseline_in(
+    store: MaintainStore, values_free: bool
+) -> tuple[snapshot_mod.Snapshot, Literal["none", "withheld"] | None, list[str]]:
+    """The baseline a drift axis reads, what it says about values, and the
+    warning where the stored one holds some (#2047).
+
+    In values-free mode a baseline pinned outside it is read with its values
+    left out, never as it is and never silently. The stored document is not
+    rewritten: that is the user's baseline, and replacing it is their command.
+    """
+
+    snap = _require_baseline(store, values_free=values_free)
+    if not values_free:
+        return snap, None, []
+    if not snap.warehouse.holds_values():
+        return snap.without_values(), "none", []
+    return (
+        snap.without_values(),
+        "withheld",
+        [
+            "the stored baseline holds column values, pinned outside values-free "
+            "mode; they were left out of this run, and the stored baseline still "
+            "holds them. `maintain snapshot --project-only --values-free` rewrites "
+            "it without them and keeps the warehouse baseline drift is measured "
+            "against (it re-pins the project's own files as they are now)"
+        ],
+    )
+
+
+def _live_datasets(adapter: Any, values_free: bool) -> tuple[list, list]:
+    """The warehouse's metadata as the axes compare it, and as it was read.
+
+    In values-free mode a type that spells values out is compared and reported
+    by its digest. A semantic vendor holds its declarations to the types as
+    read, and its findings are reduced afterwards.
+    """
+
+    live = snapshot_mod.warehouse_from_metadata(adapter).datasets
+    if not values_free:
+        return live, live
+    return [snapshot_mod.without_values(d) for d in live], live
+
+
+def _require_baseline(
+    store: MaintainStore, *, values_free: bool = False
+) -> snapshot_mod.Snapshot:
     """The stored baseline, or a refusal that names the command producing one.
 
     Every drift axis went through the same three lines, and two of the three
@@ -472,6 +524,8 @@ def _require_baseline(store: MaintainStore) -> snapshot_mod.Snapshot:
         detail = (
             f"{exc.error_count()} validation error(s)"
             if isinstance(exc, ValidationError)
+            else _DETAIL_WITHHELD
+            if values_free
             else str(exc)
         )
         raise BaselineUnreadableError(
@@ -609,7 +663,12 @@ def _check_pinned_profiles(
     return check
 
 
-def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult:
+def snapshot(
+    engine: DexEngine,
+    *,
+    project_only: bool = False,
+    result_mode: ResultMode | None = None,
+) -> SnapshotResult:
     """Capture the known-good baseline every drift axis is measured against.
 
     Prefers the exploration cache, which carries the grain and cardinality
@@ -618,15 +677,20 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
     metadata-only capture
     (free on every connector, so no handshake) and says so, because a
     metadata-only baseline silently disarms two of the four axes.
+
+    In values-free mode the baseline is stored with no value read from a table,
+    whatever the cache or the carried-forward baseline held (#2047).
     """
 
+    mode = engine.resolve_result_mode(result_mode)
+    values_free = mode is ResultMode.VALUES_FREE
     store = _maintain_store(engine)
     config = engine.config
     warnings: list[str] = []
     profile_check: stale_mod.ProfileCheck | None = None
 
     if project_only:
-        previous = _require_baseline(store)
+        previous = _require_baseline(store, values_free=values_free)
         # Copy the old warehouse block as a unit.  Project-only mode must not
         # consult a cache (which may be newer) or a connector: the old evidence
         # and the timestamp that tells a future check how old it is travel
@@ -684,8 +748,9 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
     transform_layer, semantic_layer, no_project = _read_layers(engine)
     if no_project is not None:
         warnings.append(
-            f"no project fingerprinted ({no_project}); the semantic axis and "
-            "reconcile need one"
+            "no project fingerprinted "
+            f"({_DETAIL_WITHHELD if values_free else no_project}); the semantic "
+            "axis and reconcile need one"
         )
 
     now = datetime.now(UTC)
@@ -703,6 +768,9 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
             else None
         ),
     )
+    if values_free:
+        snap = snap.without_values()
+        warehouse = snap.warehouse
     # Said at the moment of pinning, not only at detection: this is the command a
     # host wires to "accept current state", and a thin or aging cache makes that
     # accept partial in a way nothing else surfaces. Both checks read the
@@ -711,7 +779,9 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
     warnings.extend(
         _cache_age_warnings(snap, config.profile_freshness_hours, now),
     )
-    warnings.extend(_layer_notes(transform_layer, semantic_layer))
+    warnings.extend(
+        _layer_notes(transform_layer, semantic_layer, values_free=values_free)
+    )
     locator = store.save_snapshot(snap)
 
     return SnapshotResult(
@@ -754,6 +824,8 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
             else None
         ),
         warnings=warnings,
+        baseline_values="none" if values_free else None,
+        result_mode=mode,
     )
 
 
@@ -791,6 +863,7 @@ def schema_drift(
     objects: list[str] | None = None,
     *,
     include_elementary: bool = False,
+    result_mode: ResultMode | None = None,
 ) -> DriftResult:
     """Source columns and tables added, dropped, retyped, or renamed.
 
@@ -801,18 +874,20 @@ def schema_drift(
     ``_detect_free_axis``.
     """
 
+    mode = engine.resolve_result_mode(result_mode)
+    values_free = mode is ResultMode.VALUES_FREE
     store = _maintain_store(engine)
-    snap = _require_baseline(store)
+    snap, baseline_values, warnings = _baseline_in(store, values_free)
 
-    warnings: list[str] = []
     current_transform, _, no_project = _read_layers(engine, semantic=False)
     if no_project is not None:
         warnings.append(
-            f"orphan-relation classification skipped (no project: {no_project})"
+            "orphan-relation classification skipped (no project: "
+            f"{_DETAIL_WITHHELD if values_free else no_project})"
         )
 
     adapter = engine._adapter("maintain schema")
-    current = snapshot_mod.warehouse_from_metadata(adapter).datasets
+    current, live = _live_datasets(adapter, values_free)
     cost = command_args.preflight_cost(adapter)
     connector = adapter.name
 
@@ -830,9 +905,11 @@ def schema_drift(
     current = left.datasets(current)
     checked = left.snapshot(snap)
     findings = drift_mod.schema_drift(current, checked, scope, current_transform)
-    declared, declared_notes = _declared_schema_drift(engine, current, checked, scope)
+    declared, declared_notes = _declared_schema_drift(
+        engine, left.datasets(live), checked, scope
+    )
     findings.extend(declared)
-    warnings.extend(declared_notes)
+    warnings.extend(_authored_notes(declared_notes, values_free))
     # A dataset only one side covers is a block of table_added or table_dropped
     # findings that says nothing about the warehouse moving (#543): named here,
     # beside the findings it accounts for, so the report carries both.
@@ -844,6 +921,8 @@ def schema_drift(
     # warehouse identifier, and `scope` above is resolved against the latter.
     findings.extend(drift_mod.transform_drift(current_transform, checked))
     findings = left.findings(findings)
+    if values_free:
+        findings = withheld_mod.withhold_findings(findings)
     drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
 
@@ -857,9 +936,13 @@ def schema_drift(
         warnings=warnings
         + _column_detail_warnings(checked)
         + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
-        + _layer_notes(snap.transform_layer, current_transform),
+        + _layer_notes(
+            snap.transform_layer, current_transform, values_free=values_free
+        ),
     )
     result.cost = cost
+    result.baseline_values = baseline_values
+    result.result_mode = mode
     return _left_out(result, left, "maintain schema")
 
 
@@ -868,6 +951,7 @@ def volume_drift(
     objects: list[str] | None = None,
     *,
     include_elementary: bool = False,
+    result_mode: ResultMode | None = None,
 ) -> DriftResult:
     """A row count that collapsed, a table that emptied, a load that half-failed."""
 
@@ -878,6 +962,7 @@ def volume_drift(
         objects,
         noter=drift_mod.uncomparable_volume,
         include_elementary=include_elementary,
+        result_mode=result_mode,
     )
 
 
@@ -2950,6 +3035,10 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
     # Ossie already covers via a declared composite is not suggested as if
     # nothing declared it.
     definitions = _composed_definitions(engine, project)
+    # A finding recorded in values-free mode names what it left out (#2047), and
+    # an edit is never built from what is not there.
+    reduced = [f for f in findings if f.data.get(withheld_mod.WITHHELD_FIELDS)]
+    findings = [f for f in findings if f not in reduced]
     semantic_findings = [
         f
         for f in findings
@@ -2973,6 +3062,7 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
         _layer_notes(definitions, snap.transform_layer, snap.semantic_layer)
     )
 
+    proposals = [*proposals, *(reconcile_mod.withheld_advisory(f) for f in reduced)]
     result = ReconcileResult(proposals=proposals, warnings=warnings)
     # A plan is pinned to the directory its edits were planned against, so there is
     # no plan without a project to pin to. `build` returns no edits without one,
@@ -3699,6 +3789,7 @@ def _detect_free_axis(
     noter=None,
     *,
     include_elementary: bool = False,
+    result_mode: ResultMode | None = None,
 ) -> DriftResult:
     """One metadata-only detector: free on every connector, so no handshake.
     The cost stamp still reflects the connector's paradigm for the caller.
@@ -3708,11 +3799,13 @@ def _detect_free_axis(
     one that checked and found nothing, and the two mean opposite things.
     """
 
+    mode = engine.resolve_result_mode(result_mode)
+    values_free = mode is ResultMode.VALUES_FREE
     store = _maintain_store(engine)
-    snap = _require_baseline(store)
+    snap, baseline_values, warnings = _baseline_in(store, values_free)
 
     adapter = engine._adapter(f"maintain {axis}")
-    current = snapshot_mod.warehouse_from_metadata(adapter).datasets
+    current, _ = _live_datasets(adapter, values_free)
     cost = command_args.preflight_cost(adapter)
     connector = adapter.name
 
@@ -3728,6 +3821,8 @@ def _detect_free_axis(
     current = left.datasets(current)
     checked = left.snapshot(snap)
     findings = left.findings(detector(current, checked, scope))
+    if values_free:
+        findings = withheld_mod.withhold_findings(findings)
     drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
 
@@ -3738,12 +3833,13 @@ def _detect_free_axis(
         by_axis,
         checked,
         store,
-        warnings=_baseline_warnings(
-            store, checked, engine.config.profile_freshness_hours
-        )
+        warnings=warnings
+        + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
         + (noter(current, checked, scope) if noter is not None else []),
     )
     result.cost = cost
+    result.baseline_values = baseline_values
+    result.result_mode = mode
     return _left_out(result, left, f"maintain {axis}")
 
 
@@ -3925,7 +4021,20 @@ def _cache_age_warnings(
     ]
 
 
-def _layer_notes(*layers: object) -> list[str]:
+def _authored_notes(notes: list[str], values_free: bool) -> list[str]:
+    """``notes`` a project or semantic reader wrote, or in values-free mode the
+    count of them: a note can quote the file it is about, and leaving it out in
+    silence would read as everything having been checked."""
+
+    if not values_free or not notes:
+        return notes
+    return [
+        f"{len(notes)} note(s) from the project's own readers, which can say what "
+        f"was not checked: {_DETAIL_WITHHELD}"
+    ]
+
+
+def _layer_notes(*layers: object, values_free: bool = False) -> list[str]:
     """What the project format said it could not supply, from every layer read.
 
     Both sides are collected, baseline and freshly read, because the two payload
@@ -3947,7 +4056,7 @@ def _layer_notes(*layers: object) -> list[str]:
         for note in getattr(layer, "notes", None) or []:
             if note not in seen:
                 seen.append(note)
-    return seen
+    return _authored_notes(seen, values_free)
 
 
 def _adapter_notes(adapter, identifiers: list[str]) -> list[str]:

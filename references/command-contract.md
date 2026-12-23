@@ -891,7 +891,9 @@ dex maintain snapshot [--project-only]
                                      data.baseline.profile_check;
                                      each model's declaration (descriptions and config.meta.dex, per model
                                      and per column) is fingerprinted as one hash per field, counted in
-                                     transform_layer.declared_model_count
+                                     transform_layer.declared_model_count;
+                                     allowed in values-free mode, where the baseline is stored with
+                                     no value read from a table (data.baseline.values: none)
 dex maintain check                -> sweep every drift axis vs the snapshot; ranked report (read-only;
                                      two-phase on billed connectors: free axes now, one estimate for scans)
   [<objects>]                        narrows every axis; a relation named here is checked whatever it is
@@ -905,8 +907,12 @@ dex maintain schema [<objects>]   -> structural drift: columns/tables added, dro
                                      by SLayer's own validate-models rules on dex's metadata; under
                                      semantic.vendor: cube, the cubes and views held to it by dex's
                                      own rules (declared_column_missing|type_conflict|
-                                     relation_missing|dependency_dropped)
-dex maintain volume [<objects>]   -> freshness drift: row counts that collapsed, emptied, or spiked (free)
+                                     relation_missing|dependency_dropped); allowed in values-free
+                                     mode: data.baseline.values says whether the stored baseline
+                                     holds values (none|withheld), and a finding names what it left
+                                     out in data.withheld_fields
+dex maintain volume [<objects>]   -> freshness drift: row counts that collapsed, emptied, or spiked (free);
+                                     allowed in values-free mode, as maintain schema is
 dex maintain grain [<objects>]    -> cardinality/identity drift: lost key uniqueness, changed grain, join
                                      fanout, the grains the project declares re-verified, and declared
                                      join arity (SLayer cardinality, Cube relationship) measured

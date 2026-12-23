@@ -31,7 +31,10 @@ What it does:
 4. Checks the mode cannot leak across: a profile cached outside the mode is never
    served inside it with its values, and one cached inside it is never served
    outside it as complete.
-5. Fails on any result field it does not know (:data:`KNOWN_FIELDS`), so a field a
+5. Pins a drift baseline over a full cached profile and runs the schema and volume
+   axes against it, and against one pinned outside the mode, and asserts the drift
+   is found and no sentinel reaches the result, the baseline or the drift report.
+6. Fails on any result field it does not know (:data:`KNOWN_FIELDS`), so a field a
    later release adds forces a decision here instead of leaking silently.
 
 The accepted-query check asserts that cells are numbers, not that they are free of
@@ -60,6 +63,7 @@ from .config import SEMANTIC_SOURCE_FACTORIES, DexConfig
 from .demo.warehouse import DemoTable, generate_fixture_warehouse
 from .engine import DexEngine
 from .errors import WarehouseQueryError
+from .maintain.withheld import SAFE_KEYS, TYPE_KEYS
 from .results import Result, to_envelope
 from .storage import MemoryStore
 from .value_mask import VALUE_WITHHELD
@@ -98,6 +102,10 @@ SENTINELS: tuple[str, ...] = (
     "88000",  # the numeric-looking VARCHAR legacy_code
     "415-555",  # phone
 )
+
+#: A table whose enum column spells sentinels out in its type, which is where an
+#: enum keeps its value domain. Created by the drift checks alone.
+SENTINEL_ENUM_TABLE = "memberships"
 
 #: Statements the mode accepts: every output column an aggregate, one row back.
 ACCEPTED_QUERIES: tuple[str, ...] = (
@@ -1029,9 +1037,142 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
 }
 
 
+#: What every drift finding holds (#2047). ``data`` is copied by an allowlist of
+#: keys (``maintain.withheld``) and names the rest in ``withheld_fields``.
+_FINDING = (
+    "",
+    "[]",
+    *(
+        f"[].{key}"
+        for key in (
+            "axis",
+            "code",
+            "identifier",
+            "column",
+            "severity",
+            "detail",
+            "exact",
+            "impacted_models",
+            "impacted_models[]",
+            "impacted_metrics",
+            "impacted_metrics[]",
+            "data",
+            "data.withheld_fields",
+            "data.withheld_fields[]",
+            "data.candidates[]",
+        )
+    ),
+    *(f"[].data.{key}" for key in sorted(SAFE_KEYS | TYPE_KEYS)),
+)
+
+
+def _drift_fields(axis: str) -> frozenset[str]:
+    return (
+        _COMMON
+        | _under("findings", *_FINDING)
+        | _under(f"axes.{axis}.findings", *_FINDING)
+        | frozenset(
+            {
+                "finding_count",
+                "axes_run",
+                "axes_run[]",
+                "axes",
+                f"axes.{axis}",
+                f"axes.{axis}.run_at",
+                f"axes.{axis}.scope",
+                f"axes.{axis}.scope[]",
+                f"axes.{axis}.finding_count",
+                "baseline",
+                "baseline.snapshot_created_at",
+                "baseline.from",
+                "baseline.values",
+                "drift_path",
+            }
+        )
+        | _under("excluded", *_EXCLUDED)
+    )
+
+
+KNOWN_FIELDS["schema_drift"] = _drift_fields("schema")
+KNOWN_FIELDS["volume_drift"] = _drift_fields("volume")
+#: ``maintain snapshot`` returns counts and names; the baseline itself is in the
+#: store, which the suite searches beside this payload.
+KNOWN_FIELDS["snapshot"] = (
+    _COMMON
+    | _under(
+        "baseline",
+        ".from",
+        ".values",
+        ".dataset_count",
+        ".relationship_count",
+        ".grain_baseline_count",
+        ".column_detail_count",
+        ".cache_updated_at",
+        ".carried_forward",
+        *(
+            f".profile_check{path}"
+            for path in (
+                "",
+                ".schema",
+                ".schema.status",
+                ".schema.reason",
+                ".schema.compared",
+                ".schema.unreadable",
+                ".builds",
+                ".builds.status",
+                ".builds.reason",
+                ".builds.built_relations",
+                ".builds.unattributed",
+                ".stale_count",
+                ".elided",
+                ".stale",
+                ".stale[]",
+                ".stale[].identifier",
+                ".stale[].reason",
+                ".stale[].profiled_at",
+                ".stale[].rebuilt_at",
+                ".stale[].pinned",
+                ".stale[].counts_refreshed",
+                ".stale[].columns_added",
+                ".stale[].columns_added[]",
+                ".stale[].columns_dropped",
+                ".stale[].columns_dropped[]",
+                ".stale[].columns_changed",
+                ".stale[].columns_changed[]",
+            )
+        ),
+    )
+    | _under(
+        "transform_layer",
+        ".file_count",
+        ".model_count",
+        ".source_count",
+        ".declared_model_count",
+    )
+    | _under(
+        "semantic_layer",
+        ".semantic_model_count",
+        ".metric_count",
+        ".declared_model_count",
+    )
+    | _under(
+        "orchestration_layer",
+        ".schedule",
+        ".entry_count",
+        ".definition_count",
+        ".definitions_unread",
+        ".definitions_unread[]",
+        ".definitions_complete",
+        ".unread",
+    )
+    | frozenset({"snapshot_path"})
+)
+
+
 class RecordingStore(MemoryStore):
     """A :class:`~.storage.MemoryStore` that also keeps every query-ledger row and
-    every cache document written, so the suite can search them.
+    every cache, drift baseline and drift report written, so the suite can search
+    them.
 
     ``ledger_rows`` leaves out each row's ``sql``: that is the statement the agent
     wrote, so any literal in it came from the agent rather than from a table, and
@@ -1043,6 +1184,8 @@ class RecordingStore(MemoryStore):
         super().__init__()
         self.ledger_rows: list[dict] = []
         self.saved_caches: list[str] = []
+        self.saved_baselines: list[str] = []
+        self.saved_reports: list[str] = []
 
     def append_query_log(self, entry: dict) -> None:
         super().append_query_log(entry)
@@ -1051,6 +1194,14 @@ class RecordingStore(MemoryStore):
     def save_cache(self, cache, *, now=None) -> str:
         self.saved_caches.append(cache.model_dump_json())
         return super().save_cache(cache, now=now)
+
+    def save_snapshot(self, snapshot) -> str:
+        self.saved_baselines.append(snapshot.model_dump_json())
+        return super().save_snapshot(snapshot)
+
+    def save_drift(self, report) -> str:
+        self.saved_reports.append(report.model_dump_json())
+        return super().save_drift(report)
 
 
 def sentinel_tables() -> tuple[DemoTable, ...]:
@@ -1426,6 +1577,7 @@ class ValuesFreeContract:
             lambda: engine.cluster(SENTINEL_TABLE),
             lambda: engine.semantic_values("tier"),
             lambda: engine.check(),
+            lambda: engine.grain_drift(),
             lambda: engine.verify(),
             lambda: engine.plans(),
         ):
@@ -1893,6 +2045,117 @@ class ValuesFreeContract:
         assert {"unit_out_of_range", "column_missing"} <= codes, codes
         self.assert_no_sentinel([e.metadata() for e in entries])
         self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
+
+    def _change_the_warehouse(self, warehouse: Path) -> None:
+        """Drift on both free axes: a column gone, one retyped, an enum label
+        added, and a table that lost most of its rows."""
+
+        import duckdb
+
+        with duckdb.connect(str(warehouse)) as conn:
+            conn.execute(f"alter table {SENTINEL_TABLE} drop column referrer")
+            conn.execute(f"alter table {SENTINEL_TABLE} alter visits type bigint")
+            conn.execute(
+                f"alter table {SENTINEL_ENUM_TABLE} alter tier "
+                "type enum('ZQ7X_GOLD', 'ZQ7X_SILVER', 'ZQ7X_LEAD')"
+            )
+            conn.execute(
+                f"delete from {SENTINEL_CHILD_TABLE} "  # noqa: S608
+                "where order_id > 5"
+            )
+
+    def _add_the_enum_table(self, warehouse: Path) -> None:
+        import duckdb
+
+        with duckdb.connect(str(warehouse)) as conn:
+            conn.execute(
+                f"create table {SENTINEL_ENUM_TABLE} "
+                "(id integer, tier enum('ZQ7X_GOLD', 'ZQ7X_SILVER'))"
+            )
+            conn.execute(
+                f"insert into {SENTINEL_ENUM_TABLE} "  # noqa: S608
+                "values (1, 'ZQ7X_GOLD'), (2, 'ZQ7X_SILVER')"
+            )
+
+    def _assert_drift_found(self, schema: Any, volume: Any) -> None:
+        found = {(f.code, f.identifier.rsplit(".", 1)[-1], f.column) for f in schema}
+        assert {
+            ("column_dropped", SENTINEL_TABLE, "referrer"),
+            ("column_retyped", SENTINEL_TABLE, "visits"),
+            ("column_retyped", SENTINEL_ENUM_TABLE, "tier"),
+        } <= found, found
+        assert [(f.code, f.identifier.rsplit(".", 1)[-1]) for f in volume] == [
+            ("row_count_changed", SENTINEL_CHILD_TABLE)
+        ]
+
+    def test_drift_against_a_baseline_pinned_in_the_mode_carries_no_value(
+        self, warehouse: Path
+    ) -> None:
+        """``maintain snapshot`` over a cache a full profile filled, then the
+        schema and volume axes (#2047): the baseline the store holds, every
+        result and the drift report carry no sentinel, and the drift is found."""
+
+        self._add_the_enum_table(warehouse)
+        store = RecordingStore()
+        full = self.make_engine(warehouse, store, ResultMode.FULL.value)
+        full.map(full=True)
+        full.close()
+        assert find_sentinels(store.saved_caches[-1]), "the cache holds no value"
+
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        pinned = engine.snapshot()
+        engine.close()
+        assert pinned.baseline_values == "none"
+        assert pinned.warehouse_from == "cache"
+        self._change_the_warehouse(warehouse)
+        schema = engine.schema_drift()
+        volume = engine.volume_drift()
+        engine.close()
+
+        self._assert_drift_found(schema.findings, volume.findings)
+        for result in (pinned, schema, volume):
+            assert result.result_mode is ResultMode.VALUES_FREE
+        assert schema.baseline_values == volume.baseline_values == "none"
+        self.assert_no_sentinel(pinned, schema, volume)
+        assert store.saved_baselines and store.saved_reports
+        self.assert_no_sentinel(*store.saved_baselines, *store.saved_reports)
+        assert {
+            command: _unknown_paths(command, to_envelope(result).data)
+            for command, result in (
+                ("snapshot", pinned),
+                ("schema_drift", schema),
+                ("volume_drift", volume),
+            )
+        } == {"snapshot": [], "schema_drift": [], "volume_drift": []}
+
+    def test_a_baseline_that_holds_values_is_never_read_silently(
+        self, warehouse: Path
+    ) -> None:
+        """A baseline pinned outside the mode (#2047) is read in it with its
+        values left out, and the result says the stored one holds some."""
+
+        self._add_the_enum_table(warehouse)
+        store = RecordingStore()
+        full = self.make_engine(warehouse, store, ResultMode.FULL.value)
+        full.map(full=True)
+        full.snapshot()
+        full.close()
+        assert find_sentinels(store.saved_baselines[-1]), "the baseline holds no value"
+
+        self._change_the_warehouse(warehouse)
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        schema = engine.schema_drift()
+        volume = engine.volume_drift()
+        carried = engine.snapshot(project_only=True)
+        engine.close()
+
+        self._assert_drift_found(schema.findings, volume.findings)
+        for result in (schema, volume):
+            assert result.baseline_values == "withheld"
+            assert any("holds column values" in w for w in result.warnings)
+        self.assert_no_sentinel(schema, volume, carried, *store.saved_reports)
+        # Carried forward in the mode, the stored baseline holds none either.
+        self.assert_no_sentinel(store.saved_baselines[-1])
 
     def test_coverage_names_tests_and_never_their_arguments(self) -> None:
         """``maintain coverage`` over a manifest carrying the sentinels (#1280).
