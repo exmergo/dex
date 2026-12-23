@@ -136,7 +136,16 @@ repository-level Dex configuration, and onboarding documentation. The dbt projec
 declares the [Elementary](https://github.com/elementary-data/elementary) package,
 disabled on the dev target, so `dex transform deps` (or the first build) fetches it
 from the dbt package hub; `--no-elementary` leaves it out. Reruns preserve
-authored files. The lower-level `dex demo` command creates the warehouse and config
+authored files.
+
+For the complete Dagster tour, start in a fresh directory.
+
+```bash
+uv tool install "exmergo-dex-core[duckdb,dagster]"
+dex demo
+```
+
+The lower-level `dex demo` command creates the warehouse and config
 with a smaller dbt project under `demo_project/` and the seeded history of its builds in Elementary's
 tables, in which one test starts failing, so `dex maintain incidents` and
 `dex maintain diagnose` have an incident to read, and a small semantic layer, one

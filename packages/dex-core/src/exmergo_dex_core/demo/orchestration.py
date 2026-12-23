@@ -401,7 +401,7 @@ def rollback(files: list[Path], directories: list[Path]) -> list[Path]:
     return left
 
 
-def _dg() -> Path:
+def _dg(install_pending: bool) -> Path:
     """The ``dg`` the printed command runs: the one beside this interpreter,
     else the one on ``PATH`` (a ``pip install --user`` puts its scripts apart
     from the interpreter). With neither, where the install would put it."""
@@ -409,7 +409,7 @@ def _dg() -> Path:
     from ..transform.orchestration_load_check import dg_executable
 
     beside = dg_executable()
-    if beside.is_file():
+    if install_pending or beside.is_file():
         return beside
     found = shutil.which("dg")
     return Path(found) if found else beside
@@ -425,7 +425,9 @@ def _path_entry(folder: PurePath) -> str:
     return spelled
 
 
-def dg_dev_command(location: PurePath, home: Path) -> str:
+def dg_dev_command(
+    location: PurePath, home: Path, *, install_pending: bool = False
+) -> str:
     """The command that runs the orchestration project under ``dg dev``, as
     typed into any shell (#1897). ``uv tool install`` exposes ``dex`` alone, so
     ``dg`` is named by its full path, and its folder comes first on ``PATH``
@@ -433,7 +435,7 @@ def dg_dev_command(location: PurePath, home: Path) -> str:
     ``DAGSTER_HOME`` is the demo's (absolute, as Dagster requires), and
     ``--target-path`` names the project from where the command is typed."""
 
-    dg = _dg()
+    dg = _dg(install_pending)
     return (
         f'PATH={shlex.quote(_path_entry(dg.parent))}:"$PATH" '
         f"DAGSTER_HOME={shlex.quote(home.as_posix())} "

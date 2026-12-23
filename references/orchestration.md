@@ -39,8 +39,8 @@ project". `dex demo` writes a runnable one ("The demo's orchestration project").
 A plan writes the project's files as `orchestration_yml` edits ("Orchestration
 edits"), and `dex transform orchestration eject` writes the component out as
 Python a team owns ("Ejecting the component"). With `orchestration.vendor` unset,
-none of it runs. Every connector extra installs Dagster (the `[dagster]` extra),
-so there is nothing more to install. What crosses between Dex and a Dagster worker is bounded in one
+none of it runs. Install Dagster alongside your connector with
+`uv tool install "exmergo-dex-core[duckdb,dagster]"`, replacing `duckdb` with your connector. What crosses between Dex and a Dagster worker is bounded in one
 place: "The runtime boundary", below. The procedure every Dex skill carries
 teaches the same loop to agents.
 
@@ -112,7 +112,7 @@ orchestration:
 
 | Key | Default | What it is |
 |---|---|---|
-| `vendor` | unset | The orchestrator. `dagster` is the one Dex drives, read case-insensitively. Unset is orchestration off. Every connector extra installs what it needs. |
+| `vendor` | unset | The orchestrator. `dagster` is the one Dex drives, read case-insensitively. Unset is orchestration off. Requires the `[dagster]` extra. |
 | `path` | `orchestration` | The orchestration project's folder, relative to the repository. |
 | `default_schedule` | `{cron: "0 5 * * *", tz: UTC}` | When a model runs that nothing declares a deadline or a lag for, and the zone a capture-lag trigger takes. |
 | `deadline_lead` | `2h` | How long before a declared freshness deadline its build is triggered, and the deadline policy's `lower_bound_delta`. |

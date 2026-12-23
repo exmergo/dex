@@ -500,10 +500,7 @@ def test_the_workspace_deployment_takes_the_metric_views_and_connector_extras(
     assert wrapper._extras(["explore", "relationships"]) == ["databricks"]
 
 
-# Dagster (#1718) is heavy, so it follows the config and nothing else: every
-# command takes it where `orchestration.vendor` is `dagster`, and no command takes
-# it anywhere else. No command reads the orchestration layer yet, so there is no
-# command-based trigger to test.
+# Configured projects take Dagster on every command.
 @pytest.mark.parametrize(
     ("argv", "vendor", "expected"),
     [
@@ -960,3 +957,18 @@ def test_an_explicit_uv_python_is_left_to_stand(monkeypatch):
     cmd = module._uv_run(["--with", "engine"], ["python", "-V"])
     assert "--python" not in cmd
     assert module._child_env()["UV_PYTHON"] == "3.12"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["demo"],
+        ["demo", "shop.duckdb"],
+        ["transform", "init", "--orchestrator", "dagster"],
+        ["transform", "init", "analytics", "--orchestrator=dagster"],
+    ],
+)
+def test_dagster_before_config_exists(wrapper, argv):
+    for vendor in (None, "dagster"):
+        assert wrapper._feature_extras(argv, None, vendor).count("dagster") == 1
+    assert "dagster" not in wrapper._feature_extras(["init", "shop", "--mode", "demo"])
