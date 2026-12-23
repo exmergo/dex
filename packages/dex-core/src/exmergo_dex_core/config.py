@@ -2374,6 +2374,16 @@ class GuardConfig(BaseModel):
     #: rather than allowing nothing, because a list nobody wrote is not a policy.
     approved_functions: list[str] = Field(default_factory=list)
 
+    #: Hold every statement a build runs to the guarded subset: one query over
+    #: the warehouse's own relations, calling the dialect's functions and the
+    #: approved ones. Stored procedures and ``CALL``, dynamic SQL, access outside
+    #: the warehouse, unapproved functions and hooks are refused by name before
+    #: anything runs, and ``approved_functions`` then approves nothing when
+    #: empty. Refused on a connector that declares no statement classification.
+    #: For a host building somebody else's repository unattended; such a host
+    #: passes its own configuration, since this file may be one an agent wrote.
+    guarded_subset: bool = False
+
 
 class DexConfig(BaseModel):
     """The shape of ``.dex/config.yml``: one optional target per connector plus

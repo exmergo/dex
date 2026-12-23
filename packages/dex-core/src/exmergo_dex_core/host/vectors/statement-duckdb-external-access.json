@@ -1,0 +1,17 @@
+{
+  "name": "statement-duckdb-external-access",
+  "contract": "statement-classification",
+  "description": "A read of a URL. It is refused although the function is on the allowlist: the allowlist names local functions and cannot admit a reach outside the database.",
+  "payload": {
+    "connector": "duckdb",
+    "node": "model.analytics.fct_orders",
+    "sql": "select * from read_csv('https://example.com/orders.csv')",
+    "approved_functions": [
+      "read_csv"
+    ]
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "external_access"
+  }
+}

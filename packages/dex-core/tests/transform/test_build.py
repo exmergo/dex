@@ -2501,7 +2501,250 @@ def test_public_build_enforces_configured_functions_before_execution(
     assert calls == ["compile"]
 
 
-def _guard_compile_runner(monkeypatch, project, code, *, mode="ok"):
+GUARDED_SUBSET_REFUSALS = [
+    ("duckdb", "CALL load_orders()", "stored_procedure_or_call"),
+    ("duckdb", "EXECUTE prepared_orders(1)", "dynamic_sql"),
+    (
+        "duckdb",
+        "select * from read_csv('https://example.com/o.csv')",
+        "external_access",
+    ),
+    ("duckdb", "select my_udf(1) as v", "unapproved_function"),
+    ("bigquery", "CALL `p.d.load_orders`()", "stored_procedure_or_call"),
+    ("bigquery", "EXECUTE IMMEDIATE 'select 1'", "dynamic_sql"),
+    ("bigquery", "select AI.GENERATE('hello') as v", "external_access"),
+    ("bigquery", "select d.score_order(1) as v", "unapproved_function"),
+    ("snowflake", "CALL load_orders()", "stored_procedure_or_call"),
+    ("snowflake", "EXECUTE IMMEDIATE 'select 1'", "dynamic_sql"),
+    (
+        "snowflake",
+        "select SYSTEM$SEND_EMAIL('i', 'a', 's', 'b') as v",
+        "external_access",
+    ),
+    ("snowflake", "select my_external_fn(1) as v", "unapproved_function"),
+]
+
+
+def _guarded_subset_engine(monkeypatch, project, connector):
+    """An engine whose build is held to the guarded subset, on a connector that
+    must never be asked to price or run what the guard refuses."""
+    from types import SimpleNamespace
+
+    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.envelope import Paradigm
+    from exmergo_dex_core.transform import dev_target
+
+    monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
+    if connector != "duckdb":
+        adapter = SimpleNamespace(
+            name=connector,
+            dialect=connector,
+            paradigm=Paradigm.BYTES_SCANNED,
+            query_estimate=lambda _: pytest.fail("refused SQL reached pricing"),
+        )
+        monkeypatch.setattr(DexEngine, "_adapter", lambda *a, **k: adapter)
+    engine = DexEngine.from_repo(project.parent, connector=connector)
+    engine.config.guards.guarded_subset = True
+    return engine
+
+
+@pytest.mark.parametrize("connector,code,reason", GUARDED_SUBSET_REFUSALS)
+def test_a_guarded_subset_build_refuses_each_construct_before_anything_runs(
+    dbt_project_dir, monkeypatch, connector, code, reason
+):
+    from exmergo_dex_core.guards.sql_guard import NotSelectOnlyError
+
+    calls = _guard_compile_runner(monkeypatch, dbt_project_dir, code)
+    with (
+        _guarded_subset_engine(monkeypatch, dbt_project_dir, connector) as engine,
+        pytest.raises(NotSelectOnlyError) as caught,
+    ):
+        engine.build(select="guarded")
+    assert caught.value.reason.value == reason
+    assert "model.dex_test.guarded" in str(caught.value)
+    assert calls == ["compile"]
+
+
+@pytest.mark.parametrize("connector", ["duckdb", "bigquery", "snowflake"])
+@pytest.mark.parametrize(
+    "hook,reason",
+    [
+        ("CALL refresh_orders()", "stored_procedure_or_call"),
+        ("EXECUTE IMMEDIATE 'select 1'", "dynamic_sql"),
+        ("{{ grant_to_reporting(this) }}", "dynamic_sql"),
+        ("grant select on t to role reporting", "not_a_query"),
+    ],
+)
+@pytest.mark.parametrize("key", ["pre-hook", "post-hook"])
+def test_a_guarded_subset_build_refuses_a_hook_on_a_selected_node(
+    dbt_project_dir, monkeypatch, connector, hook, reason, key
+):
+    """A hook is where a dbt project calls a procedure, so a guard that read
+    only the model's query would pass the build it exists to refuse."""
+    from exmergo_dex_core.guards.sql_guard import NotSelectOnlyError
+
+    calls = _guard_compile_runner(
+        monkeypatch,
+        dbt_project_dir,
+        "select 1 as v",
+        config={key: [{"sql": hook, "transaction": True}]},
+    )
+    with (
+        _guarded_subset_engine(monkeypatch, dbt_project_dir, connector) as engine,
+        pytest.raises(NotSelectOnlyError) as caught,
+    ):
+        engine.build(select="guarded")
+    assert caught.value.reason.value == reason
+    assert "model.dex_test.guarded" in str(caught.value)
+    assert key in str(caught.value)
+    assert calls == ["compile"]
+
+
+def test_a_guarded_subset_build_refuses_a_project_run_hook(
+    dbt_project_dir, monkeypatch
+):
+    from exmergo_dex_core.guards.sql_guard import NotSelectOnlyError
+
+    operation = "operation.dex_test.dex_test-on-run-end-0"
+    calls = _guard_compile_runner(
+        monkeypatch,
+        dbt_project_dir,
+        "select 1 as v",
+        extra_nodes={
+            operation: {
+                "resource_type": "operation",
+                "raw_code": "CALL publish_build()",
+                "config": {},
+            }
+        },
+    )
+    with (
+        _guarded_subset_engine(monkeypatch, dbt_project_dir, "duckdb") as engine,
+        pytest.raises(NotSelectOnlyError) as caught,
+    ):
+        engine.build(select="guarded")
+    assert caught.value.reason.value == "stored_procedure_or_call"
+    assert operation in str(caught.value)
+    assert calls == ["compile"]
+
+
+def test_a_guarded_subset_build_runs_a_query_that_calls_only_approved_functions(
+    dbt_project_dir, monkeypatch
+):
+    calls = _guard_compile_runner(
+        monkeypatch,
+        dbt_project_dir,
+        "select approved_udf(abs(-1)) as v",
+        config={"pre-hook": [], "post-hook": []},
+    )
+    with _guarded_subset_engine(monkeypatch, dbt_project_dir, "duckdb") as engine:
+        engine.config.guards.approved_functions = ["approved_udf"]
+        result = engine.build(select="guarded")
+    assert result.success
+    assert calls == ["compile", "build"]
+
+
+def _hold_to_guarded_subset(repo: Path) -> None:
+    import yaml
+
+    config_path = repo / ".dex/config.yml"
+    config_path.parent.mkdir(exist_ok=True)
+    config = yaml.safe_load(config_path.read_text()) if config_path.exists() else {}
+    config["guards"] = {"guarded_subset": True}
+    config_path.write_text(yaml.safe_dump(config))
+
+
+def _guarded_dbt_build(repo: Path, capsys) -> tuple[int, dict]:
+    return _run(
+        [
+            "--repo-root",
+            str(repo),
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            "--confirm",
+        ],
+        capsys,
+    )
+
+
+def test_a_guarded_subset_build_of_a_plain_project_runs_dbt_for_real(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    pytest.importorskip("dbt.cli.main")
+    _hold_to_guarded_subset(tmp_path)
+    rc, envelope = _guarded_dbt_build(tmp_path, capsys)
+    assert rc == 0, envelope
+    assert envelope["data"]["success"] is True
+
+
+def test_a_guarded_subset_build_refuses_a_real_models_hook_and_builds_nothing(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    pytest.importorskip("dbt.cli.main")
+    import duckdb
+
+    model = dbt_project_dir / "models" / "staging" / "stg_customers.sql"
+    model.write_text(
+        "{{ config(post_hook='CALL refresh_customers()') }}\n" + model.read_text(),
+        encoding="utf-8",
+    )
+    _hold_to_guarded_subset(tmp_path)
+    rc, envelope = _guarded_dbt_build(tmp_path, capsys)
+
+    assert rc != 0
+    assert envelope["status"] == "error"
+    assert envelope["reason"] == "guard"
+    (error,) = envelope["errors"]
+    assert "model.dex_test.stg_customers" in error
+    assert "post-hook" in error
+    assert "stored_procedure_or_call" in error
+    dev = tmp_path / "dev.duckdb"
+    if dev.exists():
+        with duckdb.connect(str(dev), read_only=True) as connection:
+            assert connection.execute(
+                "select count(*) from information_schema.tables "
+                "where table_name = 'stg_customers'"
+            ).fetchone() == (0,)
+
+
+def test_a_guarded_subset_build_refuses_a_real_projects_run_hook(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    pytest.importorskip("dbt.cli.main")
+    project_file = dbt_project_dir / "dbt_project.yml"
+    project_file.write_text(
+        project_file.read_text() + 'on-run-end: ["CALL publish_build()"]\n',
+        encoding="utf-8",
+    )
+    _hold_to_guarded_subset(tmp_path)
+    rc, envelope = _guarded_dbt_build(tmp_path, capsys)
+
+    assert rc != 0
+    assert envelope["status"] == "error"
+    (error,) = envelope["errors"]
+    assert "on-run-end" in error
+    assert "run hook" in error
+    assert "stored_procedure_or_call" in error
+
+
+def test_a_guarded_subset_build_is_refused_on_a_connector_that_declares_none(
+    dbt_project_dir, monkeypatch
+):
+    module = importlib.import_module("exmergo_dex_core.transform.build")
+    calls = _guard_compile_runner(monkeypatch, dbt_project_dir, "select 1 as v")
+    with (
+        _guarded_subset_engine(monkeypatch, dbt_project_dir, "postgres") as engine,
+        pytest.raises(module.DbtRunError, match="statement classification"),
+    ):
+        engine.build(select="guarded")
+    assert "build" not in calls
+
+
+def _guard_compile_runner(
+    monkeypatch, project, code, *, mode="ok", config=None, extra_nodes=None
+):
     """Exercise the real guard with dbt artifacts produced by a controlled runner."""
     import subprocess
 
@@ -2533,8 +2776,9 @@ def _guard_compile_runner(monkeypatch, project, code, *, mode="ok"):
                                         "name": "guarded",
                                         "resource_type": "model",
                                         "compiled_code": code,
-                                        "config": {},
-                                    }
+                                        "config": config or {},
+                                    },
+                                    **(extra_nodes or {}),
                                 }
                             }
                         )

@@ -7194,6 +7194,7 @@ def _build_project(
             dev_target_check=dev_check,
             dependencies=dependencies,
             approved_functions=frozenset(config.guards.approved_functions),
+            guarded_subset=config.guards.guarded_subset,
             relation_columns=dev_target.seed_relation_columns(
                 project, target, repo_root, effective, engine.connection
             ),
@@ -7371,6 +7372,7 @@ def _build_project(
             dev_target_check=None,
             dependencies=dependencies,
             approved_functions=frozenset(config.guards.approved_functions),
+            guarded_subset=config.guards.guarded_subset,
             artifact_directory=artifacts_dir,
             full_refresh=full_refresh,
             runner=_orchestrated_runner(
@@ -8764,11 +8766,12 @@ def _price_build(
             engine.budget if engine.budget is not None else engine.config.budget.ceiling
         )
         compile_env = _build_env(connector, adapter.paradigm, ceiling)
-        guard_options = (
-            {"approved_functions": frozenset(engine.config.guards.approved_functions)}
-            if engine.config.guards.approved_functions
-            else {}
-        )
+        guards = engine.config.guards
+        guard_options: dict[str, Any] = {}
+        if guards.approved_functions:
+            guard_options["approved_functions"] = frozenset(guards.approved_functions)
+        if guards.guarded_subset:
+            guard_options["guarded_subset"] = True
         # Quoted before anything is priced: it is one line of its own rather
         # than folded into whichever node is priced first, and the model reads
         # the warehouse as this build found it, before dbt wakes it.
@@ -8887,7 +8890,10 @@ def _price_build(
             estimate, per_node, notes, upper_bounds, adapter, tuple(unpriced)
         )
     except Exception as exc:
-        if engine.config.guards.approved_functions:
+        if (
+            engine.config.guards.approved_functions
+            or engine.config.guards.guarded_subset
+        ):
             # An enabled execution check cannot degrade to an unchecked build.
             raise
         if cloud_capacity_required and not cloud_capacity_proved:

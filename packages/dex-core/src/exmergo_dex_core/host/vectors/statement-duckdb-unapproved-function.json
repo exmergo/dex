@@ -1,0 +1,15 @@
+{
+  "name": "statement-duckdb-unapproved-function",
+  "contract": "statement-classification",
+  "description": "A function DuckDB does not define and the host did not approve. An empty allowlist approves nothing in the guarded subset.",
+  "payload": {
+    "connector": "duckdb",
+    "node": "model.analytics.fct_orders",
+    "sql": "select order_score(amount) as score from \"dev\".\"main\".\"stg_orders\"",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "unapproved_function"
+  }
+}

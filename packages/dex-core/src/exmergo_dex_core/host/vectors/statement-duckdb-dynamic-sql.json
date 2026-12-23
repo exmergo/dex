@@ -1,0 +1,15 @@
+{
+  "name": "statement-duckdb-dynamic-sql",
+  "contract": "statement-classification",
+  "description": "A prepared statement executed by name. The SQL that runs is not in the statement.",
+  "payload": {
+    "connector": "duckdb",
+    "node": "model.analytics.fct_orders",
+    "sql": "EXECUTE prepared_orders(1)",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "dynamic_sql"
+  }
+}

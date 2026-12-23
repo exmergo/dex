@@ -1,0 +1,15 @@
+{
+  "name": "statement-snowflake-call",
+  "contract": "statement-classification",
+  "description": "A procedure call. What it does is defined in the schema, not in the statement.",
+  "payload": {
+    "connector": "snowflake",
+    "node": "model.analytics.fct_orders",
+    "sql": "CALL load_orders()",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "stored_procedure_or_call"
+  }
+}

@@ -98,11 +98,16 @@ _EXPORTS = {
     "installed_packages": "transform.build",
     "missing_packages": "transform.build",
     "unverifiable_packages": "transform.build",
+    "STATEMENT_CLASSIFICATION_CONTRACT": "guards.execution",
+    "STATEMENT_CLASSIFICATION_VERSION": "guards.execution",
+    "ClassifiedRefusal": "guards.execution",
     "GuardedExecution": "guards.execution",
     "ProviderControl": "guards.execution",
+    "StatementClassification": "guards.execution",
     "StatementVerdict": "guards.execution",
     "guarded_execution_preflight": "guards.execution",
     "guarded_statement_verdict": "guards.execution",
+    "statement_classification": "guards.execution",
     "NotSelectOnlyError": "guards.sql_guard",
     "RefusalReason": "guards.sql_guard",
     # What it cost, and in what.
@@ -138,11 +143,16 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
         reason_for,
     )
     from ..guards.execution import (
+        STATEMENT_CLASSIFICATION_CONTRACT,
+        STATEMENT_CLASSIFICATION_VERSION,
+        ClassifiedRefusal,
         GuardedExecution,
         ProviderControl,
+        StatementClassification,
         StatementVerdict,
         guarded_execution_preflight,
         guarded_statement_verdict,
+        statement_classification,
     )
     from ..guards.sql_guard import NotSelectOnlyError, RefusalReason
     from ..transform.build import (
@@ -221,6 +231,8 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
 __all__ = [
     "COMPLETION_BUDGET_BYTES",
     "PLAN_DOCUMENT_SCHEMA_VERSION",
+    "STATEMENT_CLASSIFICATION_CONTRACT",
+    "STATEMENT_CLASSIFICATION_VERSION",
     "AmbiguousReference",
     "ArtifactClass",
     "ArtifactClassification",
@@ -233,6 +245,7 @@ __all__ = [
     "BuildNode",
     "BuildOutcome",
     "BuildSelection",
+    "ClassifiedRefusal",
     "Conflict",
     "Cost",
     "DeclaredPackage",
@@ -263,6 +276,7 @@ __all__ = [
     "RefusalReason",
     "RepairRefusedError",
     "RequiredNodes",
+    "StatementClassification",
     "StatementVerdict",
     "TransformPlan",
     "UnresolvedReference",
@@ -288,6 +302,7 @@ __all__ = [
     "recompute_outcome",
     "required_nodes",
     "source_digest",
+    "statement_classification",
     "summarize_completion",
     "unverifiable_packages",
     "verify_build_evidence",

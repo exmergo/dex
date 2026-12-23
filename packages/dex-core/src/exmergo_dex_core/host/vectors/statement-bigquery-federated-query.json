@@ -1,0 +1,15 @@
+{
+  "name": "statement-bigquery-federated-query",
+  "contract": "statement-classification",
+  "description": "A federated query: SQL sent to another database over a connection.",
+  "payload": {
+    "connector": "bigquery",
+    "node": "model.analytics.fct_orders",
+    "sql": "select * from EXTERNAL_QUERY('analytics.us.orders_db', 'select 1')",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "external_access"
+  }
+}

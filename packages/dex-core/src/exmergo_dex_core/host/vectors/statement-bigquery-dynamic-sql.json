@@ -1,0 +1,15 @@
+{
+  "name": "statement-bigquery-dynamic-sql",
+  "contract": "statement-classification",
+  "description": "SQL held in a string and run when the statement runs, so it cannot be read before.",
+  "payload": {
+    "connector": "bigquery",
+    "node": "model.analytics.fct_orders",
+    "sql": "EXECUTE IMMEDIATE 'select 1'",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "dynamic_sql"
+  }
+}

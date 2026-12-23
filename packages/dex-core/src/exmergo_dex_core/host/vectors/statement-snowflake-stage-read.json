@@ -1,0 +1,15 @@
+{
+  "name": "statement-snowflake-stage-read",
+  "contract": "statement-classification",
+  "description": "A read of a stage, which may be storage outside the account.",
+  "payload": {
+    "connector": "snowflake",
+    "node": "model.analytics.fct_orders",
+    "sql": "select $1 from @landing/orders.csv",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "external_access"
+  }
+}

@@ -468,7 +468,10 @@ Free and connectionless on every connector.
 tells a host nothing it can branch on:
 
 `multi_statement`, `write`, `ddl`, `stored_procedure_or_call`, `dynamic_sql`,
-`unapproved_function`, `not_a_query`.
+`unapproved_function`, `external_access`, `not_a_query`.
+
+`external_access` is raised only by the guarded subset, below. `explore query`
+keeps refusing a file, URL or cross-database read as `unapproved_function`.
 
 `guards.approved_functions` in `.dex/config.yml` turns on an allowlist over the
 functions a compiled model calls. It is empty by default and the emptiness is the
@@ -483,10 +486,79 @@ compiled SQL stops the guarded build instead of falling back to unchecked work.
 Compilation results are cleared before the build so they cannot become build
 evidence. An empty allowlist preserves the existing execution path.
 
-This check covers the compiled SQL, not Jinja execution, hooks, or materialization
-macros. dbt compilation and the subsequent build still execute repository code
+Without `guards.guarded_subset` this check covers the compiled SQL, not Jinja
+execution, hooks, or materialization macros. dbt compilation and the subsequent build still execute repository code
 and must run in the host's intended sandbox. The check does not freeze the
 repository or guarantee that nondeterministic templates render identically twice.
+
+### The guarded subset: statement classification per connector
+
+`guards.guarded_subset: true` holds every statement a build runs to what can be
+read before it runs: one query over the warehouse's own relations, calling the
+dialect's functions and the ones `guards.approved_functions` lists. It is for a
+host that builds somebody else's repository with nobody watching. Such a host
+builds the configuration itself and passes it to `DexEngine`, because a
+`.dex/config.yml` in the checkout may be one an agent wrote. It is off by
+default, and an interactive build is unchanged.
+
+With it on, the build compiles the selection and refuses, before pricing and
+before `dbt build`:
+
+| `reason` | what is refused |
+|---|---|
+| `stored_procedure_or_call` | `CALL`, `EXEC` |
+| `dynamic_sql` | `EXECUTE IMMEDIATE`, `EXECUTE`, `PREPARE`, a scripting block (`DECLARE`, `BEGIN`), DuckDB's `query()` and `query_table()`, Snowflake's `IDENTIFIER()`, and any hook dbt renders when it runs |
+| `external_access` | a function or relation that reaches outside the warehouse's own relations: files, URLs, other databases, stages, and the model-service families (`ML.`, `AI.`, `OBJ.` on BigQuery; `SNOWFLAKE.CORTEX.`, `AI_`, `SYSTEM$` on Snowflake). No allowlist lifts it |
+| `unapproved_function` | a function the dialect does not define and `guards.approved_functions` does not list. An empty list approves nothing here |
+| `write`, `ddl`, `multi_statement`, `not_a_query` | anything else that is not one query, `PRAGMA` and `DESCRIBE` included |
+
+Hooks are read as well as compiled SQL: each selected node's `pre-hook` and
+`post-hook`, and the project's `on-run-start` and `on-run-end`. A hook is where
+a dbt project calls a procedure or grants a privilege, so in practice the
+guarded subset refuses a project that has one. A Python model is refused, since
+it is not a query.
+
+The classification is declared per connector, and only DuckDB, BigQuery and
+Snowflake declare one. `transform preflight` reports it under
+`statement_classification`:
+
+```json
+{"contract": "statement-classification", "version": 1,
+ "enforceable": true, "enforced": false,
+ "refuses": [{"reason": "stored_procedure_or_call", "forms": ["CALL"]},
+             {"reason": "dynamic_sql", "forms": ["EXECUTE IMMEDIATE", "DECLARE", "BEGIN"]},
+             {"reason": "external_access", "forms": ["EXTERNAL_QUERY", "..."]},
+             {"reason": "unapproved_function", "forms": ["..."]}],
+ "uncovered": ["a statement a macro or a materialization issues while a node runs ..."]}
+```
+
+`enforceable` says the connector declares a classification, and `enforced` that
+this project's configuration turns it on. On any other connector `enforceable`
+is `false`, `unsupported` says so, and a build with `guards.guarded_subset` on
+is refused instead of being read with rules nobody declared for it. A host
+enables unattended builds only where both are `true`.
+
+`host.statement_classification(connector)` returns the same declaration without
+an engine, and `host.guarded_statement_verdict(sql, node=..., dialect=...,
+approved_functions=..., guarded_subset=True)` adjudicates one statement. The
+conformance vectors under the `statement-classification` contract carry, per
+connector, a statement for each refusal and one the subset admits.
+
+What it does not cover is listed in `uncovered` and repeated here, because a
+host must hold these another way:
+
+- A statement a macro or a materialization issues while a node runs
+  (`run_query`, a `statement` block) is not read. Content classification
+  (`transform classify`) reports the files that can do this.
+- A function the dialect defines is trusted by name. A project function created
+  under a builtin's name is not told apart from the builtin.
+- Whether an approved function reaches the network is not known to the engine.
+  A BigQuery remote function and a Snowflake external function are created and
+  called like local ones, so approving a name is the host's statement that it
+  is local.
+- A function whose name matches the shared external-read list (`read_*`,
+  `remote*`, `s3*`, `url`, `file` and the rest) is refused as `external_access`
+  even when it is a local function on the allowlist.
 
 ### Which door a warehouse refusal came through
 

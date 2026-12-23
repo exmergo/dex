@@ -1,0 +1,17 @@
+{
+  "name": "statement-snowflake-external-access",
+  "contract": "statement-classification",
+  "description": "A call into the SNOWFLAKE.CORTEX. family, which sends values to a model service. Refused whatever the allowlist says.",
+  "payload": {
+    "connector": "snowflake",
+    "node": "model.analytics.fct_orders",
+    "sql": "select SNOWFLAKE.CORTEX.COMPLETE('model', prompt) as answer from analytics.dev.prompts",
+    "approved_functions": [
+      "complete"
+    ]
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "external_access"
+  }
+}

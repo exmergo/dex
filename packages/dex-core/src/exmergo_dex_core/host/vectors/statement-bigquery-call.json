@@ -1,0 +1,15 @@
+{
+  "name": "statement-bigquery-call",
+  "contract": "statement-classification",
+  "description": "A procedure call. What it does is defined in the dataset, not in the statement.",
+  "payload": {
+    "connector": "bigquery",
+    "node": "model.analytics.fct_orders",
+    "sql": "CALL `analytics.dev.load_orders`()",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "stored_procedure_or_call"
+  }
+}

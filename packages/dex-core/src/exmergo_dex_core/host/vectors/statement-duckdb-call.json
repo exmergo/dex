@@ -1,0 +1,15 @@
+{
+  "name": "statement-duckdb-call",
+  "contract": "statement-classification",
+  "description": "A procedure call. What it does is defined in the database, not in the statement, so the statement cannot be read for what it would run.",
+  "payload": {
+    "connector": "duckdb",
+    "node": "model.analytics.fct_orders",
+    "sql": "CALL load_orders()",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "stored_procedure_or_call"
+  }
+}

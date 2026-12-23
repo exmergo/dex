@@ -252,3 +252,209 @@ def test_snowflake_names_the_uptime_it_bills_outside_any_statement(
         "60-second minimum each time it resumes" in u and "AUTO_SUSPEND" in u
         for u in report.unsupported
     )
+
+
+GUARDED_CONNECTORS = ("duckdb", "bigquery", "snowflake")
+
+#: Per connector, a statement of each construct the guarded subset refuses, as
+#: that connector spells it, with the reason a host reads.
+REFUSED_UNDER_THE_GUARDED_SUBSET = [
+    ("duckdb", "CALL load_orders()", "stored_procedure_or_call"),
+    ("duckdb", "EXECUTE prepared_orders(1)", "dynamic_sql"),
+    ("duckdb", "PREPARE q AS select 1 as v", "dynamic_sql"),
+    ("duckdb", "select * from query('select 1')", "dynamic_sql"),
+    (
+        "duckdb",
+        "select * from read_csv('https://example.com/o.csv')",
+        "external_access",
+    ),
+    ("duckdb", "select * from 'https://example.com/o.parquet'", "external_access"),
+    ("duckdb", "select * from 'exports/orders.csv'", "external_access"),
+    ("duckdb", "select http_get('https://example.com') as v", "external_access"),
+    ("duckdb", "select my_udf(x) as v from t", "unapproved_function"),
+    ("bigquery", "CALL `p.d.load_orders`()", "stored_procedure_or_call"),
+    ("bigquery", "EXECUTE IMMEDIATE 'select 1'", "dynamic_sql"),
+    ("bigquery", "DECLARE x INT64 DEFAULT 1", "dynamic_sql"),
+    ("bigquery", "BEGIN select 1; END", "dynamic_sql"),
+    (
+        "bigquery",
+        "select * from EXTERNAL_QUERY('p.us.conn', 'select 1')",
+        "external_access",
+    ),
+    (
+        "bigquery",
+        "select * from ML.GENERATE_TEXT(MODEL `d.m`, TABLE `d.t`)",
+        "external_access",
+    ),
+    ("bigquery", "select AI.GENERATE('hello') as v", "external_access"),
+    ("bigquery", "select OBJ.GET_ACCESS_URL(ref, 'r') as v from t", "external_access"),
+    ("bigquery", "select d.score_order(x) as v from d.t", "unapproved_function"),
+    ("snowflake", "CALL load_orders()", "stored_procedure_or_call"),
+    ("snowflake", "EXECUTE IMMEDIATE 'select 1'", "dynamic_sql"),
+    ("snowflake", "DECLARE x int; BEGIN return 1; END", "dynamic_sql"),
+    ("snowflake", "select * from identifier($relation)", "dynamic_sql"),
+    ("snowflake", "select $1 from @landing/orders.csv", "external_access"),
+    ("snowflake", "select SNOWFLAKE.CORTEX.COMPLETE('m', 'x') as v", "external_access"),
+    ("snowflake", "select AI_COMPLETE('m', 'x') as v", "external_access"),
+    (
+        "snowflake",
+        "select SYSTEM$SEND_EMAIL('i', 'a', 's', 'b') as v",
+        "external_access",
+    ),
+    ("snowflake", "select my_external_fn(x) as v from t", "unapproved_function"),
+    ("snowflake", "select * from table(load_orders())", "unapproved_function"),
+]
+
+
+@pytest.mark.parametrize(("dialect", "sql", "reason"), REFUSED_UNDER_THE_GUARDED_SUBSET)
+def test_the_guarded_subset_refuses_each_construct_by_name(dialect, sql, reason):
+    verdict = guarded_statement_verdict(
+        sql, node="model.p.m", dialect=dialect, guarded_subset=True
+    )
+    assert verdict.allowed is False
+    assert verdict.reason == reason
+    assert verdict.node == "model.p.m"
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sql"),
+    [
+        (
+            "duckdb",
+            'with o as (select * from "dev"."main"."stg_orders") '
+            "select strftime(d, '%Y') as y, count(*) as n from o group by 1",
+        ),
+        (
+            "bigquery",
+            "select safe_cast(x as int64) as x, farm_fingerprint(y) as k "
+            "from `p.d.stg_orders`",
+        ),
+        (
+            "snowflake",
+            "select parse_json(x):a::string as a, iff(b, 1, 2) as c "
+            "from analytics.dev.stg_orders, table(flatten(input => x))",
+        ),
+    ],
+)
+def test_the_guarded_subset_admits_a_query_over_dialect_builtins(dialect, sql):
+    verdict = guarded_statement_verdict(
+        sql, node="m", dialect=dialect, guarded_subset=True
+    )
+    assert verdict.allowed is True, verdict.detail
+
+
+@pytest.mark.parametrize("dialect", GUARDED_CONNECTORS)
+def test_the_guarded_subset_admits_a_function_the_host_approved(dialect):
+    verdict = guarded_statement_verdict(
+        "select my_udf(x) as v from t",
+        node="m",
+        dialect=dialect,
+        approved_functions={"MY_UDF"},
+        guarded_subset=True,
+    )
+    assert verdict.allowed is True
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sql", "name"),
+    [
+        ("duckdb", "select * from read_csv('https://example.com/o.csv')", "read_csv"),
+        ("bigquery", "select AI.GENERATE('hello') as v", "generate"),
+        (
+            "snowflake",
+            "select SYSTEM$SEND_EMAIL('i', 'a', 's', 'b') as v",
+            "system$send_email",
+        ),
+    ],
+)
+def test_approving_a_function_does_not_admit_external_access(dialect, sql, name):
+    """The allowlist names local functions. One that reaches outside the
+    warehouse is refused whatever the list says."""
+
+    verdict = guarded_statement_verdict(
+        sql,
+        node="m",
+        dialect=dialect,
+        approved_functions={name, "ai.generate"},
+        guarded_subset=True,
+    )
+    assert verdict.allowed is False
+    assert verdict.reason == "external_access"
+
+
+def test_the_guarded_subset_refuses_a_statement_that_only_inspects_or_configures():
+    for sql in ("PRAGMA enable_progress_bar", "DESCRIBE t"):
+        verdict = guarded_statement_verdict(
+            sql, node="m", dialect="duckdb", guarded_subset=True
+        )
+        assert verdict.allowed is False, sql
+        assert verdict.reason == "not_a_query"
+
+
+def test_external_access_is_not_refused_until_the_guarded_subset_is_on():
+    """An interactive build reads files and calls services under the user's own
+    profile, as it always has."""
+
+    verdict = guarded_statement_verdict(
+        "select * from read_csv('https://example.com/o.csv')",
+        node="m",
+        dialect="duckdb",
+    )
+    assert verdict.allowed is True
+
+
+@pytest.mark.parametrize("connector", GUARDED_CONNECTORS)
+def test_preflight_declares_the_statement_classification_a_connector_carries(
+    connector, dbt_project_dir: Path
+):
+    report = guarded_execution_preflight(
+        adapter_declarations(connector), project_dir=dbt_project_dir
+    )
+    declared = report.data()["statement_classification"]
+
+    assert declared["contract"] == "statement-classification"
+    assert declared["version"] == 1
+    assert declared["enforceable"] is True
+    assert [entry["reason"] for entry in declared["refuses"]] == [
+        "stored_procedure_or_call",
+        "dynamic_sql",
+        "external_access",
+        "unapproved_function",
+    ]
+    assert all(entry["forms"] for entry in declared["refuses"])
+    # What no reading of a statement can cover is named, never left to be
+    # inferred from an absence.
+    assert any("macro" in gap for gap in declared["uncovered"])
+
+
+def test_preflight_says_whether_this_project_enforces_the_guarded_subset(
+    dbt_project_dir: Path,
+):
+    off = guarded_execution_preflight(
+        adapter_declarations("duckdb"), project_dir=dbt_project_dir, config=DexConfig()
+    )
+    on = guarded_execution_preflight(
+        adapter_declarations("duckdb"),
+        project_dir=dbt_project_dir,
+        config=DexConfig(guards=GuardConfig(guarded_subset=True)),
+    )
+    assert off.data()["statement_classification"]["enforced"] is False
+    assert on.data()["statement_classification"]["enforced"] is True
+
+
+def test_a_connector_with_no_declared_classification_is_identifiable(
+    dbt_project_dir: Path,
+):
+    """A host enabling unattended builds reads this, so an undeclared connector
+    must not look like a declared one with nothing to refuse."""
+
+    report = guarded_execution_preflight(
+        adapter_declarations("postgres", Paradigm.DB_LOAD),
+        project_dir=dbt_project_dir,
+        config=DexConfig(guards=GuardConfig(guarded_subset=True)),
+    )
+    declared = report.data()["statement_classification"]
+    assert declared["enforceable"] is False
+    assert declared["enforced"] is False
+    assert declared["refuses"] == []
+    assert any("statement classification" in u for u in report.unsupported)

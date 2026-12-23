@@ -28,6 +28,7 @@ is false far more often than a reader expects.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,43 @@ class ProviderControl(BaseModel):
     detail: str | None = None
 
 
+#: The name and version the statement classification is published under. The
+#: shipped conformance vectors carry the same name, and a host checks its own
+#: reading of a refusal against them.
+STATEMENT_CLASSIFICATION_CONTRACT = "statement-classification"
+STATEMENT_CLASSIFICATION_VERSION = 1
+
+
+class ClassifiedRefusal(BaseModel):
+    """One kind of statement the guarded subset refuses on a connector.
+
+    ``reason`` is the code a refusal carries and ``forms`` is what the engine
+    recognizes as that kind on this connector, so coverage is read rather than
+    assumed from the reason's name.
+    """
+
+    reason: str
+    forms: list[str]
+
+
+class StatementClassification(BaseModel):
+    """Which statements the engine can refuse on this connector, and whether
+    this project's builds are held to that.
+
+    ``enforceable`` says the connector declares a classification and ships
+    conformance vectors for it. ``enforced`` says this project's configuration
+    turns it on, and is never true where ``enforceable`` is false. ``uncovered``
+    names what reading statements before a build cannot see.
+    """
+
+    contract: str = STATEMENT_CLASSIFICATION_CONTRACT
+    version: int = STATEMENT_CLASSIFICATION_VERSION
+    enforceable: bool = False
+    enforced: bool = False
+    refuses: list[ClassifiedRefusal] = Field(default_factory=list)
+    uncovered: list[str] = Field(default_factory=list)
+
+
 class GuardedExecution(BaseModel):
     """What a guarded build can and cannot be held to on this connector.
 
@@ -70,6 +108,9 @@ class GuardedExecution(BaseModel):
     controls: list[ProviderControl] = Field(default_factory=list)
     unsupported: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+    statement_classification: StatementClassification = Field(
+        default_factory=StatementClassification
+    )
 
     def data(self) -> dict[str, Any]:
         return {
@@ -81,6 +122,7 @@ class GuardedExecution(BaseModel):
             "binding": self.binding,
             "unsupported": self.unsupported,
             "controls": [c.model_dump(exclude_none=True) for c in self.controls],
+            "statement_classification": self.statement_classification.model_dump(),
         }
 
 
@@ -190,7 +232,18 @@ def guarded_execution_preflight(
             else None
         ),
         unsupported=list(_UNSUPPORTED.get(connector, [])),
+        statement_classification=statement_classification(
+            connector,
+            enforced=bool(
+                getattr(getattr(config, "guards", None), "guarded_subset", False)
+            ),
+        ),
     )
+    if not report.statement_classification.enforceable:
+        report.unsupported.append(
+            "no statement classification is declared for this connector, so a "
+            "build here cannot be held to the guarded subset"
+        )
 
     if connector == "duckdb":
         report.controls.append(
@@ -321,6 +374,7 @@ def guarded_statement_verdict(
     node: str,
     dialect: str,
     approved_functions: frozenset[str] | set[str] | None = None,
+    guarded_subset: bool = False,
 ) -> StatementVerdict:
     """Adjudicate one compiled model statement for a guarded build.
 
@@ -335,12 +389,23 @@ def guarded_statement_verdict(
     engine has never heard of. sqlglot parses a function it does not model as an
     anonymous call, so the check is over exactly those: a dialect builtin is
     modelled and never reaches it, and a project's own UDF does.
+
+    ``guarded_subset`` holds the statement to what a build may run with nobody
+    watching it: one query, over relations, calling the dialect's own functions
+    and the ones the caller approved. The allowlist is then always on, so an
+    absent one approves nothing, and a statement that reaches outside the
+    warehouse is refused whatever the allowlist says.
     """
 
     import sqlglot
     from sqlglot import expressions as exp
 
     from .sql_guard import NotSelectOnlyError, assert_select_only
+
+    if guarded_subset:
+        return _guarded_subset_verdict(
+            sql, node=node, dialect=dialect, approved_functions=approved_functions
+        )
 
     try:
         # A compiled model is the user's own, run by dbt under the user's own
@@ -365,7 +430,6 @@ def guarded_statement_verdict(
     if not approved_functions:
         return StatementVerdict(node=node, allowed=True)
 
-    allowed = {name.lower() for name in approved_functions}
     try:
         parsed = sqlglot.parse_one(sql, read=dialect)
     except Exception:
@@ -375,19 +439,288 @@ def guarded_statement_verdict(
             reason="not_a_query",
             detail="could not be parsed for the function allowlist",
         )
+    unapproved = _unapproved_functions(parsed, approved_functions, exp)
+    if unapproved:
+        return _unapproved_function_verdict(node, unapproved)
+    return StatementVerdict(node=node, allowed=True)
+
+
+def _unapproved_functions(parsed: Any, approved: Any, exp: Any) -> list[str]:
+    allowed = {name.lower() for name in approved or ()}
     called = {
         str(call.this).lower() for call in parsed.find_all(exp.Anonymous) if call.this
     }
-    unapproved = sorted(called - allowed)
-    if unapproved:
-        return StatementVerdict(
-            node=node,
-            allowed=False,
-            reason="unapproved_function",
-            detail=(
-                "calls "
-                + ", ".join(unapproved)
-                + ", which guards.approved_functions does not list"
+    return sorted(called - allowed)
+
+
+def _unapproved_function_verdict(node: str, unapproved: list[str]) -> StatementVerdict:
+    return StatementVerdict(
+        node=node,
+        allowed=False,
+        reason="unapproved_function",
+        detail=(
+            "calls "
+            + ", ".join(unapproved)
+            + ", which guards.approved_functions does not list"
+        ),
+    )
+
+
+class _ConnectorSubset(BaseModel):
+    """How one connector spells what the guarded subset refuses.
+
+    The shared external-read denylist in ``sql_guard`` applies to every
+    connector. These are the forms it cannot know: a function family named by
+    its namespace, and SQL or a relation named by a string or a variable.
+    """
+
+    #: Qualified function names, lowercase, matched by prefix.
+    external_prefixes: tuple[str, ...] = ()
+    #: Functions that run SQL held in a string.
+    dynamic_functions: frozenset[str] = frozenset()
+    #: What each refusal recognizes here, for the preflight declaration.
+    procedure_forms: tuple[str, ...]
+    dynamic_forms: tuple[str, ...]
+    external_forms: tuple[str, ...]
+
+
+#: The connectors whose guarded subset is declared, and held to the shipped
+#: conformance vectors. A connector absent from here has no declared coverage,
+#: and a build that asks for the guarded subset on it is refused.
+_GUARDED_SUBSET: dict[str, _ConnectorSubset] = {
+    "duckdb": _ConnectorSubset(
+        external_prefixes=("http_",),
+        dynamic_functions=frozenset({"query", "query_table"}),
+        procedure_forms=("CALL",),
+        dynamic_forms=("EXECUTE", "PREPARE", "query()", "query_table()"),
+        external_forms=(
+            "read_* and the other file, URL and attached-database functions",
+            "http_* functions",
+            "a relation named by a file path or a URL",
+        ),
+    ),
+    "bigquery": _ConnectorSubset(
+        external_prefixes=("ml.", "ai.", "obj.", "external_object_transform"),
+        procedure_forms=("CALL",),
+        dynamic_forms=("EXECUTE IMMEDIATE", "DECLARE", "BEGIN"),
+        external_forms=(
+            "EXTERNAL_QUERY",
+            "the ML., AI. and OBJ. function families",
+            "EXTERNAL_OBJECT_TRANSFORM",
+        ),
+    ),
+    "snowflake": _ConnectorSubset(
+        external_prefixes=("snowflake.cortex.", "ai_", "system$"),
+        procedure_forms=("CALL",),
+        dynamic_forms=("EXECUTE IMMEDIATE", "DECLARE", "BEGIN", "IDENTIFIER()"),
+        external_forms=(
+            "the SNOWFLAKE.CORTEX., AI_ and SYSTEM$ function families",
+            "INFER_SCHEMA",
+            "a stage read (@stage)",
+        ),
+    ),
+}
+
+_DATA_FILE_SUFFIXES = (
+    ".csv",
+    ".tsv",
+    ".parquet",
+    ".json",
+    ".jsonl",
+    ".ndjson",
+    ".gz",
+    ".zst",
+    ".xlsx",
+    ".db",
+    ".duckdb",
+    ".sqlite",
+)
+
+_CALLED_NAME = re.compile(r"\A([\w$.`\"\[\]]+)\s*\(")
+
+
+def _qualified_function_name(func: Any, dialect: str, exp: Any) -> str | None:
+    """The name a function was called by, namespace included, lowercase.
+
+    ``SNOWFLAKE.CORTEX.COMPLETE(...)`` parses as a call to ``COMPLETE`` under
+    two dots, and ``ML.GENERATE_TEXT(...)`` as a node whose own name has lost
+    the ``ML``, so the name is read back from the SQL the call renders to.
+    """
+
+    outer = func
+    while isinstance(outer.parent, exp.Dot) and outer.parent.expression is outer:
+        outer = outer.parent
+    # A table function keeps its namespace on the table that wraps it.
+    if isinstance(outer.parent, exp.Table) and outer.parent.this is outer:
+        outer = outer.parent
+    try:
+        rendered = outer.sql(dialect=dialect)
+    except Exception:
+        return None
+    called = _CALLED_NAME.match(rendered)
+    return re.sub(r"[`\"\[\]]", "", called.group(1)).lower() if called else None
+
+
+def _external_access(root: Any, dialect: str, exp: Any) -> str | None:
+    """What in ``root`` reaches outside the warehouse's own relations, if anything."""
+
+    from .sql_guard import external_read_function
+
+    subset = _GUARDED_SUBSET.get(dialect, _NO_SUBSET)
+    called = external_read_function(root)
+    if called is not None:
+        return f"function {called}"
+    if subset.external_prefixes:
+        for func in root.find_all(exp.Func):
+            name = _qualified_function_name(func, dialect, exp)
+            if name and name.startswith(subset.external_prefixes):
+                return f"function {name}"
+    for table in root.find_all(exp.Table):
+        name = str(table.name or "")
+        if name.startswith("@"):
+            return f"stage {name}"
+        if (
+            isinstance(table.this, exp.Identifier)
+            and not table.db
+            and (
+                "/" in name
+                or "\\" in name
+                or name.lower().endswith(_DATA_FILE_SUFFIXES)
+            )
+        ):
+            return f"file or URL {name}"
+    return None
+
+
+def _dynamic_sql(root: Any, dialect: str, exp: Any) -> str | None:
+    """What in ``root`` is SQL, or a relation, that does not exist until it runs."""
+
+    from .sql_guard import function_name
+
+    dynamic_identifier = getattr(exp, "DynamicIdentifier", None)
+    if dynamic_identifier is not None and root.find(dynamic_identifier) is not None:
+        return "IDENTIFIER() names a relation when the statement runs"
+    dynamic = _GUARDED_SUBSET.get(dialect, _NO_SUBSET).dynamic_functions
+    for func in root.find_all(exp.Func):
+        name = function_name(func)
+        if name in dynamic:
+            return f"function {name} runs SQL held in a string"
+    return None
+
+
+_NO_SUBSET = _ConnectorSubset(procedure_forms=(), dynamic_forms=(), external_forms=())
+
+#: What adjudicating statements before a build cannot see, on any connector.
+_UNCOVERED = [
+    "a statement a macro or a materialization issues while a node runs "
+    "(run_query, a statement block) is not read: only each node's compiled SQL "
+    "and its hooks are",
+    "a function the dialect defines is trusted by name, so a project function "
+    "created under a builtin's name is not told apart from it",
+    "whether an approved function reaches the network is not known to the "
+    "engine: approving it is the host's statement that it does not",
+]
+
+
+def statement_classification(
+    connector: str, *, enforced: bool = False
+) -> StatementClassification:
+    """The statement classification ``connector`` declares, if it declares one.
+
+    ``enforced`` is the caller's configuration, reported only where there is a
+    classification to enforce.
+    """
+
+    subset = _GUARDED_SUBSET.get(connector)
+    if subset is None:
+        return StatementClassification()
+    return StatementClassification(
+        enforceable=True,
+        enforced=enforced,
+        refuses=[
+            ClassifiedRefusal(
+                reason="stored_procedure_or_call", forms=list(subset.procedure_forms)
             ),
+            ClassifiedRefusal(reason="dynamic_sql", forms=list(subset.dynamic_forms)),
+            ClassifiedRefusal(
+                reason="external_access", forms=list(subset.external_forms)
+            ),
+            ClassifiedRefusal(
+                reason="unapproved_function",
+                forms=[
+                    "any function the dialect does not define and "
+                    "guards.approved_functions does not list"
+                ],
+            ),
+        ],
+        uncovered=list(_UNCOVERED),
+    )
+
+
+def _guarded_subset_verdict(
+    sql: str,
+    *,
+    node: str,
+    dialect: str,
+    approved_functions: frozenset[str] | set[str] | None,
+) -> StatementVerdict:
+    import sqlglot
+    from sqlglot import expressions as exp
+
+    from .sql_guard import (
+        _ALLOWED_ROOTS,
+        _FORBIDDEN,
+        RefusalReason,
+        classify_refusal,
+        leading_keyword_refusal,
+    )
+
+    def refused(reason: RefusalReason, detail: str) -> StatementVerdict:
+        return StatementVerdict(
+            node=node, allowed=False, reason=reason.value, detail=detail
         )
+
+    try:
+        statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
+    except Exception as exc:
+        return refused(
+            leading_keyword_refusal(sql) or RefusalReason.NOT_A_QUERY,
+            f"could not be parsed, so it could not be adjudicated: {exc}",
+        )
+    if len(statements) != 1:
+        return refused(
+            leading_keyword_refusal(sql) or RefusalReason.MULTI_STATEMENT,
+            f"expected exactly one statement, parsed {len(statements)}",
+        )
+
+    root = statements[0]
+    queries = tuple(c for c in _ALLOWED_ROOTS if c not in (exp.Describe, exp.Pragma))
+    if not isinstance(root, queries):
+        reason = classify_refusal(root)
+        return refused(
+            reason,
+            f"only a query may run in the guarded subset, and this is {reason.value}",
+        )
+    forbidden = next(root.find_all(*_FORBIDDEN), None) if _FORBIDDEN else None
+    if forbidden is not None:
+        return refused(
+            classify_refusal(forbidden),
+            f"write/DDL statement is not allowed: {type(forbidden).__name__}",
+        )
+    dynamic = _dynamic_sql(root, dialect, exp)
+    if dynamic is not None:
+        return refused(
+            RefusalReason.DYNAMIC_SQL,
+            f"{dynamic}, so what would run cannot be read before it runs",
+        )
+    external = _external_access(root, dialect, exp)
+    if external is not None:
+        return refused(
+            RefusalReason.EXTERNAL_ACCESS,
+            f"{external} reaches outside the warehouse's own relations, which "
+            "the guarded subset does not allow and no allowlist lifts",
+        )
+    unapproved = _unapproved_functions(root, approved_functions, exp)
+    if unapproved:
+        return _unapproved_function_verdict(node, unapproved)
     return StatementVerdict(node=node, allowed=True)

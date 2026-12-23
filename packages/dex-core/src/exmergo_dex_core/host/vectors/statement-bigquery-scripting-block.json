@@ -1,0 +1,15 @@
+{
+  "name": "statement-bigquery-scripting-block",
+  "contract": "statement-classification",
+  "description": "A scripting block. It is named as dynamic SQL, not as several statements: what runs depends on the script's own control flow.",
+  "payload": {
+    "connector": "bigquery",
+    "node": "model.analytics.fct_orders",
+    "sql": "DECLARE batch INT64 DEFAULT 1; BEGIN select batch; END",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "dynamic_sql"
+  }
+}

@@ -212,6 +212,7 @@ def build(
     timeout: float = _DBT_TIMEOUT_SECONDS,
     dependencies: DependencyPolicy = DependencyPolicy.INSTALL,
     approved_functions: frozenset[str] | None = None,
+    guarded_subset: bool = False,
     runtime_key: str | None = None,
     artifact_directory: Path | str | None = None,
     artifact_policy: str = DEFAULT_ARTIFACT_POLICY,
@@ -429,9 +430,10 @@ def build(
                 "fails as dbt reports it, and a changed column_types entry "
                 "may not apply",
             ]
-    if approved_functions:
+    if approved_functions or guarded_subset:
         from ..adapters import get_dialect
 
+        _assert_guarded_subset_declared(connector or "duckdb", guarded_subset)
         _compile_project(
             project,
             target=target,
@@ -443,7 +445,8 @@ def build(
         _assert_compiled_functions(
             artifacts,
             dialect=get_dialect(connector or "duckdb"),
-            approved_functions=approved_functions,
+            approved_functions=approved_functions or frozenset(),
+            guarded_subset=guarded_subset,
         )
         # Compilation also writes run_results; it is not build evidence.
         clear_run_results(artifacts)
@@ -2329,6 +2332,7 @@ def compile_estimate(
     env: dict[str, str] | None = None,
     timeout: float = _COMPILE_TIMEOUT_SECONDS,
     approved_functions: frozenset[str] | None = None,
+    guarded_subset: bool = False,
     overhead: float = 0.0,
     artifact_directory: Path | str | None = None,
     full_refresh: bool = False,
@@ -2382,8 +2386,10 @@ def compile_estimate(
         else resolve_build_artifact_dir(project)
     )
     estimator = getattr(adapter, "query_estimate", None)
-    if estimator is None and not approved_functions:
+    guarded = bool(approved_functions) or guarded_subset
+    if estimator is None and not guarded:
         return _unestimated()
+    _assert_guarded_subset_declared(str(getattr(adapter, "name", "")), guarded_subset)
 
     _compile_project(
         project,
@@ -2393,9 +2399,12 @@ def compile_estimate(
         artifacts=artifacts,
         full_refresh=full_refresh,
     )
-    if approved_functions:
+    if guarded:
         _assert_compiled_functions(
-            artifacts, dialect=adapter.dialect, approved_functions=approved_functions
+            artifacts,
+            dialect=adapter.dialect,
+            approved_functions=approved_functions or frozenset(),
+            guarded_subset=guarded_subset,
         )
     if estimator is None:
         return _unestimated()
@@ -2628,13 +2637,86 @@ def _compile_project(
         raise DbtRunError(messages[0] if messages else "dbt compile failed")
 
 
+def _assert_guarded_subset_declared(connector: str, guarded_subset: bool) -> None:
+    """Refuse the guarded subset where no statement classification backs it.
+
+    Reading a connector's statements with rules nobody declared or tested for
+    it would report a build as held to a subset it was never checked against.
+    """
+
+    if not guarded_subset:
+        return
+    from ..guards.execution import statement_classification
+
+    if not statement_classification(connector).enforceable:
+        raise DbtRunError(
+            "cannot enforce guards.guarded_subset: no statement classification "
+            f"is declared for the {connector or 'unnamed'} connector"
+        )
+
+
+_HOOK_KEYS = ("pre-hook", "post-hook")
+
+
+def _hook_statements(node: dict[str, Any]) -> list[tuple[str, str]]:
+    """Each hook a node carries, as (which hook, its SQL as written)."""
+
+    config = node.get("config")
+    if not isinstance(config, dict):
+        return []
+    hooks: list[tuple[str, str]] = []
+    for key in _HOOK_KEYS:
+        entries = config.get(key) or config.get(key.replace("-", "_")) or []
+        if isinstance(entries, (str, dict)):
+            entries = [entries]
+        for entry in entries:
+            sql = entry.get("sql") if isinstance(entry, dict) else entry
+            if not isinstance(sql, str):
+                raise ValueError(f"unreadable {key}")
+            if sql.strip():
+                hooks.append((key, sql))
+    return hooks
+
+
+def _assert_hook(uid: str, label: str, sql: str, *, dialect: str, approved) -> None:
+    from ..guards.execution import guarded_statement_verdict
+    from ..guards.sql_guard import NotSelectOnlyError, RefusalReason
+
+    if "{{" in sql or "{%" in sql:
+        # dbt renders a hook when the node runs, so its statement does not exist
+        # at the point every other statement is read.
+        raise NotSelectOnlyError(
+            f"{uid}: {label} is rendered when it runs, so what it would run "
+            "cannot be read before the build",
+            reason=RefusalReason.DYNAMIC_SQL,
+        )
+    verdict = guarded_statement_verdict(
+        sql,
+        node=uid,
+        dialect=dialect,
+        approved_functions=approved,
+        guarded_subset=True,
+    )
+    if not verdict.allowed:
+        raise NotSelectOnlyError(
+            f"{uid}: {label}: {verdict.detail}", reason=RefusalReason(verdict.reason)
+        )
+
+
 def _assert_compiled_functions(
-    artifacts: Path, *, dialect: str, approved_functions: frozenset[str]
+    artifacts: Path,
+    *,
+    dialect: str,
+    approved_functions: frozenset[str],
+    guarded_subset: bool = False,
 ) -> None:
     """Adjudicate every selected SQL node before pricing or building it.
 
     Pricing may omit unreadable nodes. An enabled execution restriction cannot,
     so missing artifacts or compiled SQL are hard failures on this path.
+
+    Under the guarded subset the hooks are read too: each selected node's own,
+    and the project's run hooks, which run whatever was selected.
     """
 
     from ..guards.execution import guarded_statement_verdict
@@ -2648,10 +2730,29 @@ def _assert_compiled_functions(
         nodes = manifest["nodes"]
         if not isinstance(selected, list) or not isinstance(nodes, dict):
             raise ValueError("invalid compile artifact shape")
+        if guarded_subset:
+            for uid, node in nodes.items():
+                if node.get("resource_type") != "operation":
+                    continue
+                code = node.get("raw_code")
+                if not isinstance(code, str) or not code.strip():
+                    raise ValueError(f"{uid}: no run hook SQL available")
+                _assert_hook(
+                    uid,
+                    "run hook",
+                    code,
+                    dialect=dialect,
+                    approved=approved_functions,
+                )
         for result in selected:
             uid = result["unique_id"]
             node = nodes[uid]
-            if node.get("resource_type") == "seed":
+            if guarded_subset:
+                for label, hook in _hook_statements(node):
+                    _assert_hook(
+                        uid, label, hook, dialect=dialect, approved=approved_functions
+                    )
+            if node.get("resource_type") in ("seed", "operation"):
                 continue
             code = node.get("compiled_code")
             if not isinstance(code, str) or not code.strip():
@@ -2661,6 +2762,7 @@ def _assert_compiled_functions(
                 node=uid,
                 dialect=dialect,
                 approved_functions=approved_functions,
+                guarded_subset=guarded_subset,
             )
             if not verdict.allowed:
                 raise NotSelectOnlyError(
@@ -2668,7 +2770,7 @@ def _assert_compiled_functions(
                     reason=RefusalReason(verdict.reason),
                 )
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise DbtRunError(f"cannot enforce guards.approved_functions: {exc}") from exc
+        raise DbtRunError(f"cannot enforce the build's guards: {exc}") from exc
 
 
 def dynamic_bound_nodes(

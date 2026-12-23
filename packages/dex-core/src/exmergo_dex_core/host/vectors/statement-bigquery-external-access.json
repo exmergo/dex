@@ -1,0 +1,17 @@
+{
+  "name": "statement-bigquery-external-access",
+  "contract": "statement-classification",
+  "description": "A call into the ML. family, which reaches a model endpoint outside the dataset. Refused whatever the allowlist says.",
+  "payload": {
+    "connector": "bigquery",
+    "node": "model.analytics.fct_orders",
+    "sql": "select * from ML.GENERATE_TEXT(MODEL `analytics.dev.remote_model`, TABLE `analytics.dev.prompts`)",
+    "approved_functions": [
+      "generate_text"
+    ]
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "external_access"
+  }
+}

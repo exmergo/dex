@@ -112,6 +112,7 @@ def test_the_vectors_ship_and_describe_themselves():
             "classification",
             "grounding",
             "build-evidence",
+            "statement-classification",
         }
 
 
@@ -180,6 +181,43 @@ def test_each_classification_vector_still_classifies_the_way_it_says(vector):
     result = host.classify_content(payload["content"], path=payload["path"])
     assert result.artifact_class.value == vector["expect"]["artifact_class"]
     assert result.data() == vector["expect"]["result"]
+
+
+@pytest.mark.parametrize(
+    "vector", vectors_for("statement-classification"), ids=lambda v: v["name"]
+)
+def test_each_statement_vector_is_still_adjudicated_the_way_it_says(vector):
+    payload = vector["payload"]
+    verdict = host.guarded_statement_verdict(
+        payload["sql"],
+        node=payload["node"],
+        dialect=payload["connector"],
+        approved_functions=set(payload["approved_functions"]),
+        guarded_subset=True,
+    )
+    assert verdict.allowed is vector["expect"]["allowed"]
+    assert verdict.reason == vector["expect"]["reason"]
+    assert verdict.node == payload["node"]
+
+
+def test_the_statement_vectors_cover_every_refusal_a_connector_declares():
+    """A connector declared enforceable with no vector behind a refusal would be
+    a declaration nothing holds the engine to."""
+
+    covered = {
+        (v["payload"]["connector"], v["expect"]["reason"])
+        for v in vectors_for("statement-classification")
+    }
+    for connector in ("duckdb", "bigquery", "snowflake"):
+        declared = host.statement_classification(connector)
+        assert declared.contract == host.STATEMENT_CLASSIFICATION_CONTRACT
+        assert declared.enforceable is True
+        for refusal in declared.refuses:
+            assert (connector, refusal.reason) in covered, (connector, refusal.reason)
+        # And a statement the subset admits, so a reader that refuses
+        # everything does not pass.
+        assert (connector, None) in covered
+    assert host.statement_classification("postgres").enforceable is False
 
 
 @pytest.mark.parametrize("vector", vectors_for("grounding"), ids=lambda v: v["name"])

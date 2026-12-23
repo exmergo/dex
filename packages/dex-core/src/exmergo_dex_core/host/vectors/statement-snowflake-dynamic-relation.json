@@ -1,0 +1,15 @@
+{
+  "name": "statement-snowflake-dynamic-relation",
+  "contract": "statement-classification",
+  "description": "A relation named by a session variable, so which relation is read is not known until the statement runs.",
+  "payload": {
+    "connector": "snowflake",
+    "node": "model.analytics.fct_orders",
+    "sql": "select * from identifier($relation)",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "dynamic_sql"
+  }
+}

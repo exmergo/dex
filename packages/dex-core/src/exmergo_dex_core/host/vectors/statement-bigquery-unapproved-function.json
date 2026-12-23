@@ -1,0 +1,15 @@
+{
+  "name": "statement-bigquery-unapproved-function",
+  "contract": "statement-classification",
+  "description": "A dataset function the host did not approve. A remote function is created and called the same way, so it is refused here too.",
+  "payload": {
+    "connector": "bigquery",
+    "node": "model.analytics.fct_orders",
+    "sql": "select dev.order_score(amount) as score from `analytics.dev.stg_orders`",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "unapproved_function"
+  }
+}

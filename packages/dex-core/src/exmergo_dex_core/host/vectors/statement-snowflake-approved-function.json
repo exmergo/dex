@@ -1,0 +1,17 @@
+{
+  "name": "statement-snowflake-approved-function",
+  "contract": "statement-classification",
+  "description": "The same statement once the host approves the function by name.",
+  "payload": {
+    "connector": "snowflake",
+    "node": "model.analytics.fct_orders",
+    "sql": "select order_score(amount) as score from analytics.dev.stg_orders",
+    "approved_functions": [
+      "order_score"
+    ]
+  },
+  "expect": {
+    "allowed": true,
+    "reason": null
+  }
+}

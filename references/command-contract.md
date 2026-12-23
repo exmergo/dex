@@ -767,7 +767,10 @@ dex transform preflight           -> what the warehouse will enforce on the next
                                      would write there: the provider-side controls, what each binds,
                                      where each came from, and what this connector cannot be asked for.
                                      binding is false more often than expected, and on DuckDB it is
-                                     always false and says why. Free and connectionless
+                                     always false and says why. statement_classification says which
+                                     statements a guards.guarded_subset build refuses on this
+                                     connector, and whether this project turns that on. Free and
+                                     connectionless
 dex transform macro [name]        -> list the shipped dbt macros, or plan scaffolding one into the
                                      project's macro directory (dbt-parse-checked; apply like any plan)
 dex transform compare [plan-id]   -> whether a stored, unapplied plan keeps one model's results: each

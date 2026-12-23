@@ -1,0 +1,17 @@
+{
+  "name": "statement-duckdb-approved-function",
+  "contract": "statement-classification",
+  "description": "The same statement once the host approves the function. A query over the database's own relations, calling builtins and approved functions, is what the guarded subset admits.",
+  "payload": {
+    "connector": "duckdb",
+    "node": "model.analytics.fct_orders",
+    "sql": "select order_score(amount) as score from \"dev\".\"main\".\"stg_orders\"",
+    "approved_functions": [
+      "order_score"
+    ]
+  },
+  "expect": {
+    "allowed": true,
+    "reason": null
+  }
+}

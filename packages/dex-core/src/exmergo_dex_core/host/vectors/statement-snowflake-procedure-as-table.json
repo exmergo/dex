@@ -1,0 +1,15 @@
+{
+  "name": "statement-snowflake-procedure-as-table",
+  "contract": "statement-classification",
+  "description": "A procedure called as a table function. It reads as a function the host did not approve.",
+  "payload": {
+    "connector": "snowflake",
+    "node": "model.analytics.fct_orders",
+    "sql": "select * from table(load_orders())",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "unapproved_function"
+  }
+}

@@ -19,6 +19,7 @@ which is what lets a caller with no dialect engine reach them.
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 
 import sqlglot
@@ -46,6 +47,7 @@ class RefusalReason(str, Enum):
     STORED_PROCEDURE_OR_CALL = "stored_procedure_or_call"
     DYNAMIC_SQL = "dynamic_sql"
     UNAPPROVED_FUNCTION = "unapproved_function"
+    EXTERNAL_ACCESS = "external_access"
     NOT_A_QUERY = "not_a_query"
 
 
@@ -277,6 +279,12 @@ _DDL_NODES = tuple(
     if isinstance(c, type)
 )
 
+# Scripting statements sqlglot models with a node of their own on some dialects
+# (BigQuery's DECLARE) and leaves as a `Command` on others.
+_SCRIPTING_NODES = tuple(
+    c for c in (getattr(exp, "Declare", None),) if isinstance(c, type)
+)
+
 
 def classify_refusal(node: exp.Expression) -> RefusalReason:
     """Name what this node is, for a refusal a host can branch on.
@@ -289,12 +297,30 @@ def classify_refusal(node: exp.Expression) -> RefusalReason:
 
     if isinstance(node, _DDL_NODES):
         return RefusalReason.DDL
+    if isinstance(node, _SCRIPTING_NODES):
+        return RefusalReason.DYNAMIC_SQL
     if isinstance(node, exp.Command):
         keyword = str(node.this or "").strip().split()[0].upper() if node.this else ""
         return _COMMAND_REASONS.get(keyword, RefusalReason.NOT_A_QUERY)
     if _FORBIDDEN and isinstance(node, _FORBIDDEN):
         return RefusalReason.WRITE
     return RefusalReason.NOT_A_QUERY
+
+
+_LEADING_COMMENTS = re.compile(r"\A(?:\s+|--[^\n]*(?:\n|\Z)|/\*.*?\*/)*", re.DOTALL)
+
+
+def leading_keyword_refusal(sql: str) -> RefusalReason | None:
+    """Name a procedural or dynamic statement from the keyword it starts with.
+
+    For text sqlglot cannot parse as one statement: a scripting block is several
+    statements on one dialect and a syntax error on another, and it is still a
+    scripting block.
+    """
+
+    preamble = _LEADING_COMMENTS.match(sql)
+    words = sql[preamble.end() if preamble else 0 :].split(None, 1)
+    return _COMMAND_REASONS.get(words[0].rstrip(";").upper()) if words else None
 
 
 def referenced_relations(sql: str, *, dialect: str = "duckdb") -> list[str]:

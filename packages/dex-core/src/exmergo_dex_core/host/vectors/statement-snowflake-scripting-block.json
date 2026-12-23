@@ -1,0 +1,15 @@
+{
+  "name": "statement-snowflake-scripting-block",
+  "contract": "statement-classification",
+  "description": "A scripting block, which the SQL parser cannot read as a statement. It is named from its leading keyword and not reported as unparseable.",
+  "payload": {
+    "connector": "snowflake",
+    "node": "model.analytics.fct_orders",
+    "sql": "DECLARE batch int; BEGIN return 1; END",
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "dynamic_sql"
+  }
+}
