@@ -446,7 +446,7 @@ def _baseline_in(
     rewritten: that is the user's baseline, and replacing it is their command.
     """
 
-    snap = _require_baseline(store, values_free=values_free)
+    snap = _require_baseline(store)
     if not values_free:
         return snap, None, []
     if not snap.warehouse.holds_values():
@@ -478,9 +478,7 @@ def _live_datasets(adapter: Any, values_free: bool) -> tuple[list, list]:
     return [snapshot_mod.without_values(d) for d in live], live
 
 
-def _require_baseline(
-    store: MaintainStore, *, values_free: bool = False
-) -> snapshot_mod.Snapshot:
+def _require_baseline(store: MaintainStore) -> snapshot_mod.Snapshot:
     """The stored baseline, or a refusal that names the command producing one.
 
     Every drift axis went through the same three lines, and two of the three
@@ -524,17 +522,22 @@ def _require_baseline(
         detail = (
             f"{exc.error_count()} validation error(s)"
             if isinstance(exc, ValidationError)
-            else _DETAIL_WITHHELD
-            if values_free
             else str(exc)
         )
-        raise BaselineUnreadableError(
-            f"the stored drift baseline could not be read ({detail}). It is "
-            "either corrupt or written by a newer dex whose shape this engine "
-            "does not know. Re-run `maintain snapshot` to replace it, or move to "
-            "the dex that wrote it if that is what happened; "
-            f"{_REPLACEMENT_ABSORBS_DRIFT}"
-        ) from exc
+
+        def message(why: str) -> str:
+            return (
+                f"the stored drift baseline could not be read ({why}). It is "
+                "either corrupt or written by a newer dex whose shape this engine "
+                "does not know. Re-run `maintain snapshot` to replace it, or move "
+                "to the dex that wrote it if that is what happened; "
+                f"{_REPLACEMENT_ABSORBS_DRIFT}"
+            )
+
+        refusal = BaselineUnreadableError(message(detail))
+        # The backend's words can quote the document they failed on.
+        refusal.values_free_message = message(_DETAIL_WITHHELD)
+        raise refusal from exc
 
     if snap is None:
         raise NoBaselineError(_NO_SNAPSHOT_ERROR)
@@ -690,7 +693,7 @@ def snapshot(
     profile_check: stale_mod.ProfileCheck | None = None
 
     if project_only:
-        previous = _require_baseline(store, values_free=values_free)
+        previous = _require_baseline(store)
         # Copy the old warehouse block as a unit.  Project-only mode must not
         # consult a cache (which may be newer) or a connector: the old evidence
         # and the timestamp that tells a future check how old it is travel

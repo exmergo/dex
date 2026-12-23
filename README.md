@@ -465,7 +465,7 @@ data values:
 | `.dex/cache.json` | Only if values may be public | Yes: column profiles with capped value domains (actual values with counts). Never for PII-flagged columns. |
 | `.dex/plans/*.json` | Optional, as an audit trail | No data values: the proposed contents of project files. |
 | `.dex/queries.jsonl` | Optional, as a ledger | SQL text, which may hold literals. |
-| `.dex/drift.json` | No: regenerate with `maintain check` | Aggregates only: counts, names and schema metadata in drift findings. |
+| `.dex/drift.json` | No: regenerate with `maintain check` | Aggregates only: counts, names and schema metadata in drift findings. A column type is one of them, so outside values-free mode an enum's labels are too. |
 
 For a repo that must not publish data values, ignore the rest:
 

@@ -725,12 +725,19 @@ def readable_cache(store: ExploreStore) -> DexCache | None:
             if isinstance(exc, ValidationError)
             else str(exc)
         )
-        raise CacheUnreadableError(
-            f"the stored exploration cache could not be read ({detail}). It is "
-            "either corrupt or written by a newer dex whose shape this engine "
-            "does not know. Re-run `explore map` to rebuild it, or move to the "
-            f"dex that wrote it if that is what happened; {_REMAP_BILLS}"
-        ) from exc
+
+        def message(why: str) -> str:
+            return (
+                f"the stored exploration cache could not be read ({why}). It is "
+                "either corrupt or written by a newer dex whose shape this engine "
+                "does not know. Re-run `explore map` to rebuild it, or move to the "
+                f"dex that wrote it if that is what happened; {_REMAP_BILLS}"
+            )
+
+        refusal = CacheUnreadableError(message(detail))
+        # The backend's words can quote the document they failed on.
+        refusal.values_free_message = message("detail withheld in values-free mode")
+        raise refusal from exc
 
 
 def spend_total(

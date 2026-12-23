@@ -957,7 +957,10 @@ def _added_column(
 
     data_type = str(finding.data.get("data_type", ""))
     column = finding.column or ""
-    flag = detect_pii(column, data_type)
+    # A type recorded as a digest (#2047) no longer says whether text sits beside
+    # the values it spelled out, so it is judged as text: the flag stands until a
+    # profile outside the mode, or a person, settles it.
+    flag = detect_pii(column, "VARCHAR" if "(sha256:" in data_type else data_type)
     overridden = f"{identifier}.{column}".lower() in (pii_overrides or set())
     return ColumnProfile(
         name=column,

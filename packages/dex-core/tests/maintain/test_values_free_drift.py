@@ -11,6 +11,7 @@ import pytest
 
 from exmergo_dex_core.cache import ColumnProfile, Dataset, Relationship
 from exmergo_dex_core.engine import DexEngine
+from exmergo_dex_core.errors import PrerequisiteError
 from exmergo_dex_core.maintain import snapshot as snapshot_mod
 from exmergo_dex_core.maintain.drift import DriftFinding, DriftReport, schema_drift
 from exmergo_dex_core.maintain.withheld import withhold_findings
@@ -285,19 +286,42 @@ def test_a_name_nothing_matches_is_named_in_the_mode(maintain_repo):
     assert "nope" in json.dumps(payload["errors"])
 
 
-def test_an_unreadable_baseline_quotes_nothing(maintain_repo, monkeypatch):
+@pytest.mark.parametrize("document", ["snapshot", "cache"])
+@pytest.mark.parametrize("command", ["schema", "volume", "snapshot"])
+def test_an_unreadable_document_quotes_nothing(
+    maintain_repo, monkeypatch, document, command
+):
+    """A backend's parse error can quote the document: neither the refusal's
+    words nor the exceptions it carries hold it, on either surface."""
+
     from exmergo_dex_core.storage import FilesystemStore
+
+    if (document, command) == ("snapshot", "snapshot"):
+        flags, options = ["--project-only"], {"project_only": True}
+    else:
+        flags, options = [], {}
+    _pin(maintain_repo)
 
     def corrupt(self):
         raise ValueError("cannot parse 'shipped'")
 
-    monkeypatch.setattr(FilesystemStore, "load_snapshot", corrupt)
+    monkeypatch.setattr(FilesystemStore, f"load_{document}", corrupt)
 
-    rc, payload = maintain_repo.dex("maintain", "schema", "--values-free")
-
-    assert rc == 1 and payload["reason"] == "prerequisite"
+    rc, payload = maintain_repo.dex("maintain", command, *flags, "--values-free")
+    assert rc == 1 and payload["reason"] == "prerequisite", payload
     assert "shipped" not in json.dumps(payload)
-    assert "maintain snapshot" in json.dumps(payload["errors"])
+    assert "Re-run" in json.dumps(payload["errors"])
+
+    engine = DexEngine.from_repo(maintain_repo.root, result_mode="values_free")
+    method = command if command == "snapshot" else f"{command}_drift"
+    with pytest.raises(PrerequisiteError) as refused:
+        getattr(engine, method)(**options)
+    assert "shipped" not in str(refused.value)
+    assert refused.value.__cause__ is None and refused.value.__context__ is None
+
+    # Outside the mode the words that say what is wrong are kept.
+    rc, payload = maintain_repo.dex("maintain", command, *flags)
+    assert rc == 1 and "shipped" in json.dumps(payload["errors"])
 
 
 def test_a_project_that_cannot_be_read_is_said_without_its_words(
@@ -381,6 +405,30 @@ def test_reconcile_never_edits_from_a_reduced_finding(maintain_repo):
     (proposal,) = payload["data"]["proposals"]
     assert proposal["kind"] == "advisory"
     assert "outside the mode" in proposal["action"] and "removal" in proposal["action"]
+
+
+def test_a_digested_type_never_loses_a_pii_flag():
+    """A struct holding text beside an enum is text to the detector, and its
+    digest no longer says so."""
+
+    from exmergo_dex_core.maintain.reconcile import _added_column
+
+    whole = "STRUCT(v VARCHAR, tier ENUM('gold'))"
+
+    def flagged(column: str, data_type: str) -> bool:
+        finding = DriftFinding.builtin(
+            axis="schema",
+            code="column_added",
+            identifier="db.main.t",
+            column=column,
+            detail="",
+            data={"data_type": data_type},
+        )
+        return _added_column("db.main.t", finding, None).pii is not None
+
+    for column in ("email", "full_name", "phone_number", "notes", "address"):
+        assert flagged(column, withheld_type(whole)) >= flagged(column, whole), column
+    assert flagged("email", withheld_type(whole))
 
 
 def test_reconcile_follows_a_values_free_run(maintain_repo):

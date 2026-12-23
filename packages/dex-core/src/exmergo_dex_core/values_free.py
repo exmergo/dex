@@ -439,11 +439,13 @@ def withhold_error(exc: BaseException) -> BaseException:
     Three cases. A :class:`ValuesFreeError` is already safe. A refusal dex
     authored is safe too: its words are dex's own and name objects, columns,
     numbers and fixes, never a value; it keeps its type, so a host's ``except``
-    clauses still match, and gains a code. Anything carrying someone else's words
-    is replaced: a :class:`~.errors.WarehouseQueryError` keeps its type, the object
-    it was reading and its stage but loses the server's text, and any exception
-    dex did not raise on purpose (a driver error that escaped translation) becomes
-    a :class:`ValuesFreeError` with no text of its own.
+    clauses still match, and gains a code. One that quotes somebody else's words
+    states ``values_free_message``, which replaces its message here. Anything
+    carrying someone else's words is replaced: a
+    :class:`~.errors.WarehouseQueryError` keeps its type, the object it was reading
+    and its stage but loses the server's text, and any exception dex did not raise
+    on purpose (a driver error that escaped translation) becomes a
+    :class:`ValuesFreeError` with no text of its own.
 
     The replacement is built from nothing but those fields, so it does not chain
     the original through ``__cause__``.
@@ -461,6 +463,8 @@ def withhold_error(exc: BaseException) -> BaseException:
         withheld.values_free_code = ValuesFreeCode.WAREHOUSE_REFUSED.value
         return withheld
     if isinstance(exc, DexError):
+        if exc.values_free_message is not None:
+            exc.args = (exc.values_free_message,)
         if getattr(exc, "values_free_code", None) is None:
             exc.values_free_code = _authored_code(exc)
         return exc
@@ -507,5 +511,8 @@ def call_withholding(mode: ResultMode, call: Callable[..., T], *args, **kwargs) 
     except Exception as exc:  # every exception is re-raised, rendered or as is
         replacement = withhold_error(exc)
         if replacement is exc:
+            # A refusal raised from a driver's or a parser's exception carries
+            # it, and every traceback would print its words.
+            exc.__cause__ = exc.__context__ = None
             raise
     raise replacement
