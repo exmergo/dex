@@ -3419,14 +3419,14 @@ refusal reasons have separate vocabularies.
 | Schema and volume | `declared_type_conflict` | A native declaration and warehouse column have incompatible types. |
 | Grain and completeness | `key_lost_uniqueness` | A previously unique key now has duplicates. |
 | Grain and completeness | `declared_grain_not_unique` | Rows repeat at the declared grain. |
-| Grain and completeness | `join_cardinality_exceeded` | A join exceeds its baseline cardinality. |
-| Grain and completeness | `join_orphans_increased` | The unmatched share of a join increased past the drift threshold. |
+| Grain and completeness | `join_cardinality_exceeded` | Join keys repeat on a side declared unique by the relationship cardinality. |
+| Grain and completeness | `join_orphans_increased` | The unmatched share of a join rose by any amount over its baseline. |
 | Grain and completeness | `declared_join_orphans` | A declared join has too many unmatched keys. |
 | Grain and completeness | `no_rows` | An empty relation prevents measuring null fractions. |
 | Grain and completeness | `fully_null_column` | Every row has a null in the column. |
 | Grain and completeness | `mostly_null_column` | The column's null fraction crosses the warning threshold. |
 | Semantic definitions and declarations | `definition_added` | A semantic definition appeared. |
-| Semantic definitions and declarations | `definition_removed` | A semantic definition disappeared. |
+| Semantic definitions and declarations | `definition_removed` | A baseline definition is absent from the current read. Check reader warnings before inferring deletion. |
 | Semantic definitions and declarations | `definition_changed` | An existing semantic definition changed. |
 | Semantic definitions and declarations | `compiled_only_changed` | A compiled definition changed and its structure cannot be compared. |
 | Semantic definitions and declarations | `dangling_reference` | A semantic reference no longer resolves. |
@@ -3455,7 +3455,7 @@ refusal reasons have separate vocabularies.
 | Project verification | `join_field_all_null` | A field supplied by a join is entirely null. |
 | Project verification | `join_field_newly_null` | A joined field is entirely null after a previous profile found values. |
 | Declared facts and history | `additivity_contradicted` | A declared additive measure behaves like a balance or running total. |
-| Declared facts and history | `unit_out_of_range` | Observed values exceed the bounds of the declared unit. |
+| Declared facts and history | `unit_out_of_range` | A fraction falls outside 0 to 1, or all observed percentages fall within 0 to 1 and may use the wrong scale. |
 | Declared facts and history | `population_contradicted` | Rows violate a declared population filter. |
 | Declared facts and history | `parent_population_missing` | Expected parent keys are absent from the model. |
 | Declared facts and history | `parent_population_unexpected` | Model keys are absent from the declared parent. |

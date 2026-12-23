@@ -100,12 +100,12 @@ class DriftCode(StrEnum):
     JOIN_CARDINALITY_EXCEEDED = (
         "join_cardinality_exceeded",
         "Grain and completeness",
-        "A join exceeds its baseline cardinality.",
+        "Join keys repeat on a side declared unique by the relationship cardinality.",
     )
     JOIN_ORPHANS_INCREASED = (
         "join_orphans_increased",
         "Grain and completeness",
-        "The unmatched share of a join increased past the drift threshold.",
+        "The unmatched share of a join rose by any amount over its baseline.",
     )
     DECLARED_JOIN_ORPHANS = (
         "declared_join_orphans",
@@ -136,7 +136,8 @@ class DriftCode(StrEnum):
     DEFINITION_REMOVED = (
         "definition_removed",
         "Semantic definitions and declarations",
-        "A semantic definition disappeared.",
+        "A baseline definition is absent from the current read. "
+        "Check reader warnings before inferring deletion.",
     )
     DEFINITION_CHANGED = (
         "definition_changed",
@@ -279,7 +280,8 @@ class DriftCode(StrEnum):
     UNIT_OUT_OF_RANGE = (
         "unit_out_of_range",
         "Declared facts and history",
-        "Observed values exceed the bounds of the declared unit.",
+        "A fraction falls outside 0 to 1, or all observed percentages "
+        "fall within 0 to 1 and may use the wrong scale.",
     )
     POPULATION_CONTRADICTED = (
         "population_contradicted",
