@@ -401,12 +401,16 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
             handle, name = tempfile.mkstemp(
                 dir=target.parent, prefix=f".{target.name}.", suffix=".dex"
             )
-            # mkstemp creates the file owner-only; the written file keeps the
-            # target's mode, or a new file's usual mode under the umask.
-            os.fchmod(handle, _mode_for(target))
+            temporary = Path(name)
+            # Register the file before anything else can fail, so the cleanup
+            # below removes it; fdopen takes over closing the descriptor.
+            temporaries.append((temporary, target, edit))
             with os.fdopen(handle, "wb") as out:
                 out.write((edit.new_content or "").encode("utf-8"))
-            temporaries.append((Path(name), target, edit))
+            # mkstemp creates the file owner-only; the written file keeps the
+            # target's mode, or a new file's usual mode under the umask. chmod
+            # by path because os.fchmod is missing on Windows before 3.13.
+            os.chmod(temporary, _mode_for(target))
     except OSError:
         for temporary, _, _ in temporaries:
             with contextlib.suppress(OSError):

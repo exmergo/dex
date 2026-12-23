@@ -647,3 +647,20 @@ def test_authoring_opens_no_connection_and_no_cube_server(
         assert rc == 0, applied["errors"]
     finally:
         socket.socket.connect = real  # type: ignore[method-assign]
+
+
+def test_apply_removes_the_staged_file_when_setting_its_mode_fails(
+    tmp_path, monkeypatch
+):
+    root = layered(tmp_path)
+    layer = CubeSemanticLayer(root, [ORDERS_FILE, CUSTOMERS_FILE])
+    edits = [_edit(layer, ORDERS_FILE, dump(dict(ORDERS, title="Orders, revised")))]
+
+    def refuse(*_args, **_kwargs):
+        raise PermissionError("mode change refused")
+
+    monkeypatch.setattr("os.chmod", refuse)
+    with pytest.raises(OSError):
+        layer.write_semantic_edits(edits)
+
+    assert not [p for p in root.rglob("*.dex") if p.is_file()]
