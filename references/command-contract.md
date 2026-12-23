@@ -2265,8 +2265,11 @@ default, or a filter or operator after it is refused. A key naming a location
   package's own tests among the extras), a default `days_back` is `unknown`,
   and one more warning names the release and the newest tested.
   The build's own pricing names its gaps in the same list (#1099):
-  `build_nodes` where a compiled node's dry run failed (the warning naming the
-  nodes and calling the total a partial floor stays), and `verification` where
+  `build_nodes` where a compiled node's dry run failed, or where a heuristic or
+  planner connector priced a node that reads a relation its catalog does not
+  list and no query plan sized (the warning naming the nodes and calling the total a partial floor
+  stays; pricing reads the dev namespace, so a relation a previous build left
+  there is listed), and `verification` where
   a `--verify` phase could not be priced upfront. `cost.estimate_quality` follows
   the list: `exact` becomes `approximate` (an `unknown` stays `unknown`), a total
   of zero becomes `unknown`, and neither is ever `exact`. `data.unpriced` stays the Elementary record and is absent
@@ -3649,8 +3652,10 @@ is every command but a `transform build` on a billed connector that left work ou
 of its estimate. A build names three kinds:
 
 - the Elementary package's hooks or tests (#1309);
-- `build_nodes`: compiled nodes the connector could not price, usually tests and
-  models whose inputs a cold dev target does not hold yet (#1099);
+- `build_nodes`: compiled nodes the connector could not price, or priced
+  without catalog metadata or a query plan's size for a relation they read,
+  usually tests and models
+  whose inputs a cold dev target does not hold yet (#1099, #1652);
 - `verification`: `--verify` statements that could not be priced before the
   build (#1099). They are priced again after the build against the confirmed
   reservation and offered if they do not fit.
