@@ -663,6 +663,8 @@ class PostgresAdapter:
 
     def _statement_estimate(self, sql: str) -> float:
         cost = self._plan_cost(sql)
+        # A plan found every relation it reads, in the source allowlist or not.
+        self.planned_last_estimate = cost is not None
         if cost is not None:
             return max(
                 cost * _BYTES_PER_PLANNER_PAGE / _SCAN_BYTES_PER_SECOND,

@@ -776,6 +776,10 @@ class TrinoAdapter:
 
     def _statement_seconds(self, sql: str) -> float:
         inputs = self._explain_io(sql)
+        # A plan that sized every input found it, in the source allowlist or not.
+        self.planned_last_estimate = bool(inputs) and all(
+            size is not None for _, size in inputs
+        )
         if inputs is None:
             # Almost always a build statement over a relation the build has not
             # created yet. Priced at the minimum, as every connector prices a

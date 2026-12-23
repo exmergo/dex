@@ -2932,6 +2932,214 @@ def test_a_redshift_node_is_priced_above_zero_or_named_unpriced(
         assert any("could not be priced" in n for n in estimate.notes)
 
 
+def _estimate_statements(build_mod, project, monkeypatch, adapter, statements):
+    nodes = {
+        f"model.p.{name}": {
+            "resource_type": "model",
+            "name": name,
+            "compiled_code": sql,
+            "config": {"materialized": "view"},
+        }
+        for name, sql in statements.items()
+    }
+    _write_manifest(project, nodes)
+    _compile_runner(
+        monkeypatch, project, {"results": [{"unique_id": uid} for uid in nodes]}
+    )
+    return build_mod.compile_estimate(project, adapter, target="dev")
+
+
+def test_a_postgres_plan_vouches_for_a_relation_outside_the_allowlist(
+    dbt_project_dir: Path, monkeypatch, fake_pg_connection
+):
+    from adapters.test_connect_postgres import make_adapter
+    from fakes.postgres import FakePostgresTable
+
+    from exmergo_dex_core.config import PostgresTarget
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+    fake_pg_connection.tables.append(
+        FakePostgresTable(
+            schema="raw",
+            name="orders",
+            columns=[("id", "bigint", True)],
+            total_bytes=1_000_000_000,
+        )
+    )
+
+    def plan_costs(sql: str):
+        if "missing" in sql:
+            raise RuntimeError('relation "shop.missing" does not exist')
+
+    fake_pg_connection.plan_costs = plan_costs
+    adapter = make_adapter(fake_pg_connection, target=PostgresTarget(schemas=["shop"]))
+    estimate = _estimate_statements(
+        build_mod,
+        dbt_project_dir,
+        monkeypatch,
+        adapter,
+        {"planned": "select id from raw.orders"},
+    )
+    assert estimate.complete is True
+    # A failed plan right after a good one falls back to the catalog check.
+    estimate = _estimate_statements(
+        build_mod,
+        dbt_project_dir,
+        monkeypatch,
+        adapter,
+        {
+            "a_planned": "select id from raw.orders",
+            "b_missing": "select id from shop.missing",
+        },
+    )
+    assert estimate.complete is False
+    (note,) = estimate.notes
+    assert note.startswith("1 node(s)")
+    assert "b_missing;" in note
+
+
+def test_a_trino_plan_vouches_only_for_inputs_it_sized(
+    dbt_project_dir: Path, monkeypatch, fake_trino_connection
+):
+    from adapters.test_connect_trino import make_adapter
+    from fakes.trino import FakeTrinoTable
+
+    from exmergo_dex_core.config import TrinoTarget
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+    fake_trino_connection.tables.append(
+        FakeTrinoTable(
+            catalog="memory",
+            schema="raw",
+            name="orders",
+            columns=[("id", "bigint", True)],
+            estimate_bytes=1_000_000_000,
+        )
+    )
+    adapter = make_adapter(
+        fake_trino_connection, target=TrinoTarget(catalogs=["memory.shop"])
+    )
+    estimate = _estimate_statements(
+        build_mod,
+        dbt_project_dir,
+        monkeypatch,
+        adapter,
+        {
+            "a_sized": "select id from memory.raw.orders",
+            "b_missing": "select id from memory.shop.missing",
+            "c_no_stats": "select id from pg.public.accounts",
+        },
+    )
+    assert estimate.excluded == ()
+    assert estimate.complete is False
+    (note,) = estimate.notes
+    assert note.startswith("2 node(s)")
+    assert "b_missing, c_no_stats;" in note
+
+
+def test_a_catalog_that_cannot_be_listed_keeps_the_prices_and_marks_them_a_floor(
+    dbt_project_dir: Path, monkeypatch
+):
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+    nodes = {
+        f"model.p.{name}": {
+            "resource_type": "model",
+            "name": name,
+            "compiled_code": "select 1 from shop.customers",
+            "config": {"materialized": "view"},
+        }
+        for name in ("a", "b")
+    }
+    _write_manifest(dbt_project_dir, nodes)
+    _compile_runner(
+        monkeypatch,
+        dbt_project_dir,
+        {"results": [{"unique_id": uid} for uid in nodes]},
+    )
+    listings = []
+
+    class UnlistableAdapter(_EstimatingAdapter):
+        paradigm = Paradigm.DB_LOAD
+        dialect = "postgres"
+
+        def list_objects(self):
+            listings.append(1)
+            raise RuntimeError("a configured schema names nothing")
+
+    estimate = build_mod.compile_estimate(
+        dbt_project_dir, UnlistableAdapter(), target="dev"
+    )
+    assert estimate.per_node == {"a": 10.0, "b": 10.0}
+    assert estimate.total == 20.0
+    assert estimate.complete is False
+    assert estimate.excluded == ()
+    assert len(listings) == 1
+
+
+def _snowflake_adapter(connection, **target):
+    from exmergo_dex_core.adapters.snowflake import SnowflakeAdapter
+    from exmergo_dex_core.config import SnowflakeTarget
+    from exmergo_dex_core.guards.cost_guard import CostGate
+
+    return SnowflakeAdapter(
+        connection=connection,
+        cost_gate=CostGate(
+            paradigm=Paradigm.COMPUTE_TIME,
+            ceiling=600.0,
+            session_ceiling=None,
+            session_spent=0.0,
+            confirmed=False,
+            connector="snowflake",
+            command="transform build",
+        ),
+        target=SnowflakeTarget(warehouse="DEX_WH", **target),
+        account="TESTORG-TESTACCT",
+        auth_method="named_connection:key_pair",
+        clock=connection.clock,
+        wall_clock=connection.clock.wall,
+    )
+
+
+def test_a_heuristic_estimate_names_nodes_over_relations_it_has_no_metadata_for(
+    dbt_project_dir: Path, monkeypatch, fake_sf_connection
+):
+    """A heuristic floors a relation it cannot find rather than refusing it, so
+    a cold target used to read as fully priced (#1652). A CTE is no relation."""
+
+    build_mod = importlib.import_module("exmergo_dex_core.transform.build")
+    queries = {
+        "warm": "select id from shop.public.customers",
+        "cte": "with c as (select id from shop.public.customers) select id from c",
+        "cold": "select id from shop.dev.stg_customers",
+        "half_cold": "select 1 from shop.public.customers, shop.dev.stg_customers",
+    }
+    nodes = {
+        f"model.p.{name}": {
+            "resource_type": "model",
+            "name": name,
+            "compiled_code": sql,
+            "config": {"materialized": "view"},
+        }
+        for name, sql in queries.items()
+    }
+    _write_manifest(dbt_project_dir, nodes)
+    _compile_runner(
+        monkeypatch,
+        dbt_project_dir,
+        {"results": [{"unique_id": uid} for uid in nodes]},
+    )
+    estimate = build_mod.compile_estimate(
+        dbt_project_dir, _snowflake_adapter(fake_sf_connection), target="dev"
+    )
+    # Every node keeps its price; the two cold ones make the total a floor.
+    assert set(estimate.per_node) == set(queries)
+    assert estimate.complete is False
+    assert estimate.excluded == ()
+    (note,) = estimate.notes
+    assert note.startswith("2 node(s)")
+    assert "cold, half_cold;" in note
+
+
 def test_compile_estimate_without_compile_artifacts_is_not_complete(
     dbt_project_dir: Path, monkeypatch
 ):
