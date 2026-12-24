@@ -443,3 +443,22 @@ def test_reconcile_follows_a_values_free_run(maintain_repo):
 
     assert rc == 0, payload
     assert "column_added" in {p["finding_code"] for p in payload["data"]["proposals"]}
+
+
+def test_a_finding_has_one_identity_in_the_mode_and_out_of_it(maintain_repo):
+    """Computed before anything is withheld, so a host that reads both modes
+    recognises the finding (#2046)."""
+
+    maintain_repo.snapshot()
+    _drift(maintain_repo)
+    for axis in ("schema", "volume"):
+        ids = []
+        for flags in ((), ("--values-free",)):
+            _, payload = maintain_repo.dex("maintain", axis, *flags)
+            ids.append({f["finding_id"] for f in payload["data"]["findings"]})
+        assert ids[0] and ids[0] == ids[1]
+
+    finding = _vendor_finding(element="fields['status']", semantic_model="sales")
+    (held,) = withhold_findings([finding])
+    assert "element" in held.data["withheld_fields"]
+    assert held.finding_id == finding.finding_id

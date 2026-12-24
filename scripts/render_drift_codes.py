@@ -12,9 +12,15 @@ def render(document: str) -> str:
     end = "<!-- drift-codes:end -->"
     before, rest = document.split(start)
     _, after = rest.split(end)
-    lines = [start, "", "| Category | Code | Meaning |", "|---|---|---|"]
+    lines = [
+        start,
+        "",
+        "| Category | Code | Meaning | Identity |",
+        "|---|---|---|---|",
+    ]
     lines.extend(
-        f"| {code.category} | `{code.value}` | {code.description} |"
+        f"| {code.category} | `{code.value}` | {code.description} "
+        f"| {', '.join(f'`{field}`' for field in code.identity) or 'one per report'} |"
         for code in DriftCode
     )
     return before + "\n".join([*lines, "", end]) + after

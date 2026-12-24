@@ -77,6 +77,12 @@ fingerprints of the dbt project and of the semantic layer.
 Sweeps every axis against the snapshot and returns one report ranked by blast
 radius. Read-only. `check` warns when the baseline looks stale.
 
+Every finding carries a `finding_id`: the same on the next run while the same
+divergence lasts, even as its counts, severity or wording move, and never shared
+by two findings in one report. Say "still open" or "new since the last check" by
+comparing it, not by comparing `detail`. `maintain verify` and
+`transform build --verify` findings carry one too.
+
 On MotherDuck, `maintain` reads the database live and priced by default: the
 schema and volume axes are free catalog reads, and the grain axis is offered
 with an estimate. A view has no catalog row count, so volume names it as not

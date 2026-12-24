@@ -805,3 +805,8 @@ expected claim set separately if your deployment requires specific declarations.
 For a full report, `maintain verify` uses the project's artifacts and reports
 `data.model_relations`. It can run dbt and remains unavailable in values-free
 mode. The CLI's `--target` remains development only.
+
+Each finding in that report, and in a drift report, carries a
+[`finding_id`](command-contract.md#finding-identity). Key a stored record on it to
+recognise the finding on the next run, beside the project, connector and target
+the run read.

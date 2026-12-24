@@ -1048,6 +1048,7 @@ _FINDING = (
         for key in (
             "axis",
             "code",
+            "finding_id",
             "identifier",
             "column",
             "severity",
