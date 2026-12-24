@@ -79,7 +79,8 @@ if TYPE_CHECKING:
     from ..adapters.project import ExploreProject, MaintainProject
     from ..dbt_project import ProjectDefinitions
     from ..engine import DexEngine
-    from ..transform.plans import PlanEdit
+    from ..transform.plans import PlanEdit, TransformPlan
+    from .drift import DriftReport
     from .reconcile import Proposal
     from .snapshot import SemanticLayer, TransformLayer
 
@@ -3108,6 +3109,11 @@ def reconcile(
         pii_overrides=pii_override_paths(engine.config.pii_overrides),
         placement=editable if isinstance(editable, PlacingProject) else None,
         definitions=definitions,
+        applied_plans=(
+            None
+            if view is None
+            else lambda: _applied_plans(engine, view.root, warnings)
+        ),
         reported=reported if left_out is not None else None,
     )
     warnings.extend(build_warnings)
@@ -3152,6 +3158,16 @@ def reconcile(
     if orchestration_findings:
         repaired = _reconcile_orchestration(
             engine, snap, orchestration_findings, intent, result, left_out
+        )
+    if any(p.covered is not None for p in result.proposals) and (
+        any(p.covered is None for p in result.proposals)
+        # What a selection left out has its own warning in `_answered`.
+        or (left_out is None and _drift_elsewhere(report, drift_class))
+    ):
+        result.warnings.append(
+            "`maintain snapshot` re-pins the whole baseline, so re-baselining the "
+            "drift the project already reflects also accepts every other finding in "
+            "the report: settle those first"
         )
     return _answered(engine, store, snap, result, chosen, left_out, edits, repaired)
 
@@ -3248,6 +3264,44 @@ def _answered(
     return result
 
 
+def _drift_elsewhere(report: DriftReport, drift_class: str | None) -> bool:
+    """Whether an axis this run was not asked about holds findings, which nothing
+    else in the result mentions."""
+
+    return drift_class is not None and any(
+        result.findings for axis, result in report.axes.items() if axis != drift_class
+    )
+
+
+def _applied_plans(
+    engine: DexEngine, project_root: str, warnings: list[str]
+) -> list[TransformPlan]:
+    """The plans applied to the project at ``project_root``.
+
+    They only name what absorbed a drift, so a store that holds no plans or cannot
+    read them costs the name and never the reconcile.
+    """
+
+    if engine.repo_root is None or not isinstance(engine.store, Store):
+        return []
+    try:
+        stored = engine.store.list_plans()
+    except Exception as exc:  # a host's own store may raise anything here
+        warnings.append(
+            f"the stored plans could not be read ({type(exc).__name__}), so drift "
+            "the project already reflects names no plan"
+        )
+        return []
+    project = Path(project_root).resolve()
+    return [
+        plan
+        for plan in stored
+        if plan.applied_at is not None
+        and plan.edit_target == "project"
+        and (Path(engine.repo_root) / plan.project_dir).resolve() == project
+    ]
+
+
 def _overlap(
     engine: DexEngine,
     store: MaintainStore,
@@ -3332,7 +3386,7 @@ def _overlap(
             also.update({i: str(result.plan_id) for i in answered})
             for finding in leads:
                 would_edit[finding.finding_id].update(
-                    declarations._declaring(str(finding.identifier))
+                    declarations.declared_in(str(finding.identifier))
                 )
 
     if source is not None and result.semantic_plan_id is not None:

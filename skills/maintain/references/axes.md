@@ -844,9 +844,22 @@ What the proposals say:
 - A dropped column the model's own logic still reads (`status as order_status`,
   `md5(status)`, a `where` on it) is advisory and names the use, since what that
   logic becomes is a decision. A model downstream that still reads the dropped
-  column is named in `warnings`. Drift the project already reflects (an applied
-  plan added the column) is advisory and stores no plan: re-run
-  `maintain snapshot` to baseline it.
+  column is named in `warnings`.
+- Drift the project already reflects is advisory and stores no plan: the proposal
+  carries `covered`, with the `model` that reflects it and one entry per finding
+  (`finding_code`, `column`, `path`, `plan_id`, `applied_at`). `plan_id` there is
+  the applied plan shown to have made the change: what it wrote reflects the
+  finding and the file it replaced did not. It is null for a hand edit, a
+  `select *` that carried the column all along, and a change made only in YAML
+  that existed before the plan, since `transform apply` keeps no earlier copy of
+  it. The proposal's own `plan_id` stays null, because there is nothing to apply.
+  A model under another name (`stg_github__observations`) counts when it is the
+  only one reading that source and reads nothing else, as does the model the
+  compiled manifest says builds the drifted relation; Dex never edits either from here. A possible rename
+  joins the entry when both of its columns are covered. Re-run `maintain snapshot`
+  to baseline it, then `maintain check` to replace the stored drift report before
+  reconciling again. The snapshot re-pins the whole baseline, so read the full
+  report and settle any other finding first.
 - `advisory`: the decision surfaced, at most backed by a test edit. It declines
   that test where the test would be wrong: if a model declares a composite grain
   covering the column, no column-level `unique` is proposed on it, and the warning
