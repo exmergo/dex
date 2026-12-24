@@ -155,6 +155,7 @@ def test_verify_runs_portable_checks_through_the_project_format(
         "join_contract",
         "unit",
         "additivity",
+        "range",
         "population",
         "parent_population",
         "temporal",

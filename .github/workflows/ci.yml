@@ -271,13 +271,14 @@ jobs:
       - name: The git under test
         run: git --version
       # Every test file that calls git, directly or through snapshot_series,
-      # commit_history or downstream_impact.
+      # commit_history, provenance or downstream_impact.
       - name: Tests that run git
         run: >-
           uv run --no-sync pytest -q
           tests/maintain/test_diagnose.py
           tests/maintain/test_diagnosis.py
           tests/maintain/test_commit_order.py
+          tests/maintain/test_provenance.py
           tests/transform/test_downstream_impact.py
           tests/test_manifest_paths.py
 

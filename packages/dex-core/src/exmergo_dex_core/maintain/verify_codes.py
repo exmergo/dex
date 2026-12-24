@@ -145,6 +145,7 @@ CODE_KINDS: Mapping[str, ClaimKind] = {
     "join_field_all_null": ClaimKind.JOINS,
     "join_field_newly_null": ClaimKind.JOINS,
     "grain_broken": ClaimKind.GRAIN,
+    "range_out_of_bounds": ClaimKind.RANGE,
     "unit_out_of_range": ClaimKind.UNIT,
     "additivity_contradicted": ClaimKind.ADDITIVITY,
     "population_contradicted": ClaimKind.POPULATION_FILTER,
@@ -241,6 +242,13 @@ def json_schema() -> dict[str, Any]:
     :class:`VerifyCheckCodes`; a test holds the published file to it."""
 
     generated = VerifyCheckCodes.model_json_schema(by_alias=True, mode="serialization")
+    # Readers tolerate added fields and claim kinds. The producer's Value
+    # models stay closed, including the values-free measurement allowlists.
+    for obj in (generated, generated["$defs"]["FindingCodes"]):
+        obj.pop("additionalProperties", None)
+    kind = generated["$defs"]["ClaimKind"]
+    kind.pop("enum")
+    kind["pattern"] = "^[a-z][a-z0-9_]*$"
     # `patternProperties` constrains only the keys that match it: closed, so a
     # key that is no code is refused rather than accepted with any value.
     finding = generated["$defs"]["FindingCodes"]["properties"]
@@ -528,7 +536,12 @@ def _measured(
         return CheckStatus.UNCHECKED, _code(
             reasons[0] if reasons else None, "not_measured"
         )
-    if kind in (ClaimKind.UNIT, ClaimKind.ADDITIVITY, ClaimKind.POPULATION_FILTER):
+    if kind in (
+        ClaimKind.RANGE,
+        ClaimKind.UNIT,
+        ClaimKind.ADDITIVITY,
+        ClaimKind.POPULATION_FILTER,
+    ):
         fact_class = VERIFY_CLASS[kind]
         measured = {
             (m.lower(), c, col) for m, c, col in evidence.get("facts_measured") or ()

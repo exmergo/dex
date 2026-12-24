@@ -136,6 +136,22 @@ not a substitute for checking warehouse drift.
 
 </Accordion>
 
+## Check what the baseline was taken at
+
+Commit your project changes, take the snapshot, then commit
+`.dex/snapshot.json`. The baseline then names a commit that holds exactly the
+project it measured. Every drift command reports it under `data.baseline`:
+
+- **`revision`** is the commit that was checked out, and the project files it did
+  not hold. A `different` commit is normal and carries no warning: committing the
+  snapshot itself makes a new commit.
+- **`configuration`** is a digest of the settings that decide what a check reads,
+  such as the source allowlist. When it is `different`, a warning says which part
+  changed, because tables can then read as added or dropped that nobody touched.
+
+A baseline from an earlier release reads `not_recorded`. Take a new snapshot from
+a known-good state to record both.
+
 ## Check what Dagster runs
 
 With `orchestration.vendor: dagster` set, the schedule is part of what Dex checks:

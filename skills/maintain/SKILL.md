@@ -564,6 +564,14 @@ is not described here.
   against one reference. See the README's "What to commit in `.dex/`" for
   what else in `.dex/` is safe to commit and what must stay out on a
   private-data repo.
+- Commit the project before you snapshot, then commit the snapshot. The baseline
+  records the commit it was taken at and names the project files that commit does
+  not hold (`data.baseline.revision`); relay `uncommitted_changes: true`.
+- When a drift command reports `data.baseline.configuration.status: different`,
+  say so before any finding: the source allowlist, the target or the project
+  settings changed since the baseline, so tables or definitions can read as added
+  or dropped that nobody touched. `not_recorded` and `unchecked` are not a match.
+  A `different` `revision` alone is normal.
 - Never snapshot a state that is already drifted: `check` would then mask the
   very drift that matters. To accept a change as the new normal, re-run
   `explore map` first, then `maintain snapshot`.

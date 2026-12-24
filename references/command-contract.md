@@ -893,7 +893,11 @@ dex maintain snapshot [--project-only]
                                      and per column) is fingerprinted as one hash per field, counted in
                                      transform_layer.declared_model_count;
                                      allowed in values-free mode, where the baseline is stored with
-                                     no value read from a table (data.baseline.values: none)
+                                     no value read from a table (data.baseline.values: none);
+                                     records the commit checked out, the project files it does not
+                                     hold, and a digest of the configuration that decides what a
+                                     check reads (data.baseline.revision|configuration), which every
+                                     drift command compares with now
 dex maintain check                -> sweep every drift axis vs the snapshot; ranked report (read-only;
                                      two-phase on billed connectors: free axes now, one estimate for scans)
   [<objects>]                        narrows every axis; a relation named here is checked whatever it is
@@ -3388,6 +3392,84 @@ honored or named in an error, never dropped. `--project` and `--dataset` are
 BigQuery vocabulary and error on any other connector; DuckDB has no namespace to
 scope and refuses all three (its target is `--path`).
 
+## Baseline provenance
+
+A baseline records what it was taken at, so a difference that comes from another
+revision or another configuration can be told from drift (#2050). `maintain snapshot`
+returns the record under `data.baseline`. `maintain check`, `schema`, `volume`, `grain`
+and `semantic` return it held to the current state:
+
+```json
+{
+  "revision": {
+    "commit": "3f0137203f4c...", "uncommitted_changes": true,
+    "uncommitted_file_count": 1, "uncommitted_files": ["models/stg_orders.sql"],
+    "reason": null,
+    "status": "different", "status_reason": null,
+    "current": {"commit": "c3012b4d9a1e...", "uncommitted_changes": false,
+                "uncommitted_file_count": 0, "uncommitted_files": [], "reason": null}
+  },
+  "configuration": {
+    "digest": "sha256:9d1c...", "reason": null,
+    "status": "different", "status_reason": null, "differs": ["warehouse"],
+    "current": {"digest": "sha256:41aa...", "reason": null}
+  }
+}
+```
+
+| `status` | Meaning |
+|---|---|
+| `same` | Both sides are known and equal. For a revision, the same commit with no uncommitted project file on either side |
+| `different` | Both sides are known and differ. A different configuration also adds a warning; a different commit never does, since committing the baseline makes a new one |
+| `not_recorded` | The baseline was written before Dex recorded it. Never read it as a match |
+| `unchecked` | One side is not known, and `status_reason` says why: one of the reasons below, `uncommitted_changes`, or `other_digest_version` (the baseline's digest covers another list of settings) |
+
+**The revision** is the commit checked out where the project is.
+`uncommitted_changes` says whether that commit does not hold the project as the baseline
+fingerprinted it, and `uncommitted_files` names up to 25 of the files. Only files a
+baseline fingerprints count: `dbt_project.yml`, `packages.yml`, `dependencies.yml`, the
+SQL, YAML and CSV files in the dbt project's configured folders, the files a native
+semantic layer lists, `dex_schedule.yml` and each `defs.yaml`. One counts when it
+differs from the commit, staged or not, when it was deleted, and when `git` does not
+track it, ignored files included. `profiles.yml` never counts, because it is often kept
+out of `git` on purpose. The commit that stored `snapshot.json`, which
+`maintain diagnose` reads, is a different and later one.
+
+A field that cannot be read is `null` with a `reason`: `not_recorded`, `no_repo_root`,
+`not_a_repository`, `no_commit`, `git_unavailable`, `no_project`,
+`project_files_not_read` (a project format other than dbt, on a command that reads no
+project layer), `project_files_unreadable`, `several_repositories` (the dbt project and
+the other configured files are in different repositories, so one commit cannot stand for
+both) or `commit_changed` (another commit was checked out while the snapshot read the
+project).
+
+**The configuration** is a digest over two parts:
+
+- **`warehouse`**: the connector; the target's path, project, location, account, host,
+  port, database, workgroup, cluster, region and named connection, profile or service;
+  MotherDuck's `read_from` and `mirror`; the source allowlist, MotherDuck's too where a
+  local mirror serves the read; and
+  `maintain.grain_min_rows`. `--scope`, `--dataset`, `--project` and `--path` count as
+  what they put in force for the command.
+- **`project`**: `project.format` and its options, `dbt_project_dir`, `semantic.vendor`
+  and the settings that name its files, and, with orchestration on, the settings the
+  schedule is derived from and `instance.url`.
+
+The digest is over the settings as Dex reads them, so a comment, the order of keys or
+the order of an allowlist does not change it. A DuckDB path inside the repository is
+taken from its root, so two checkouts agree. Everything else is left out, including
+budgets, prices, compute, user names, the dev and prod namespaces, PII overrides and the
+profiling settings.
+
+`maintain snapshot --project-only` keeps the warehouse part, which describes the side it
+carries forward, and renews the project part and the revision. Over a baseline that
+recorded no configuration, the digest is `null` with `carried_part_not_recorded`.
+
+Two limits. Connection details found outside the configuration, such as `PGHOST`, are
+not in the digest. And the digest is of the configuration when the snapshot was taken:
+after changing the allowlist or the target, run `explore map` before `maintain snapshot`,
+or the baseline pins tables mapped under the earlier one.
+
 ## Maintain finding codes
 
 Use `code` to route built-in findings in `data.findings` and
@@ -3649,6 +3731,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Project verification | `join_field_all_null` | A field supplied by a join is entirely null. | `identifier`, `column` |
 | Project verification | `join_field_newly_null` | A joined field is entirely null after a previous profile found values. | `identifier`, `column` |
 | Declared facts and history | `additivity_contradicted` | A declared additive measure behaves like a balance or running total. | `identifier`, `column` |
+| Declared facts and history | `range_out_of_bounds` | Non-null rows fall outside a declared range. | `identifier`, `column` |
 | Declared facts and history | `unit_out_of_range` | A fraction falls outside 0 to 1, or all observed percentages fall within 0 to 1 and may use the wrong scale. | `identifier`, `column` |
 | Declared facts and history | `population_contradicted` | Rows violate a declared population filter. | `identifier`, `column`, `data.includes`, `data.excludes` |
 | Declared facts and history | `parent_population_missing` | Expected parent keys are absent from the model. | `identifier` |

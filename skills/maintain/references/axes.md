@@ -57,6 +57,17 @@ fingerprints of the dbt project and of the semantic layer.
   axis that reads it warns when that release is not the running one, because
   drift measured across an engine change can reflect the engine as well as the
   warehouse. Re-running `maintain snapshot` re-pins it at the running release.
+- The baseline records what it was taken at. `data.baseline.revision` is the commit
+  checked out, whether project files were uncommitted, and which
+  (`uncommitted_files`, up to 25, with the full `uncommitted_file_count`). Only
+  files the baseline fingerprints count, so a README or a database file never does.
+  `data.baseline.configuration` is a digest of the settings that decide what a check
+  reads. Where one cannot be read it is `null` with a `reason`.
+- Every drift command compares both with now: `status` is `same`, `different`,
+  `not_recorded` (a baseline from before they were recorded) or `unchecked` with a
+  `status_reason`. `configuration.differs` names the part, `warehouse` or `project`,
+  and a warning says what it can do to the findings. `--project-only` keeps the
+  warehouse part, so a changed allowlist still reads as different after it.
 - `--project-only` refreshes the transform and semantic fingerprints without
   opening the warehouse, carrying the existing `warehouse` block,
   `warehouse_from`, and `cache_updated_at` forward. It requires an existing
@@ -1053,3 +1064,11 @@ that no metric downstream reads the column.
 
 On DuckDB there is no gate, so `verify` measures every count and its findings
 come back `exact`.
+
+### Declared column ranges
+
+`maintain verify` reports `range_out_of_bounds` with `out_of_range_rows`
+and `non_null_count` for each violated numeric or DATE range. Empty and
+all-NULL inputs provide no evidence. Check notes for incompatible types.
+`maintain coverage` credits `dex_range` only for matching endpoints and
+inclusivity. A fraction check remains a separate fact.
