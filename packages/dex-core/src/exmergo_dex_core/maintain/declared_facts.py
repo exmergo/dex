@@ -614,7 +614,13 @@ def prepare(
                 probe, live, adapter.dialect, prepared, pii_overrides
             )
         if model.not_future:
-            not_future_mod.write_probe(probe, live, adapter.dialect, prepared)
+            not_future_mod.write_probe(
+                probe,
+                live,
+                adapter.dialect,
+                prepared,
+                pricing=live_identifiers is None,
+            )
         if probe.statements():
             prepared.probes.append(probe)
     return prepared

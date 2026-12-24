@@ -223,6 +223,21 @@ def test_a_column_that_cannot_be_judged_is_unchecked_and_never_a_pass(
     assert any("not_future on fct.t was not checked" in note for note in result.notes)
 
 
+def test_a_column_whose_type_cannot_be_read_is_never_guessed():
+    from types import SimpleNamespace
+
+    rule = nf.NotFutureRule("t", "UTC")
+    model = SimpleNamespace(model="fct", not_future=(rule,), declared_types=())
+    prepared = facts_mod.Prepared(dropped={"not_future": []})
+    probe = SimpleNamespace(model=model, identifier="w.main.fct", not_future=None)
+    nf.write_probe(probe, None, "duckdb", prepared)
+    assert probe.not_future is None
+    assert prepared.not_future_unwritten[("fct", "t")][0] == "type_unread"
+    # Before the build the statement is only priced, so it is written.
+    nf.write_probe(probe, None, "duckdb", prepared, pricing=True)
+    assert probe.not_future is not None
+
+
 def test_a_missing_column_and_a_declined_scan_are_unchecked(tmp_path: Path):
     missing = _run(tmp_path, {"gone": _rule()}, _table("now()"))
     assert missing.not_future[0]["reason_code"] == "column_missing"

@@ -241,12 +241,19 @@ _RECORD_AXES = (
 )
 
 
+def _not_future_key(column: Any) -> str:
+    """What stands for one column's ``not_future`` where a join's label would."""
+
+    return f"not_future:{str(column or '').lower()}"
+
+
 def unchecked_keys(verification: Mapping[str, Any]) -> list[str]:
     """``axis|model|join`` for every per-model check a sweep left unchecked.
 
     ``verification`` is a sweep's payload. A join record keys on its join, so
-    another join on the same model that was measured still counts as checked;
-    the other records key on the model.
+    another join on the same model that was measured still counts as checked,
+    and a ``not_future`` record on its column, for the same reason; the other
+    records key on the model.
     """
 
     keys: list[str] = []
@@ -255,6 +262,8 @@ def unchecked_keys(verification: Mapping[str, Any]) -> list[str]:
             if not isinstance(record, Mapping) or record.get("status") != "unchecked":
                 continue
             join = record.get("join") if kind == "join_coverage" else None
+            if kind == "not_future":
+                join = _not_future_key(record.get("column"))
             keys.append(f"{axis}|{record.get('model') or ''}|{join or ''}")
     contract = verification.get("column_contract") or {}
     keys.extend(
@@ -529,13 +538,17 @@ def _left_unchecked(finding: Any, identifier: str, baseline: Baseline) -> bool:
     """Whether the baseline swept the model and left this one check unrun.
 
     A column-contract finding is a ``build`` finding with a ``column_`` code; a
-    join finding matches its own join, or a record that named none.
+    join finding matches its own join, or a record that named none; a
+    ``future_values`` finding matches its own column's record only.
     """
 
     axis = str(_value(finding, "axis") or "")
     code = str(_value(finding, "code") or "")
     if axis == "build" and not code.startswith("column_"):
         return False
+    if code == "future_values":
+        rule = _not_future_key(_value(finding, "column"))
+        return f"{axis}|{identifier}|{rule}" in baseline.unchecked
     data = _value(finding, "data") or {}
     join = data.get("join") if isinstance(data, Mapping) else None
     keys = {f"{axis}|{identifier}|"}

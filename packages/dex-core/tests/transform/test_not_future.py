@@ -210,6 +210,39 @@ def test_an_unread_type_with_no_zone_warns(
     assert "its type could not be read" in str(planned["warnings"])
 
 
+def test_a_shared_rule_does_not_reach_a_version_that_states_its_own_column():
+    from exmergo_dex_core.transform.declarations import _check_not_future
+
+    own = {"timezone": "UTC"}
+
+    def files(v1_columns: list) -> dict[str, str]:
+        entry = {
+            "name": "m",
+            "latest_version": 2,
+            "columns": [{"name": "at"}],
+            "versions": [{"v": 1, "columns": v1_columns}, {"v": 2}],
+        }
+        return {
+            "models/m.yml": yaml.safe_dump({"version": 2, "models": [entry]}),
+            "models/m_v1.sql": "select cast(now() as date) as at",
+            "models/m_v2.sql": "select cast(now() as timestamp) as at",
+        }
+
+    column = {"role": "time", "not_future": True}
+    [shared] = parse_declarations([{"model": "m", "columns": {"at": column}}])
+
+    def check(v1_columns: list) -> list[str]:
+        return _check_not_future(shared, files(v1_columns), "models/m_v2.sql", None)
+
+    dex = {"role": "time", "not_future": own}
+    stated = {"name": "at", "config": {"meta": {"dex": dex}}}
+    excluded = {"include": "all", "exclude": ["at"]}
+    assert check([excluded, stated]) == []
+    assert check([excluded]) == []
+    with pytest.raises(DeclarationError, match=r"m\.v1\.at"):
+        check([{"include": "all"}])
+
+
 # --- the macro file, and its expressions against maintain verify's ----------------
 
 
@@ -357,8 +390,9 @@ def _dbt(tmp_path: Path, models: dict[str, tuple[str, dict]], clock: str | None 
         )
     entries = []
     for name, (select, arguments) in models.items():
+        kind = "ephemeral" if name.startswith("ephemeral") else "view"
         (project / "models" / f"{name}.sql").write_text(
-            f"{{{{ config(materialized='view') }}}}\n{select}\n", encoding="utf-8"
+            f"{{{{ config(materialized='{kind}') }}}}\n{select}\n", encoding="utf-8"
         )
         tests = [{NAME: {"arguments": arguments}}]
         entries.append({"name": name, "columns": [{"name": "t", "data_tests": tests}]})
@@ -402,6 +436,7 @@ def test_dbt_counts_the_rows_past_the_clock_and_errors_where_it_cannot_judge(
             "past_tolerance": (ahead, {"tolerance_seconds": 299}),
             "zoneless_date": ("select current_date as t", {}),
             "text": ("select 'tomorrow' as t", {}),
+            "ephemeral_date": ("select current_date as t", {"timezone": "UTC"}),
             "bad_zone": ("select now() as t", {"timezone": "UTC' or 1=1"}),
         },
     ) == {
@@ -412,6 +447,7 @@ def test_dbt_counts_the_rows_past_the_clock_and_errors_where_it_cannot_judge(
         "past_tolerance": ("fail", 1),
         "zoneless_date": ("error", 0),
         "text": ("error", 0),
+        "ephemeral_date": ("error", 0),
         "bad_zone": ("error", 0),
     }
 

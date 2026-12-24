@@ -17,8 +17,9 @@
   is an instant, which `timezone` does not change.
 
   The test reads the column's type from the relation's metadata. A column that
-  is no date or timestamp is an error. Where the metadata read finds nothing (an
-  ephemeral model), the column is read as an instant.
+  is no date or timestamp is an error, and so is one whose type cannot be read (an
+  ephemeral model builds no relation to read it from): a date and an instant are
+  held to different limits, so neither is guessed.
 
   Counts only: the test returns at most one row, holding the count, so a stored
   or sampled failing row keeps nothing from the column.
@@ -78,6 +79,12 @@
     {{ exceptions.raise_compiler_error(
         "dex_not_future: the declaration names column '" ~ bare ~ "', which "
         ~ model ~ " does not have"
+    ) }}
+{%- elif execute -%}
+    {{ exceptions.raise_compiler_error(
+        "dex_not_future: the type of " ~ model ~ "." ~ bare ~ " could not be read, "
+        ~ "so it cannot be held to the clock; an ephemeral model builds no "
+        ~ "relation to read it from, so declare not_future on a model that does"
     ) }}
 {%- else -%}
     {%- set name = adapter.quote(bare) -%}

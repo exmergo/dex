@@ -62,6 +62,9 @@ CLASS = "not_future"
 #: Why a declared rule on a date column was not measured.
 TIMEZONE_MISSING = "timezone_missing"
 
+#: Why a rule was not measured where the relation's columns could not be read.
+TYPE_UNREAD = "type_unread"
+
 #: The zone a timestamp with none is read in where the declaration names none.
 DEFAULT_ZONE = "UTC"
 
@@ -188,9 +191,14 @@ def write_probe(
     live: dict[str, tuple[str, str]] | None,
     dialect: str,
     prepared: Prepared,
+    *,
+    pricing: bool = False,
 ) -> None:
     """Write the statement counting every declared column's future rows, or
-    record why a column gets none. Free: the columns were already read."""
+    record why a column gets none. Free: the columns were already read.
+
+    ``pricing`` is before the build, when no type can be read yet: the
+    statement is written to be priced, never run."""
 
     from ..guards.sql_guard import assert_select_only
 
@@ -222,6 +230,14 @@ def write_probe(
                 rule,
                 NOT_TEMPORAL,
                 f"the column is {data_type}, not a date or timestamp",
+            )
+            continue
+        if kind == "unknown" and not pricing:
+            unwritten(
+                rule,
+                TYPE_UNREAD,
+                "the column's type could not be read, so how it compares with the "
+                "clock is not known",
             )
             continue
         if kind == "date" and rule.timezone is None:

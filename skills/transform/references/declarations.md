@@ -924,8 +924,9 @@ columns:
 
 dbt's `failures` is the number of rows later than the limit, the `future_rows`
 of `maintain verify`'s `future_values`, and the test returns that count and
-never a value. A date column with no `timezone`, and a column that is no date or
-timestamp, error rather than passing.
+never a value. A date column with no `timezone`, a column that is no date or
+timestamp, and a column whose type cannot be read (an ephemeral model builds no
+relation to read it from) error rather than passing.
 
 Where the zone or the tolerance changes, the plan retires the listed test for
 the old rule beside the new one, `retired` (`reason: not_future_changed`), on
@@ -1870,7 +1871,7 @@ Each declared rule gets a record under `data.not_future` (`maintain verify`, and
 `timezone` and `tolerance`, `rows`, `non_null_count`, `future_rows`, and a
 `status` of `satisfied`, `contradicted` (with `finding: future_values`),
 `not_applicable` (`no_rows` or `all_null`: no value to judge) or `unchecked` with
-a `reason_code` (`timezone_missing` for a date with no zone, `not_temporal`,
+a `reason_code` (`timezone_missing` for a date with no zone, `type_unread`, `not_temporal`,
 `column_missing`, `probe_refused`, `scan_offered`). The check is two `COUNT`s per
 declared column, on a column that looks like personal data too. With
 `declarations.render_tests` on, the rule also renders

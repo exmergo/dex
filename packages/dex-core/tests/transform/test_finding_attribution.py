@@ -640,3 +640,21 @@ def test_every_unattributed_high_finding_reaches_completion():
     assert [(u.model, u.reason) for u in completion.unverified] == [
         ("int_orders", "unattributed_high_finding")
     ]
+
+
+def test_an_unchecked_not_future_covers_its_own_column_only():
+    """One date column left unchecked says nothing about a timestamp the same
+    sweep measured, nor about the model's other declared facts."""
+
+    unchecked = {"model": "fct_orders", "column": "Day", "status": "unchecked"}
+    measured = {"model": "fct_orders", "column": "at", "status": "satisfied"}
+    keys = attr.unchecked_keys({"not_future": [unchecked, measured]})
+    baseline = _baseline(unchecked=frozenset(keys))
+
+    def judged(code: str, column: str):
+        finding = _finding("fct_orders", code=code, axis="declaration", column=column)
+        return attr.classify(finding, baseline, None).attribution
+
+    assert judged("future_values", "day") == "unattributed"
+    assert judged("future_values", "at") == "introduced"
+    assert judged("unit_out_of_range", "share") == "introduced"

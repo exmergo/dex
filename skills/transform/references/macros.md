@@ -153,7 +153,8 @@ where `declarations.render_tests` turns it on. A declaration plan adds it for
 you; this command scaffolds or diffs it on its own. It takes an optional
 `timezone` and `tolerance_seconds`, and fails with the count of rows later than
 the warehouse's clock plus the tolerance, never a value. A date column with no
-`timezone`, or a column that is no date or timestamp, is a compile error. Two
+`timezone`, a column that is no date or timestamp, or one whose type cannot be
+read (an ephemeral model) is a compile error. Two
 pieces are dispatched on their own, the expressions `maintain verify` sends:
 `<adapter>__dex_not_future_clock()` and `<adapter>__dex_not_future_limit(clock,
 kind, timezone, tolerance)`. A project overrides one warehouse with either, or

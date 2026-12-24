@@ -1657,7 +1657,9 @@ def _check_not_future(
             for name, fields in prior.items()
         }
         for name, column in declaration.columns.items():
-            if column.not_future is not None:
+            if column.not_future is not None and _reaches(
+                declaration.model, label, name, files
+            ):
                 rules[name.lower()] = (name, column.not_future)
         for name, rule in rules.values():
             if rule is None or rule.timezone is not None:
@@ -1686,6 +1688,24 @@ def _check_not_future(
                     "timestamp with no zone is read as UTC"
                 )
     return warnings
+
+
+def _reaches(model: str, label: str, column: str, files: Mapping[str, str]) -> bool:
+    """Whether what a declaration of ``model`` states on ``column`` reaches
+    ``label``: a shared entry's column reaches a version only where the version
+    inherits it, not where it excludes it or states its own."""
+
+    base, version = mv.split_label(label)
+    if version is None or mv.split_label(model)[1] is not None:
+        return True
+    versioned = mv.lookup(mv.cached_version_map(files), base)
+    item = versioned.version(version) if versioned is not None else None
+    if versioned is None or item is None:
+        return True
+    if any(c["name"].lower() == column.lower() for c in mv.own_columns(item.item)):
+        return False
+    shared = {**versioned.entry, "columns": [{"name": column}]}
+    return bool(mv.inherited_columns(shared, item.item))
 
 
 def _yaml_column_role(files: Mapping[str, str], model: str, column: str) -> str | None:
