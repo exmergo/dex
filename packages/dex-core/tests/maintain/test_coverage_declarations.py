@@ -300,6 +300,30 @@ def test_a_freshness_is_checked_by_verify_and_by_its_generated_test() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "checked_by"),
+    [
+        ({"timezone": "Europe/Rome", "tolerance_seconds": 300}, "both"),
+        # Each permits a value the declaration forbids, or the reverse.
+        ({"timezone": "UTC", "tolerance_seconds": 300}, "dex_verify"),
+        ({"timezone": "Europe/Rome", "tolerance_seconds": 600}, "dex_verify"),
+        ({}, "dex_verify"),
+    ],
+)
+def test_a_not_future_is_credited_only_to_a_test_of_the_same_rule(
+    kwargs: dict, checked_by: str
+) -> None:
+    rule = {"timezone": "Europe/Rome", "tolerance": "5m"}
+    out = _run(
+        _manifest(
+            [_model("m", columns={"at": {"role": "time", "not_future": rule}})],
+            [_test("dex_not_future", "m", "at", kwargs=kwargs)],
+        )
+    )
+    fact = _fact(out, "not_future", "at")
+    assert (fact["checked_by"], fact["verify"]) == (checked_by, ["future_values"])
+
+
 def test_a_deadline_is_checked_by_verify_and_by_its_elementary_test() -> None:
     # A daily deadline (#1486) is its own fact: verify's deadline_missed, and
     # the data_freshness_sla monitors.vendor writes, at the same time and zone.

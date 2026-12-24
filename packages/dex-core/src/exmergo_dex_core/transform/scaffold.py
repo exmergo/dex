@@ -99,6 +99,12 @@ MACRO_ASSETS: dict[str, str] = {
         "declaration plan adds "
         "it where the project lacks it"
     ),
+    "dex_not_future": (
+        "the generic test a time column declared not_future renders (#2053): "
+        "fails with the count of rows later than the warehouse's clock plus the "
+        "declared tolerance, a date read in the declared time zone, never a "
+        "value; a declaration plan adds it where the project lacks it"
+    ),
     "dex_continuity": (
         "the generic test a time column's declared continuity renders (#1461): "
         "fails with the count of gaps, runs of empty buckets at the declared "
