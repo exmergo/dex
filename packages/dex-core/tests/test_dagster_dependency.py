@@ -23,7 +23,7 @@ from exmergo_dex_core.dagster_dependency import (
 from exmergo_dex_core.envelope import Reason, reason_for
 from exmergo_dex_core.errors import DexError
 
-UV_INSTALL = 'uv tool install "exmergo-dex-core[duckdb]"'
+UV_INSTALL = 'uv tool install "exmergo-dex-core[duckdb,dagster]"'
 INSTALL = 'pip install "exmergo-dex-core[dagster]"'
 
 
