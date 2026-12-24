@@ -13,7 +13,12 @@ from exmergo_dex_core.cache import ColumnProfile, Dataset, Relationship
 from exmergo_dex_core.engine import DexEngine
 from exmergo_dex_core.errors import PrerequisiteError
 from exmergo_dex_core.maintain import snapshot as snapshot_mod
-from exmergo_dex_core.maintain.drift import DriftFinding, DriftReport, schema_drift
+from exmergo_dex_core.maintain.drift import (
+    DriftFinding,
+    DriftReport,
+    rank_findings,
+    schema_drift,
+)
 from exmergo_dex_core.maintain.withheld import withhold_findings
 from exmergo_dex_core.results import to_envelope
 from exmergo_dex_core.values_free import ResultMode, ValuesFreeError, withheld_type
@@ -462,3 +467,23 @@ def test_a_finding_has_one_identity_in_the_mode_and_out_of_it(maintain_repo):
     (held,) = withhold_findings([finding])
     assert "element" in held.data["withheld_fields"]
     assert held.finding_id == finding.finding_id
+
+
+def test_findings_that_differ_only_in_what_is_withheld_are_both_kept():
+    """A provider's own code, whose two findings share an identity: withholding
+    makes them read alike, and neither may be dropped for it."""
+
+    pair = [
+        DriftFinding(
+            axis="schema",
+            code="external_check",
+            identifier="warehouse.main.orders",
+            detail=f"rule {rule}",
+            data={"rule": rule},
+        )
+        for rule in ("a", "b")
+    ]
+    ids = [f.finding_id for f in rank_findings(pair)]
+    held = rank_findings(withhold_findings(pair))
+    assert held[0].detail == held[1].detail
+    assert [f.finding_id for f in held] == ids and len(set(ids)) == 2

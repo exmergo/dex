@@ -3407,7 +3407,9 @@ refusal reasons have separate vocabularies.
 Every finding in `data.findings` and `data.axes.<axis>.findings`, and every one
 `maintain verify` and `transform build --verify` report, carries a `finding_id`.
 Use it to recognise a finding already reported, to date when it was first seen,
-and to close its record when a run that checked the same scope no longer returns it.
+and to close its record when a run that checked the same scope and axes no longer
+returns it. On a billed connector an unconfirmed `maintain check` leaves the
+scanning axes out, so their findings are absent from it, not gone.
 
 - It stays the same while the divergence lasts, on the CLI and in Python, in and
   out of values-free mode, whatever happens to the finding's size, severity or
@@ -3433,9 +3435,10 @@ In the Identity column, a list of names is compared without regard to order, and
 `finding_id` is an opaque string: compare it, do not parse it. What it is computed
 from is as stable as the codes are, and changing it for a published code is a
 breaking change under the rule above. A code outside the table is identified by
-`identifier` and `column`, and two such findings that agree on both are numbered
-in the order they were detected; a semantic provider that needs more sets
-`finding_id` on the finding itself.
+`identifier` and `column`. Two such findings that agree on both are numbered in
+the order they were detected (`-2`, `-3`), which keeps them apart in one report
+only: when the first is repaired, the next takes its number. A semantic provider
+whose findings have to be followed across runs sets `finding_id` on them itself.
 
 ### The codes
 

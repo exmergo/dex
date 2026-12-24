@@ -80,7 +80,9 @@ radius. Read-only. `check` warns when the baseline looks stale.
 Every finding carries a `finding_id`: the same on the next run while the same
 divergence lasts, even as its counts, severity or wording move, and never shared
 by two findings in one report. Say "still open" or "new since the last check" by
-comparing it, not by comparing `detail`. `maintain verify` and
+comparing it, not by comparing `detail`, and only against the last run that
+covered the same scope and axes: an unconfirmed check on a billed connector has
+not looked at the scanning ones. `maintain verify` and
 `transform build --verify` findings carry one too.
 
 On MotherDuck, `maintain` reads the database live and priced by default: the
