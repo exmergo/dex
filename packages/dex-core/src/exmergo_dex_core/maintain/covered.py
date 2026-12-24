@@ -13,11 +13,13 @@ the column all along are none of them credited.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
+import sqlglot
 from pydantic import BaseModel, Field
+from sqlglot import exp
 
 from ..dbt_project import (
     DbtProjectView,
@@ -27,6 +29,7 @@ from ..dbt_project import (
     yaml_documents,
 )
 from ..edits import EditOp
+from ..references import JINJA_PLACEHOLDER, blank_jinja
 from ..transform.rewrite import (
     RewriteError,
     SqlRewrite,
@@ -181,30 +184,35 @@ class PlanHistory:
         return entry
 
 
-def sole_reader(view: DbtProjectView, identifier: str) -> str | None:
+def sole_reader(
+    view: DbtProjectView, identifier: str, known: Iterable[str] = ()
+) -> str | None:
     """The path of the one model that reads the source ``identifier``, and nothing
     else, or ``None``.
 
-    A ``source()`` is matched by the schema and identifier its YAML declares, so a
-    same-named table in another schema is not taken for it. A schema written in
-    Jinja, or a source no YAML declares, cannot be matched, and one such reader of
-    the table name leaves the answer open. A model that joins another relation is
-    not taken either: a column of that name may be the other side's.
+    A ``source()`` is matched by the database, schema and identifier its YAML
+    declares, so a same-named table elsewhere is not taken for it. What cannot be
+    matched leaves the answer open: a name written in Jinja, a source no YAML
+    declares, or no declared database where ``known``, the warehouse's relations,
+    holds that schema and table in more than one. A model that reads another
+    relation is not taken either: a column of that name may be the other side's.
     """
 
     parts = identifier.lower().split(".")
     if len(parts) < 2:
         return None
-    schema, table = parts[-2], parts[-1]
+    database = parts[-3] if len(parts) > 2 else None
+    schema, table = parts[-2:]
+    twins = {
+        name.lower() for name in known if name.lower().split(".")[-2:] == parts[-2:]
+    }
     declared = _source_relations(view)
     root = Path(view.root)
-    readers: list[tuple[str, int]] = []
+    readers: list[tuple[str, str]] = []
     for path, source in sorted(view.files.items()):
         if not path.endswith(".sql") or path_family(root, path, view) != "model":
             continue
-        calls = [c for c in jinja_calls(source.content) if c.callee in _RELATION_CALLS]
-        matched = False
-        for call in calls:
+        for call in jinja_calls(source.content):
             if call.callee != "source":
                 continue
             name = tuple(call.args[:2])
@@ -215,36 +223,97 @@ def sole_reader(view: DbtProjectView, identifier: str) -> str | None:
                 if (name[1] or "").lower() == table:
                     return None
                 continue
-            if relation[1] != table:
+            if relation.table != table:
                 continue
-            if relation[0] is None:
+            if "{" in relation.schema or "{" in relation.database:
                 return None
-            matched = matched or relation[0] == schema
-        if matched:
-            readers.append((path, len({(c.callee, c.args) for c in calls})))
-    if len(readers) != 1 or readers[0][1] != 1:
+            if relation.schema != schema:
+                continue
+            if relation.database:
+                if database is not None and relation.database != database:
+                    continue
+            elif len(twins | {identifier.lower()}) > 1:
+                return None
+            readers.append((path, source.content))
+            break
+    if len(readers) != 1 or not _reads_one_relation(readers[0][1]):
         return None
     return readers[0][0]
 
 
-_RELATION_CALLS = frozenset({"source", "ref"})
+def _reads_one_relation(content: str) -> bool:
+    """Whether a model's SQL reads a single relation, named by a Jinja call.
+
+    Read off the SQL as well as the calls: ``join main.customers`` calls nothing,
+    and ``{{ this }}`` or a macro returning a relation is no ``source()``.
+    """
+
+    calls = {(c.callee, c.args) for c in jinja_calls(content) if c.callee in _RELATION}
+    if len(calls) != 1:
+        return False
+    try:
+        parsed = sqlglot.parse_one(blank_jinja(content), read="duckdb")
+    except Exception:  # unreadable SQL proves nothing
+        return False
+    ctes = {cte.alias.lower() for cte in parsed.find_all(exp.CTE)}
+    read = [
+        table
+        for table in parsed.find_all(exp.Table)
+        if table.args.get("db") or table.name.lower() not in ctes
+    ]
+    return len(read) == 1 and read[0].name == JINJA_PLACEHOLDER
+
+
+def builds(view: DbtProjectView, model: str, identifier: str) -> bool:
+    """Whether the compiled manifest says ``model`` builds ``identifier``.
+
+    A model's file name does not say which schema it builds into, so without a
+    manifest the answer is no.
+    """
+
+    wanted = identifier.lower().split(".")
+    for node in ((view.manifest or {}).get("nodes") or {}).values():
+        if node.get("resource_type") != "model" or node.get("name") != model:
+            continue
+        relation = [
+            str(part).lower()
+            for part in (
+                node.get("database"),
+                node.get("schema"),
+                node.get("alias") or model,
+            )
+            if part
+        ]
+        size = min(len(relation), len(wanted))
+        if size >= 2 and relation[-size:] == wanted[-size:]:
+            return True
+    return False
+
+
+_RELATION = frozenset({"source", "ref"})
+
+
+class _SourceRelation(NamedTuple):
+    """A declared source's relation, lowered, each part as the YAML writes it."""
+
+    database: str
+    schema: str
+    table: str
 
 
 def _source_relations(
     view: DbtProjectView,
-) -> dict[tuple[str | None, ...], tuple[str | None, str]]:
-    """``(source, table)`` to the lowered ``(schema, identifier)`` it declares, the
-    schema ``None`` where it is a Jinja expression."""
-
-    found: dict[tuple[str | None, ...], tuple[str | None, str]] = {}
+) -> dict[tuple[str | None, ...], _SourceRelation]:
+    found: dict[tuple[str | None, ...], _SourceRelation] = {}
     for parsed, _path in yaml_documents(view):
         for source in _entries(parsed, "sources"):
-            schema = str(source.get("schema") or source.get("name") or "")
+            name = str(source.get("name") or "")
             for table in _entries(source, "tables"):
-                name = str(table.get("name") or "")
-                found[(str(source.get("name") or ""), name)] = (
-                    None if "{" in schema else schema.lower(),
-                    str(table.get("identifier") or name).lower(),
+                entry = str(table.get("name") or "")
+                found[(name, entry)] = _SourceRelation(
+                    database=str(source.get("database") or "").lower(),
+                    schema=str(source.get("schema") or name).lower(),
+                    table=str(table.get("identifier") or entry).lower(),
                 )
     return found
 
@@ -303,6 +372,7 @@ __all__ = [
     "CoveredFinding",
     "Covering",
     "PlanHistory",
+    "builds",
     "model_reflects",
     "reflects",
     "sole_reader",

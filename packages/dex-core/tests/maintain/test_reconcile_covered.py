@@ -239,8 +239,24 @@ def test_a_covered_drop_still_names_a_mart_reading_the_column(maintain_repo):
     _drift(maintain_repo, "ALTER TABLE orders DROP status")
     maintain_repo.edit(STG_SQL, _sql(*(c for c in BASE if c != "status")))
 
-    payload = _reconcile(maintain_repo)
+    _reads_after_the_drop(maintain_repo)
 
+
+def test_a_covered_drop_elsewhere_names_a_mart_reading_the_column(maintain_repo):
+    path = _renamed_model(maintain_repo)
+    maintain_repo.edit(
+        "models/marts/fct_orders.sql",
+        "select order_id, status from {{ ref('stg_main__orders') }}\n",
+    )
+    _drift(maintain_repo, "ALTER TABLE orders DROP status")
+    maintain_repo.edit(path, _sql(*(c for c in BASE if c != "status")))
+
+    _reads_after_the_drop(maintain_repo)
+
+
+def _reads_after_the_drop(repo) -> None:
+    payload = _reconcile(repo)
+    assert _covered(payload)
     reader = next(w for w in payload["warnings"] if "still read it" in w)
     assert "no longer carries it" in reader and "is applied" not in reader
 
@@ -291,7 +307,17 @@ def test_the_only_reader_covers_the_drift_whatever_it_is_called(maintain_repo):
     assert left["column"] == "channel" and "by hand" in left["action"]
 
 
-@pytest.mark.parametrize("why", ["two readers", "a join", "another schema", "jinja"])
+@pytest.mark.parametrize(
+    "why",
+    [
+        "two readers",
+        "a join",
+        "a raw join",
+        "another schema",
+        "another database",
+        "jinja",
+    ],
+)
 def test_a_reader_that_does_not_settle_it_covers_nothing(maintain_repo, why):
     path = _renamed_model(maintain_repo)
     sources = "models/staging/_dex_sources.yml"
@@ -303,8 +329,16 @@ def test_a_reader_that_does_not_settle_it_covers_nothing(maintain_repo, why):
             "from source\n",
             "from source join {{ source('main', 'customers') }} c on c.id = 1\n",
         )
+    elif why == "a raw join":
+        absorbed = absorbed.replace(
+            "from source\n", "from source join main.customers c on c.id = 1\n"
+        )
     else:
-        schema = "legacy" if why == "another schema" else "\"{{ var('raw') }}\""
+        schema = {
+            "another schema": "legacy",
+            "another database": "main\n    database: elsewhere",
+            "jinja": "\"{{ var('raw') }}\"",
+        }[why]
         text = (maintain_repo.root / sources).read_text(encoding="utf-8")
         maintain_repo.edit(
             sources, text.replace("    schema: main\n", f"    schema: {schema}\n")
@@ -334,6 +368,7 @@ def test_the_relation_the_project_rebuilt_is_covered_by_its_own_model(maintain_r
     """Building the absorbed change moves the staging relation too, and that drift
     is the model's own output rather than a source someone has to follow."""
 
+    _manifest(maintain_repo, "main")
     _drift(
         maintain_repo,
         "ALTER TABLE orders ADD COLUMN discount DOUBLE",
@@ -350,6 +385,50 @@ def test_the_relation_the_project_rebuilt_is_covered_by_its_own_model(maintain_r
     assert (entry["column"], entry["plan_id"]) == ("discount", plan_id)
     (left,) = [p for p in payload["data"]["proposals"] if not p["covered"]]
     assert left["column"] == "stray"
+
+
+def _manifest(repo, schema: str) -> None:
+    repo.edit(
+        "target/manifest.json",
+        json.dumps(
+            {
+                "metadata": {},
+                "nodes": {
+                    "model.maintain_test.stg_orders": {
+                        "resource_type": "model",
+                        "name": "stg_orders",
+                        "schema": schema,
+                        "alias": "stg_orders",
+                        "original_file_path": STG_SQL,
+                    }
+                },
+                "sources": {},
+            }
+        ),
+    )
+
+
+@pytest.mark.parametrize("schema", [None, "marts"])
+def test_a_same_named_model_is_not_taken_for_the_relation(maintain_repo, schema):
+    if schema:
+        _manifest(maintain_repo, schema)
+    _drift(maintain_repo, "ALTER TABLE stg_orders ADD COLUMN discount DOUBLE")
+    maintain_repo.edit(STG_SQL, _sql(*BASE, "discount"))
+
+    assert not _covered(_reconcile(maintain_repo))
+
+
+def test_a_semantic_change_a_snapshot_would_accept_is_warned_about(maintain_repo):
+    _drift(maintain_repo, "ALTER TABLE orders ADD COLUMN discount DOUBLE")
+    maintain_repo.edit(STG_SQL, _sql(*BASE, "discount"))
+    semantic = "models/marts/orders_semantic.yml"
+    text = (maintain_repo.root / semantic).read_text(encoding="utf-8")
+    maintain_repo.edit(semantic, text.replace("expr: amount", "expr: amount * 2"))
+    maintain_repo.dex("maintain", "semantic")
+
+    payload = _reconcile(maintain_repo)
+
+    assert any("re-pins the whole baseline" in w for w in payload["warnings"])
 
 
 RENAME = (
@@ -372,6 +451,20 @@ def test_an_absorbed_rename_is_covered_and_its_advice_dropped(maintain_repo):
         ("possible_rename", "st"): plan_id,
     }
     assert payload["data"]["proposal_count"] == 1
+
+
+def test_a_rename_two_plans_made_credits_each_half_and_not_the_whole(maintain_repo):
+    _drift(maintain_repo, *RENAME)
+    added = _apply(maintain_repo, STG_SQL, _sql(*BASE, "st"))
+    dropped = _apply(
+        maintain_repo, STG_SQL, _sql(*(c for c in BASE if c != "status"), "st")
+    )
+
+    assert _credits(_reconcile(maintain_repo)) == {
+        ("column_added", "st"): added,
+        ("column_dropped", "status"): dropped,
+        ("possible_rename", "st"): None,
+    }
 
 
 def test_a_rename_nobody_absorbed_keeps_its_advice(maintain_repo):

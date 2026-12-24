@@ -43,7 +43,9 @@ from .covered import (
     CoveredFinding,
     Covering,
     PlanHistory,
+    builds,
     model_reflects,
+    reflects,
     sole_reader,
     splice,
 )
@@ -262,7 +264,15 @@ def build(
                 else f"no dex-scaffolded staging model at {model_path}"
             )
             written = _covered_elsewhere(
-                declarations, view, identifier, table, written, proposals, history
+                declarations,
+                view,
+                identifier,
+                table,
+                written,
+                proposals,
+                warnings,
+                history,
+                [dataset.identifier for dataset in snap.warehouse.datasets],
             )
             proposals.extend(
                 _schema_advisory(identifier, finding, reason) for finding in written
@@ -301,7 +311,15 @@ def build(
                 "so dex did not edit it"
             )
             written = _covered_elsewhere(
-                declarations, view, identifier, table, written, proposals, history
+                declarations,
+                view,
+                identifier,
+                table,
+                written,
+                proposals,
+                warnings,
+                history,
+                [dataset.identifier for dataset in snap.warehouse.datasets],
             )
             proposals.extend(
                 _schema_advisory(identifier, finding, reason) for finding in written
@@ -1010,7 +1028,9 @@ def _covered_elsewhere(
     table: str,
     findings: list[DriftFinding],
     proposals: list[Proposal],
+    warnings: list[str],
     history: PlanHistory,
+    known: Sequence[str],
 ) -> list[DriftFinding]:
     """Report what a model reconcile does not edit already reflects, and return the
     findings it does not.
@@ -1023,20 +1043,27 @@ def _covered_elsewhere(
     if not isinstance(view, DbtProjectView):
         return findings
     path = declarations.built_path(table)
-    built = path is not None
-    if path is None:
-        path = sole_reader(view, identifier)
+    built = path is not None and builds(view, node_name(path), identifier)
+    if not built:
+        path = sole_reader(view, identifier, known)
     if path is None:
         return findings
     model = node_name(path)
     entries: list[CoveredFinding] = []
     left: list[DriftFinding] = []
+    lost: list[DriftFinding] = []
     for finding in findings:
         where = model_reflects(view, path, finding, built=built)
         if where is None:
             left.append(finding)
         else:
             entries.append(history.attribute(where, model, finding, built=built))
+            # An alias that keeps the column's name keeps its readers working.
+            if finding.code == "column_dropped" and reflects(
+                view.files[path].content, path, model, finding, built=True
+            ):
+                lost.append(finding)
+    warnings.extend(_downstream_readers(view, model, lost, applied=True))
     if entries:
         proposals.append(_covered_advisory(identifier, model, entries))
     return left
@@ -1059,6 +1086,7 @@ def _cover_renames(
             if covered is None or proposal.identifier != finding.identifier:
                 continue
             held = {(e.finding_code, e.column): e for e in covered.findings}
+            dropped = held.get(("column_dropped", finding.data.get("renamed_from")))
             added = next(
                 (
                     held[("column_added", name)]
@@ -1067,14 +1095,13 @@ def _cover_renames(
                 ),
                 None,
             )
-            if (
-                added is None
-                or ("column_dropped", finding.data.get("renamed_from")) not in held
-            ):
+            if added is None or dropped is None:
                 continue
-            covered.findings.append(
-                added.model_copy(update={"finding_code": finding.code})
-            )
+            # One plan made the rename only where it made both halves.
+            entry = added.model_copy(update={"finding_code": finding.code})
+            if dropped.plan_id != added.plan_id:
+                entry.plan_id = entry.applied_at = None
+            covered.findings.append(entry)
             _state_covering(proposal)
             proposals[:] = [p for p in proposals if p is not advice]
             break

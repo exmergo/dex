@@ -817,11 +817,12 @@ proposed as though nothing declared it.
   that existed before the plan, since `transform apply` keeps no earlier copy of
   it. The proposal's own `plan_id` stays null, because there is nothing to apply.
   A model under another name (`stg_github__observations`) counts when it is the
-  only one reading that source and reads nothing else, as does the model that
-  builds the drifted relation; Dex never edits either from here. A possible rename
+  only one reading that source and reads nothing else, as does the model the
+  compiled manifest says builds the drifted relation; Dex never edits either from here. A possible rename
   joins the entry when both of its columns are covered. Re-run `maintain snapshot`
-  to baseline it. That re-pins the whole baseline, so settle other findings first;
-  a warning says so when there are any.
+  to baseline it, then `maintain check` to replace the stored drift report before
+  reconciling again. The snapshot re-pins the whole baseline, so read the full
+  report and settle any other finding first.
 - `advisory`: the decision surfaced, at most backed by a test edit. It declines
   that test where the test would be wrong: if a model declares a composite grain
   covering the column, no column-level `unique` is proposed on it, and the warning

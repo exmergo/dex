@@ -3138,17 +3138,11 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
 
 
 def _drift_elsewhere(report: DriftReport, drift_class: str | None) -> bool:
-    """Whether an axis this run was not asked about holds drift of its own.
-
-    The project's own definition and model changes are left out: the plan that
-    absorbed the drift is one of them.
-    """
+    """Whether an axis this run was not asked about holds findings, which nothing
+    else in the result mentions."""
 
     return drift_class is not None and any(
-        not finding.code.startswith(("definition_", "model_"))
-        for axis, axis_result in report.axes.items()
-        if axis != drift_class
-        for finding in axis_result.findings
+        result.findings for axis, result in report.axes.items() if axis != drift_class
     )
 
 

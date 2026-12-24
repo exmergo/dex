@@ -676,7 +676,8 @@ is not described here.
 - **`covered`** (on an advisory): the project already reflects this drift, so there
   is no edit. Relay the model and each finding's `plan_id`, the applied plan that
   made the change (null where none is shown to have). `maintain snapshot` clears it
-  by re-pinning the whole baseline, so settle any other finding first.
+  by re-pinning the whole baseline, so settle any other finding first, then run
+  `maintain check` again: the stored report still holds the old drift until then.
 - **`advisory`** (grain, volume, semantic): a decision for the user, at most
   backed by a test edit that makes the break visible in builds. Dex cannot dedup
   a warehouse or decide whether a new `'refunded'` status belongs in a metric, so
