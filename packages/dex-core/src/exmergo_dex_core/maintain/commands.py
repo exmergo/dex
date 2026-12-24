@@ -78,6 +78,8 @@ if TYPE_CHECKING:
     from ..adapters.project import ExploreProject, MaintainProject
     from ..dbt_project import ProjectDefinitions
     from ..engine import DexEngine
+    from ..transform.plans import TransformPlan
+    from .drift import DriftReport
     from .reconcile import Proposal
     from .snapshot import SemanticLayer, TransformLayer
 
@@ -3070,6 +3072,11 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
         pii_overrides=pii_override_paths(engine.config.pii_overrides),
         placement=editable if isinstance(editable, PlacingProject) else None,
         definitions=definitions,
+        applied_plans=(
+            None
+            if view is None
+            else lambda: _applied_plans(engine, view.root, warnings)
+        ),
     )
     warnings.extend(build_warnings)
     # Reconcile was the one project-reading command that dropped these, and the
@@ -3118,7 +3125,60 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
         _reconcile_orchestration(
             engine, snap, orchestration_findings, drift_class, result
         )
+    if any(p.covered is not None for p in result.proposals) and (
+        any(p.covered is None for p in result.proposals)
+        or _drift_elsewhere(report, drift_class)
+    ):
+        result.warnings.append(
+            "`maintain snapshot` re-pins the whole baseline, so re-baselining the "
+            "drift the project already reflects also accepts every other finding in "
+            "the report: settle those first"
+        )
     return result
+
+
+def _drift_elsewhere(report: DriftReport, drift_class: str | None) -> bool:
+    """Whether an axis this run was not asked about holds drift of its own.
+
+    The project's own definition and model changes are left out: the plan that
+    absorbed the drift is one of them.
+    """
+
+    return drift_class is not None and any(
+        not finding.code.startswith(("definition_", "model_"))
+        for axis, axis_result in report.axes.items()
+        if axis != drift_class
+        for finding in axis_result.findings
+    )
+
+
+def _applied_plans(
+    engine: DexEngine, project_root: str, warnings: list[str]
+) -> list[TransformPlan]:
+    """The plans applied to the project at ``project_root``.
+
+    They only name what absorbed a drift, so a store that holds no plans or cannot
+    read them costs the name and never the reconcile.
+    """
+
+    if engine.repo_root is None or not isinstance(engine.store, Store):
+        return []
+    try:
+        stored = engine.store.list_plans()
+    except Exception as exc:  # a host's own store may raise anything here
+        warnings.append(
+            f"the stored plans could not be read ({type(exc).__name__}), so drift "
+            "the project already reflects names no plan"
+        )
+        return []
+    project = Path(project_root).resolve()
+    return [
+        plan
+        for plan in stored
+        if plan.applied_at is not None
+        and plan.edit_target == "project"
+        and (Path(engine.repo_root) / plan.project_dir).resolve() == project
+    ]
 
 
 def _reconcile_orchestration(

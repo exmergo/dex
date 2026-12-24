@@ -934,6 +934,10 @@ dex maintain reconcile [<class>]  -> propose the edits that reconcile detected d
                                      of diffs tagged mechanical/advisory (applied with transform apply);
                                      a SLayer or Cube layer's own removals as a second plan,
                                      semantic_plan_id;
+                                     schema drift the project already reflects gets no edit: its
+                                     advisory carries covered {model, findings: [{finding_code,
+                                     column, path, plan_id, applied_at}]}, plan_id null where no
+                                     applied plan is shown to have made the change (#729);
                                      cardinality advisories distinguish expansion from contraction
                                      using available counts, and flag approximate counts as uncertain
 dex maintain verify [<models>]    -> is the project correct right now, no .dex/snapshot.json baseline
