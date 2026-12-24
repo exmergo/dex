@@ -327,6 +327,15 @@ def _resolve_measure(
 # --- the read catalog -------------------------------------------------------------
 
 
+def metric_tokens(loaded: LoadResult, _resolved: Resolution) -> dict[str, list[str]]:
+    """Each view file's measures, by the token the catalog lists them under."""
+
+    return {
+        view.file: [member_token(view.name, m.name) for m in view.measures]
+        for view in loaded.views
+    }
+
+
 def semantic_catalog(
     loaded: LoadResult, resolved: Resolution, *, notes: Sequence[str] = ()
 ) -> SemanticCatalogView:

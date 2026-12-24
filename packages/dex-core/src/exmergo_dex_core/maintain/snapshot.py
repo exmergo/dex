@@ -50,6 +50,7 @@ from ..dbt_project import (
     yaml_documents,
 )
 from ..guards.pii_meta import entry_meta
+from ..metric_annotations import AnnotatedMetric, AnnotationKind, native_annotations
 from ..model_versions import entry_variants, version_map
 from ..values_free import COLUMN_VALUE_FIELDS, withheld_type
 from .provenance import ConfigurationStamp, Revision
@@ -390,6 +391,27 @@ class MetricDef(BaseModel):
     content_sha256: str
     input_measures: list[str] = Field(default_factory=list)
     input_metrics: list[str] = Field(default_factory=list)
+    #: What Dex adds to the metric and where it was written (a declared limit,
+    #: #2055), as :meth:`~..metric_annotations.AnnotatedMetric.data` spells it.
+    annotations: dict[str, Any] | None = None
+
+    def annotate(self, found: AnnotatedMetric | None) -> MetricDef:
+        """Record ``found`` on this metric, and return it.
+
+        An annotation in the metric's own metadata is already in its content
+        hash. One in a companion file is folded in here, so a changed limit is
+        ``definition_changed`` in every layer; a metric with none keeps the hash
+        an existing baseline pinned."""
+
+        if found is None:
+            return self
+        self.annotations = found.data()
+        if found.source.kind is AnnotationKind.COMPANION_FILE:
+            stated = {k: v for k, v in self.annotations.items() if k != "source"}
+            self.content_sha256 = _definition_hash(
+                {"definition": self.content_sha256, "annotations": stated}
+            )
+        return self
 
 
 class RelationshipDef(BaseModel):
@@ -1030,4 +1052,4 @@ def _metric_def(entry: dict[str, Any], path: str) -> MetricDef:
         content_sha256=_definition_hash(entry),
         input_measures=measures,
         input_metrics=metrics,
-    )
+    ).annotate(native_annotations(entry_meta(entry)))

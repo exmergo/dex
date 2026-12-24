@@ -602,8 +602,9 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("maintain", "verify"): (
         "check the project is correct now, with no baseline",
         "Check build status, column contracts, row population, grain and join "
-        "contracts against the built relations. Mostly free metadata; view row "
-        "counts and join probes are offered with an estimate.",
+        "contracts against the built relations, and metrics against their declared "
+        "limits. Mostly free metadata; view row counts, join probes and metric "
+        "queries are offered with an estimate.",
     ),
     ("maintain", "coverage"): (
         "inventory the tests the dbt project declares",
@@ -1936,6 +1937,18 @@ def _build_parser() -> argparse.ArgumentParser:
                             "dbt dev target to verify against; "
                             "prod-looking targets are refused"
                         ),
+                    )
+                    sp.add_argument(
+                        "--local",
+                        action="store_true",
+                        default=False,
+                        help="have Dex compute metrics with a declared limit",
+                    )
+                    sp.add_argument(
+                        "--api",
+                        action="store_true",
+                        default=False,
+                        help="have the vendor compute limited metrics; no cost ceiling",
                     )
                 if group == "maintain" and name == "coverage":
                     sp.add_argument(

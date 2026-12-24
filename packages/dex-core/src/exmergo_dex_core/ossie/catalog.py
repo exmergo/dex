@@ -38,6 +38,7 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 from ..adapters import fold_identifier, normalize_relation
+from ..metric_annotations import native_annotations
 from ..project_definitions import (
     DeclaredCompositeKey,
     DeclaredForeignKey,
@@ -427,6 +428,7 @@ def _metric(
                 ai_context=metric.get("ai_context"),
                 extensions=metric.get("custom_extensions"),
             ),
+            annotations=native_annotations(metric.get("ai_context")),
         ),
         note,
     )
@@ -477,6 +479,7 @@ def _dataset_metric(
                 ai_context=metric.get("ai_context"),
                 extensions=metric.get("custom_extensions"),
             ),
+            annotations=native_annotations(metric.get("ai_context")),
         ),
         note,
     )

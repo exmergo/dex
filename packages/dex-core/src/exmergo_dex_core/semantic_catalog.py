@@ -53,6 +53,8 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from .metric_annotations import AnnotatedMetric
+
 # What one row of `dimensions` is, which is the whole answer to why two backends
 # reading one identical layer report different dimension counts. `declarations`
 # means one row per (semantic model, dimension) the layer declares, single-hop
@@ -267,6 +269,10 @@ class MetricInfo:
     to say nothing. The positive statement lives once, on the catalog's own
     ``elided`` block, which is unconditional and carries the layer-wide total; a
     reader that sees zero there knows no metric carries this field.
+
+    ``annotations`` is what **Dex** adds to the metric and the layer does not
+    define (a declared limit, #2055), with where it was written: absent where
+    nothing is declared, so it is never read as the vendor's own field.
     """
 
     name: str
@@ -282,6 +288,7 @@ class MetricInfo:
     time_axis: list[str] | None = None
     queryable_granularities: list[str] | None = None
     vendor_params: dict[str, Any] | None = None
+    annotations: AnnotatedMetric | None = None
 
 
 @dataclass(frozen=True)

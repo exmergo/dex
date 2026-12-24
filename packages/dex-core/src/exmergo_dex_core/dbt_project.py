@@ -46,6 +46,7 @@ from .dbt_semantic import (
 from .diffs import file_diff
 from .edits import ApplyResult, Conflict, Edit, EditOp, content_hash
 from .errors import ProjectError, RequestError
+from .metric_annotations import native_annotations
 from .metricflow_dialect import METRIC_TIME
 from .node_ids import NodeIds, label_of, manifest_node_label, strip_relation_quoting
 from .project_definitions import (
@@ -2874,6 +2875,8 @@ def _metric_info(entry: dict[str, Any], index: _LayerIndex) -> MetricInfo:
         for owner in owners:
             groupable.update(index.model_dimensions.get(owner, []))
 
+    from .guards.pii_meta import entry_meta
+
     time_axis: list[str] = []
     axis_grains: list[list[str] | None] = []
     for measure in input_measures:
@@ -2928,6 +2931,7 @@ def _metric_info(entry: dict[str, Any], index: _LayerIndex) -> MetricInfo:
         time_axis=sorted(time_axis) or None,
         queryable_granularities=granularities,
         vendor_params=_metricflow_params(params, str(entry.get("type") or "").lower()),
+        annotations=native_annotations(entry_meta(entry)),
     )
 
 

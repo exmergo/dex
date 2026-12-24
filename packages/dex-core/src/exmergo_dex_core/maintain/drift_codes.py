@@ -398,6 +398,12 @@ class DriftCode(StrEnum):
         "Non-null rows fall outside a declared range.",
         ("identifier", "column"),
     )
+    METRIC_OUT_OF_BOUNDS = (
+        "metric_out_of_bounds",
+        "Declared facts and history",
+        "A metric's value over its declared period is outside its declared limit.",
+        ("identifier",),
+    )
     UNIT_OUT_OF_RANGE = (
         "unit_out_of_range",
         "Declared facts and history",
