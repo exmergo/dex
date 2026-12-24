@@ -253,6 +253,7 @@ def current_entry(
     builds: dict[str, str] | None,
     connector: str | None,
     check: stale_mod.ProfileCheck,
+    lost: Collection[frozenset[str]] = (),
 ) -> Dataset | None:
     """``identifier`` as the baseline should now hold it, or ``None`` when it is gone.
 
@@ -260,6 +261,11 @@ def current_entry(
     relation's metadata as a whole snapshot holds one (:func:`~.stale_profiles.
     check_pinned`): columns that moved leave the metadata alone. Row and byte counts
     are always the metadata's, since a changed count is itself what may be accepted.
+
+    What the profile does not settle about a key or a distinct count stays as the
+    earlier baseline had it, so the next scan still holds the relation to it. ``lost``
+    are the keys the drift report holds as lost, which a newer profile without them
+    confirms.
     """
 
     if live is None:
@@ -281,7 +287,46 @@ def current_entry(
         for name in ("row_count", "byte_size")
         if (value := getattr(live, name)) is not None
     }
-    return entry.model_copy(update=counts, deep=True)
+    entry = entry.model_copy(update=counts, deep=True)
+    if held is None or (profile is held and entry.columns == held.columns):
+        return entry
+    return _keep_unsettled(entry, held, lost if entry.profiled_at else ())
+
+
+def _keep_unsettled(
+    entry: Dataset, held: Dataset, lost: Collection[frozenset[str]]
+) -> Dataset:
+    """``entry`` with the expectations of ``held`` nothing newer has settled."""
+
+    before = {c.name: c for c in held.columns}
+    if entry.profiled_at is None:
+        # Pinned from metadata, which measured no column.
+        for column in entry.columns:
+            was = before.get(column.name)
+            if was is not None and drift_mod._same_type(
+                was.data_type, column.data_type
+            ):
+                column.distinct_count = was.distinct_count
+                column.distinct_count_exact = was.distinct_count_exact
+                column.is_unique = was.is_unique
+    unique = {c.name: c.is_unique for c in entry.columns}
+    known = {frozenset(key) for key in entry.candidate_keys}
+
+    def stands(key: Sequence[str]) -> bool:
+        return (
+            set(key) <= unique.keys()
+            and frozenset(key) not in lost
+            and not (len(key) == 1 and unique[key[0]] is False)
+        )
+
+    entry.candidate_keys += [
+        list(key)
+        for key in held.candidate_keys
+        if frozenset(key) not in known and stands(key)
+    ]
+    if entry.grain is None and held.grain and stands(held.grain):
+        entry.grain = list(held.grain)
+    return entry
 
 
 def _time(text: str | None) -> float:
@@ -331,13 +376,12 @@ def _joins(
     cached = {
         drift_mod._join_key(rel): rel
         for rel in (cache.relationships if cache is not None else [])
-        if {rel.from_dataset, rel.to_dataset} & set(relations)
+        if rel.from_dataset in relations
     }
     joins: list[Relationship] = []
     for rel in before:
         fresh = cached.pop(drift_mod._join_key(rel), None)
-        measured = fresh is not None and fresh.orphan_fraction is not None
-        if fresh is not None and rel.from_dataset in relations and measured:
+        if fresh is not None and fresh.orphan_fraction is not None:
             joins.append(fresh.model_copy(deep=True))
         else:
             joins.append(rel)

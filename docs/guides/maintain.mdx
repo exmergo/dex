@@ -106,8 +106,8 @@ can hold the edits of others. `data.selection.also_answered` names them.
 Only refresh the baseline after the result is accepted. Taking a new snapshot
 before investigating drift makes the changed state the new comparison point.
 
-A whole snapshot accepts every finding, not only the one repaired. To accept one
-repair while other drift is still open, name it:
+A whole snapshot accepts every difference from the baseline, not only the one
+repaired. To accept one repair while other drift is still open, name it:
 
 ```bash
 dex maintain snapshot --finding FINDING_ID
@@ -116,8 +116,9 @@ dex maintain snapshot --relation raw.orders
 
 The next check still reports everything else. A table advances as a whole, so Dex
 refuses `--finding` when the same table holds drift you did not name, and tells you
-which. `--relation` accepts all of it. `data.advance` lists what was accepted and what
-was carried forward.
+which. `--relation` accepts all of the table's drift. `data.advance` lists what was
+accepted, what was carried forward, and what the next check will report again: a
+broken reference or an empty column is not drift, and only a repair clears it.
 
 <Accordion title="Check repository changes without scanning the warehouse">
 

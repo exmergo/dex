@@ -977,6 +977,18 @@ def _advance(
             f"{' and '.join(unread)} could not be read, so the selected findings on it "
             f"cannot advance and nothing was written{why if no_project else ''}"
         )
+    if orchestration is not None and (
+        unseen := sorted(
+            path
+            for path in parts.files - orchestration.definitions.keys()
+            if path in orchestration.definitions_unread
+            or not orchestration.definitions_complete
+        )
+    ):
+        raise ProjectError(
+            f"{name_list(unseen)} could not be read, so whether it changed or was "
+            "removed is not known and nothing was written"
+        )
     comparable = advance_mod.layers_comparable(previous.semantic_layer, semantic)
     now = datetime.now(UTC)
     cache = readable_cache(store)
@@ -992,6 +1004,7 @@ def _advance(
         layers=(transform, semantic, orchestration),
         check=check,
         now=now,
+        reported=reported,
     )
     if values_free:
         snap = snap.without_values()
@@ -1108,6 +1121,7 @@ def _advanced_snapshot(
     layers: tuple[Any, Any, Any],
     check: stale_mod.ProfileCheck,
     now: datetime,
+    reported: list[drift_mod.DriftFinding],
 ) -> snapshot_mod.Snapshot:
     """``previous`` with ``parts`` as they are now."""
 
@@ -1127,6 +1141,12 @@ def _advanced_snapshot(
             builds=builds,
             connector=previous.connector,
             check=check,
+            lost={
+                frozenset(f.data.get("columns") or [f.column])
+                for f in reported
+                if f.code == DriftCode.KEY_LOST_UNIQUENESS
+                and f.identifier == identifier
+            },
         )
         for identifier in sorted(parts.relations)
     }
@@ -1134,13 +1154,11 @@ def _advanced_snapshot(
         update={
             "created_at": now.isoformat(),
             "warehouse_pinned_at": previous.warehouse_time(),
+            # Now, not the profile's time: columns and counts were read just now, and
+            # dating them earlier would place them before a break they came after.
             "advanced": {
                 **previous.advanced,
-                **{
-                    identifier: (entry.profiled_at if entry is not None else None)
-                    or now.isoformat()
-                    for identifier, entry in entries.items()
-                },
+                **dict.fromkeys(entries, now.isoformat()),
             },
             "warehouse": advance_mod.advance_warehouse(
                 previous.warehouse, parts.relations, entries, cache

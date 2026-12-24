@@ -372,6 +372,20 @@ def test_a_relation_advanced_on_its_own_is_placed_at_its_own_time():
     assert advanced.after is not None and advanced.after.commit == commits[1]
     assert "advanced" not in advanced.after.model_dump(mode="json")
 
+    # Pinned whole again with nothing moved: the relation is as old as it was.
+    whole = partial.model_copy(
+        update={
+            "created_at": _at(6).isoformat(),
+            "warehouse_pinned_at": None,
+            "advanced": {},
+        }
+    )
+    again = _measured(
+        [*placed, diag.SnapshotPoint(commit="3" * 40, created_at=_at(6))],
+        {**dict(zip(commits, (first, partial), strict=True)), "3" * 40: whole},
+    )
+    assert again[-1].placed_at("db.main.orders") == _at(5)
+
 
 def test_a_cache_pinned_warehouse_is_placed_at_the_cache_time():
     from exmergo_dex_core.maintain.snapshot import Snapshot

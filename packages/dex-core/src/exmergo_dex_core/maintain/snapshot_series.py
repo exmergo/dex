@@ -149,6 +149,7 @@ def _measured(
     for point in points:
         snapshot = snapshots[point.commit]
         measured: datetime | None = None
+        measured_with_previous = False
         if (
             previous is not None
             and placed
@@ -156,11 +157,15 @@ def _measured(
             and snapshot.cache_updated_at == previous.cache_updated_at
         ):
             measured = placed[-1].placed_at()
+            measured_with_previous = True
         elif snapshot.warehouse_from == "cache" and snapshot.cache_updated_at:
             measured = _time(snapshot.cache_updated_at)
         elif snapshot.warehouse_pinned_at:
             measured = _time(snapshot.warehouse_pinned_at)
-        advanced = {
+        # A block that did not move still holds each relation as it was measured,
+        # whichever snapshot wrote it down again.
+        carried = placed[-1].advanced if measured_with_previous else {}
+        advanced = carried | {
             relation: at
             for relation, text in snapshot.advanced.items()
             if (at := _time(text)) is not None

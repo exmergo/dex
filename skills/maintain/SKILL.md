@@ -487,8 +487,9 @@ fetches the engine's dependencies from PyPI or your configured index.
    relay `data.selection`: what the plan also answers, and which files the
    findings left out still need.
 5. **Re-baseline** once the result is known-good: `explore map`, then
-   `maintain snapshot`. It accepts every finding in the report. After a selected
-   repair, accept only that one: `maintain snapshot --finding <finding_id>` or
+   `maintain snapshot`. It accepts all drift from the baseline; a finding about the
+   state itself (`dangling_reference`, `fully_null_column`) still needs a repair.
+   After a selected repair, accept only that one: `maintain snapshot --finding <finding_id>` or
    `--relation <name>`, then relay `data.advance` (`accepted_findings`,
    `still_reported`, and the relations carried forward with open findings).
 

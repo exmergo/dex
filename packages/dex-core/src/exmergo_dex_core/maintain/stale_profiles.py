@@ -147,8 +147,13 @@ class ProfileCheck:
                 f"{len(changed)} cached profile(s) no longer match the warehouse's "
                 f"columns ({_names(changed)}): pinned from the warehouse's metadata "
                 "instead, so the schema and volume axes compare against the "
-                "relation as it is now, and the grain and cardinality axes have no "
-                "baseline for them; run `explore profile "
+                "relation as it is now, and "
+                + (
+                    "any keys and distinct counts are the earlier baseline's"
+                    if advancing
+                    else "the grain and cardinality axes have no baseline for them"
+                )
+                + "; run `explore profile "
                 f"{' '.join(changed[:5])} --refresh` and {again(changed)} again "
                 "to give them one"
             )

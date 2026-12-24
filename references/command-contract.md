@@ -3433,18 +3433,21 @@ whole:
   - `evidence_not_refreshed`: the newest profile of the relation still shows the old
     state. Keys and distinct counts come from a profile, and a snapshot scans nothing:
     run `explore profile <relation> --refresh`, and `explore relationships --verify`
-    for a join, then advance again.
+    for a join, then advance again. Until then the baseline keeps the earlier key, so
+    `maintain grain` still checks it.
   - `whole_layer`: the semantic layer changed vendor or format, so its definitions
     advance together, with `--project-only`.
 
   When no selected finding would clear, the command refuses and writes nothing.
 - **Each part has its own age.** `created_at` in the baseline is when the document was
   written. `warehouse_pinned_at` is when the part carried forward was pinned, and
-  `advanced` maps each relation pinned since to when its state was measured.
+  `advanced` maps each relation pinned since to when its columns and counts were read.
   `maintain diagnose` places a relation by its own time. `cache_updated_at`,
   `warehouse_from` and `tool_version` describe the part carried forward.
 - `--finding` needs a drift report measured against the current baseline. It cannot be
   combined with `--project-only`, and a baseline pinned on another connector is refused.
+- It opens a connection to read table metadata, which is free except where reading the
+  catalog wakes a billed Redshift Serverless workgroup, as `maintain schema` does.
 - Two runs of `maintain snapshot` on one baseline are not serialized: a host that
   advances several findings runs them one after another.
 

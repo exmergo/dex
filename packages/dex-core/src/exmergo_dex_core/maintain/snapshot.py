@@ -562,7 +562,8 @@ class Snapshot(BaseModel):
     #: that: part of it advanced (#2049), or only the project's layers were
     #: re-pinned. ``None`` where it was pinned at ``created_at``.
     warehouse_pinned_at: str | None = None
-    #: Each relation pinned on its own since then, and when its state was measured.
+    #: Each relation pinned on its own since then, and when its columns and counts
+    #: were read. Its keys can rest on an earlier profile (``Dataset.profiled_at``).
     #: One accepted as gone keeps its entry here and has none in ``warehouse``.
     advanced: dict[str, str] = Field(default_factory=dict)
 

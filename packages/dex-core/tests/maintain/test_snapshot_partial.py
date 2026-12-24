@@ -8,6 +8,7 @@ import json
 import pytest
 
 from exmergo_dex_core import DexEngine
+from exmergo_dex_core.cache import ColumnProfile, Dataset, DexCache, Relationship
 from exmergo_dex_core.errors import RequestError
 from exmergo_dex_core.maintain import advance
 from exmergo_dex_core.maintain.drift import DriftFinding
@@ -15,6 +16,7 @@ from exmergo_dex_core.maintain.snapshot import (
     MetricDef,
     SemanticLayer,
     SemanticModelDef,
+    WarehouseBaseline,
 )
 
 _ADD_ORDERS = "ALTER TABLE orders ADD COLUMN discount DOUBLE DEFAULT 1"
@@ -287,6 +289,68 @@ def test_a_join_moves_with_the_table_it_starts_from(repo):
     assert orphans not in _check(repo).values()
 
 
+def test_keys_stay_checked_when_the_advanced_table_was_not_profiled_again(repo):
+    keys = _entry(repo, "orders")["candidate_keys"]
+    repo.sql(_ADD_ORDERS)
+    ids = _check(repo)
+    payload = _advance(repo, "--finding", ids["column_added", "orders", "discount"])
+    assert any("earlier baseline's" in w for w in payload["warnings"])
+    assert sorted(_entry(repo, "orders")["candidate_keys"]) == sorted(keys) != []
+
+    repo.sql("UPDATE orders SET order_id = 1 WHERE order_id = 2")
+    assert ("key_lost_uniqueness", "orders", "order_id") in _check(repo)
+
+
+def test_a_composite_key_lost_since_the_check_is_still_reported(repo):
+    repo.sql(
+        "CREATE TABLE lines AS SELECT (i // 3) AS order_key, (i % 3) AS line_number "
+        "FROM range(0, 150) t(i)"
+    )
+    repo.dex("explore", "map", "--verify", "--refresh")
+    repo.snapshot()
+    pair = ["line_number", "order_key"]
+    assert pair in [sorted(k) for k in _entry(repo, "lines")["candidate_keys"]]
+    repo.sql("ALTER TABLE lines ADD COLUMN note INTEGER DEFAULT 1")
+    ids = _check(repo)
+    repo.sql("UPDATE lines SET line_number = 1 WHERE order_key = 0")
+    repo.dex("explore", "profile", "lines", "--refresh")
+    _advance(repo, "--finding", ids["column_added", "lines", "note"])
+
+    after = _check(repo)
+    [lost] = [
+        i
+        for (c, t, _), i in after.items()
+        if (c, t) == ("key_lost_uniqueness", "lines")
+    ]
+    # Reported now, and the profile already shows it, so it can be accepted.
+    assert _advance(repo, "--finding", lost)["data"]["advance"][
+        "accepted_findings"
+    ] == [lost]
+    assert lost not in _check(repo).values()
+
+
+def test_a_join_from_a_table_not_named_is_not_added():
+    def join(start: str, end: str) -> Relationship:
+        return Relationship(
+            from_dataset=start,
+            from_columns=["k"],
+            to_dataset=end,
+            to_columns=["k"],
+            verified=True,
+            orphan_fraction=0.5,
+        )
+
+    tables = [
+        Dataset(identifier=i, columns=[ColumnProfile(name="k", data_type="INTEGER")])
+        for i in ("a", "b")
+    ]
+    cache = DexCache(datasets=tables, relationships=[join("a", "b"), join("b", "a")])
+    got = advance.advance_warehouse(
+        WarehouseBaseline(datasets=tables), {"a"}, {"a": tables[0]}, cache
+    )
+    assert got.relationships == [join("a", "b")]
+
+
 # --- the project's parts ---------------------------------------------------------
 
 
@@ -401,6 +465,34 @@ def test_a_definition_keeps_its_place_in_the_layer():
         {("semantic_model", "b")},
     )
     assert got == layer(("a", "1"), ("b", "2"), ("c", "1"))
+
+
+def test_a_defs_file_advances_alone_and_never_unread(repo):
+    config = repo.root / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text()
+        + "orchestration:\n  vendor: dagster\n  path: orchestration\n"
+    )
+    for name in ("one", "two"):
+        repo.edit(f"orchestration/{name}/defs.yaml", "type: a\n")
+    repo.snapshot()
+    for name in ("one", "two"):
+        repo.edit(f"orchestration/{name}/defs.yaml", "type: b\n")
+    _rc, payload = repo.dex("maintain", "check")
+    ids = {
+        f["identifier"]: f["finding_id"]
+        for f in payload["data"]["findings"]
+        if f["code"] == "orchestration_definition_changed"
+    }
+    one, two = (ids[f"orchestration/{n}/defs.yaml"] for n in ("one", "two"))
+    data = _advance(repo, "--finding", one)["data"]["advance"]
+    assert data["advanced"][0]["kind"] == "orchestration_definition"
+    after = set(_check(repo).values())
+    assert one not in after and two in after
+
+    (repo.root / "orchestration/two/defs.yaml").unlink()
+    (repo.root / "orchestration/two/defs.yaml").symlink_to("defs.yaml")
+    assert "could not be read" in _refused(repo, "--finding", two)
 
 
 # --- what no baseline change can clear -------------------------------------------
