@@ -159,6 +159,7 @@ def test_verify_runs_portable_checks_through_the_project_format(
         "parent_population",
         "temporal",
         "freshness",
+        "not_future",
         # No orchestration project is configured (#1737): named, never clean.
         "orchestration",
         "orchestration_load",
