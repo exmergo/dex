@@ -262,6 +262,8 @@ def test_a_key_column_dropped_is_held_never_cut(warehouse, capsys):
 
     (missing,) = _by_code(found)["declared_column_missing"]
     assert missing["data"]["element"] == "tables['customers'].unique_keys[0]"
+    # The position can move, so the key's columns are what identify it (#2046).
+    assert missing["data"]["key_columns"] == ["email"]
     assert missing["data"]["removal"]["held"][0]["reason"] == "key_reads_dropped"
 
 

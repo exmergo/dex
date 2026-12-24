@@ -3402,87 +3402,127 @@ covers built-in drift and verification findings, including those shared with
 build verification. Build-only checks, incident causes, proposal metadata and
 refusal reasons have separate vocabularies.
 
+### Finding identity
+
+Every finding in `data.findings` and `data.axes.<axis>.findings`, and every one
+`maintain verify` and `transform build --verify` report, carries a `finding_id`.
+Use it to recognise a finding already reported, to date when it was first seen,
+and to close its record when a run that checked the same scope and axes no longer
+returns it. On a billed connector an unconfirmed `maintain check` leaves the
+scanning axes out, so their findings are absent from it, not gone.
+
+- It stays the same while the divergence lasts, on the CLI and in Python, in and
+  out of values-free mode, whatever happens to the finding's size, severity or
+  wording. A column retyped twice, or a definition edited twice, against one
+  baseline is one finding: compare `data` to notice the second move.
+- No two findings in one report share one.
+- It is computed from the finding's `axis`, its `code` and the fields in the
+  table's Identity column, never from `detail`, `severity` or a measurement. A
+  finding whose code changes is therefore another finding: a column going from
+  `mostly_null_column` to `fully_null_column` closes one and opens the other.
+- It identifies a finding within one project, connector and target. A host that
+  watches several keeps them apart itself.
+
+In the Identity column, a list of names is compared without regard to order, and:
+
+| Field | What it reads |
+|---|---|
+| `key` | `data.columns`, or `column` for a key of one column |
+| `join` | both relations and every column pair of the join |
+| `join_input` | the filters and grouping in `data.effective_input` |
+| `element` | `data.element`, without a trailing list position |
+
+`finding_id` is an opaque string: compare it, do not parse it. What it is computed
+from is as stable as the codes are, and changing it for a published code is a
+breaking change under the rule above. A code outside the table is identified by
+`identifier` and `column`. Two such findings that agree on both are numbered in
+the order they were detected (`-2`, `-3`), which keeps them apart in one report
+only: when the first is repaired, the next takes its number. A semantic provider
+whose findings have to be followed across runs sets `finding_id` on them itself.
+
+### The codes
+
 <!-- drift-codes:begin -->
 
-| Category | Code | Meaning |
-|---|---|---|
-| Schema and volume | `table_added` | A warehouse relation appeared. |
-| Schema and volume | `table_dropped` | A baseline relation disappeared. |
-| Schema and volume | `orphan_relation` | A previously built relation remains without a backing model or source. |
-| Schema and volume | `column_added` | A relation gained a column. |
-| Schema and volume | `column_dropped` | A relation lost a column. |
-| Schema and volume | `possible_rename` | A dropped column has a plausible replacement. |
-| Schema and volume | `column_retyped` | A column's reported type changed. |
-| Schema and volume | `nullability_changed` | A column's nullability changed. |
-| Schema and volume | `dangling_source` | A dbt source no longer resolves in the warehouse. |
-| Schema and volume | `model_added` | A dbt model appeared. |
-| Schema and volume | `model_removed` | A dbt model disappeared. |
-| Schema and volume | `model_changed` | A model's fingerprint changed. |
-| Schema and volume | `row_count_changed` | A relation's row count crossed a drift threshold. |
-| Schema and volume | `declared_column_missing` | A native semantic declaration names a missing column. |
-| Schema and volume | `declared_dependency_dropped` | A dependency of a native declaration disappeared. |
-| Schema and volume | `declared_relation_missing` | A native semantic declaration names a missing relation. |
-| Schema and volume | `declared_type_conflict` | A native declaration and warehouse column have incompatible types. |
-| Grain and completeness | `key_lost_uniqueness` | A previously unique key now has duplicates. |
-| Grain and completeness | `declared_grain_not_unique` | Rows repeat at the declared grain. |
-| Grain and completeness | `join_cardinality_exceeded` | Join keys repeat on a side declared unique by the relationship cardinality. |
-| Grain and completeness | `join_orphans_increased` | The unmatched share of a join rose by any amount over its baseline. |
-| Grain and completeness | `declared_join_orphans` | A declared join has too many unmatched keys. |
-| Grain and completeness | `no_rows` | An empty relation prevents measuring null fractions. |
-| Grain and completeness | `fully_null_column` | Every row has a null in the column. |
-| Grain and completeness | `mostly_null_column` | The column's null fraction crosses the warning threshold. |
-| Semantic definitions and declarations | `definition_added` | A semantic definition appeared. |
-| Semantic definitions and declarations | `definition_removed` | A baseline definition is absent from the current read. Check reader warnings before inferring deletion. |
-| Semantic definitions and declarations | `definition_changed` | An existing semantic definition changed. |
-| Semantic definitions and declarations | `compiled_only_changed` | A compiled definition changed and its structure cannot be compared. |
-| Semantic definitions and declarations | `dangling_reference` | A semantic reference no longer resolves. |
-| Semantic definitions and declarations | `broken_relationship` | A semantic relationship names a missing model or column. |
-| Semantic definitions and declarations | `semantic_vendor_changed` | The semantic provider changed across snapshots. |
-| Semantic definitions and declarations | `semantic_format_changed` | The semantic representation changed and prevents direct comparison. |
-| Semantic definitions and declarations | `dimension_cardinality_changed` | A dimension's distinct count crossed a drift threshold. |
-| Semantic definitions and declarations | `declaration_added` | A model or column gained a declaration. |
-| Semantic definitions and declarations | `declaration_removed` | A model or column lost a declaration. |
-| Semantic definitions and declarations | `declaration_changed` | A declaration field was added, removed or changed. |
-| Project verification | `project_does_not_compile` | dbt could not compile the project. |
-| Project verification | `node_failed` | A dbt node failed. |
-| Project verification | `node_skipped` | A node was skipped during execution. |
-| Project verification | `node_warned` | A dbt node finished with a warning. |
-| Project verification | `no_relation` | A model has no corresponding warehouse relation. |
-| Project verification | `column_missing` | A documented column is absent from the built relation. |
-| Project verification | `column_undeclared` | A built column is absent from the column declaration. |
-| Project verification | `column_type_mismatch` | A built column's type disagrees with its declaration. |
-| Project verification | `grain_broken` | A model violates its expected grain. |
-| Project verification | `row_loss` | A model lost rows relative to its driving input. |
-| Project verification | `row_fanout` | A model multiplied rows relative to its driving input. |
-| Project verification | `foreign_key_orphans` | A foreign key has unmatched references. |
-| Project verification | `join_no_match` | No eligible row matched the join. |
-| Project verification | `join_zero_overlap` | The unmatched share reached the severe join threshold. |
-| Project verification | `join_orphans` | Unmatched rows violate the join policy or warning threshold. |
-| Project verification | `join_field_all_null` | A field supplied by a join is entirely null. |
-| Project verification | `join_field_newly_null` | A joined field is entirely null after a previous profile found values. |
-| Declared facts and history | `additivity_contradicted` | A declared additive measure behaves like a balance or running total. |
-| Declared facts and history | `unit_out_of_range` | A fraction falls outside 0 to 1, or all observed percentages fall within 0 to 1 and may use the wrong scale. |
-| Declared facts and history | `population_contradicted` | Rows violate a declared population filter. |
-| Declared facts and history | `parent_population_missing` | Expected parent keys are absent from the model. |
-| Declared facts and history | `parent_population_unexpected` | Model keys are absent from the declared parent. |
-| Declared facts and history | `population_delta` | Comparison with an inferred parent found a population difference to resolve. |
-| Declared facts and history | `freshness_exceeded` | The latest observation exceeds the allowed lag. |
-| Declared facts and history | `deadline_missed` | The model missed its declared freshness deadline. |
-| Declared facts and history | `temporal_transition_count_mismatch` | A transition count disagrees with the declared history. |
-| Declared facts and history | `temporal_latest_transition_mismatch` | The latest target transition time disagrees with history. |
-| Declared facts and history | `temporal_first_attainment_mismatch` | The first target attainment time disagrees with history. |
-| Declared facts and history | `temporal_population_missing` | Expected history entities are missing from the model. |
-| Declared facts and history | `temporal_population_unexpected` | The model includes entities outside the history population. |
-| Declared facts and history | `temporal_provenance_contradicted` | The timestamp source conflicts with the declared time basis. |
-| Orchestration | `deadline_unreachable` | The schedule cannot meet a declared deadline. |
-| Orchestration | `orchestration_unloadable` | The orchestration code location failed to load. |
-| Orchestration | `root_untriggered` | A root asset lacks a trigger. |
-| Orchestration | `schedule_entry_dangling` | A schedule entry references a missing target. |
-| Orchestration | `deadline_at_risk` | The observed timing puts a deadline at risk. |
-| Orchestration | `deadline_unchecked` | A deadline risk assessment could not be completed. |
-| Orchestration | `orchestration_definition_changed` | An orchestration definition changed since the snapshot. |
-| Orchestration | `orchestration_stale` | The schedule no longer matches the declarations. |
-| Orchestration | `schedule_hand_edited` | A generated schedule entry was edited by hand. |
+| Category | Code | Meaning | Identity |
+|---|---|---|---|
+| Schema and volume | `table_added` | A warehouse relation appeared. | `identifier` |
+| Schema and volume | `table_dropped` | A baseline relation disappeared. | `identifier` |
+| Schema and volume | `orphan_relation` | A previously built relation remains without a backing model or source. | `identifier` |
+| Schema and volume | `column_added` | A relation gained a column. | `identifier`, `column` |
+| Schema and volume | `column_dropped` | A relation lost a column. | `identifier`, `column` |
+| Schema and volume | `possible_rename` | A dropped column has a plausible replacement. | `identifier`, `data.renamed_from` |
+| Schema and volume | `column_retyped` | A column's reported type changed. | `identifier`, `column` |
+| Schema and volume | `nullability_changed` | A column's nullability changed. | `identifier`, `column` |
+| Schema and volume | `dangling_source` | A dbt source no longer resolves in the warehouse. | `identifier` |
+| Schema and volume | `model_added` | A dbt model appeared. | `identifier` |
+| Schema and volume | `model_removed` | A dbt model disappeared. | `identifier` |
+| Schema and volume | `model_changed` | A model's fingerprint changed. | `identifier` |
+| Schema and volume | `row_count_changed` | A relation's row count crossed a drift threshold. | `identifier` |
+| Schema and volume | `declared_column_missing` | A native semantic declaration names a missing column. | `data.semantic_model`, `data.declared_column`, `data.declared_member`, `element`, `data.key_columns` |
+| Schema and volume | `declared_dependency_dropped` | A dependency of a native declaration disappeared. | `data.semantic_model`, `identifier` |
+| Schema and volume | `declared_relation_missing` | A native semantic declaration names a missing relation. | `data.semantic_model`, `element` |
+| Schema and volume | `declared_type_conflict` | A native declaration and warehouse column have incompatible types. | `data.semantic_model`, `data.declared_column`, `data.declared_member`, `element` |
+| Grain and completeness | `key_lost_uniqueness` | A previously unique key now has duplicates. | `identifier`, `key` |
+| Grain and completeness | `declared_grain_not_unique` | Rows repeat at the declared grain. | `identifier`, `key` |
+| Grain and completeness | `join_cardinality_exceeded` | Join keys repeat on a side declared unique by the relationship cardinality. | `identifier`, `key`, `data.relationship`, `data.model`, `data.to_model`, `data.side_model` |
+| Grain and completeness | `join_orphans_increased` | The unmatched share of a join rose by any amount over its baseline. | `identifier`, `join` |
+| Grain and completeness | `declared_join_orphans` | A declared join has too many unmatched keys. | `identifier`, `join` |
+| Grain and completeness | `no_rows` | An empty relation prevents measuring null fractions. | `identifier` |
+| Grain and completeness | `fully_null_column` | Every row has a null in the column. | `identifier`, `column` |
+| Grain and completeness | `mostly_null_column` | The column's null fraction crosses the warning threshold. | `identifier`, `column` |
+| Semantic definitions and declarations | `definition_added` | A semantic definition appeared. | `data.kind`, `data.name` |
+| Semantic definitions and declarations | `definition_removed` | A baseline definition is absent from the current read. Check reader warnings before inferring deletion. | `data.kind`, `data.name` |
+| Semantic definitions and declarations | `definition_changed` | An existing semantic definition changed. | `data.kind`, `data.name` |
+| Semantic definitions and declarations | `compiled_only_changed` | A compiled definition changed and its structure cannot be compared. | `data.kind`, `data.name` |
+| Semantic definitions and declarations | `dangling_reference` | A semantic reference no longer resolves. | `data.semantic_model`, `data.role`, `data.name`, `data.columns`, `data.metric`, `data.missing_measure`, `data.missing_metric` |
+| Semantic definitions and declarations | `broken_relationship` | A semantic relationship names a missing model or column. | `data.relationship`, `data.semantic_model` |
+| Semantic definitions and declarations | `semantic_vendor_changed` | The semantic provider changed across snapshots. | one per report |
+| Semantic definitions and declarations | `semantic_format_changed` | The semantic representation changed and prevents direct comparison. | `data.path` |
+| Semantic definitions and declarations | `dimension_cardinality_changed` | A dimension's distinct count crossed a drift threshold. | `data.semantic_model`, `data.dimension` |
+| Semantic definitions and declarations | `declaration_added` | A model or column gained a declaration. | `data.layer`, `identifier`, `column` |
+| Semantic definitions and declarations | `declaration_removed` | A model or column lost a declaration. | `data.layer`, `identifier`, `column` |
+| Semantic definitions and declarations | `declaration_changed` | A declaration field was added, removed or changed. | `data.layer`, `identifier`, `column`, `data.field` |
+| Project verification | `project_does_not_compile` | dbt could not compile the project. | one per report |
+| Project verification | `node_failed` | A dbt node failed. | `identifier`, `data.unique_id` |
+| Project verification | `node_skipped` | A node was skipped during execution. | `identifier`, `data.unique_id` |
+| Project verification | `node_warned` | A dbt node finished with a warning. | `identifier`, `data.unique_id` |
+| Project verification | `no_relation` | A model has no corresponding warehouse relation. | `identifier` |
+| Project verification | `column_missing` | A documented column is absent from the built relation. | `identifier` |
+| Project verification | `column_undeclared` | A built column is absent from the column declaration. | `identifier` |
+| Project verification | `column_type_mismatch` | A built column's type disagrees with its declaration. | `identifier` |
+| Project verification | `grain_broken` | A model violates its expected grain. | `identifier`, `key`, `data.source` |
+| Project verification | `row_loss` | A model lost rows relative to its driving input. | `identifier` |
+| Project verification | `row_fanout` | A model multiplied rows relative to its driving input. | `identifier` |
+| Project verification | `foreign_key_orphans` | A foreign key has unmatched references. | `identifier`, `column`, `data.to_model`, `data.to_column` |
+| Project verification | `join_no_match` | No eligible row matched the join. | `identifier`, `join`, `data.side`, `join_input` |
+| Project verification | `join_zero_overlap` | The unmatched share reached the severe join threshold. | `identifier`, `join`, `data.side`, `join_input` |
+| Project verification | `join_orphans` | Unmatched rows violate the join policy or warning threshold. | `identifier`, `join`, `data.side`, `join_input` |
+| Project verification | `join_field_all_null` | A field supplied by a join is entirely null. | `identifier`, `column` |
+| Project verification | `join_field_newly_null` | A joined field is entirely null after a previous profile found values. | `identifier`, `column` |
+| Declared facts and history | `additivity_contradicted` | A declared additive measure behaves like a balance or running total. | `identifier`, `column` |
+| Declared facts and history | `unit_out_of_range` | A fraction falls outside 0 to 1, or all observed percentages fall within 0 to 1 and may use the wrong scale. | `identifier`, `column` |
+| Declared facts and history | `population_contradicted` | Rows violate a declared population filter. | `identifier`, `column`, `data.includes`, `data.excludes` |
+| Declared facts and history | `parent_population_missing` | Expected parent keys are absent from the model. | `identifier` |
+| Declared facts and history | `parent_population_unexpected` | Model keys are absent from the declared parent. | `identifier` |
+| Declared facts and history | `population_delta` | Comparison with an inferred parent found a population difference to resolve. | `identifier` |
+| Declared facts and history | `freshness_exceeded` | The latest observation exceeds the allowed lag. | `identifier`, `column` |
+| Declared facts and history | `deadline_missed` | The model missed its declared freshness deadline. | `identifier`, `column` |
+| Declared facts and history | `temporal_transition_count_mismatch` | A transition count disagrees with the declared history. | `identifier` |
+| Declared facts and history | `temporal_latest_transition_mismatch` | The latest target transition time disagrees with history. | `identifier` |
+| Declared facts and history | `temporal_first_attainment_mismatch` | The first target attainment time disagrees with history. | `identifier` |
+| Declared facts and history | `temporal_population_missing` | Expected history entities are missing from the model. | `identifier` |
+| Declared facts and history | `temporal_population_unexpected` | The model includes entities outside the history population. | `identifier` |
+| Declared facts and history | `temporal_provenance_contradicted` | The timestamp source conflicts with the declared time basis. | `identifier` |
+| Orchestration | `deadline_unreachable` | The schedule cannot meet a declared deadline. | `identifier` |
+| Orchestration | `orchestration_unloadable` | The orchestration code location failed to load. | `identifier` |
+| Orchestration | `root_untriggered` | A root asset lacks a trigger. | `identifier` |
+| Orchestration | `schedule_entry_dangling` | A schedule entry references a missing target. | `identifier`, `data.kind` |
+| Orchestration | `deadline_at_risk` | The observed timing puts a deadline at risk. | `identifier` |
+| Orchestration | `deadline_unchecked` | A deadline risk assessment could not be completed. | `identifier` |
+| Orchestration | `orchestration_definition_changed` | An orchestration definition changed since the snapshot. | `identifier` |
+| Orchestration | `orchestration_stale` | The schedule no longer matches the declarations. | `identifier`, `data.kind` |
+| Orchestration | `schedule_hand_edited` | A generated schedule entry was edited by hand. | `identifier`, `data.kind` |
 
 <!-- drift-codes:end -->
 

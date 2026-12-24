@@ -759,6 +759,7 @@ def _model_versions_contract(
             identifier=item["model"],
             severity=item["severity"],
             detail=item["detail"],
+            data=item["data"],
         )
         for item in versions_mod.findings(report)
     )

@@ -169,6 +169,7 @@ def explain_skips(
                     detail=f"'{name}' was skipped because '{parent}' failed to build "
                     f"(Dagster run {run.run_id})",
                     data={
+                        "unique_id": uid,
                         "caused_by": parent,
                         "run": {
                             "dagster_run_id": run.run_id,

@@ -242,7 +242,9 @@ outside the mode. A field that was not reviewed is left out of a finding's `data
 and named in `data.withheld_fields`: a semantic layer's own findings lose the
 removal block and the remedy, which quote the layer's filters, and state the
 published meaning of their code as `detail`. Notes and errors from a project
-reader are replaced by a sentence saying they were withheld.
+reader are replaced by a sentence saying they were withheld. A finding's
+[`finding_id`](command-contract.md#finding-identity) is the same in the mode and
+out of it; it is a digest of names, never of a value.
 
 The findings are written to `.dex/drift.json` like any others, one axis at a time:
 an axis an earlier run recorded and this one did not run is kept as it was.

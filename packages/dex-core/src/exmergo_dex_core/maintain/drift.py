@@ -32,6 +32,7 @@ from ..dbt_project import ProjectDefinitions
 from ..errors import RequestError
 from ..explore import relationships as rel_mod
 from ..values_free import withheld_type
+from . import finding_identity
 from .drift_codes import DriftCode
 from .snapshot import (
     DeclarationFingerprint,
@@ -103,6 +104,10 @@ class DriftFinding(BaseModel):
     ``exact`` is the honesty flag: False when the verdict rests on an
     approximate baseline (an unescalated distinct count, an estimated row
     count), so a wobble is never presented as a proof.
+
+    ``finding_id`` says which finding this is, the same on every run while the
+    divergence lasts (#2046). It is computed here unless the producer set it,
+    and a copy keeps it.
     """
 
     @classmethod
@@ -112,6 +117,7 @@ class DriftFinding(BaseModel):
 
     axis: str
     code: str
+    finding_id: str = ""
     identifier: str | None = None
     column: str | None = None
     severity: str = "medium"
@@ -120,6 +126,16 @@ class DriftFinding(BaseModel):
     data: dict = Field(default_factory=dict)
     impacted_models: list[str] = Field(default_factory=list)
     impacted_metrics: list[str] = Field(default_factory=list)
+
+    def model_post_init(self, _context: Any) -> None:
+        if not self.finding_id:
+            self.finding_id = finding_identity.finding_id(
+                axis=self.axis,
+                code=self.code,
+                identifier=self.identifier,
+                column=self.column,
+                data=self.data,
+            )
 
 
 class AxisResult(BaseModel):
@@ -1827,6 +1843,10 @@ def _declared_join_checks(
             before_rel, fanout_live = paired[key]
             before = before_rel.orphan_fraction
             if before is not None and before >= _DECLARED_JOIN_ORPHANS_THRESHOLD:
+                # The warehouse's spelling, as an unmeasured join is given below,
+                # so re-pinning the baseline does not rename the join.
+                rel.from_columns = list(fanout_live.from_columns)
+                rel.to_columns = list(fanout_live.to_columns)
                 checks.append(DeclaredJoinCheck(rel, "measured", before, fanout_live))
             continue
         # Matched without regard to case and rewritten to the warehouse's own
@@ -2757,7 +2777,9 @@ def grain_drift(
                 data={
                     "orphan_fraction_before": before,
                     "orphan_fraction_after": after,
+                    "from_columns": list(current_rel.from_columns),
                     "to_dataset": current_rel.to_dataset,
+                    "to_columns": list(current_rel.to_columns),
                 },
             )
         )
@@ -3645,10 +3667,13 @@ def annotate_impacts(findings: list[DriftFinding], snap: Snapshot) -> None:
 
 def rank_findings(findings: list[DriftFinding]) -> list[DriftFinding]:
     """Blast-radius order: severity first, then how much of the project a
-    finding touches, then a stable name order so reports diff cleanly."""
+    finding touches, then a stable name order so reports diff cleanly.
+
+    Every report passes through here, so this is also where no two of its
+    findings are left sharing a ``finding_id`` (#2046)."""
 
     return sorted(
-        findings,
+        finding_identity.distinct(findings),
         key=lambda f: (
             _SEVERITY_ORDER.get(f.severity, len(_SEVERITY_ORDER)),
             -(len(f.impacted_models) + len(f.impacted_metrics)),

@@ -1473,10 +1473,14 @@ credentials:
 
 ## Maintain finding codes
 
-For a new built-in finding, add a member with a category and meaning to
-`maintain/drift_codes.py`, use `DriftFinding.builtin` in the detector and name
+For a new built-in finding, add a member with a category, meaning and identity to
+`maintain/drift_codes.py`. The identity names the fields that tell two findings
+with this code apart in one report and stay the same while the divergence lasts,
+never a count, a type or a before or after value; put a name the finding needs
+for it in `data`. Use `DriftFinding.builtin` in the detector and name
 the code in a changelog fragment for a minor release. Refresh the table from
 the repository root with
 `uv run --project packages/dex-core python scripts/render_drift_codes.py`.
 Follow the [stability policy](references/command-contract.md#maintain-finding-codes)
-before changing an existing code.
+before changing an existing code or its
+[identity](references/command-contract.md#finding-identity).
