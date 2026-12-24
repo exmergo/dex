@@ -228,6 +228,9 @@ its values and keeps the warehouse side drift is measured against; it re-pins th
 project's own files as they are now, so check `maintain schema` first for model
 changes you have not reviewed.
 
+**Advancing part of it.** `--finding` and `--relation` work in the mode. The parts
+carried forward are stored without their values too, as with `--project-only`.
+
 **What it was taken at.** `data.baseline.revision` and `data.baseline.configuration`
 are reported in the mode as outside it: a commit, the paths of project files, a
 digest of settings, and codes. None is read from a table.

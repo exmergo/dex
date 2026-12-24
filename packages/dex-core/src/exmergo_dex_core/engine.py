@@ -1569,8 +1569,16 @@ class DexEngine:
         self,
         *,
         project_only: bool = False,
+        findings: list[str] | None = None,
+        relations: list[str] | None = None,
         result_mode: ResultMode | str | None = None,
     ) -> SnapshotResult:
+        """Pin the baseline drift is measured against.
+
+        ``findings`` (``finding_id`` values) and ``relations`` advance only the parts
+        of the baseline they name and carry the rest forward unchanged (#2049).
+        """
+
         from .maintain import commands as maintain
 
         mode = self.resolve_result_mode(result_mode)
@@ -1579,6 +1587,8 @@ class DexEngine:
             maintain.snapshot,
             self,
             project_only=project_only,
+            findings=findings,
+            relations=relations,
             result_mode=mode,
         )
 

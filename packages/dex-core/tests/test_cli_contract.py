@@ -1046,7 +1046,11 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     },
     ("maintain", "snapshot"): {
         "method": "snapshot",
-        "args": {"project_only": "project_only"},
+        "args": {
+            "project_only": "project_only",
+            "findings": "findings",
+            "relations": "relations",
+        },
     },
     ("maintain", "check"): {
         "method": "check",

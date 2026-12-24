@@ -237,6 +237,48 @@ def test_project_only_over_an_older_baseline_does_not_claim_its_warehouse(repo):
     )
 
 
+def _advance_one(repo, code: str) -> dict:
+    """Accept the one finding of ``code``, and the baseline a check then reports."""
+
+    rc, checked = repo.dex("maintain", "check")
+    assert rc == 0, checked
+    [finding] = [f for f in checked["data"]["findings"] if f["code"] == code]
+    rc, advanced = repo.dex("maintain", "snapshot", "--finding", finding["finding_id"])
+    assert rc == 0, advanced
+    rc, checked = repo.dex("maintain", "check")
+    assert rc == 0, checked
+    return checked["data"]["baseline"]
+
+
+def test_advancing_a_table_keeps_what_the_project_was_taken_at(repo):
+    taken = repo.snapshot()["data"]["baseline"]
+    repo.sql("ALTER TABLE customers ADD COLUMN note VARCHAR")
+    held = _advance_one(repo, "column_added")
+    assert held["revision"]["commit"] == repo.commit
+    assert held["revision"]["status"] == held["configuration"]["status"] == "same"
+    assert held["configuration"]["digest"] == taken["configuration"]["digest"]
+
+
+def test_advancing_a_model_no_longer_vouches_for_one_commit(repo):
+    repo.snapshot()
+    model = repo.root / MODEL
+    before = model.read_text()
+    model.write_text(before + "-- edited\n")
+    held = _advance_one(repo, "model_changed")["revision"]
+    assert held["commit"] == repo.commit
+    assert held["uncommitted_changes"] is None
+    assert (held["status"], held["reason"]) == ("unchecked", "partly_advanced")
+
+    # Back at the commit the rest was taken at, with nothing uncommitted: the
+    # baseline holds the edited model, so this must not read as the same project.
+    model.write_text(before)
+    rc, checked = repo.dex("maintain", "check")
+    assert rc == 0, checked
+    held = checked["data"]["baseline"]["revision"]
+    assert held["current"]["uncommitted_changes"] is False
+    assert (held["status"], held["status_reason"]) == ("unchecked", "partly_advanced")
+
+
 def test_outside_a_repository_the_commit_is_null_with_a_reason(maintain_repo):
     revision = maintain_repo.snapshot()["data"]["baseline"]["revision"]
     assert revision["commit"] is revision["uncommitted_changes"] is None

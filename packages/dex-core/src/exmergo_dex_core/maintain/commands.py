@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -55,10 +56,11 @@ from ..node_ids import NodeIds
 from ..results import ConfirmationRequest, to_envelope
 from ..storage import Document, FilesystemStore, MaintainStore, Store, readable_cache
 from ..values_free import ResultMode
+from . import advance as advance_mod
 from . import declared_facts as facts_mod
 from . import drift as drift_mod
+from . import finding_identity, orchestration_contract
 from . import foreign_keys as fk_mod
-from . import orchestration_contract
 from . import package_relations as package_mod
 from . import provenance as provenance_mod
 from . import selection as selection_mod
@@ -67,6 +69,7 @@ from . import stale_profiles as stale_mod
 from . import verify as verify_mod
 from . import withheld as withheld_mod
 from .coverage_schedule import schedule_not_read
+from .drift_codes import DriftCode
 from .results import (
     CoverageResult,
     DriftResult,
@@ -78,6 +81,7 @@ from .results import (
 
 if TYPE_CHECKING:
     from ..adapters.project import ExploreProject, MaintainProject
+    from ..cache import DexCache
     from ..dbt_project import ProjectDefinitions
     from ..engine import DexEngine
     from ..transform.plans import PlanEdit, TransformPlan
@@ -634,6 +638,27 @@ def _check_pinned_profiles(
         else:
             check.schema_status = "checked"
 
+    builds = _last_builds(engine, connector, check)
+    warehouse.datasets = stale_mod.check_pinned(
+        warehouse.datasets,
+        adapter=adapter,
+        builds=builds,
+        connector=connector,
+        check=check,
+    )
+    if any(entry.reason == "schema_changed" for entry in check.stale):
+        warehouse.relationships = stale_mod.prune_relationships(
+            warehouse.relationships, warehouse.datasets
+        )
+    return check
+
+
+def _last_builds(
+    engine: DexEngine, connector: str | None, check: stale_mod.ProfileCheck
+) -> dict[str, str] | None:
+    """Each relation's last successful dbt build, with ``check`` told whether it
+    could be read."""
+
     builds: dict[str, str] | None = None
     try:
         project = engine.maintain_project()
@@ -655,25 +680,15 @@ def _check_pinned_profiles(
             if builds is not None:
                 check.builds_status = "checked"
                 check.built_relations = len(builds)
-
-    warehouse.datasets = stale_mod.check_pinned(
-        warehouse.datasets,
-        adapter=adapter,
-        builds=builds,
-        connector=connector,
-        check=check,
-    )
-    if any(entry.reason == "schema_changed" for entry in check.stale):
-        warehouse.relationships = stale_mod.prune_relationships(
-            warehouse.relationships, warehouse.datasets
-        )
-    return check
+    return builds
 
 
 def snapshot(
     engine: DexEngine,
     *,
     project_only: bool = False,
+    findings: list[str] | None = None,
+    relations: list[str] | None = None,
     result_mode: ResultMode | None = None,
 ) -> SnapshotResult:
     """Capture the known-good baseline every drift axis is measured against.
@@ -687,7 +702,18 @@ def snapshot(
 
     In values-free mode the baseline is stored with no value read from a table,
     whatever the cache or the carried-forward baseline held (#2047).
+
+    ``findings`` (ids) and ``relations`` advance only the parts of the baseline they
+    name and carry the rest forward (#2049, :func:`_advance`).
     """
+
+    if findings is not None or relations is not None:
+        if project_only:
+            raise RequestError(
+                "`--project-only` re-pins every project layer and no relation, so it "
+                "cannot be combined with `--finding` or `--relation`"
+            )
+        return _advance(engine, findings, relations, result_mode)
 
     mode = engine.resolve_result_mode(result_mode)
     values_free = mode is ResultMode.VALUES_FREE
@@ -695,6 +721,8 @@ def snapshot(
     config = engine.config
     warnings: list[str] = []
     profile_check: stale_mod.ProfileCheck | None = None
+    warehouse_pinned_at: str | None = None
+    advanced: dict[str, str] = {}
 
     if project_only:
         previous = _require_baseline(store)
@@ -706,6 +734,8 @@ def snapshot(
         connector = previous.connector
         warehouse_from = previous.warehouse_from
         cache_updated_at = previous.cache_updated_at
+        warehouse_pinned_at = previous.warehouse_time()
+        advanced = dict(previous.advanced)
         warnings.append(
             "warehouse baseline was carried forward without re-measuring it; no "
             "warehouse connection was opened and zero warehouse bytes were billed"
@@ -780,12 +810,13 @@ def snapshot(
             if engine.repo_root is not None
             else None
         ),
+        warehouse_pinned_at=warehouse_pinned_at,
+        advanced=advanced,
         revision=provenance_mod.read_revision(engine, transform_layer, since=before),
         configuration=configuration,
     )
     if values_free:
         snap = snap.without_values()
-        warehouse = snap.warehouse
     # Said at the moment of pinning, not only at detection: this is the command a
     # host wires to "accept current state", and a thin or aging cache makes that
     # accept partial in a way nothing else surfaces. Both checks read the
@@ -799,17 +830,41 @@ def snapshot(
     )
     locator = store.save_snapshot(snap)
 
+    return _snapshot_result(
+        snap,
+        locator,
+        warnings=warnings,
+        mode=mode,
+        carried_forward=project_only,
+        profile_check=profile_check,
+    )
+
+
+def _snapshot_result(
+    snap: snapshot_mod.Snapshot,
+    locator: str,
+    *,
+    warnings: list[str],
+    mode: ResultMode,
+    carried_forward: bool = False,
+    profile_check: stale_mod.ProfileCheck | None = None,
+    advance: advance_mod.Advance | None = None,
+) -> SnapshotResult:
+    """What was written, counted off the baseline itself."""
+
+    warehouse = snap.warehouse
+    transform_layer, semantic_layer = snap.transform_layer, snap.semantic_layer
     return SnapshotResult(
         snapshot=snap,
         snapshot_path=locator,
-        warehouse_from=warehouse_from,
+        warehouse_from=snap.warehouse_from,
         dataset_count=len(warehouse.datasets),
         relationship_count=len(warehouse.relationships),
         grain_baseline_count=sum(1 for d in warehouse.datasets if d.candidate_keys),
         column_detail_count=len(warehouse.datasets)
         - len(warehouse.without_column_detail()),
-        cache_updated_at=cache_updated_at,
-        warehouse_carried_forward=project_only,
+        cache_updated_at=snap.cache_updated_at,
+        warehouse_carried_forward=carried_forward,
         profile_check=profile_check.data() if profile_check is not None else None,
         transform_layer=(
             LayerFingerprint(
@@ -839,8 +894,452 @@ def snapshot(
             else None
         ),
         warnings=warnings,
-        baseline_values="none" if values_free else None,
+        baseline_values="none" if mode is ResultMode.VALUES_FREE else None,
+        advance=advance,
         result_mode=mode,
+    )
+
+
+def _advance(
+    engine: DexEngine,
+    findings: list[str] | None,
+    relations: list[str] | None,
+    result_mode: ResultMode | None,
+) -> SnapshotResult:
+    """Advance the parts of the baseline a selection names, and nothing else (#2049).
+
+    Reads free table metadata and the project's files, as ``maintain schema`` does,
+    and scans nothing: keys and distinct counts come from the newest cached profile.
+    Refuses, before writing, where a part would take a finding with it that nobody
+    named, or where no selected finding would be cleared.
+
+    The baseline is saved before the drift report. Interrupted between the two, the
+    report names the earlier baseline, which every reader already treats as outdated.
+    """
+
+    wanted_ids = selection_mod.terms(findings, "finding")
+    wanted_relations = selection_mod.terms(relations, "relation")
+    mode = engine.resolve_result_mode(result_mode)
+    values_free = mode is ResultMode.VALUES_FREE
+    store = _maintain_store(engine)
+    previous = _require_baseline(store)
+    report = _stored_drift(store)
+    if report is not None and report.snapshot_created_at != previous.created_at:
+        report = None
+    reported = (
+        [f for axis in report.axes.values() for f in axis.findings] if report else []
+    )
+    parts = advance_mod.Parts()
+    chosen: dict[str, drift_mod.DriftFinding] = {}
+    if wanted_ids is not None:
+        if report is None:
+            raise NoBaselineError(
+                "no drift report measured against the current baseline, so a finding "
+                "id names nothing; run `maintain check` first"
+            )
+        known = {f.finding_id: f for f in reported}
+        missing = [i for i in wanted_ids if i not in known]
+        if missing:
+            raise RequestError(
+                "no finding "
+                + ", ".join(f"'{i}'" for i in missing)
+                + " in the drift report. Nothing was written. Re-run `maintain check` "
+                "if the report is out of date"
+            )
+        chosen = {i: known[i] for i in wanted_ids}
+        for finding in chosen.values():
+            parts.add(finding)
+
+    adapter = engine._adapter("maintain snapshot")
+    connector = adapter.name
+    if previous.connector is not None and previous.connector != connector:
+        raise RequestError(
+            f"the baseline was pinned on '{previous.connector}' and the active "
+            f"connector is '{connector}', so no part of it can advance from this "
+            "connection"
+        )
+    shown, live = _live_datasets(adapter, values_free)
+    named: set[str] = set()
+    if wanted_relations is not None:
+        named = _resolve_scope(wanted_relations, live, previous) or set()
+        parts.relations |= named
+    named_relations = advance_mod.Parts(relations=named)
+
+    transform, semantic, no_project = _read_layers(engine)
+    orchestration = (
+        snapshot_mod.orchestration_layer(engine.config, engine.repo_root)
+        if engine.repo_root is not None
+        else None
+    )
+    unread = [
+        what
+        for what, wanted, layer in (
+            ("the dbt project", parts.models, transform),
+            ("the semantic layer", parts.definitions, semantic),
+            ("the orchestration project", parts.files, orchestration),
+        )
+        if wanted and layer is None
+    ]
+    if unread:
+        # A part that cannot be read did not lose its finding: it was not looked at.
+        why = f": {_DETAIL_WITHHELD if values_free else no_project}"
+        raise ProjectError(
+            f"{' and '.join(unread)} could not be read, so the selected findings on it "
+            f"cannot advance and nothing was written{why if no_project else ''}"
+        )
+    if orchestration is not None and (
+        unseen := sorted(
+            path
+            for path in parts.files - orchestration.definitions.keys()
+            if path in orchestration.definitions_unread
+            or not orchestration.definitions_complete
+        )
+    ):
+        raise ProjectError(
+            f"{name_list(unseen)} could not be read, so whether it changed or was "
+            "removed is not known and nothing was written"
+        )
+    comparable = advance_mod.layers_comparable(previous.semantic_layer, semantic)
+    now = datetime.now(UTC)
+    cache = readable_cache(store)
+    if cache is not None and cache.provenance.connector not in (None, connector):
+        cache = None
+    check = stale_mod.ProfileCheck(schema_status="checked")
+    snap = _advanced_snapshot(
+        engine,
+        previous,
+        parts,
+        live=live,
+        cache=cache,
+        layers=(transform, semantic, orchestration),
+        check=check,
+        now=now,
+        reported=reported,
+    )
+    if values_free:
+        snap = snap.without_values()
+
+    before_snap = previous.without_values() if values_free else previous
+
+    def detect(baseline: snapshot_mod.Snapshot) -> list[drift_mod.DriftFinding]:
+        return _free_findings(
+            engine, baseline, shown, live, transform, semantic, orchestration
+        )
+
+    after = detect(snap)
+    accepted = advance_mod.accepted_free(detect(before_snap), after)
+    accepted.update(
+        advance_mod.accepted_scanned(
+            before_snap, snap, parts.relations, semantic, reported
+        )
+    )
+    # A reported finding the warehouse or the project no longer shows is answered
+    # too: it was undone since the check.
+    standing = {f.finding_id for f in after}
+    touched = [f for f in reported if f.finding_id in chosen or parts.holds(f)]
+    for finding in touched:
+        part = advance_mod.part_of(finding)
+        if (
+            part is not None
+            and (part[0] != "definition" or comparable)
+            and finding.code not in advance_mod._SCANNED_CODES
+            and finding.finding_id not in standing
+        ):
+            accepted.setdefault(finding.finding_id, finding)
+
+    if chosen:
+        unselected = [
+            f
+            for i, f in accepted.items()
+            if i not in chosen and not named_relations.holds(f)
+        ]
+        advance_mod.refuse_unselected(
+            withheld_mod.withhold_findings(unselected) if values_free else unselected,
+            {f.finding_id for f in reported},
+        )
+    still = [
+        advance_mod.StillReported(
+            finding_id=f.finding_id,
+            code=f.code,
+            reason=advance_mod.still_reason(f, comparable),
+        )
+        for f in reported
+        if f.finding_id not in accepted
+        and (
+            f.finding_id in chosen
+            or named_relations.holds(f)
+            or (advance_mod.part_of(f) is None and f.identifier in named)
+        )
+    ]
+    remedies = _still_reported_warnings(still, {f.finding_id: f for f in reported})
+    if chosen and not named and not accepted.keys() & chosen.keys():
+        raise RequestError(
+            "advancing the baseline would clear none of the selected findings, so "
+            "nothing was written: " + "; ".join(remedies)
+        )
+
+    warnings = check.warnings(advancing=True)
+    if no_project is not None:
+        warnings.append(
+            "no project was read "
+            f"({_DETAIL_WITHHELD if values_free else no_project}), so only warehouse "
+            "relations could advance"
+        )
+    if gone := sorted(parts.relations - {d.identifier for d in live}):
+        warnings.append(
+            f"{name_list(gone)}: not in the warehouse read, so the baseline now holds "
+            "none. If the connection's scope left it out rather than the warehouse, "
+            "advance it again from a connection that lists it"
+        )
+    warnings.extend(remedies)
+    kept: int | None = None
+    locator = store.save_snapshot(snap)
+    if report is not None:
+        report.snapshot_created_at = snap.created_at
+        for axis in report.axes.values():
+            axis.findings = [f for f in axis.findings if f.finding_id not in accepted]
+        kept = sum(len(axis.findings) for axis in report.axes.values())
+        store.save_drift(report)
+    else:
+        warnings.append(
+            "there was no drift report measured against the earlier baseline, so what "
+            "is still outstanding is not known; run `maintain check`"
+        )
+    return _snapshot_result(
+        snap,
+        locator,
+        warnings=warnings,
+        mode=mode,
+        profile_check=check if parts.relations else None,
+        advance=advance_mod.Advance(
+            advanced=_advanced_parts(snap, parts),
+            carried_forward=_carried(snap, parts, report),
+            accepted_findings=sorted(accepted),
+            still_reported=still,
+            findings_kept=kept,
+        ),
+    )
+
+
+def _advanced_snapshot(
+    engine: DexEngine,
+    previous: snapshot_mod.Snapshot,
+    parts: advance_mod.Parts,
+    *,
+    live: list,
+    cache: DexCache | None,
+    layers: tuple[Any, Any, Any],
+    check: stale_mod.ProfileCheck,
+    now: datetime,
+    reported: list[drift_mod.DriftFinding],
+) -> snapshot_mod.Snapshot:
+    """``previous`` with ``parts`` as they are now."""
+
+    transform, semantic, orchestration = layers
+    current = {d.identifier: d for d in live}
+    cached = {d.identifier: d for d in cache.datasets} if cache is not None else {}
+    held = {d.identifier: d for d in previous.warehouse.datasets}
+    builds = (
+        _last_builds(engine, previous.connector, check) if parts.relations else None
+    )
+    entries = {
+        identifier: advance_mod.current_entry(
+            identifier,
+            current.get(identifier),
+            cached.get(identifier),
+            held.get(identifier),
+            builds=builds,
+            connector=previous.connector,
+            check=check,
+            lost={
+                frozenset(f.data.get("columns") or [f.column])
+                for f in reported
+                if f.code == DriftCode.KEY_LOST_UNIQUENESS
+                and f.identifier == identifier
+            },
+        )
+        for identifier in sorted(parts.relations)
+    }
+    project = {
+        "transform_layer": advance_mod.advance_models(
+            advance_mod.release_orphans(
+                previous.transform_layer,
+                transform,
+                parts.relations & current.keys() & held.keys(),
+            ),
+            transform,
+            parts.models,
+        ),
+        "semantic_layer": advance_mod.advance_definitions(
+            previous.semantic_layer, semantic, parts.definitions
+        ),
+        "orchestration_layer": advance_mod.advance_files(
+            previous.orchestration_layer, orchestration, parts.files
+        ),
+    }
+    # The configuration stays the carried part's: a check under another one still says
+    # so. The revision does too, unless part of the project moved past its commit.
+    revision = previous.revision
+    if revision is not None and any(
+        layer != getattr(previous, name) for name, layer in project.items()
+    ):
+        revision = revision.partly_advanced()
+    return previous.model_copy(
+        update={
+            "created_at": now.isoformat(),
+            "warehouse_pinned_at": previous.warehouse_time(),
+            # Now, not the profile's time: columns and counts were read just now, and
+            # dating them earlier would place them before a break they came after.
+            "advanced": {
+                **previous.advanced,
+                **dict.fromkeys(entries, now.isoformat()),
+            },
+            "warehouse": advance_mod.advance_warehouse(
+                previous.warehouse, parts.relations, entries, cache
+            ),
+            **project,
+            "revision": revision,
+        }
+    )
+
+
+def _free_findings(
+    engine: DexEngine,
+    baseline: snapshot_mod.Snapshot,
+    current: list,
+    live: list,
+    transform: TransformLayer | None,
+    semantic: SemanticLayer | None,
+    orchestration: snapshot_mod.OrchestrationLayer | None,
+) -> list[drift_mod.DriftFinding]:
+    """Every finding the free axes make against ``baseline`` over one read of the
+    warehouse and the project, so two baselines can be held to the same state."""
+
+    from .orchestration_drift import definition_drift
+
+    found = drift_mod.schema_drift(current, baseline, None, transform)
+    found += _declared_schema_drift(engine, live, baseline, None)[0]
+    found += drift_mod.transform_drift(transform, baseline)
+    found += drift_mod.volume_drift(current, baseline)
+    if semantic is not None:
+        found += drift_mod.semantic_free_drift(transform, semantic, current, baseline)
+    found += drift_mod.declaration_drift(transform, baseline, semantic)
+    if baseline.orchestration_layer is not None and orchestration is not None:
+        found += definition_drift(baseline.orchestration_layer, orchestration)
+    return finding_identity.distinct(found)
+
+
+def _still_reported_warnings(
+    still: list[advance_mod.StillReported],
+    findings: Mapping[str, drift_mod.DriftFinding],
+) -> list[str]:
+    """Why each finding outlives the advance, one sentence per reason."""
+
+    by_reason: dict[str, list[advance_mod.StillReported]] = {}
+    for entry in still:
+        by_reason.setdefault(entry.reason, []).append(entry)
+
+    def listed(entries: list[advance_mod.StillReported]) -> str:
+        return name_list([f"{e.finding_id} ({e.code})" for e in entries])
+
+    said: list[str] = []
+    if held := by_reason.get("evidence_not_refreshed"):
+        relations = sorted(
+            {i for e in held if (i := findings[e.finding_id].identifier) is not None}
+        )
+        joins = any(e.code == DriftCode.JOIN_ORPHANS_INCREASED for e in held)
+        said.append(
+            f"{listed(held)} would still be reported: the profile to pin was measured "
+            f"before the change. Run `explore profile {' '.join(relations)} --refresh`"
+            + (" and `explore relationships --verify`" if joins else "")
+            + ", then advance again"
+        )
+    if held := by_reason.get("not_measured_against_baseline"):
+        said.append(
+            f"{listed(held)} would still be reported: not measured against the "
+            "baseline, so only a repair clears it"
+        )
+    if held := by_reason.get("whole_layer"):
+        said.append(
+            f"{listed(held)} would still be reported: the semantic layer changed "
+            "vendor or format, which no single definition can advance across; "
+            "`maintain snapshot --project-only` re-pins the project's layers whole"
+        )
+    return said
+
+
+def _advanced_parts(
+    snap: snapshot_mod.Snapshot, parts: advance_mod.Parts
+) -> list[advance_mod.AdvancedPart]:
+    """Each part advanced, and whether the baseline still holds one."""
+
+    transform, semantic = snap.transform_layer, snap.semantic_layer
+    orchestration = snap.orchestration_layer
+    relations = {d.identifier for d in snap.warehouse.datasets}
+    models = (
+        set(transform.models) | set(transform.versions or ())
+        if transform is not None
+        else set()
+    )
+    definitions = {
+        (kind, d.name)
+        for kind, attribute in advance_mod._DEFINITION_LISTS.items()
+        for d in (getattr(semantic, attribute) if semantic is not None else ())
+    }
+    files = set(orchestration.definitions) if orchestration is not None else set()
+
+    def part(kind: Any, name: str, held: bool, at: str) -> advance_mod.AdvancedPart:
+        return advance_mod.AdvancedPart(
+            kind=kind, name=name, state="pinned" if held else "removed", pinned_at=at
+        )
+
+    at = snap.created_at
+    return [
+        *(
+            part("relation", n, n in relations, snap.pinned_at(n))
+            for n in sorted(parts.relations)
+        ),
+        *(part("model", n, n in models, at) for n in sorted(parts.models)),
+        *(
+            part("definition", n, (kind, n) in definitions, at)
+            for kind, n in sorted(parts.definitions)
+        ),
+        *(
+            part("orchestration_definition", n, n in files, at)
+            for n in sorted(parts.files)
+        ),
+    ]
+
+
+def _carried(
+    snap: snapshot_mod.Snapshot,
+    parts: advance_mod.Parts,
+    report: drift_mod.DriftReport | None,
+) -> list[advance_mod.CarriedRelation]:
+    """The relations left as they were, those with open findings first."""
+
+    findings = (
+        [f for axis in report.axes.values() for f in axis.findings] if report else []
+    )
+    open_on = Counter(f.identifier for f in findings)
+    # A relation the baseline has never held, and that nobody advanced, is carried
+    # forward as absent: listed only where a finding says so.
+    absent = {
+        f.identifier
+        for f in findings
+        if f.code == DriftCode.TABLE_ADDED and f.identifier
+    }
+    return sorted(
+        (
+            advance_mod.CarriedRelation(
+                relation=identifier,
+                pinned_at=snap.pinned_at(identifier),
+                open_findings=open_on[identifier],
+            )
+            for identifier in {d.identifier for d in snap.warehouse.datasets} | absent
+            if identifier not in parts.relations
+        ),
+        key=lambda entry: (not entry.open_findings, entry.relation),
     )
 
 
@@ -868,9 +1367,22 @@ def cmd_snapshot(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     # real location either way.
     reviewable = isinstance(engine.store, FilesystemStore)
     hint = (_REVIEWABLE_SNAPSHOT_HINT if reviewable else "") + _SNAPSHOT_HINT
-    return to_envelope(
-        snapshot(engine, project_only=project_only), hints={"hint": hint}
+    result = snapshot(
+        engine,
+        project_only=project_only,
+        findings=getattr(args, "findings", None),
+        relations=getattr(args, "relations", None),
     )
+    if result.advance is not None:
+        # The usual hint says to re-pin after each good build, which would accept
+        # what this one left outstanding.
+        hint = (
+            "the findings left in the drift report are still measured against the "
+            "parts carried forward"
+        )
+        if reviewable:
+            hint = f"commit .dex/snapshot.json with the change it accepts; {hint}"
+    return to_envelope(result, hints={"hint": hint})
 
 
 def schema_drift(
@@ -3340,8 +3852,9 @@ def _answered(
         for text in [*(p.action for p in result.proposals), *result.warnings]
     ):
         result.warnings.append(
-            "`maintain snapshot` re-pins the whole baseline, so it also accepts the "
-            f"{len(left_out)} finding(s) outside the selection"
+            "a whole `maintain snapshot` also accepts the "
+            f"{len(left_out)} finding(s) outside the selection; once the repair is "
+            "in, `maintain snapshot --finding <id>` accepts only the ones it names"
         )
     return result
 
@@ -4397,7 +4910,10 @@ def _drift_result(
 
 
 def _grain_baseline_warnings(snap: snapshot_mod.Snapshot) -> list[str]:
-    if snap.warehouse_from != "metadata":
+    if snap.warehouse_from != "metadata" or any(
+        d.candidate_keys or d.grain for d in snap.warehouse.datasets
+    ):
+        # A relation advanced from a profile has keys on a baseline pinned without.
         return []
     return [
         "the baseline is metadata-only, so the grain and cardinality axes have "
@@ -4455,7 +4971,13 @@ def _cache_age_warnings(
     if age_hours <= freshness_hours:
         return []
     return [
-        "this baseline's warehouse side was pinned from an exploration cache "
+        "this baseline's warehouse side"
+        + (
+            f", but for {len(snap.advanced)} relation(s) advanced on their own,"
+            if snap.advanced
+            else ""
+        )
+        + " was pinned from an exploration cache "
         f"captured {age_hours:.0f}h ago ({snap.cache_updated_at}), beyond the "
         f"{freshness_hours:g}h freshness window; anything created or changed in "
         "the warehouse since then is not in it and will report as drift. Run "
