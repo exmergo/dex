@@ -7985,6 +7985,7 @@ def _verify_build(
             suppressed=result.suppressed,
             fingerprints=result.fingerprints,
             unchecked=unchecked_keys(result.payload()),
+            acknowledged=result.acknowledged_fingerprints,
             invocation_id=invocation_id,
             plan_id=plan_id,
             document_digest=document_digest,

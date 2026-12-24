@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +55,7 @@ from ..node_ids import NodeIds
 from ..results import ConfirmationRequest, to_envelope
 from ..storage import Document, FilesystemStore, MaintainStore, Store, readable_cache
 from ..values_free import ResultMode
+from . import acknowledgements as ack_mod
 from . import declared_facts as facts_mod
 from . import drift as drift_mod
 from . import foreign_keys as fk_mod
@@ -67,6 +68,7 @@ from . import stale_profiles as stale_mod
 from . import verify as verify_mod
 from . import withheld as withheld_mod
 from .coverage_schedule import schedule_not_read
+from .drift_codes import DriftCode
 from .results import (
     CoverageResult,
     DriftResult,
@@ -1093,6 +1095,7 @@ def grain_drift(
         + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
         + plan.notes
         + notes,
+        looked=_grain_looked(plan, scope_names),
     )
     return command_args.stamp_spend(_left_out(result, left, "maintain grain"), adapter)
 
@@ -1861,8 +1864,22 @@ def verify(
         )
         suppressed.update(contract.suppressed)
         warnings.extend(contract.warnings)
+    settings = engine.config.maintain
+    applied = ack_mod.apply(drift_mod.rank_findings(findings), settings)
+    ack_mod.mark_records(join_coverage, applied)
+    warnings.extend(applied.warnings())
+    if not wanted and classes is None:
+        notes.extend(
+            ack_mod.unmatched_notes(
+                applied,
+                settings,
+                looked=_verify_looked(join_coverage, found.get("rows_status") or {}),
+            )
+        )
     result = VerifyResult(
-        findings=drift_mod.rank_findings(findings),
+        findings=applied.findings,
+        acknowledged=applied.acknowledged,
+        acknowledgements_not_applied=applied.not_applied,
         suppressed=suppressed,
         notes=notes,
         warnings=warnings,
@@ -2928,6 +2945,7 @@ def check(
         store,
         warnings=warnings,
         transform=current_transform,
+        looked=_grain_looked(plan, scope_names),
     )
     result.declaration_drift = declaration_status
     return command_args.stamp_spend(_left_out(result, left, "maintain check"), adapter)
@@ -3023,6 +3041,20 @@ def reconcile(
             if names
         )
         warnings.extend(selection_mod.rename_cautions(chosen, left_out))
+    # An acknowledged finding is intended, so nothing is proposed for it unless
+    # it is asked for by id (#646).
+    accepted = ack_mod.apply(reported, engine.config.maintain).ids - set(
+        wanted_ids or ()
+    )
+    skipped = [f for f in chosen if f.finding_id in accepted]
+    chosen = [f for f in chosen if f.finding_id not in accepted]
+    if left_out is not None:
+        left_out = [f for f in left_out if f.finding_id not in accepted]
+    if skipped:
+        warnings.append(
+            f"{len(skipped)} acknowledged finding(s) got no proposal; name one with "
+            "--finding to plan it anyway"
+        )
     # The orchestration layer's findings take their own route (#1736): its
     # stale entries re-derived into a plan of their own, hand edits advisory.
     orchestration_findings = [f for f in chosen if f.axis == "orchestration"]
@@ -4307,6 +4339,56 @@ def _record_axes(
     return current
 
 
+def _grain_looked(
+    plan: drift_mod.GrainPlan, scope_names: list[str]
+) -> set[tuple[str, str]]:
+    """What an unscoped grain run judged in full, as the ``(code, identifier)``
+    pairs an acknowledgement can name (#646)."""
+
+    if scope_names:
+        return set()
+    looked = {
+        (DriftCode.MOSTLY_NULL_COLUMN.value, dataset.identifier.lower())
+        for dataset, _columns, _rows in plan.null_checks or []
+    }
+    measured: dict[str, bool] = {}
+    for check in plan.declared_join_checks or []:
+        source = check.relationship.from_dataset.lower()
+        fraction = (check.measured_by or check.relationship).orphan_fraction
+        measured[source] = measured.get(source, True) and fraction is not None
+    looked.update(
+        (DriftCode.DECLARED_JOIN_ORPHANS.value, source)
+        for source, complete in measured.items()
+        if complete
+    )
+    return looked
+
+
+def _verify_looked(
+    join_coverage: list[dict] | None, rows_status: Mapping[str, Any]
+) -> set[tuple[str, str]]:
+    """The same for an unscoped ``maintain verify``: the models with every join
+    judged, and those whose rows were compared."""
+
+    looked = {
+        (code.value, model.lower())
+        for model, (status, _reason) in rows_status.items()
+        if status == "measured"
+        for code in (DriftCode.ROW_LOSS, DriftCode.ROW_FANOUT)
+    }
+    judged: dict[str, bool] = {}
+    for record in join_coverage or []:
+        model = str(record["model"]).lower()
+        judged[model] = judged.get(model, True) and record["status"] != "unchecked"
+    looked.update(
+        (code.value, model)
+        for model, complete in judged.items()
+        if complete
+        for code in (DriftCode.JOIN_ZERO_OVERLAP, DriftCode.JOIN_ORPHANS)
+    )
+    return looked
+
+
 def _drift_result(
     engine: DexEngine,
     by_axis: dict[str, drift_mod.AxisResult],
@@ -4315,15 +4397,39 @@ def _drift_result(
     *,
     warnings: list[str],
     transform: TransformLayer | None = None,
+    looked: Collection[tuple[str, str]] = (),
 ) -> DriftResult:
+    """The report, with acknowledged findings taken out of it (#646).
+
+    ``.dex/drift.json`` keeps them: it holds what was detected, and which of it
+    is acknowledged is read from the config each time."""
+
+    settings = engine.config.maintain
+    applied = ack_mod.apply(
+        drift_mod.rank_findings(
+            [finding for result in by_axis.values() for finding in result.findings]
+        ),
+        settings,
+    )
+    reported = {
+        axis: result.model_copy(
+            update={
+                "findings": [
+                    f for f in result.findings if f.finding_id not in applied.ids
+                ]
+            }
+        )
+        for axis, result in by_axis.items()
+    }
     configuration = provenance_mod.compare_configuration(
         snap.configuration, provenance_mod.configuration_stamp(engine)
     )
     return DriftResult(
-        findings=drift_mod.rank_findings(
-            [finding for result in by_axis.values() for finding in result.findings]
-        ),
-        by_axis=by_axis,
+        findings=applied.findings,
+        by_axis=reported,
+        acknowledged=applied.acknowledged,
+        acknowledgements_not_applied=applied.not_applied,
+        notes=ack_mod.unmatched_notes(applied, settings, looked=looked),
         snapshot_created_at=snap.created_at,
         warehouse_from=snap.warehouse_from,
         drift_path=store.locator(Document.DRIFT),
@@ -4331,7 +4437,9 @@ def _drift_result(
             snap.revision, provenance_mod.read_revision(engine, transform)
         ),
         configuration=configuration,
-        warnings=warnings + provenance_mod.configuration_warnings(configuration),
+        warnings=applied.warnings()
+        + warnings
+        + provenance_mod.configuration_warnings(configuration),
     )
 
 

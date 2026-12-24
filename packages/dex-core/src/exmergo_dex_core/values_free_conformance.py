@@ -1106,6 +1106,9 @@ def _drift_fields(axis: str) -> frozenset[str]:
         | frozenset(
             {
                 "finding_count",
+                # Always empty here (#646): no code the metadata axes report can
+                # be acknowledged, so no reason a person wrote is returned.
+                "acknowledged",
                 "axes_run",
                 "axes_run[]",
                 "axes",

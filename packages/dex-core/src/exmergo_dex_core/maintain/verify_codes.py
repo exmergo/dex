@@ -8,7 +8,8 @@ entry each check result carries, versioned as ``dex.dagster.verify`` 2 and
 published as ``schemas/dagster-verify.v2.json``.
 
 - **Unmeasured never reads as passed.** A claim is ``passed`` only where verify
-  measured it (a record, a compared count, a read relation) and found nothing;
+  measured it (a record, a compared count, a read relation) and found nothing,
+  or nothing but findings the config acknowledges (``reason``: ``acknowledged``);
   ``failed`` where a finding maps to it; ``not_applicable`` where verify's own
   record says there was nothing to judge (an empty input, a deadline not yet
   due); otherwise ``unchecked`` with a ``reason`` code.
@@ -435,6 +436,18 @@ def _judge(
             relation,
         )
     status, reason = _measured(claim, result, evidence, cadence)
+    accepted = [a.finding for a in result.acknowledged if _about(a.finding, claim)]
+    if accepted and status is CheckStatus.PASSED:
+        # Measured in full, and all it found is acknowledged (#646): a pass that
+        # says so and keeps the counts, so it never reads as a clean one.
+        return _entry(
+            claim,
+            status,
+            "acknowledged",
+            tuple(_finding_codes(f) for f in accepted),
+            common,
+            relation,
+        )
     return _entry(claim, status, reason, (), common, relation)
 
 
@@ -626,7 +639,12 @@ def _from_records(
         return CheckStatus.UNCHECKED, "not_measured"
     statuses = [str(r.get("status") or "") for r in records]
     for record, status in zip(records, statuses, strict=True):
-        if status not in ("satisfied", "not_applicable", "contradicted"):
+        if status not in (
+            "satisfied",
+            "acknowledged",
+            "not_applicable",
+            "contradicted",
+        ):
             return CheckStatus.UNCHECKED, _code(
                 record.get("reason_code") or record.get("reason"), "not_measured"
             )

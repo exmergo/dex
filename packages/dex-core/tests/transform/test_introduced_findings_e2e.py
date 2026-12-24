@@ -15,11 +15,13 @@ the introduced finding, rather than ``validated``.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 from tests.transform.test_transform_compare import _engine
 
+from exmergo_dex_core.config import MaintainConfig
 from exmergo_dex_core.transform.artifact_runtime import readable_artifact_dir
 from exmergo_dex_core.transform.finding_attribution import HISTORY
 from exmergo_dex_core.transform.plans import EditKind, PlanEdit
@@ -228,3 +230,83 @@ def test_a_compared_and_correct_extraction_validates(project):
     data = built.data()
     assert data["verification"]["introduced"] == []
     assert data["outcome"] == "validated", data["completion"].get("unverified")
+
+
+#: 20 accounts, one with a note: the inner join keeps it alone, by design.
+_NOTED = """
+select a.account_id, n.note
+from {{ ref('all_accounts') }} a
+inner join {{ ref('notes') }} n on n.account_id = a.account_id
+"""
+
+
+def test_an_acknowledged_join_no_longer_holds_the_build_back(project):
+    """#646: the plan's own high finding keeps the change unverified; once a
+    person accepts it the same build is finished, and once its share moves past
+    the tolerance the next plan is told that it did that."""
+
+    models = project / "models"
+    (models / "all_accounts.sql").write_text(
+        "select range as account_id from range(20)", encoding="utf-8"
+    )
+    (models / "notes.sql").write_text(
+        "select 1 as account_id, 'x' as note", encoding="utf-8"
+    )
+
+    def change(path: str, sql: str) -> str:
+        engine = _engine(project)
+        planned = engine.plan(
+            f"write {path}",
+            edits=[PlanEdit(path=path, new_content=sql, kind=EditKind.MODEL_SQL)],
+        )
+        engine.apply(planned.plan_id, accept_population_change="under test")
+        engine.close()
+        return planned.plan_id
+
+    def build(plan_id: str, accepted: MaintainConfig | None = None) -> dict:
+        with _engine(project) as engine:
+            if accepted is not None:
+                engine.config.maintain = accepted
+            return engine.build(target="dev", verify=True, for_plan=plan_id).data()
+
+    first = change("models/noted.sql", _NOTED)
+    data = build(first)
+    (finding,) = [
+        f for f in data["verification"]["findings"] if f["identifier"] == "noted"
+    ]
+    assert (finding["code"], finding["severity"]) == ("join_zero_overlap", "high")
+    assert data["outcome"] == "built_unverified"
+
+    accepted = MaintainConfig(
+        acknowledged_findings=[
+            {
+                "finding_id": finding["finding_id"],
+                "code": finding["code"],
+                "identifier": "noted",
+                "reason": "One account has a note.",
+                "measured": finding["data"]["orphan_fraction"],
+                "tolerance": 0.01,
+            }
+        ]
+    )
+    data = build(first, accepted)
+    verification, completion = data["verification"], data["completion"]
+    assert [a["identifier"] for a in verification["acknowledged"]] == ["noted"]
+    assert verification["introduced"] == []
+    assert data["outcome"] == "validated", completion.get("unverified")
+    assert completion["verification"]["acknowledged"] == 1
+    obligations = completion["obligations"]
+    assert obligations["by_status"]["acknowledged"] == 1
+    assert "noted" not in {o["model"] for o in obligations["contradicted"]}
+    assert "noted" in json.dumps(completion["assurance"]["asserted"])
+
+    # 95% to 97.5%: past this entry's own point.
+    second = change(
+        "models/all_accounts.sql", "select range as account_id from range(40)"
+    )
+    data = build(second, accepted)
+    introduced = {
+        (r["code"], r["identifier"]) for r in data["verification"]["introduced"]
+    }
+    assert ("join_zero_overlap", "noted") in introduced
+    assert data["outcome"] == "built_unverified"

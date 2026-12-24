@@ -821,6 +821,13 @@ Each finding in that report, and in a drift report, carries a
 recognise the finding on the next run, beside the project, connector and target
 the run read.
 
+A finding missing from `data.findings` is not always gone: look for its id in
+`data.acknowledged` first. A person
+[accepted it](command-contract.md#acknowledged-findings) in the committed
+configuration, and it returns under the same id once its share moves. A scheduled
+check whose only findings are acknowledged is `passed` with the reason
+`acknowledged`, so a host can show it apart from a clean pass.
+
 To publish one reviewable change per drift finding, call
 `DexEngine.reconcile(findings=[finding_id])` for each. `answers` lists what each
 plan answers, so do not publish the same edit again for a finding another plan

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from ..explore.summary import ExcludedObjects
 from ..results import Result
+from .acknowledgements import Acknowledged, NotApplied
 from .drift import AxisResult, DriftFinding
 from .provenance import configuration_data, revision_data
 from .reconcile import Proposal
@@ -146,6 +147,21 @@ class SnapshotResult(Result):
         }
 
 
+def acknowledgement_data(
+    acknowledged: list[Acknowledged], not_applied: list[NotApplied]
+) -> dict[str, Any]:
+    """The payload keys every report of maintain findings carries (#646).
+    ``acknowledged`` is always there; the other only where an entry named a
+    finding it did not cover."""
+
+    payload: dict[str, Any] = {"acknowledged": [a.data() for a in acknowledged]}
+    if not_applied:
+        payload["acknowledgements_not_applied"] = [
+            n.model_dump(mode="json") for n in not_applied
+        ]
+    return payload
+
+
 class DriftResult(Result):
     """Findings from one or more drift axes, ranked most-severe first.
 
@@ -179,11 +195,19 @@ class DriftResult(Result):
     #: current one (#2050): see :mod:`.provenance`.
     revision: dict[str, Any] = Field(default_factory=dict)
     configuration: dict[str, Any] = Field(default_factory=dict)
+    #: Findings taken out of ``findings`` because
+    #: ``maintain.acknowledged_findings`` accounts for them, and the entries that
+    #: name a finding here and do not (#646).
+    acknowledged: list[Acknowledged] = Field(default_factory=list)
+    acknowledgements_not_applied: list[NotApplied] = Field(default_factory=list)
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "findings": [f.model_dump(mode="json") for f in self.findings],
             "finding_count": len(self.findings),
+            **acknowledgement_data(
+                self.acknowledged, self.acknowledgements_not_applied
+            ),
             "axes_run": sorted(self.by_axis),
             "axes": {
                 axis: {
@@ -254,12 +278,20 @@ class VerifyResult(Result):
     #: ``cold``, ``invoked_by``, ``latest`` and the count of ``nodes`` judged
     #: by it, plus the runs ``ignored`` and why. ``None`` when no run was read.
     build_status_runs: dict | None = None
+    #: Findings taken out of ``findings`` because
+    #: ``maintain.acknowledged_findings`` accounts for them, and the entries that
+    #: name a finding here and do not (#646).
+    acknowledged: list[Acknowledged] = Field(default_factory=list)
+    acknowledgements_not_applied: list[NotApplied] = Field(default_factory=list)
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "findings": [f.model_dump(mode="json") for f in self.findings],
             "model_relations": self.model_relations,
             "finding_count": len(self.findings),
+            **acknowledgement_data(
+                self.acknowledged, self.acknowledgements_not_applied
+            ),
             "suppressed": self.suppressed,
         }
         if self.build_status_runs is not None:
