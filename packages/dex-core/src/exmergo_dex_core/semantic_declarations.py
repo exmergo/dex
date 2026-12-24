@@ -742,6 +742,7 @@ COLUMN_FIELDS = (
     "unit",
     "freshness",
     "continuity",
+    "range",
 )
 
 

@@ -255,6 +255,10 @@ def unchecked_keys(verification: Mapping[str, Any]) -> list[str]:
                 continue
             join = record.get("join") if kind == "join_coverage" else None
             keys.append(f"{axis}|{record.get('model') or ''}|{join or ''}")
+    keys.extend(
+        f"range|{item['model']}|{item['column'].lower()}"
+        for item in verification.get("unchecked_ranges") or []
+    )
     contract = verification.get("column_contract") or {}
     keys.extend(
         f"build|{item.get('model') or ''}|"
@@ -538,6 +542,9 @@ def _left_unchecked(finding: Any, identifier: str, baseline: Baseline) -> bool:
     data = _value(finding, "data") or {}
     join = data.get("join") if isinstance(data, Mapping) else None
     keys = {f"{axis}|{identifier}|"}
+    if code == "range_out_of_bounds":
+        column = str(_value(finding, "column") or "").lower()
+        keys.add(f"range|{identifier}|{column}")
     if isinstance(join, str):
         keys.add(f"{axis}|{identifier}|{join}")
     return bool(keys & baseline.unchecked)

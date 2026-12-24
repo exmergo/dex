@@ -63,9 +63,9 @@ class Bounds(BaseModel):
         )
 
     def accepts(self, dtype: str) -> bool:
-        t = re.sub(
-            r"^(?:NULLABLE|LOWCARDINALITY)\((.*)\)$", r"\1", dtype.strip().upper()
-        )
+        t = dtype.strip().upper()
+        while t.startswith(("NULLABLE(", "LOWCARDINALITY(")) and t.endswith(")"):
+            t = t.split("(", 1)[1][:-1].strip()
         if self.calendar:
             return t in {"DATE", "DATE32"}
         return bool(

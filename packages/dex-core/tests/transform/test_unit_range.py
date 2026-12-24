@@ -454,3 +454,43 @@ def test_range_on_adjacent_exclusive_days_is_empty():
         Bounds(
             min="2024-02-29", max="2024-03-01", min_inclusive=False, max_inclusive=False
         )
+
+
+def test_nested_connector_types_and_native_accounting():
+    from exmergo_dex_core.ranges import Bounds
+    from exmergo_dex_core.semantic_declarations import account
+
+    assert Bounds(min=0).accepts("LowCardinality(Nullable(Decimal(8, 2)))")
+    assert Bounds(max="2026-03-01").accepts("LowCardinality(Nullable(Date))")
+    _, missing = account(
+        {"columns": {"x": {"range": {"max": 1}}}}, [], {}, default="unsupported"
+    )
+    assert missing == {"columns.x.range": "unsupported"}
+
+
+@pytest.mark.parametrize(
+    "override", ["      - name: x", "      - include: '*'\n        exclude: [x]"]
+)
+def test_shared_range_skips_versions_without_the_shared_column(override):
+    from exmergo_dex_core.transform.declarations import _check_ranges
+
+    files = {
+        "models/m.yml": f"""version: 2
+models:
+- name: m
+  latest_version: 2
+  columns:
+    - name: x
+  versions:
+  - v: 1
+    columns:
+{override}
+  - v: 2
+""",
+        "models/m_v1.sql": "select 'abc' as x",
+        "models/m_v2.sql": "select 1 as x",
+    }
+    [decl] = parse_declarations(
+        [{"model": "m", "columns": {"x": {"range": {"min": 1}}}}]
+    )
+    assert _check_ranges(decl, files, "models/m.yml", None) == []

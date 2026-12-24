@@ -960,10 +960,14 @@ def _check_ranges(
 
     warnings = []
     model = declaration.model
+    shared = mv.lookup(mv.cached_version_map(files), model)
     for label, path in _partition_sql_paths(model, files, sql_path):
         prior = read_declared(files, label).get("columns", {})
         columns = {name.lower(): (name, dict(fields)) for name, fields in prior.items()}
         for name, column in declaration.columns.items():
+            if shared and label not in mv.column_versions(shared.entry, name):
+                # The version excludes this column or supplies its own entry.
+                continue
             _, fields = columns.setdefault(name.lower(), (name, {}))
             if column.range is not None:
                 fields["range"] = column.range.arguments()

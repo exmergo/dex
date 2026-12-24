@@ -131,7 +131,7 @@ class DeclaredModel:
     model: str
     unique_id: str
     relation: str
-    ranges: tuple[tuple[str, Bounds], ...] = ()
+    ranges: tuple[tuple[str, Bounds | None], ...] = ()
     units: tuple[tuple[str, str], ...] = ()
     additive: tuple[str, ...] = ()
     filters: tuple[PopulationRule, ...] = ()
@@ -317,9 +317,8 @@ def _read(node: dict[str, Any]):
         dex = entry_meta(column).get("dex")
         if not isinstance(dex, dict):
             continue
-        bounds = read_bounds(dex.get("range"))
-        if bounds:
-            ranges.append((name, bounds))
+        if "range" in dex:
+            ranges.append((name, read_bounds(dex["range"])))
         unit = dex.get("unit")
         if isinstance(unit, str) and unit.strip().lower() in _CHECKED_UNITS:
             units.append((name, unit.strip().lower()))
@@ -663,6 +662,11 @@ def _probe(
     missing: dict[str, list[str]] = {}
 
     for index, (column, bounds) in enumerate(model.ranges):
+        if bounds is None:
+            reason = f"{model.model}.{column}: invalid declared range, not checked"
+            prepared.notes.append(reason)
+            prepared.dropped["range"].append(reason)
+            continue
         resolved = resolve(column)
         if not resolved or not resolved[1] or not bounds.accepts(resolved[1]):
             reason = (
