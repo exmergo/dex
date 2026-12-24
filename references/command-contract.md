@@ -3472,7 +3472,7 @@ the proposal. A selected finding in no entry got an advisory proposal, or none.
 |---|---|
 | `finding_ids` | the selected findings |
 | `left_out` | how many findings of the report were not selected |
-| `also_answered` | findings outside the selection that a plan here repairs too, because they need the same edit; `data.answers` lists them as well |
+| `also_answered` | findings outside the selection that a plan here answers too, because they need the same edit; `data.answers` lists them as well |
 | `shared_files` | each file a plan writes that findings outside the selection still need edited, with that `plan_id` and those `finding_ids` |
 
 Plans that write no file in common apply in any order. A plan is pinned to each

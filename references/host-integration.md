@@ -813,6 +813,7 @@ the run read.
 
 To publish one reviewable change per drift finding, call
 `DexEngine.reconcile(findings=[finding_id])` for each. `answers` lists what each
-plan answers, so skip a finding another plan already names in it, and publish the
-plans that `selection.shared_files` ties together one after the other
+plan answers, so do not publish the same edit again for a finding another plan
+already names in it. For the findings `selection.shared_files` names, call it again
+once the earlier plan is applied: a plan made for them before that conflicts
 ([Reconciling selected findings](command-contract.md#reconciling-selected-findings)).

@@ -4,7 +4,7 @@ A host that publishes one reviewable change per finding asks reconcile for the
 edits of the findings it names, by ``finding_id`` or by relation. The plan then
 holds those edits and no others. Two things about the findings it did not name
 still concern whoever applies the plan, and both are reported rather than left to
-be found at apply time: a finding the plan repairs anyway, because it needs the
+be found at apply time: a finding the plan answers anyway, because it needs the
 same edit, and a finding whose own edit lands in a file the plan writes, whose
 plan has to be made again once this one is applied.
 """
@@ -28,6 +28,11 @@ if TYPE_CHECKING:
 #: How many relations a refusal lists before counting the rest.
 _MAX_NAMED = 10
 
+#: The findings the project's route can write an edit for.
+_EDITED = frozenset(
+    {"column_added", "column_dropped", "nullability_changed", "key_lost_uniqueness"}
+)
+
 
 class PlanAnswer(BaseModel):
     """One stored plan and the findings whose edits it holds."""
@@ -48,8 +53,8 @@ class SharedFile(BaseModel):
 class Selection(BaseModel):
     """What was selected, and what the plans mean for the findings that were not.
 
-    ``also_answered`` are findings outside the selection that a plan here repairs
-    all the same. ``shared_files`` are the files whose remaining findings need a
+    ``also_answered`` are findings outside the selection whose edit a plan here
+    holds all the same. ``shared_files`` are the files whose remaining findings need a
     plan made after this one is applied.
     """
 
@@ -187,16 +192,16 @@ def with_edits(view: DbtProjectView, edits: Iterable[PlanEdit]) -> DbtProjectVie
 
 
 def project_overlap(
-    build: Callable[[Any], tuple[list[Proposal], list[PlanEdit]]],
+    build: Callable[[list[DriftFinding], Any], tuple[list[Proposal], list[PlanEdit]]],
     view: Any,
     edits: Sequence[PlanEdit],
     selected: Iterable[DriftFinding],
-    others: Iterable[DriftFinding],
+    others: list[DriftFinding],
 ) -> tuple[dict[str, set[str]], set[str]]:
     """Per finding outside the selection, the files it would edit, and which of
     those findings ``edits`` answer.
 
-    ``build`` maps ``others`` to proposals and edits for a view. One is answered
+    ``build`` maps findings to proposals and edits for a view. One is answered
     when it asks what a selected finding asks (the same change to the same column)
     and has no edit left over the project as ``edits`` leave it. The second alone
     is not enough: a plan that drops a column leaves a test on it nowhere to go,
@@ -204,13 +209,23 @@ def project_overlap(
     is its own type is not asked again, so there every such finding only shares it.
     """
 
-    before = edited_paths(*build(view))
+    def alone_too(at: Any) -> dict[str, set[str]]:
+        """The edits of ``others``, planned together and then, for one that got
+        none, by itself: a column one of them drops takes another's test with it."""
+
+        found = edited_paths(*build(others, at))
+        for finding in others:
+            if finding.code in _EDITED and finding.finding_id not in found:
+                found.update(edited_paths(*build([finding], at)))
+        return found
+
+    before = alone_too(view)
     written = {edit.path for edit in edits}
     if not isinstance(view, DbtProjectView) or not any(
         paths & written for paths in before.values()
     ):
         return before, set()
-    after = edited_paths(*build(with_edits(view, edits)))
+    after = alone_too(with_edits(view, edits))
     asked = {_asks(finding) for finding in selected}
     return before, {
         finding.finding_id

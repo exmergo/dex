@@ -812,7 +812,8 @@ everything. `data.answers` lists the findings each plan holds an edit for. Then
 read `data.selection`:
 
 - `also_answered`: findings you did not name that need the same edit, so the plan
-  repairs them too. Relay them with the plan.
+  answers them too. For a lost key that edit is a test, and the duplicates are
+  still to settle. Relay them with the plan.
 - `shared_files`: files the plan writes that other findings still need edited.
   Apply this plan, then reconcile those findings again: a plan made for them
   before conflicts.

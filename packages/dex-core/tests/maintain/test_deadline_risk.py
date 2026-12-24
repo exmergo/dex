@@ -419,3 +419,7 @@ def test_a_hand_edited_trigger_keeps_the_lead_advisory(tmp_path, monkeypatch):
     [lead] = [p for p in result.proposals if p.finding_code == "deadline_at_risk"]
     assert lead.kind == "advisory"
     assert "edited by hand" in lead.action
+    # The plan still declares the lead, so it still answers the finding (#2048).
+    [answer] = [a for a in result.answers if a.plan_id == result.deadline_plan_id]
+    assert answer.finding_ids == lead.finding_ids
+    assert any(path.endswith("schema.yml") for path in answer.paths)

@@ -3183,9 +3183,18 @@ def _answered(
             ids = selection_mod.edited_paths(result.proposals, edits)
             paths = [edit.path for edit in edits]
         else:
-            behind = [p for p in result.proposals if p.plan_id == plan_id]
+            behind = [
+                p
+                for p in result.proposals
+                if p.plan_id == plan_id
+                or (
+                    plan_id == result.deadline_plan_id
+                    and p.finding_code == "deadline_at_risk"
+                    and p.edited
+                )
+            ]
             ids = {i: set() for p in behind for i in p.finding_ids}
-            paths = [path for p in behind for path in p.paths]
+            paths = [path for p in behind for path in p.edited or p.paths]
         answers.append(
             selection_mod.PlanAnswer(
                 plan_id=plan_id, paths=sorted(set(paths)), finding_ids=sorted(ids)
@@ -3283,8 +3292,8 @@ def _overlap(
             cache = readable_cache(store)
             definitions = _composed_definitions(engine, project)
             before, answered = selection_mod.project_overlap(
-                lambda at: reconcile_mod.build(
-                    in_project,
+                lambda findings, at: reconcile_mod.build(
+                    findings,
                     snap,
                     cache,
                     at,
@@ -3724,6 +3733,8 @@ def _reconcile_leads(
         if row.get("model") is not None
     }
     for proposal in planned:
+        # The plan declares the lead whether or not the trigger moves with it.
+        proposal.edited = {path: list(proposal.finding_ids) for path in paths}
         row = entries.get(proposal.identifier) or {}
         moved = row.get("status") in ("changed", "added") and row.get(
             "cron"

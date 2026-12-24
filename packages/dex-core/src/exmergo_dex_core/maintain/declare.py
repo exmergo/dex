@@ -437,13 +437,13 @@ class DeclarationEdits:
         *,
         add: tuple[str, ...] = (),
         remove: tuple[str, ...] = (),
-    ) -> str | None:
+    ) -> str | Covered | None:
         """Accumulate what ``column``'s test list should end up saying.
 
         Every contributor mutates one wanted list rather than computing its own
         span, which is what makes a nullability edit and a `unique` test on the
         same column unable to overlap: one span is computed for the list, once,
-        when the edits are folded.
+        when the edits are folded. :class:`Covered` when the list already says it.
         """
 
         content = self.content_for(placed.path)
@@ -462,12 +462,15 @@ class DeclarationEdits:
             )
         entry = self._staged.setdefault(placed.path, _Staged())
         wanted = entry.tests.setdefault((placed.model, column), list(current.values))
+        before = list(wanted)
         for name in add:
             if name not in wanted:
                 wanted.append(name)
         for name in remove:
             if name in wanted:
                 wanted.remove(name)
+        if wanted == before:
+            return Covered(f"{placed.path} already tests '{column}' that way")
         return None
 
     # --- folding -------------------------------------------------------------

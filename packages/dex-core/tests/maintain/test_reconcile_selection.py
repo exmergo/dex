@@ -299,6 +299,77 @@ def test_a_dropped_column_does_not_answer_the_lost_key_on_it(maintain_repo):
     ) == [lost]
 
 
+def test_a_left_out_drop_does_not_hide_the_lost_key_beside_it(maintain_repo):
+    maintain_repo.edit(
+        _ORDERS_YML, _read(maintain_repo, _ORDERS_YML).replace("unique, ", "")
+    )
+    maintain_repo.dex("explore", "map")
+    maintain_repo.snapshot()
+    ids = _drift(
+        maintain_repo,
+        "ALTER TABLE orders ADD COLUMN discount DOUBLE",
+        "ALTER TABLE orders DROP COLUMN order_id",
+        "INSERT INTO stg_orders SELECT * FROM stg_orders WHERE order_id <= 10",
+    )
+
+    data = _reconcile(
+        maintain_repo, "--finding", ids["column_added", "orders", "discount"]
+    )["data"]
+
+    shared = {s["path"]: s["finding_ids"] for s in data["selection"]["shared_files"]}
+    assert set(shared[_ORDERS_YML]) == {
+        ids["column_dropped", "orders", "order_id"],
+        ids["key_lost_uniqueness", "stg_orders", "order_id"],
+    }
+
+
+def test_a_test_change_the_project_already_holds_is_not_an_answer():
+    from exmergo_dex_core.dbt_project import DbtProjectView, SourceFile
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import build
+    from exmergo_dex_core.maintain.selection import edited_paths
+    from exmergo_dex_core.maintain.snapshot import Snapshot, WarehouseBaseline
+
+    contents = {
+        _CUSTOMERS_SQL: _CUSTOMERS_MODEL,
+        _CUSTOMERS_YML: f"version: 2\n\nmodels:\n{_CUSTOMERS_ENTRY}",
+    }
+    view = DbtProjectView(
+        root=".",
+        project_name="p",
+        profile_name="p",
+        files={
+            path: SourceFile(path=path, content=text, sha256="x")
+            for path, text in contents.items()
+        },
+    )
+    added, nullable = (
+        DriftFinding(
+            axis="schema",
+            code=code,
+            identifier="db.main.customers",
+            column=column,
+            detail="",
+            data=data,
+        )
+        for code, column, data in (
+            ("column_added", "segment", {"data_type": "INTEGER"}),
+            ("nullability_changed", "name", {"nullable_after": True}),
+        )
+    )
+    snap = Snapshot(
+        created_at="2026-07-03T10:00:00+00:00",
+        connector="duckdb",
+        warehouse=WarehouseBaseline(datasets=[]),
+    )
+
+    proposals, edits, _warnings = build([added, nullable], snap, None, view)
+
+    assert set(edited_paths(proposals, edits)) == {added.finding_id}
+    [covered] = [p for p in proposals if p.kind == "advisory"]
+    assert covered.finding_ids == [nullable.finding_id]
+
+
 def test_a_drop_whose_possible_rename_was_left_out_says_so(two_tables):
     ids = _drift(two_tables, "ALTER TABLE orders RENAME COLUMN status TO state")
     rename = ids["possible_rename", "orders", "state"]

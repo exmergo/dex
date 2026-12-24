@@ -737,7 +737,7 @@ def _declare(
     proposals.extend(
         _schema_advisory(identifier, finding, reason) for finding, reason in refused
     )
-    if covered and not staged and not refused:
+    if covered:
         proposals.append(_covered_advisory(identifier, covered))
     if not staged:
         return
@@ -849,9 +849,10 @@ def _splice_model(
 
     placed = declarations.resolve(table)
     in_yaml: list[DriftFinding] = []
+    covered: list[DriftFinding] = []
     unstaged: list[tuple[DriftFinding, str]] = []
     if isinstance(placed, Placed):
-        in_yaml, _covered, unstaged = _stage_declaration(
+        in_yaml, covered, unstaged = _stage_declaration(
             declarations, placed, identifier, settled, pii_overrides
         )
     else:
@@ -879,6 +880,7 @@ def _splice_model(
         if already:
             proposals.append(_covered_advisory(identifier, already))
         return
+    already_reflected += [f for f in covered if f not in changed]
     if already_reflected:
         proposals.append(_covered_advisory(identifier, already_reflected))
     paths = ([model_path] if in_sql else []) + (
@@ -1136,7 +1138,9 @@ def _grain_test_edits(
             )
             continue
         refusal = declarations.want_tests(placed, proposal.column, add=("unique",))
-        if refusal is not None:
+        # Covered: another finding on this key staged the same test, and the edit
+        # is behind both.
+        if isinstance(refusal, str):
             warnings.append(
                 f"{refusal}, so the lost unique key on {proposal.identifier} has "
                 "no test edit; act on the drift that removed the column instead"

@@ -487,7 +487,8 @@ fetches the engine's dependencies from PyPI or your configured index.
    relay `data.selection`: what the plan also answers, and which files the
    findings left out still need.
 5. **Re-baseline** once the result is known-good: `explore map`, then
-   `maintain snapshot`.
+   `maintain snapshot`. It accepts every finding in the report, so after a
+   selected repair settle the findings left out first.
 
 For a question about the tests rather than the data ("which models have no
 tests", "would our tests catch a bug", "did they pass"), run `maintain coverage`.
