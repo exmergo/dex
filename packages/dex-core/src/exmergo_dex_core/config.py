@@ -2059,6 +2059,11 @@ class DatabricksSemanticConfig(BaseModel):
                     "statement that deploys it: keep the YAML between the `$$` "
                     "delimiters in a .yaml file named after the view, and list that"
                 )
+            if path.stem.lower().endswith(".dex"):
+                raise ValueError(
+                    f"semantic.databricks.files: '{name}' is a companion file, which "
+                    "dex finds beside the view it annotates; list the view alone"
+                )
             if not name.endswith(METRIC_VIEW_SUFFIXES):
                 raise ValueError(
                     f"semantic.databricks.files: '{name}' is not a Metric View "
@@ -2118,6 +2123,11 @@ class SnowflakeSemanticConfig(BaseModel):
                     "SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW returns), not the "
                     "`CREATE SEMANTIC VIEW` statement: keep the YAML in a .yaml "
                     "file and list that"
+                )
+            if path.stem.lower().endswith(".dex"):
+                raise ValueError(
+                    f"semantic.snowflake.files: '{name}' is a companion file, which "
+                    "dex finds beside the view it annotates; list the view alone"
                 )
             if not name.endswith(SEMANTIC_VIEW_SUFFIXES):
                 raise ValueError(

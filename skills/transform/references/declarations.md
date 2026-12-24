@@ -2612,6 +2612,57 @@ came from. It carries no `column`, because it records where a monitor came
 from, not an assumption, so it settles no population change in
 `data.change_scope`. A monitor written by hand is no entry.
 
+### A limit on a metric
+
+A metric can declare the limit its value is held to. This is a fact Dex adds to
+the metric, not one the semantic layer defines, and `maintain verify` checks it.
+It is not part of a model's declaration: write it on the metric itself.
+
+```yaml
+limit:
+  max: 0.05                 # min, max or both; min_inclusive, max_inclusive
+  period: {grain: month}    # the last complete month
+  group_by: [order__region] # optional: every group is held to the limit
+```
+
+- `period` is required. `{grain: day, last: 30}` is one value over the last 30
+  complete days, and `all` is all time. `grain` is `day`, `week` (from Monday),
+  `month`, `quarter` or `year`. The period in progress is never judged.
+- `min` and `max` are numbers, inclusive unless `min_inclusive` or
+  `max_inclusive` is false, as on a column's `range`.
+- `time` names the time dimension the period is cut on, where the layer has no
+  default one.
+- A cumulative, rolling or offset metric has one value per period. On dbt it takes
+  a single period (`last` left out); the other layers report it as unchecked.
+
+| `semantic.vendor` | Where `limit` goes | `time` |
+| --- | --- | --- |
+| `dbt` | the metric's `config.meta.dex` | `metric_time` unless named |
+| `slayer` | the measure's `meta.dex` | the model's `default_time_dimension` unless named |
+| `cube` | the measure's `meta.dex` | the cube's only time dimension, else required |
+| `ossie` | the metric's `ai_context.dex` | never checked: Ossie has no query runtime |
+| `databricks`, `snowflake` | a companion file beside the view | required |
+
+Databricks and Snowflake refuse a key their format does not list, so the limit sits
+in a **companion file** beside the view: `views/orders.yaml` takes
+`views/orders.dex.yaml`. Name each metric as `explore semantic list` does. Dex
+finds the file by its name, so it is never listed under `semantic.<vendor>.files`,
+and deploying the view does not involve it.
+
+```yaml
+version: 1
+metrics:
+  orders.late_share:
+    limit: {max: 0.05, period: {grain: month}, time: orders.filed_at}
+```
+
+Write either with the layer's own command: `semantic define|update|plan` for dbt,
+`semantic <vendor> update|plan` for the rest, a companion being one more edit in
+the payload. A malformed limit, or a companion entry naming no metric of its view,
+refuses the plan. Renaming or removing a metric takes its companion entry in the
+same plan. `explore semantic list` shows each limit under `annotations`, and a
+changed limit is `definition_changed` on `maintain semantic`.
+
 ### Declaring numeric and date ranges
 
 State one or both bounds under a column's `range`. For example, this rule

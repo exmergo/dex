@@ -1688,10 +1688,19 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         target: str | None = None,
+        api: bool = False,
+        local: bool = False,
     ) -> VerifyResult:
+        """Is the project correct right now, with no baseline.
+
+        ``api`` and ``local`` choose who computes the metrics that declare a limit,
+        as they do on :meth:`semantic_query`: the vendor, which no cost ceiling can
+        bound, or Dex from the repository's own project. Neither changes any other
+        check, and neither is remembered."""
+
         from .maintain import commands as maintain
 
-        return maintain.verify(self, objects, target=target)
+        return maintain.verify(self, objects, target=target, api=api, local=local)
 
     def coverage(
         self,

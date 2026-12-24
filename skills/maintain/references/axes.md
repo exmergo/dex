@@ -605,6 +605,8 @@ Needs no baseline. The classes of finding:
   did not run: nothing declares it, the relation is empty, the column is all
   NULL or aggregated away, too few observations to call, or the scan is
   offered.
+  `metric_limit` is there when no metric in scope declares a limit, or when none
+  could be judged.
 - **Declared foreign keys, on a project format with no dbt artifacts**
  . dbt runs a `relationships` test itself and build status reads its
   result, so on dbt this does not run. Any other project format (one named
@@ -1121,3 +1123,51 @@ and `non_null_count` for each violated numeric or DATE range. Empty and
 all-NULL inputs provide no evidence. Check notes for incompatible types.
 `maintain coverage` credits `dex_range` only for matching endpoints and
 inclusivity. A fraction check remains a separate fact.
+
+### Declared metric limits
+
+A metric can declare the limit its value is held to (how to write one:
+[declarations.md](../../transform/references/declarations.md#a-limit-on-a-metric)).
+`maintain verify` computes the metric through its own semantic layer over the
+declared period and reports `metric_out_of_bounds` (high) with the value, the
+limit and the period. It runs in every layer, with or without a dbt project.
+
+- `data.metric_limits` has one record per limit: `satisfied`, `contradicted`, or
+  `unchecked` with a `reason_code`. Never report `unchecked` as within the limit.
+- `maintain verify <metric>` checks one metric. A model name selects the metrics
+  that read it, where the layer names its model.
+- `period.first_day` and `period.last_day` are both included. The period in
+  progress is left out, except under `period: all`, which reads every row.
+- Periods are cut on UTC dates, and Dex reads the session in UTC. Databricks has
+  no such setting in Dex, so there a zoned timestamp follows the workspace's.
+- With `group_by`, `groups_outside` lists up to 20 groups and
+  `groups_outside_count` counts them all. With `complete: false` the result was
+  cut, so both cover only the groups that came back.
+- On a billed connector the queries join the one `data.offer` verify makes.
+- `transform build --verify` does not run this check, because dev often holds only
+  part of the data. It names `metric_limit` under `suppressed`.
+
+| `reason_code` | What it means |
+|---|---|
+| `not_confirmed` | the query is priced in the offer and was not run |
+| `cost_not_boundable` | only the vendor can run it, so Dex can neither price nor cap it; `command` is the query a person can run |
+| `no_query_runtime` | the layer has nothing to compute a metric with (Ossie) |
+| `no_value` | no rows, NULL or NaN over the period, or a group with no value |
+| `truncated` | the groups were cut at the row cap and none of those read is outside the limit |
+| `period_unsupported` | the metric is cumulative, rolling or offset in time, so the period is not one value |
+| `time_required` | the layer has no default time dimension and the limit names no `time` |
+| `invalid_limit` | the declared limit could not be read |
+| `stale_definition` | the limit in the YAML is not in the compiled dbt layer yet; run `dbt parse` |
+| `refused` | a guard refused the query, such as a group-by on a personal-data column |
+| `query_failed` | the layer or the warehouse could not answer; `detail` says why |
+
+Dex executes the query itself by default, so the cost ceiling applies: on Cube
+Cloud, Cube renders the SQL and Dex runs it. dbt Cloud runs its own queries, so
+its limits are `cost_not_boundable`. Two flags change that for one run:
+
+- `--local` has Dex run the metric under the cost guard. For dbt Cloud it is
+  rendered from the repository's dbt project; for Cube, by the configured Cube
+  deployment, which is already the default.
+- `--api` has the vendor run it. No ceiling can apply, and each result says so.
+  Choosing it is the person's decision, never the agent's: relay the record and
+  its `command` instead.

@@ -398,6 +398,11 @@ def verify_build(
             label for uid, label in built.items() if uid not in successful
         ),
     )
+    # A limit is held to live values, and dev often carries part of the data: it
+    # would fail there for reasons the build has nothing to do with (#2055).
+    result.suppressed["metric_limit"] = (
+        "a build does not hold metrics to their declared limits; run `maintain verify`"
+    )
 
     # Every sweep below reads the namespaces dbt derived from the dev namespace
     # too, however it reaches the adapter (#1155).

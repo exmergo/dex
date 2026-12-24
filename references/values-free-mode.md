@@ -317,6 +317,13 @@ structured population, screened by the declaration withholding policy. A
 description with no `dex.population` metadata is never edited, even when it says
 `Population:`. The hosted dbt Cloud catalog is not covered.
 
+### Metric limits
+
+A metric's value is a value read from a table, so `maintain verify`, which holds a
+metric to its declared limit, stays refused in this mode, and `verify_codes`
+carries no metric claim. `explore semantic list` shows the declared limit itself,
+which is repository text.
+
 ### Production verification
 
 The reduced `DexEngine.verify_codes` API returns a constrained warehouse

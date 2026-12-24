@@ -59,6 +59,7 @@ from .hosted_catalog import (
     hosted_grains,
 )
 from .hosted_transport import await_result, post_graphql, shape_json_result
+from .period import PeriodRequest, metricflow_period_query
 
 _MISSING_EXTRA = (
     "the hosted semantic-layer backend needs the [semantic-api] extra: "
@@ -275,6 +276,9 @@ class HostedDbtCloudBackend:
         """
 
         return None
+
+    def period_query(self, metric: Any, request: PeriodRequest) -> SemanticQuery:
+        return metricflow_period_query(metric, request)
 
     def query(self, q: SemanticQuery) -> SemanticQueryResult:
         refs = requested_dimension_refs(q, filter_refs=self.filter_refs)

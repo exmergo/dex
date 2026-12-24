@@ -1074,7 +1074,12 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     },
     ("maintain", "verify"): {
         "method": "verify",
-        "args": {"objects": "objects", "target": "target"},
+        "args": {
+            "objects": "objects",
+            "target": "target",
+            "api": "api",
+            "local": "local",
+        },
     },
     ("maintain", "coverage"): {
         "method": "coverage",

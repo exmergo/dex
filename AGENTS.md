@@ -544,7 +544,7 @@ meaning from its name.
 | `maintain grain [<objects>] [--include-elementary]` | lost key uniqueness, changed grain, join fanout and orphans; scans, gated on billed connectors |
 | `maintain semantic [<objects>]` | definition and declaration drift and dangling refs (free), plus dimension cardinality change (offered) |
 | `maintain reconcile [<class>] [--finding <id>] [--relation <name>] [--rename <relation>.<old>=<new>]` | the edits that reconcile detected drift, or the selected findings of it, as a stored plan of diffs tagged mechanical or advisory, each advisory with the `reason_code` it holds no edit for; `--rename` hands back a rename a person confirmed |
-| `maintain verify [<selector>]` | whether the project is correct right now, with no baseline: build status, column contract, row population, grain, joins, declared facts |
+| `maintain verify [<selector>] [--local\|--api]` | whether the project is correct right now, with no baseline: build status, column contract, row population, grain, joins, declared facts, metric limits |
 | `maintain coverage [<selector>] [--full] [--mutate [--max-models <n>] [--target dev]]` | which resources the dbt tests reach, how each test last ran, how strong they are, and which declared facts nothing checks |
 | `maintain incidents [<selector>] [--invocations <n>]` | the incidents the test history holds, each `open`, `closed` or `no_longer_observed`, with the sources read |
 | `maintain diagnose [<selector>] [--invocations <n>]` | each open incident taken to a cause, with every candidate and the check that answered it |

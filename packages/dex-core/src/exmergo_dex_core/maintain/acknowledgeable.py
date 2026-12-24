@@ -71,6 +71,7 @@ _CONTRADICTIONS = frozenset(
         DriftCode.COLUMN_TYPE_MISMATCH.value,
         DriftCode.ADDITIVITY_CONTRADICTED.value,
         DriftCode.RANGE_OUT_OF_BOUNDS.value,
+        DriftCode.METRIC_OUT_OF_BOUNDS.value,
         DriftCode.UNIT_OUT_OF_RANGE.value,
         DriftCode.POPULATION_CONTRADICTED.value,
         DriftCode.POPULATION_DELTA.value,

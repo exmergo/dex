@@ -1369,3 +1369,30 @@ def test_a_pre_declaration_baseline_is_unchecked_until_project_only(
     payload = _cli(root, capsys, "maintain", "semantic")
     assert payload["data"]["declaration_drift"]["checked"] is True
     assert _declarations(payload) == []
+
+
+def test_a_changed_limit_on_a_measure_is_drift(repo: Path, capsys):
+    """Cube's `meta` is left out of a fingerprint, so a limit is folded in by
+    itself (#2055); any other `meta` still changes nothing."""
+
+    def with_meta(meta: dict[str, Any]) -> None:
+        body = _orders()
+        for measure in body["measures"]:
+            measure["meta"] = meta
+        _write(repo, ORDERS_FILE, {"cubes": [body]}, header=HEADER)
+
+    def changed() -> set[str]:
+        payload = _cli(repo, capsys, "maintain", "semantic")
+        return {
+            f["data"]["name"]
+            for f in payload["data"]["findings"]
+            if f["code"] == "definition_changed"
+        }
+
+    _cli(repo, capsys, "explore", "map")
+    _cli(repo, capsys, "maintain", "snapshot")
+    with_meta({"owner": "finance"})
+    assert changed() == set()
+    with_meta({"dex": {"limit": {"max": 1, "period": "all"}}})
+    measures = {f"orders.{m['name']}" for m in _orders()["measures"]}
+    assert measures <= changed()

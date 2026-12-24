@@ -1016,6 +1016,10 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      declared timezone; counts only, one data.not_future record per
                                      column; medium, with freshness_declared where the column's
                                      freshness verdict cannot be relied on; #2053),
+                                     metric_out_of_bounds (a metric's value over its declared period is
+                                     outside its declared limit; one data.metric_limits record per
+                                     limit, satisfied, contradicted or unchecked with a reason_code;
+                                     high; #2055),
                                      population_delta (a built model declaring no parent, against the
                                      parent dex drafts for it: orphan_keys, missing_parents, empty_rows,
                                      one data.population_delta record per model, needs_decision listed
@@ -3894,6 +3898,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Project verification | `join_field_newly_null` | A joined field is entirely null after a previous profile found values. | `identifier`, `column` |
 | Declared facts and history | `additivity_contradicted` | A declared additive measure behaves like a balance or running total. | `identifier`, `column` |
 | Declared facts and history | `range_out_of_bounds` | Non-null rows fall outside a declared range. | `identifier`, `column` |
+| Declared facts and history | `metric_out_of_bounds` | A metric's value over its declared period is outside its declared limit. | `identifier` |
 | Declared facts and history | `unit_out_of_range` | A fraction falls outside 0 to 1, or all observed percentages fall within 0 to 1 and may use the wrong scale. | `identifier`, `column` |
 | Declared facts and history | `date_format_mismatch` | Non-null text is not a date in the column's declared format. | `identifier`, `column` |
 | Declared facts and history | `population_contradicted` | Rows violate a declared population filter. | `identifier`, `column`, `data.includes`, `data.excludes` |

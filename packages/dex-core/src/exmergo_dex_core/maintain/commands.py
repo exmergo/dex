@@ -62,6 +62,7 @@ from . import declared_facts as facts_mod
 from . import drift as drift_mod
 from . import finding_identity, orchestration_contract
 from . import foreign_keys as fk_mod
+from . import metric_limits as limits_mod
 from . import package_relations as package_mod
 from . import provenance as provenance_mod
 from . import selection as selection_mod
@@ -1621,12 +1622,16 @@ def cmd_grain(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     )
 
 
-def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
-    """Four handshakes, ``(row_ask, join_ask, facts_ask, fk_ask)``, sharing one
+def _combined_scan_handshake(
+    adapter, join_cost, facts_cost=None, fk_cost=None, limits_cost=None
+):
+    """Five handshakes, ``(row_ask, join_ask, facts_ask, fk_ask, limits_ask)``,
+    sharing one
     cached decision for the paid scans `maintain verify` can run: row
     population's row counts, join contract's overlap probe (#228), the
-    declared-fact checks (#496), and a project format's declared foreign keys
-    (#1197).
+    declared-fact checks (#496), a project format's declared foreign keys
+    (#1197), and the queries that compute a metric held to a limit
+    (#2055).
 
     ``VerifyResult.pending_offer`` holds exactly one offer. Without this,
     whichever axis asked last would silently discard the others' price the
@@ -1642,20 +1647,28 @@ def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
     axis again double-counted it (#228's own review).
 
     `verify()` calls the axes in this order: row population, join contract,
-    declared facts, foreign keys. Whichever asks first prices every axis after
-    it lazily (``join_cost``, ``facts_cost``, ``fk_cost``: zero-argument
-    callables) and caches the combined decision, which every later ask reads
-    rather than asking again. An axis before it never asked at all, which only
-    happens when it had nothing to scan -- a real, legitimate zero
-    contribution, not a number this needs to compute a second time.
+    declared facts, foreign keys, metric limits. Whichever asks first prices
+    every axis after it lazily (``join_cost``, ``facts_cost``, ``fk_cost``,
+    ``limits_cost``: zero-argument callables) and caches the combined decision,
+    which every later ask reads rather than asking again. An axis before it
+    never asked at all, which only happens when it had nothing to scan -- a
+    real, legitimate zero contribution, not a number this needs to compute a
+    second time.
     """
 
-    order = ("row_population", "join_contract", "declared_facts", fk_mod.CLASS)
+    order = (
+        "row_population",
+        "join_contract",
+        "declared_facts",
+        fk_mod.CLASS,
+        limits_mod.CLASS,
+    )
     keys = {
         "row_population": "(row counts)",
         "join_contract": "(join overlap probes)",
         "declared_facts": "(declared facts)",
         fk_mod.CLASS: "(foreign key probes)",
+        limits_mod.CLASS: "(metric limits)",
     }
 
     def nothing() -> tuple[float, int]:
@@ -1665,6 +1678,7 @@ def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
         "join_contract": join_cost,
         "declared_facts": facts_cost if facts_cost is not None else nothing,
         fk_mod.CLASS: fk_cost if fk_cost is not None else nothing,
+        limits_mod.CLASS: limits_cost if limits_cost is not None else nothing,
     }
     cache: dict[str, object] = {}
 
@@ -1716,6 +1730,13 @@ def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
                 if len(parts) > 1
                 else "a declared foreign key with values its parent lacks"
             )
+        if limit_count := numbers.get(limits_mod.CLASS, (0.0, 0))[1]:
+            bought = f"{bought}, and {limit_count} metric limit(s)"
+            judged = f"{judged}, and a metric outside its declared limit"
+            if not (row_count or join_count or facts_count or fk_count):
+                final = "the free findings"
+                bought = f"{limit_count} metric limit(s)"
+                judged = "a metric outside its declared limit"
         offer = command_args.confirmation_request(
             "maintain verify",
             adapter,
@@ -1746,7 +1767,44 @@ def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
         asker("join_contract"),
         asker("declared_facts"),
         asker(fk_mod.CLASS),
+        asker(limits_mod.CLASS),
     )
+
+
+def _settle_limits(
+    engine: DexEngine,
+    limits: limits_mod.LimitCheck,
+    adapter: Any,
+    *,
+    unreachable: str | None = None,
+    reads_dev_target: bool = False,
+) -> tuple[limits_mod.LimitResult, Any]:
+    """The metric limits' result, and the adapter they ran on (#2055).
+
+    Where verify's own scans already carried them through the combined offer this
+    only hands the result back. Otherwise nothing priced them: a repository whose
+    semantic layer stands with no transformation project, or one whose project has
+    no artifacts to check. A connection opens only where one is needed, so an
+    undeclared limit costs nothing.
+    """
+
+    if limits.done:
+        return limits.result, adapter
+    if not limits.needs_connection:
+        return limits.run(adapter, lambda _estimate, _count: None), adapter
+    if adapter is None and unreachable is None:
+        try:
+            adapter = engine._adapter(
+                "maintain verify", reads_dev_target=reads_dev_target
+            )
+        except DexError as exc:
+            unreachable = f"warehouse unreachable: {exc}"
+    if unreachable is not None:
+        return limits.unreachable(unreachable), adapter
+    ask = _combined_scan_handshake(
+        adapter, lambda: (0.0, 0), limits_cost=lambda: limits.cost(adapter)
+    )[4]
+    return limits.run(adapter, ask), adapter
 
 
 def _dev_relations(model_relations: Mapping[str, str], project_dir: Any) -> list[str]:
@@ -1782,6 +1840,8 @@ def verify(
     objects: list[str] | None = None,
     *,
     target: str | None = None,
+    api: bool = False,
+    local: bool = False,
     classes: frozenset[str] | None = None,
     evidence: dict[str, Any] | None = None,
     decline_paid: bool = False,
@@ -1837,6 +1897,14 @@ def verify(
     namespace for the length of the command, judging models built into dev
     without editing the source allowlist. Prod-looking targets are refused.
 
+    Metric limits (#2055) hold each metric that declares a limit to the value the
+    semantic layer gives it over the declared period
+    (:mod:`~.metric_limits`), in every layer, with or without a transformation
+    project. Dex executes and prices those queries itself. ``api`` sends them to
+    the vendor instead, which no ceiling can bound, and ``local`` has Dex run them
+    from the repository's own project where the configured deployment is hosted:
+    the two spellings ``explore semantic`` takes. Each holds for one call.
+
     ``classes``, ``evidence`` and ``decline_paid`` are for a library caller
     holding one claim per check (the Dagster asset checks, #1728), never the
     CLI. ``classes`` runs only the named classes (:data:`SELECTABLE_CLASSES`),
@@ -1873,6 +1941,50 @@ def verify(
         )
         reads_dev_target = True
 
+    if api and local:
+        raise RequestError("choose one of --local or --api, not both")
+    limits = (
+        limits_mod.LimitCheck(
+            engine,
+            scope={name.lower() for name in model_scope.model_names(objects)}
+            if objects
+            else None,
+            api=api,
+            local=local,
+        )
+        if classes is None
+        else None
+    )
+
+    def with_limits(
+        result: VerifyResult, adapter: Any = None, unreachable: str | None = None
+    ) -> VerifyResult:
+        """``result`` with the metric limits, stamped with what the command spent."""
+
+        if limits is None:
+            result.suppressed[limits_mod.CLASS] = "not_selected"
+        else:
+            settled, adapter = _settle_limits(
+                engine,
+                limits,
+                adapter,
+                unreachable=unreachable,
+                reads_dev_target=reads_dev_target,
+            )
+            result.metric_limits = settled.records
+            result.findings = drift_mod.rank_findings(
+                [*result.findings, *settled.findings]
+            )
+            result.notes.extend(settled.notes)
+            result.warnings.extend(settled.warnings)
+            if settled.suppressed is not None:
+                result.suppressed[limits_mod.CLASS] = settled.suppressed
+            if settled.offer is not None:
+                result.pending_offer = settled.offer
+        if adapter is None or result.pending_offer is not None:
+            return result
+        return command_args.stamp_spend(result, adapter)
+
     manifest_target: str | None = None
     judged_namespace: str | None = None
     build_status_runs: dict | None = None
@@ -1880,7 +1992,7 @@ def verify(
     project, project_reason = _read_project(engine)
     if project is None:
         reason = project_reason or "no readable project format found"
-        return VerifyResult(
+        absent = VerifyResult(
             suppressed={
                 "build_status": reason,
                 "no_relation": reason,
@@ -1895,6 +2007,7 @@ def verify(
             warnings=[f"maintain verify could not read the project format: {reason}"],
             target=effective_target,
         )
+        return with_limits(absent)
 
     definitions = project.definitions()
     suppressed: dict[str, str] = {}
@@ -1967,6 +2080,11 @@ def verify(
                 target=effective_target,
                 manifest_target=manifest_target,
             )
+            if limits is not None and engine.config.semantic.vendor != "dbt":
+                # A native layer reads its own files, which still say what they
+                # said; dbt's metrics are part of the project that broke.
+                return with_limits(result)
+            result.suppressed[limits_mod.CLASS] = reason
             return result
 
         warnings.extend(compile_notes)
@@ -2001,6 +2119,7 @@ def verify(
     grain_coverage: list[dict] | None = None
     foreign_key_coverage: list[dict] | None = None
     fk_offer: ConfirmationRequest | None = None
+    unreachable: str | None = None
     if not definitions.present:
         reason = "the project format returned no readable project declarations"
         suppressed["no_relation"] = reason
@@ -2014,6 +2133,8 @@ def verify(
             suppressed.update(dict.fromkeys(facts_mod.CLASSES, reason))
     else:
         model_relations = dict(definitions.model_relations)
+        if limits is not None:
+            limits.model_relations = model_relations
         if wanted:
             # A bare model name selects every version of it, the way dbt's own
             # `--select dim_customers` does; `dim_customers.v2` selects one
@@ -2049,6 +2170,7 @@ def verify(
             else:
                 adapter = engine._adapter("maintain verify")
         except DexError as exc:
+            unreachable = f"warehouse unreachable: {exc}"
             suppressed["no_relation"] = f"warehouse unreachable: {exc}"
             suppressed["grain"] = f"warehouse unreachable: {exc}"
             if judges_foreign_keys:
@@ -2197,11 +2319,12 @@ def verify(
                 else:
                     # The only paid axis such a format runs, asked through the
                     # same combined handshake as the rest so one offer names it.
-                    fk_ask = _combined_scan_handshake(
+                    fk_ask, limits_ask = _combined_scan_handshake(
                         adapter,
                         lambda: (0.0, 0),
                         fk_cost=lambda: fk_mod.cost(adapter, fk_plan),
-                    )[3]
+                        limits_cost=(lambda: limits.cost(adapter)) if limits else None,
+                    )[3:]
                     keys = fk_mod.coverage(
                         adapter,
                         fk_plan,
@@ -2212,6 +2335,8 @@ def verify(
                     warnings.extend(keys.notes)
                     foreign_key_coverage = keys.records
                     fk_offer = keys.offer
+                    if limits is not None:
+                        limits.run(adapter, limits_ask)
 
             if project_dir is not None:
                 if selected("column_contract"):
@@ -2251,7 +2376,7 @@ def verify(
                     tested_grain=True,
                     pii_overrides=pii_override_paths(engine.config.pii_overrides),
                 )
-                row_ask, join_ask, facts_ask, _fk_ask = _combined_scan_handshake(
+                asks = _combined_scan_handshake(
                     adapter,
                     (
                         lambda: verify_mod.join_contract_cost(
@@ -2265,7 +2390,9 @@ def verify(
                     if selected("join_contract")
                     else (lambda: (0.0, 0)),
                     lambda: facts_mod.cost(adapter, prepared),
+                    limits_cost=(lambda: limits.cost(adapter)) if limits else None,
                 )
+                row_ask, join_ask, facts_ask, _fk_ask, limits_ask = asks
                 if decline_paid and engine.paradigm not in (
                     None,
                     env.Paradigm.FREE_LOCAL,
@@ -2333,6 +2460,8 @@ def verify(
                 freshness = facts.freshness
                 not_future = facts.not_future
                 grain_coverage.extend(facts.grain_coverage)
+                if limits is not None:
+                    limits.run(adapter, limits_ask)
                 # Every grain is judged by now, so a fan-out on a model whose
                 # declared grain held is ranked as the expansion it is (#841).
                 findings = verify_mod.damp_fanout(
@@ -2415,8 +2544,7 @@ def verify(
         # The free half is complete and real, so it returns as the answer it
         # is, with the counts offered on top rather than gating it.
         result.pending_offer = offer
-        return result
-    return result if adapter is None else command_args.stamp_spend(result, adapter)
+    return with_limits(result, adapter, unreachable)
 
 
 def _only_selected(model: Any, chosen: frozenset[str]) -> Any:
@@ -2722,6 +2850,8 @@ def cmd_verify(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             engine,
             getattr(args, "objects", None),
             target=getattr(args, "target", None),
+            api=bool(getattr(args, "api", False)),
+            local=bool(getattr(args, "local", False)),
         )
     )
 

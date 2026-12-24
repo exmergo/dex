@@ -14,6 +14,140 @@ pending fragments into a new section below. See
 
 <!-- towncrier release notes start -->
 
+## [1.20.3] - 2026-12-24
+
+### Added
+
+- **Hosts can require guarded builds on DuckDB, BigQuery and Snowflake.**
+  Set `guards.guarded_subset` to check compiled statements and hooks before
+  pricing and execution. `transform preflight` reports coverage and enforcement. ([#2044](https://github.com/exmergo/dex/pull/2044))
+- Hosts can route built-in `maintain` findings using the published `DriftCode`
+  vocabulary. The command contract describes each existing code and guarantees
+  at least two full minor releases of deprecation before a rename or removal
+  in a subsequent major release. ([#2058](https://github.com/exmergo/dex/pull/2058))
+- **Schema and volume drift run in values-free mode.** `maintain snapshot`,
+  `maintain schema` and `maintain volume` accept `--values-free`, and
+  `DexEngine.snapshot`, `schema_drift` and `volume_drift` accept
+  `result_mode="values_free"`, with the same payload. A baseline pinned in the mode
+  holds no minimum, maximum or value domain, and an enum type's labels only as a
+  digest, so it can be committed where values may not be public. A baseline that
+  does hold values is read without them, and `data.baseline.values` says so. ([#2063](https://github.com/exmergo/dex/pull/2063))
+- **Every maintain finding carries a stable `finding_id`.** Findings from
+  `maintain check`, `schema`, `volume`, `grain`, `semantic` and `verify`, and from
+  `transform build --verify`, name themselves the same way on every run while the
+  divergence lasts, whatever happens to their size, severity or wording, and no two
+  in a report share one. A host can report a finding once and close it when it is
+  gone. The command contract lists what each code's identity is computed from, also
+  as `DriftCode.<CODE>.identity`. `join_orphans_increased` now carries its
+  `from_columns` and `to_columns`, and build-status findings carry the node's `unique_id`. ([#2069](https://github.com/exmergo/dex/pull/2069))
+- **`maintain reconcile` plans the repair of selected findings.**
+  `--finding <finding_id>` and `--relation <name>`, or
+  `DexEngine.reconcile(findings=..., relations=...)`, return a plan that holds only
+  those findings' edits, so one drift finding can be one reviewable change. Plans
+  that write no file in common apply in any order. `data.selection` names the
+  findings left out that the plan answers too, because they need the same edit, and
+  the files they still need edited. A name that matches no finding is refused. Every
+  result that stores a plan now lists the findings each plan answers under
+  `data.answers`, and each proposal carries its `finding_ids`. ([#2071](https://github.com/exmergo/dex/pull/2071))
+- **`maintain snapshot --finding <finding_id>` and `--relation <name>` advance part of
+  the baseline and carry the rest forward.** After one repair is merged, the baseline can
+  accept it while every other finding is still reported. A table advances as a whole, so
+  `--finding` is refused when the same table holds drift you did not name, and `--relation`
+  accepts and lists all of it. `data.advance` names what advanced, what was carried forward
+  with its age, the findings accepted, and those the next check will still report. The
+  drift report keeps the findings left, and `maintain diagnose` places each table by its
+  own time. Also in Python: `DexEngine.snapshot(findings=[...], relations=[...])`. ([#2072](https://github.com/exmergo/dex/pull/2072))
+- Declare numeric and date ranges on model columns. The optional `dex_range` test and `maintain verify` count violating rows, and `maintain coverage` identifies matching tests. Dagster verification schema v2 accepts new claim kinds and fields. ([#2073](https://github.com/exmergo/dex/pull/2073))
+- **A maintain baseline records the commit and configuration it was taken at.**
+  `maintain snapshot` records the commit checked out, the project files that commit
+  did not hold, and a digest of the settings that decide what a check reads, such as
+  the source allowlist. `maintain check`, `schema`, `volume`, `grain` and `semantic`
+  report both under `data.baseline`, compare them with the current ones, and warn when
+  the configuration differs. A baseline from an earlier release still loads and reads
+  `not_recorded`. ([#2074](https://github.com/exmergo/dex/pull/2074))
+- **A declaration can state that a time column does not lie in the future.** `not_future: true`, or `{timezone: Europe/Rome, tolerance: 5m}`, holds a `role: time` column to the warehouse's clock. The generated `dex_not_future` test and the `maintain verify` finding `future_values` count the same rows and never return a value, and `maintain coverage` and the Dagster checks see the declared fact. A date column must name its time zone. ([#2075](https://github.com/exmergo/dex/pull/2075))
+- **`maintain reconcile` plans a rename you confirmed.**
+  `--rename raw.orders.state=status`, or `DexEngine.reconcile(renames=[...])`, answers a
+  `possible_rename` finding. The plan renames the column in the source's YAML, the
+  staging model and everything that reads it, in place of the drop and the add. A
+  rename the drift report does not hold is refused and nothing is stored, and one Dex
+  cannot write whole is not written at all. Every advisory proposal now carries a
+  published `reason_code`, and `needs`, which separates a decision for a person from an
+  edit Dex cannot place. ([#2076](https://github.com/exmergo/dex/pull/2076))
+- **A text column can declare the date format its values are written in.** Set `date_format` on a column, such as `YYYY-MM-DD` or `YYYY-MM-DDTHH:MI:SS.FF3Z`. `maintain verify` reports `date_format_mismatch` with the number of values that do not match, the optional `dex_date_format` test fails on the same rows, and `maintain coverage` credits it. Impossible dates such as `2026-02-30` fail the same way on every warehouse. ([#2077](https://github.com/exmergo/dex/pull/2077))
+- **A maintain finding that is by design can be acknowledged, with a reason.** List it
+  under `maintain.acknowledged_findings` in `.dex/config.yml` and it moves from
+  `findings` to `data.acknowledged` in `maintain check`, `maintain verify` and
+  `transform build --verify`, and a scheduled Dagster check passes with the reason
+  `acknowledged`. The finding returns when its measured share moves by more than
+  `maintain.acknowledged_tolerance` (five points by default, or the entry's own
+  `tolerance`). Only findings with such a share qualify: sparse joins, mostly NULL
+  columns, lost rows and multiplied rows. ([#2080](https://github.com/exmergo/dex/pull/2080))
+- **A metric can declare the limit its value is held to, and `dex maintain verify`
+  checks it.** Write `limit` beside the metric with a `min`, a `max` or both and the
+  `period` it covers, such as the last complete month or the last 30 days, and
+  optionally `group_by` to hold every group to it. `maintain verify` computes the
+  metric through its own semantic layer. A value outside the limit is the new
+  finding `metric_out_of_bounds`, with the value, the limit and the period. A metric
+  that could not be computed is `unchecked` with a reason, never within its limit.
+
+  - It works for dbt, SLayer, Cube, Databricks Metric Views and Snowflake Semantic
+    Views, with or without a dbt project. An Apache Ossie limit is read and reported
+    as unchecked, since Ossie has no query runtime.
+  - Databricks and Snowflake view files accept no extra keys, so their limits go in a
+    companion file beside the view (`orders.dex.yaml` beside `orders.yaml`).
+  - On a billed connector the queries are part of the one offer `maintain verify`
+    makes, and nothing runs until it is confirmed. dbt Cloud runs its own queries,
+    which Dex cannot cap, so they are sent only with the new `--api` flag; `--local`
+    has Dex run them from the repository instead. On Cube, `--api` has Cube run the
+    queries, and no ceiling applies there either.
+  - `explore semantic list` shows each limit under `annotations`, and `maintain
+    semantic` reports a changed limit as drift.
+
+  ([#2081](https://github.com/exmergo/dex/pull/2081))
+
+### Changed
+
+- **`explore lineage` reports structured warnings.** Each entry in
+  `data.warning_codes` gives a stable code, the count when stated and a
+  `leaves_out` flag so publishers can detect incomplete graphs without parsing prose. ([#2036](https://github.com/exmergo/dex/pull/2036))
+- **`explore lineage` shows when test severity depends on custom thresholds.**
+  Generic and singular tests list applicable non-default settings in `thresholds`
+  without exposing expressions. Unit and freshness checks use `null`. ([#2043](https://github.com/exmergo/dex/pull/2043))
+- Connector extras once again omit Dagster, as in 1.19. Use `uv tool install "exmergo-dex-core[duckdb]"` for DuckDB alone. When upgrading an orchestrated project or running the full `dex demo` tour, include Dagster explicitly with `uv tool install "exmergo-dex-core[duckdb,dagster]"`. Keep your existing connector and other extras. The `[all]` extra still includes Dagster. ([#2045](https://github.com/exmergo/dex/pull/2045))
+- Verification names the warehouse relation behind each measured claim. Hosts reading Dagster metadata should accept `dex.dagster.verify` version 2 and use `schema(1)` for archived version 1 results. `maintain verify` reports model relations even for clean models. ([#2057](https://github.com/exmergo/dex/pull/2057))
+
+### Fixed
+
+- **Two ways a team's code location could still write into a build through
+  Dagster's refusal or its JSON output are closed.** An asset, op, job, group,
+  owner or tag spelled like a duplicate-key refusal is quoted in the error Dagster
+  raises for the bad name, and `transform build --for-plan` reported the key in it
+  as a duplicate; that error is now reported by its type, file and line, with its
+  message withheld. Output of a process a defs module starts, or of native code it
+  calls, still landed on stdout ahead of the JSON envelope; what they write while
+  the code location loads now goes to stderr. ([#1892](https://github.com/exmergo/dex/pull/1892))
+- **`transform plan` notes `case_variant` model, seed, and snapshot tags as kept via per-test exclude selectors where possible.** Previously, the plan warning stated that the node itself was excluded and omitted the per-test selector fallback and tag-removal fix. ([#1899](https://github.com/exmergo/dex/pull/1899))
+- **Hourly partitions over a `source()` declared with `identifier:` now read the profiled column type.** The hour-grain date check looked the exploration cache up by the table name the model writes, so a source stored under a different identifier was not found and the plan warned that the type could not be read instead of refusing a date column. It now resolves the source through its YAML declaration first: an hour grain over a profiled `DATE` column is refused, and the same over a profiled `TIMESTAMP` plans with no warning. ([#1918](https://github.com/exmergo/dex/pull/1918))
+- **A cron range whose two ends are equal is refused.** Dex read `5-5` as that one value and Dagster reads it as the whole field, so a schedule Dex counted as firing once a day could fire every minute of an hour in Dagster. `valid_cron` now refuses an equal-ended range in any field, stepped or in a list, naming the field and the single value to write instead. A derivation an earlier plan recorded with such a range is still read as history, so an entry or job removed by hand stays removed instead of being added back. ([#1990](https://github.com/exmergo/dex/pull/1990))
+- **A plan's `change_scope.downstream` now lists the models that read a versioned model, and says when the list may be incomplete.** It walked `ref()` calls by name, so `ref('dim_customers')` landed on the bare name, which builds nothing, and every model reading a version (and everything below it) dropped out of the list. The project graph now has one walk in each direction, `above` and `below`, that follows a `ref()` to the version it resolves to (the latest, or the one `v=` pins) and names each version by its label. The result carries `completeness`: `incomplete` where a `ref()` Dex could not read, such as `ref(var('x'))`, could add a model, each listed under `indeterminate` with its path and line, and a plan warning says so. The same walk now reads a versioned model's lineage when drafting a population parent, checking a declared parent against its drivers, reading a model's snapshot history and placing a shared column, where it used to stop at the bare name. ([#2023](https://github.com/exmergo/dex/pull/2023))
+- **A BigQuery statement that times out, is interrupted or loses its connection is no longer recorded as free.** Once the job had been inserted, the adapter stopped waiting without booking anything, and settlement then released the whole reservation, so the ledger and the day's total read as though the statement had cost nothing. The adapter now books the job's spend before requesting cancellation on any of those exits: what BigQuery reports billed when it is positive, otherwise the dry-run estimate floored at the 10 MB-per-table minimum, with the job id on the settlement row so the bill can be looked up later. A ledger write that fails is attached to the original timeout, interrupt, connection or refusal as a note instead of replacing it, and the reservation stands so the day still holds the estimated spend. A statement refused before a job is inserted still books nothing. ([#2061](https://github.com/exmergo/dex/pull/2061))
+- **`maintain reconcile` names the applied plan that already absorbed a schema
+  drift.** Where the project already reflects a drift, the advisory carries a
+  `covered` object with the model, the file and, for each finding, the plan that
+  made the change. A plan is named only when its own edit made the change. Drift is
+  now also recognised as covered in a model that is not called `stg_<table>` when it
+  is the only one reading the source, on a relation the project rebuilt, for a
+  `not_null` that is already declared, and for a rename the model already absorbed. ([#2068](https://github.com/exmergo/dex/pull/2068))
+- **Tables saved before a budget refusal keep their keys and grain.** On a billed connector, `explore map`, `explore relationships` and `explore profile` save each profile as it completes, but saved it before working out its candidate keys, grain, key evidence, findings and data-quality notes. The re-run the refusal asks for took those tables from the cache as they were, and reported no grain for them until the freshness window passed or `--refresh` was given. Each profile is now saved with them. A profile saved without them by an earlier version is still reused as it is until then. ([#2070](https://github.com/exmergo/dex/pull/2070))
+- **`transform rename column` no longer renames another input's column.** Where a model
+  joined a second input with a column of the same name, both were renamed. Dex now
+  traces each use, and refuses the rename where one is not shown to be the renamed
+  column, or where the new name is already taken. The rename also stops at a model that
+  gives the column another name, and follows the column into relationship tests, unit
+  test rows and `meta.dex` declarations. ([#2076](https://github.com/exmergo/dex/pull/2076))
+
+
 ## [1.20.2] - 2026-12-20
 
 ### Added

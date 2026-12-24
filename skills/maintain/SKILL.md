@@ -669,7 +669,8 @@ is not described here.
 - On `maintain verify`, read `data.suppressed` before reading an empty
   `data.findings` as a clean bill. A project that does not compile suppresses
   every other check. A `unit`, `additivity` or `population` suppression means
-  that declaration was not checked, not that it held. Row population is conservative by design, so a quiet answer
+  that declaration was not checked, not that it held. An `unchecked` record under
+  `data.metric_limits` is the same for a metric's declared limit. Row population is conservative by design, so a quiet answer
   is weaker evidence than a finding, and `warnings` names the models that could
   not be lined up.
 - **`data.acknowledged` holds findings a person accepted as intended.** Relay how
