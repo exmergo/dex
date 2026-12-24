@@ -948,3 +948,23 @@ def test_free_text_in_relation_is_withheld(tmp_path: Path):
     assert entry.status is vc.CheckStatus.UNCHECKED
     assert entry.reason == "invalid_identifier"
     assert entry.relation is None
+
+
+@pytest.mark.parametrize("kind", ["range", "date_format", "future_claim"])
+def test_open_reader_strict_writer(kind):
+    jsonschema = pytest.importorskip("jsonschema")
+    entry = {
+        "relation": None,
+        "model": "orders",
+        "claim": "0123456789abcdef",
+        "kind": kind,
+        "cadence": "scheduled",
+        "status": "failed",
+        "future_count": 2,
+        "findings": [{"code": "future_code", "severity": "medium", "extra_count": 1}],
+    }
+    jsonschema.validate(entry, vc.schema())
+    with pytest.raises(ValueError):
+        vc.VerifyCheckCodes.model_validate(entry)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(dict(entry, kind="free text"), vc.schema())

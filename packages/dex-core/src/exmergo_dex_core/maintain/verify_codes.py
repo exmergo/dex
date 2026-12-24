@@ -241,6 +241,13 @@ def json_schema() -> dict[str, Any]:
     :class:`VerifyCheckCodes`; a test holds the published file to it."""
 
     generated = VerifyCheckCodes.model_json_schema(by_alias=True, mode="serialization")
+    # Readers tolerate added fields and claim kinds. The producer's Value
+    # models stay closed, including the values-free measurement allowlists.
+    for obj in (generated, generated["$defs"]["FindingCodes"]):
+        obj.pop("additionalProperties", None)
+    kind = generated["$defs"]["ClaimKind"]
+    kind.pop("enum")
+    kind["pattern"] = "^[a-z][a-z0-9_]*$"
     # `patternProperties` constrains only the keys that match it: closed, so a
     # key that is no code is refused rather than accepted with any value.
     finding = generated["$defs"]["FindingCodes"]["properties"]
