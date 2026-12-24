@@ -136,6 +136,87 @@ class TestColumnRename:
         assert "stg_orders.order_id" in str(exc.value)
         assert "stg_customers.order_id" in str(exc.value)
 
+    def test_the_walk_stops_where_a_model_renames_the_column(self, project: Path):
+        """`mart_a` reads a column of its own that shares the name."""
+
+        _write(
+            project / "models/marts/int_orders.sql",
+            "select o.order_id as oid, o.amount from {{ ref('stg_orders') }} o\n",
+        )
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        assert {e.path for e in result.edits} == {
+            "models/staging/stg_orders.sql",
+            "models/marts/int_orders.sql",
+            "models/staging/schema.yml",
+        }
+
+    def test_a_relationship_test_names_the_column_of_the_model_it_points_at(
+        self, project: Path
+    ):
+        _write(
+            project / "models/staging/other.yml",
+            "version: 2\nmodels:\n  - name: stg_customers\n    columns:\n"
+            "      - name: order_id\n        tests:\n          - relationships:\n"
+            "              to: ref('stg_orders')\n              field: order_id\n",
+        )
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        other = next(e for e in result.edits if e.path.endswith("other.yml"))
+        assert "field: order_key" in other.new_content
+        assert "- name: order_id" in other.new_content
+
+
+class TestSameNameInAnotherInput:
+    """A rename is made by name, so every use has to be the renamed column."""
+
+    def _join(self, project: Path, select: str, customers: str) -> None:
+        _write(
+            project / "models/marts/int_orders.sql",
+            f"with c as (\n    {customers}\n)\nselect {select}, o.amount\n"
+            "from {{ ref('stg_orders') }} o\njoin c on true\n",
+        )
+
+    @pytest.mark.parametrize(
+        "select", ["o.order_id, c.order_id as other", "order_id", "c.order_id"]
+    )
+    def test_a_use_of_the_other_inputs_column_refuses(self, project: Path, select):
+        self._join(project, select, "select * from {{ ref('stg_customers') }}")
+        with pytest.raises(PropagationRefusedError, match="not shown to come from"):
+            _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+    @pytest.mark.parametrize(
+        ("select", "customers"),
+        [
+            ("o.order_id, c.region", "select * from {{ ref('stg_customers') }}"),
+            ("order_id, c.region", "select region from {{ ref('stg_customers') }}"),
+            ("o.order_id, c.x", "select * from {{ source('raw', 'unknown') }}"),
+        ],
+    )
+    def test_uses_shown_to_be_the_renamed_column_are_renamed(
+        self, project: Path, select, customers
+    ):
+        self._join(project, select, customers)
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+        sql = next(e for e in result.edits if e.path.endswith("int_orders.sql"))
+        assert "order_key" in sql.new_content and "order_id" not in sql.new_content
+
+    def test_an_unqualified_use_beside_an_unknown_input_refuses(self, project: Path):
+        self._join(project, "order_id", "select * from {{ source('raw', 'unknown') }}")
+        with pytest.raises(PropagationRefusedError, match="not shown to come from"):
+            _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+    @pytest.mark.parametrize(
+        "select", ["order_id, amount", "*, 1 as amount", "order_id, 1 as amount"]
+    )
+    def test_a_new_name_already_there_refuses(self, project: Path, select):
+        _write(
+            project / "models/marts/int_orders.sql",
+            f"select {select}\nfrom {{{{ ref('stg_orders') }}}}\n",
+        )
+        with pytest.raises(PropagationRefusedError, match="leave two"):
+            _propagate(project, "column", "stg_orders.order_id", "amount")
+
 
 class TestRefusals:
     def test_an_unresolvable_reference_refuses_and_says_why_it_differs(

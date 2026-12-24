@@ -485,7 +485,8 @@ fetches the engine's dependencies from PyPI or your configured index.
    comes back as a conflict, never an overwrite. To repair one finding or table
    and leave the rest, add `--finding <finding_id>` or `--relation <name>`, and
    relay `data.selection`: what the plan also answers, and which files the
-   findings left out still need.
+   findings left out still need. When the person confirms a `possible_rename`,
+   pass it back with `--rename <relation>.<old>=<new>`.
 5. **Re-baseline** once the result is known-good: `explore map`, then
    `maintain snapshot`. It accepts every finding in the report, so after a
    selected repair settle the findings left out first.
@@ -682,10 +683,18 @@ is not described here.
   made the change (null where none is shown to have). `maintain snapshot` clears it
   by re-pinning the whole baseline, so settle any other finding first, then run
   `maintain check` again: the stored report still holds the old drift until then.
-- **`advisory`** (grain, volume, semantic): a decision for the user, at most
-  backed by a test edit that makes the break visible in builds. Dex cannot dedup
-  a warehouse or decide whether a new `'refunded'` status belongs in a metric, so
-  relay the decision rather than make it.
+- **`advisory`**: no repair is written, and `needs` says why. `decision` (grain,
+  volume, semantic) is the user's, at most backed by a test edit that makes the
+  break visible in builds: Dex cannot dedup a warehouse or decide whether a new
+  `'refunded'` status belongs in a metric, so relay the decision rather than make
+  it. `edit` is a change Dex could not place, so relay what stopped it. `nothing`
+  owes no edit. `reason_code` names the exact reason.
+- **A possible rename is the person's to confirm.** Ask; never infer it from the
+  names. Until then it is planned as a drop and an add, so do not apply that plan
+  first. Confirmed with `--rename`, the plan renames the column everywhere it goes,
+  marts included: relay the warning that names the final models whose output
+  column changes. An advisory with `rename_not_placed` wrote nothing; relay its
+  reason and do not fall back to the drop and the add.
 - **A type change is advisory on every format.** The proposal names both
   spellings, and the edit is the user's. On ClickHouse nullability is part of the
   type, so a column that starts accepting nulls is reported as a retype.

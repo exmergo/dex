@@ -2918,12 +2918,17 @@ def reconcile(
     *,
     findings: list[str] | None = None,
     relations: list[str] | None = None,
+    renames: list[str] | None = None,
 ) -> ReconcileResult:
     """Propose the edits that reconcile detected drift.
 
     ``findings`` (ids) and ``relations`` select part of the report (#2048): the
     plans then hold those findings' edits, and ``selection`` says what they mean
     for the rest. The drift report itself is never changed.
+
+    ``renames`` (``relation.old=new``) are possible renames a person confirmed
+    (#2054). Each is planned as the rename, in place of its drop and its add, beside
+    whatever else is planned. One the report does not hold is refused.
 
     Reads the last drift report, never re-scans, and writes nothing to the
     project: applying is ``transform apply <plan-id>``, so the human-edit
@@ -2945,7 +2950,9 @@ def reconcile(
     from ..adapters.project import EditableProject, PlacingProject, placement_gap
     from ..transform import plans as plans_mod
     from . import reconcile as reconcile_mod
+    from . import renames as renames_mod
 
+    given_renames = selection_mod.terms(renames, "rename")
     wanted_ids = selection_mod.terms(findings, "finding")
     wanted_relations = selection_mod.terms(relations, "relation")
     store = _maintain_store(engine)
@@ -2959,6 +2966,12 @@ def reconcile(
 
     warnings: list[str] = []
     if report.snapshot_created_at != snap.created_at:
+        if given_renames:
+            raise RequestError(
+                "the drift report was measured against another baseline, so it cannot "
+                "say the rename still holds. Nothing was planned; re-run `maintain "
+                "check`, then reconcile again"
+            )
         warnings.append(
             "the drift report was computed against an older snapshot; re-run "
             "`maintain check` before reconciling so the proposals match the "
@@ -2971,6 +2984,11 @@ def reconcile(
     intent = (
         f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
     )
+    confirmed = (
+        renames_mod.confirm(given_renames, reported, drift_class)
+        if given_renames
+        else []
+    )
     if wanted_ids is None and wanted_relations is None:
         chosen = [f for f in reported if drift_class in (None, f.axis)]
         left_out = None
@@ -2982,6 +3000,9 @@ def reconcile(
             relations=wanted_relations,
         )
         kept = {f.finding_id for f in chosen}
+        # A confirmed rename is asked for by name, so it joins the selection.
+        kept.update(i for rename in confirmed for i in rename.finding_ids)
+        chosen = [f for f in reported if f.finding_id in kept]
         left_out = [f for f in reported if f.finding_id not in kept]
         intent += "".join(
             f" {flag} {','.join(names)}"
@@ -2992,6 +3013,7 @@ def reconcile(
             if names
         )
         warnings.extend(selection_mod.rename_cautions(chosen, left_out))
+    intent += "".join(f" --rename {rename.change}" for rename in confirmed)
     # The orchestration layer's findings take their own route (#1736): its
     # stale entries re-derived into a plan of their own, hand edits advisory.
     orchestration_findings = [f for f in chosen if f.axis == "orchestration"]
@@ -3097,21 +3119,50 @@ def reconcile(
         if semantic_source is not None and semantic_source.handles_finding(f)
     ]
     pending = [f for f in pending if f not in semantic_findings]
-    proposals, edits, build_warnings = reconcile_mod.build(
-        pending,
-        snap,
-        cache,
-        view,
-        pii_overrides=pii_override_paths(engine.config.pii_overrides),
-        placement=editable if isinstance(editable, PlacingProject) else None,
-        definitions=definitions,
-        applied_plans=(
-            None
-            if view is None
-            else lambda: _applied_plans(engine, view.root, warnings)
-        ),
-        reported=reported if left_out is not None else None,
+    # A confirmed rename comes first, and the rest of the drift is planned over the
+    # project as it leaves it, so one file two of them edit is one edit (#2054).
+    renamed = renames_mod.plan_renames(confirmed, view, snap)
+    warnings.extend(renamed.warnings)
+    settled = {i for rename in confirmed for i in rename.finding_ids}
+    in_layer = renames_mod.held_in_layer(semantic_findings, confirmed)
+    semantic_findings = [f for f in semantic_findings if f not in in_layer]
+
+    def build(
+        wanted: list[drift_mod.DriftFinding],
+    ) -> tuple[list[Proposal], list[PlanEdit], list[str]]:
+        return reconcile_mod.build(
+            wanted,
+            snap,
+            cache,
+            renamed.view,
+            pii_overrides=pii_override_paths(engine.config.pii_overrides),
+            placement=editable if isinstance(editable, PlacingProject) else None,
+            definitions=definitions,
+            applied_plans=(
+                None
+                if view is None
+                else lambda: _applied_plans(engine, view.root, warnings)
+            ),
+            reported=reported if left_out is not None else None,
+        )
+
+    proposals, edits, build_warnings = build(
+        [f for f in pending if f.finding_id not in settled]
     )
+    for rename in renamed.absorbed:
+        # Where an applied plan or a hand edit made the rename, the covering says so.
+        found = build([rename.finding, *rename.halves])[0]
+        proposals.extend(
+            found
+            if found and all(p.covered is not None for p in found)
+            else [renames_mod.already_reflected(rename)]
+        )
+    proposals = [
+        *renamed.proposals,
+        *proposals,
+        *(renames_mod.layer_advisory(f) for f in in_layer),
+    ]
+    edits = list({edit.path: edit for edit in [*renamed.edits, *edits]}.values())
     warnings.extend(build_warnings)
     # Reconcile was the one project-reading command that dropped these, and the
     # declarations channel is one no command read at all: a format that says it
@@ -3446,12 +3497,15 @@ def _reconcile_orchestration(
 
     from ..transform.commands import _make_plan
     from ..transform.plans import EditKind, EditOp, PlanEdit
+    from .advisory_codes import AdvisoryCode
     from .orchestration_drift import orchestration_drift
     from .reconcile import Proposal
 
     proposals: list[Proposal] = []
     for finding in findings:
+        code = AdvisoryCode.SCHEDULE_UNDECIDED
         if finding.code == "orchestration_stale":
+            code = AdvisoryCode.SCHEDULE_NOT_DERIVED
             action = (
                 f"re-derive the schedule entry for {finding.identifier} from the "
                 "declarations and the catalog"
@@ -3464,11 +3518,13 @@ def _reconcile_orchestration(
                 "differ), never remove it, which reads as a hand removal"
             )
         elif finding.code == "deadline_at_risk" and finding.data.get("proposed_lead"):
+            code = AdvisoryCode.SCHEDULE_NOT_DERIVED
             action = (
                 f"give model {finding.identifier}'s deadline its own lead, "
                 f"{finding.data['proposed_lead']}, so its trigger moves earlier"
             )
         elif finding.code == "deadline_at_risk":
+            code = AdvisoryCode.DEADLINE_UNDECIDED
             action = (
                 f"model {finding.identifier}'s deadline cannot be met by moving its "
                 f"trigger: revisit "
@@ -3476,6 +3532,7 @@ def _reconcile_orchestration(
                 "or make its run faster"
             )
         elif finding.code == "deadline_unchecked":
+            code = AdvisoryCode.MEASUREMENT_MISSING
             action = (
                 f"hold model {finding.identifier}'s deadline to its runs once "
                 "Dagster's run history can be read and holds five or more of them"
@@ -3483,9 +3540,9 @@ def _reconcile_orchestration(
         else:
             action = f"review {finding.identifier}, which changed since the snapshot"
         proposals.append(
-            Proposal(
+            Proposal.advisory(
+                code=code,
                 axis=finding.axis,
-                kind="advisory",
                 finding_code=finding.code,
                 identifier=finding.identifier,
                 action=action,
@@ -3514,9 +3571,7 @@ def _reconcile_orchestration(
         repaired = _repaired_by(engine, lead_plan, comparison)
         for proposal in stale:
             if proposal.identifier in repaired:
-                proposal.kind = "mechanical"
-                proposal.plan_id = lead_plan
-                proposal.paths = [comparison.path]  # type: ignore[union-attr]
+                proposal.planned(lead_plan, [comparison.path])  # type: ignore[union-attr]
             else:
                 result.warnings.append(
                     f"the schedule entry for {proposal.identifier} is stale, and "
@@ -3577,9 +3632,7 @@ def _reconcile_orchestration(
                 still = {row["name"] for row in comparison.stale}
                 for proposal in stale:
                     if proposal.identifier in still:
-                        proposal.kind = "mechanical"
-                        proposal.paths = [comparison.path]
-                        proposal.plan_id = planned.plan_id
+                        proposal.planned(planned.plan_id, [comparison.path])
                 also = {
                     f.finding_id: planned.plan_id
                     for f in others
@@ -3706,6 +3759,7 @@ def _reconcile_leads(
     from ..semantic_declarations import ColumnDeclaration
     from ..transform import commands as transform_commands
     from ..transform.drafting import read_declared
+    from .advisory_codes import AdvisoryCode
     from .orchestration_drift import deadline_columns
 
     wanted = [
@@ -3820,10 +3874,9 @@ def _reconcile_leads(
                 f"; plan {plan.plan_id} declares the lead, but {why}: write the "
                 "entry's cron by hand, or hand the entry back to Dex"
             )
+            proposal.recode(AdvisoryCode.SCHEDULE_UNDECIDED)
             continue
-        proposal.kind = "mechanical"
-        proposal.plan_id = plan.plan_id
-        proposal.paths = paths
+        proposal.planned(plan.plan_id, paths)
     return plan.plan_id
 
 
@@ -3844,6 +3897,7 @@ def _reconcile_semantic(
     """
 
     from ..transform import native_semantic
+    from .advisory_codes import AdvisoryCode
 
     try:
         proposals, edits, warnings = source.schema_reconcile(findings)
@@ -3866,8 +3920,7 @@ def _reconcile_semantic(
             )
             for proposal in proposals:
                 if proposal.kind == "mechanical":
-                    proposal.kind = "advisory"
-                    proposal.paths = []
+                    proposal.demote(AdvisoryCode.SEMANTIC_PLAN_REFUSED)
         else:
             result.diffs = [*result.diffs, *planned.diffs]
             # The plan re-reads the layer, so its notes repeat what the report
@@ -3901,6 +3954,8 @@ def _link_covered_advisories(
     manual action. Uncovered advisories, including those held back by guards or
     refused plans, keep their original advice.
     """
+
+    from .advisory_codes import AdvisoryCode
 
     mechanical_proposals = [p for p in semantic_proposals if p.kind == "mechanical"]
     if not mechanical_proposals:
@@ -4065,6 +4120,7 @@ def _link_covered_advisories(
 
         if matched_file is not None:
             proposal.plan_id = plan_id
+            proposal.recode(AdvisoryCode.COVERED_BY_PLAN)
             if matched_file not in proposal.paths:
                 proposal.paths.append(matched_file)
             proposal.action = (
@@ -4087,6 +4143,7 @@ def cmd_reconcile(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             drift_class,
             findings=getattr(args, "findings", None),
             relations=getattr(args, "relations", None),
+            renames=getattr(args, "renames", None),
         )
     except (NoBaselineError, BaselineUnreadableError, ProjectError) as exc:
         return env.error_for(exc)

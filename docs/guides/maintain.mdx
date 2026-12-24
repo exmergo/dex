@@ -104,6 +104,21 @@ dex maintain reconcile --finding FINDING_ID
 dex maintain reconcile --relation raw.orders
 ```
 
+A column that disappeared while another of the same type appeared is reported as a
+possible rename. Dex cannot tell, so it proposes no rename until you confirm it:
+
+```bash
+dex maintain reconcile --rename raw.orders.state=status
+```
+
+The plan then renames the column in the source declaration, the staging model and
+everything that reads it, tests and dbt semantic models included. A warning names the
+final models whose output column changes, since a dashboard may read them.
+
+An advisory proposal says what it is missing. `needs: decision` waits for you,
+`needs: edit` is a change Dex could not place, and `needs: nothing` owes no edit.
+`reason_code` gives the [exact reason](/dex/reference/command-contract#advisory-codes).
+
 Two repairs cannot be split. The Dagster schedule is derived as a whole, and a
 native semantic model is repaired as a whole, so a plan for one of their findings
 can hold the edits of others. `data.selection.also_answered` names them.
