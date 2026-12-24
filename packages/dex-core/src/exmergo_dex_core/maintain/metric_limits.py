@@ -167,7 +167,22 @@ class LimitCheck:
                     metrics.get(name) or MetricInfo(name=name, type=""), models
                 )
             )
-            if not self._checks:
+            # An uncompiled metric names no model yet, so a selector that is not a
+            # metric's own name may or may not mean it: said, never left out.
+            unplaced = sorted(
+                self._stale - set(metrics) - {c.metric.name for c in self._checks}
+            )
+            known = {name.lower() for name in (*metrics, *self._stale)}
+            if unplaced and self._scope is not None and self._scope - known:
+                note = (
+                    f"{', '.join(unplaced)} declares a limit and is not compiled yet, "
+                    "so whether it reads the selected model is not known; re-run "
+                    "`dbt parse`, then verify again"
+                )
+                self.result.warnings.append(note)
+                if not self._checks:
+                    self.result.suppressed = note
+            elif not self._checks:
                 self.result.suppressed = "no metric " + (
                     "in scope declares a limit"
                     if self._scope is not None

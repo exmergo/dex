@@ -389,6 +389,15 @@ def test_a_dbt_limit_that_is_not_compiled_yet_is_unchecked(monkeypatch, tmp_path
     for name in ("added", "changed"):
         assert records[name]["reason_code"] == "stale_definition"
 
+    # `new` is in no compiled layer, so nothing says which model it reads.
+    models.write_text(json.dumps({"metrics": [metric("new", old)]}))
+    by_model = _run(LimitCheck(engine, scope={"fct_orders"}))
+    assert by_model.records == []
+    assert "new declares a limit and is not compiled yet" in by_model.suppressed
+    by_name = _run(LimitCheck(engine, scope={"kept"}))
+    assert [r["metric"] for r in by_name.records] == ["kept"]
+    assert by_name.warnings == []
+
 
 # --- the period, in each layer's dialect ----------------------------------------
 
