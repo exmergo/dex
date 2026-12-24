@@ -210,6 +210,12 @@ INTERNAL_REFUSALS = {
     "ProdTargetRefusedError",
     "PropagationRefusedError",
     "RewriteError",
+    # A RewriteError that needs a decision about the model: reconcile reads it to
+    # code the advisory `column_read_by_logic`, and elsewhere it is a RewriteError.
+    "DecisionNeededError",
+    # Caught before a caller sees it: a confirmed rename the project never names
+    # becomes an advisory coded `already_reflected` (#2054).
+    "NothingToRenameError",
     "TestScaffoldError",
     # Never leaves select_list: it becomes SelectList.reason.
     "_UnresolvedError",
