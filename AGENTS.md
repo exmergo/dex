@@ -537,7 +537,7 @@ meaning from its name.
 | `semantic cube define\|update\|plan ... --edits-file <f>` | Cube YAML model files authored natively, validated by Dex's port of Cube's rules |
 | `semantic databricks define\|update\|plan ... --edits-file <f>` | Databricks Metric View YAML files authored natively; nothing is deployed |
 | `semantic snowflake define\|update\|plan ... --edits-file <f>` | Snowflake Semantic View YAML files authored natively; nothing is deployed |
-| `maintain snapshot [--project-only]` | captures the known-good baseline in `.dex/snapshot.json` |
+| `maintain snapshot [--project-only] [--finding <id>...] [--relation <name>...]` | captures the known-good baseline in `.dex/snapshot.json`; `--finding` and `--relation` advance only what they name and carry the rest forward |
 | `maintain check [<objects>] [--include-elementary]` | sweeps every drift axis against the snapshot; the free axes return `ok`, the scanning ones are offered under `data.offer` |
 | `maintain schema [<objects>] [--include-elementary]` | structural drift: columns and tables added, dropped, retyped, renamed; free |
 | `maintain volume [<objects>] [--include-elementary]` | row counts that collapsed, emptied or spiked; free metadata |

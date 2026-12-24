@@ -68,6 +68,7 @@ RevisionReason = Literal[
     "project_files_unreadable",
     "several_repositories",
     "commit_changed",
+    "partly_advanced",
 ]
 Status = Literal["same", "different", "not_recorded", "unchecked"]
 
@@ -129,6 +130,14 @@ class Revision(BaseModel):
     uncommitted_files: list[str] = Field(default_factory=list)
     #: Why a field above is ``None``.
     reason: RevisionReason | None = None
+
+    def partly_advanced(self) -> Revision:
+        """This revision once some project files were fingerprinted again and the rest
+        carried forward (#2049): no one commit is known to hold them all."""
+
+        if self.commit is None:
+            return self
+        return Revision(commit=self.commit, reason="partly_advanced")
 
 
 class ConfigurationStamp(BaseModel):

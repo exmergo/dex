@@ -1181,6 +1181,32 @@ KNOWN_FIELDS["snapshot"] = (
         ),
     )
     | _under(
+        "advance",
+        "",
+        ".advanced",
+        ".advanced[]",
+        ".advanced[].kind",
+        ".advanced[].name",
+        ".advanced[].state",
+        ".advanced[].pinned_at",
+        ".carried_forward",
+        ".carried_forward.relation_count",
+        ".carried_forward.elided",
+        ".carried_forward.relations",
+        ".carried_forward.relations[]",
+        ".carried_forward.relations[].relation",
+        ".carried_forward.relations[].pinned_at",
+        ".carried_forward.relations[].open_findings",
+        ".accepted_findings",
+        ".accepted_findings[]",
+        ".still_reported",
+        ".still_reported[]",
+        ".still_reported[].finding_id",
+        ".still_reported[].code",
+        ".still_reported[].reason",
+        ".findings_kept",
+    )
+    | _under(
         "transform_layer",
         ".file_count",
         ".model_count",
@@ -2197,6 +2223,36 @@ class ValuesFreeContract:
         self.assert_no_sentinel(schema, volume, carried, *store.saved_reports)
         # Carried forward in the mode, the stored baseline holds none either.
         self.assert_no_sentinel(store.saved_baselines[-1])
+
+    def test_advancing_one_relation_in_the_mode_stores_no_value(
+        self, warehouse: Path
+    ) -> None:
+        """``maintain snapshot --relation`` over a baseline that holds values (#2049):
+        the relation advances, the rest is carried forward, and neither the result
+        nor the baseline and drift report stored carry a sentinel."""
+
+        self._rebuild(warehouse, drifted=False)
+        store = RecordingStore()
+        full = self.make_engine(warehouse, store, ResultMode.FULL.value)
+        full.map(full=True)
+        full.snapshot()
+        full.close()
+        self._rebuild(warehouse, drifted=True)
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        engine.schema_drift()
+        engine.volume_drift()
+        partial = engine.snapshot(relations=[SENTINEL_CHILD_TABLE])
+        volume = engine.volume_drift()
+        engine.close()
+
+        assert partial.advance is not None
+        assert partial.advance.accepted_findings
+        assert partial.advance.carried_forward
+        assert not volume.findings
+        self.assert_no_sentinel(
+            partial, store.saved_baselines[-1], store.saved_reports[-1]
+        )
+        assert _unknown_paths("snapshot", to_envelope(partial).data) == []
 
     def test_coverage_names_tests_and_never_their_arguments(self) -> None:
         """``maintain coverage`` over a manifest carrying the sentinels (#1280).

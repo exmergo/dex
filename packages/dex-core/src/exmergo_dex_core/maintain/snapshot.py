@@ -541,6 +541,11 @@ class Snapshot(BaseModel):
     ``warehouse_from`` records how the warehouse side was captured ("cache" or
     "metadata"), because a metadata-only baseline cannot back the grain or
     cardinality axes and `check` must say so instead of reporting a clean bill.
+
+    ``created_at`` is when this document was written, which is what a drift report
+    names its baseline by. How old the state in it is, relation by relation, is
+    :meth:`pinned_at`. On a partly advanced baseline ``warehouse_from``,
+    ``cache_updated_at`` and ``tool_version`` describe the part carried forward.
     """
 
     schema_version: int = SNAPSHOT_SCHEMA_VERSION
@@ -554,10 +559,28 @@ class Snapshot(BaseModel):
     semantic_layer: SemanticLayerSnapshot | None = None
     #: ``None`` where orchestration is off, or the baseline predates #1736.
     orchestration_layer: OrchestrationLayer | None = None
+    #: When the warehouse block was last pinned whole, on a baseline written after
+    #: that: part of it advanced (#2049), or only the project's layers were
+    #: re-pinned. ``None`` where it was pinned at ``created_at``.
+    warehouse_pinned_at: str | None = None
+    #: Each relation pinned on its own since then, and when its columns and counts
+    #: were read. Its keys can rest on an earlier profile (``Dataset.profiled_at``).
+    #: One accepted as gone keeps its entry here and has none in ``warehouse``.
+    advanced: dict[str, str] = Field(default_factory=dict)
     #: The commit and the configuration this was taken at (#2050). ``None`` on a
     #: baseline that predates them, which reads as not recorded, never as matching.
     revision: Revision | None = None
     configuration: ConfigurationStamp | None = None
+
+    def warehouse_time(self) -> str:
+        """When the warehouse block as a whole was pinned."""
+
+        return self.warehouse_pinned_at or self.created_at
+
+    def pinned_at(self, relation: str) -> str:
+        """How old ``relation``'s part of the baseline is."""
+
+        return self.advanced.get(relation) or self.warehouse_time()
 
     def without_values(self) -> Snapshot:
         """This baseline as values-free mode stores and reads it (#2047).
