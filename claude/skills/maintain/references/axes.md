@@ -307,6 +307,8 @@ definition changing.
 
 ## `maintain verify [<selector>]`: is the project right now
 
+Check `data.model_relations` for the full warehouse name behind each scoped model. A null match or absent entry cannot establish coverage.
+
 Needs no baseline. The classes of finding:
 
 - **Build status**: nodes that failed; nodes skipped because a parent failed
@@ -794,13 +796,31 @@ one coverage number.
   column keeps its claim on purpose, so its history stays with it: leave it as
   it is.
 
-## `maintain reconcile [<class>]`
+## `maintain reconcile [<class>] [--finding <id>] [--relation <name>]`
 
 Proposes the dbt edits that bring the project back in sync, as reviewable diffs,
 optionally scoped to `schema`, `volume`, `grain`, `semantic` or `orchestration`
 (the last re-derives a stale schedule; see the orchestration layer above). It composes every
 layer's declarations first, so a grain the semantic layer already declares is not
 proposed as though nothing declared it.
+
+To repair part of the drift, name it: `--finding <finding_id>` or
+`--relation <name>`, each repeatable or comma-separated. The plan holds only those
+findings' edits and the rest stay in the drift report. A name that matches no
+finding is refused; do not drop the flag to get past it, since that plans
+everything. `data.answers` lists the findings each plan holds an edit for. Then
+read `data.selection`:
+
+- `also_answered`: findings you did not name that need the same edit, so the plan
+  answers them too. For a lost key that edit is a test, and the duplicates are
+  still to settle. Relay them with the plan.
+- `shared_files`: files the plan writes that other findings still need edited.
+  Apply this plan, then reconcile those findings again: a plan made for them
+  before conflicts.
+- A dropped column that may be a rename warns when the `possible_rename` finding
+  was not selected. Settle that before applying.
+
+What the proposals say:
 
 - `mechanical`: on a dex-scaffolded staging model it edits each drifted column
   into the model and nothing else: one projection added to or removed from the
@@ -1007,3 +1027,11 @@ that no metric downstream reads the column.
 
 On DuckDB there is no gate, so `verify` measures every count and its findings
 come back `exact`.
+
+### Declared column ranges
+
+`maintain verify` reports `range_out_of_bounds` with `out_of_range_rows`
+and `non_null_count` for each violated numeric or DATE range. Empty and
+all-NULL inputs provide no evidence. Check notes for incompatible types.
+`maintain coverage` credits `dex_range` only for matching endpoints and
+inclusivity. A fraction check remains a separate fact.

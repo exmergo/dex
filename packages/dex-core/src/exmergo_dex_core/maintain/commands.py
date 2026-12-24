@@ -62,6 +62,7 @@ from . import drift as drift_mod
 from . import finding_identity, orchestration_contract
 from . import foreign_keys as fk_mod
 from . import package_relations as package_mod
+from . import provenance as provenance_mod
 from . import selection as selection_mod
 from . import snapshot as snapshot_mod
 from . import stale_profiles as stale_mod
@@ -83,7 +84,8 @@ if TYPE_CHECKING:
     from ..cache import DexCache
     from ..dbt_project import ProjectDefinitions
     from ..engine import DexEngine
-    from ..transform.plans import PlanEdit
+    from ..transform.plans import PlanEdit, TransformPlan
+    from .drift import DriftReport
     from .reconcile import Proposal
     from .snapshot import SemanticLayer, TransformLayer
 
@@ -780,6 +782,7 @@ def snapshot(
                     "to give the grain and cardinality axes a baseline"
                 )
 
+    before = provenance_mod.read_revision(engine)
     transform_layer, semantic_layer, no_project = _read_layers(engine)
     if no_project is not None:
         warnings.append(
@@ -788,6 +791,11 @@ def snapshot(
             "axis and reconcile need one"
         )
 
+    # Read after the adapter could have opened, which is what names the target where
+    # nothing configured one.
+    configuration = provenance_mod.configuration_stamp(engine)
+    if project_only:
+        configuration = configuration.carrying(previous.configuration)
     now = datetime.now(UTC)
     snap = snapshot_mod.Snapshot(
         created_at=now.isoformat(),
@@ -804,6 +812,8 @@ def snapshot(
         ),
         warehouse_pinned_at=warehouse_pinned_at,
         advanced=advanced,
+        revision=provenance_mod.read_revision(engine, transform_layer, since=before),
+        configuration=configuration,
     )
     if values_free:
         snap = snap.without_values()
@@ -1150,6 +1160,30 @@ def _advanced_snapshot(
         )
         for identifier in sorted(parts.relations)
     }
+    project = {
+        "transform_layer": advance_mod.advance_models(
+            advance_mod.release_orphans(
+                previous.transform_layer,
+                transform,
+                parts.relations & current.keys() & held.keys(),
+            ),
+            transform,
+            parts.models,
+        ),
+        "semantic_layer": advance_mod.advance_definitions(
+            previous.semantic_layer, semantic, parts.definitions
+        ),
+        "orchestration_layer": advance_mod.advance_files(
+            previous.orchestration_layer, orchestration, parts.files
+        ),
+    }
+    # The configuration stays the carried part's: a check under another one still says
+    # so. The revision does too, unless part of the project moved past its commit.
+    revision = previous.revision
+    if revision is not None and any(
+        layer != getattr(previous, name) for name, layer in project.items()
+    ):
+        revision = revision.partly_advanced()
     return previous.model_copy(
         update={
             "created_at": now.isoformat(),
@@ -1163,21 +1197,8 @@ def _advanced_snapshot(
             "warehouse": advance_mod.advance_warehouse(
                 previous.warehouse, parts.relations, entries, cache
             ),
-            "transform_layer": advance_mod.advance_models(
-                advance_mod.release_orphans(
-                    previous.transform_layer,
-                    transform,
-                    parts.relations & current.keys() & held.keys(),
-                ),
-                transform,
-                parts.models,
-            ),
-            "semantic_layer": advance_mod.advance_definitions(
-                previous.semantic_layer, semantic, parts.definitions
-            ),
-            "orchestration_layer": advance_mod.advance_files(
-                previous.orchestration_layer, orchestration, parts.files
-            ),
+            **project,
+            "revision": revision,
         }
     )
 
@@ -1436,9 +1457,11 @@ def schema_drift(
         store, snap, connector, {"schema": (ranked, scope_names)}, left=left
     )
     result = _drift_result(
+        engine,
         by_axis,
         checked,
         store,
+        transform=current_transform,
         warnings=warnings
         + _column_detail_warnings(checked)
         + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
@@ -1573,6 +1596,7 @@ def grain_drift(
         store, snap, connector, {"grain": (ranked, scope_names)}, left=left
     )
     result = _drift_result(
+        engine,
         by_axis,
         checked,
         store,
@@ -1971,6 +1995,7 @@ def verify(
     parent_population: list[dict] | None = None
     temporal_contracts: list[dict] | None = None
     freshness: list[dict] | None = None
+    not_future: list[dict] | None = None
     grain_coverage: list[dict] | None = None
     foreign_key_coverage: list[dict] | None = None
     fk_offer: ConfirmationRequest | None = None
@@ -2304,6 +2329,7 @@ def verify(
                 parent_population = facts.parent_coverage
                 temporal_contracts = facts.temporal_contracts
                 freshness = facts.freshness
+                not_future = facts.not_future
                 grain_coverage.extend(facts.grain_coverage)
                 # Every grain is judged by now, so a fan-out on a model whose
                 # declared grain held is ranked as the expansion it is (#841).
@@ -2361,6 +2387,7 @@ def verify(
         parent_population=parent_population,
         temporal_contracts=temporal_contracts,
         freshness=freshness,
+        not_future=not_future,
         grain_coverage=grain_coverage,
         foreign_key_coverage=foreign_key_coverage,
         model_relations=found.get("resolved", {}),
@@ -2403,12 +2430,14 @@ _DECLINED = object()
 #: Each declared-fact class a :class:`~.declared_facts.DeclaredModel` carries,
 #: its attribute, and what leaves the class unselected (#1728).
 _FACT_FIELDS = (
+    ("range", "ranges", ()),
     ("unit", "units", ()),
     ("additivity", "additive", ()),
     ("population", "filters", ()),
     ("parent_population", "parent", None),
     ("temporal", "history", None),
     ("freshness", "freshness", ()),
+    ("not_future", "not_future", ()),
 )
 
 
@@ -3141,11 +3170,15 @@ def semantic_drift(engine: DexEngine, objects: list[str] | None = None) -> Drift
     if offer is not None:
         # The free half is complete and real, so it returns as the answer it is,
         # with the scanning half offered on top rather than gating it.
-        result = _drift_result(by_axis, snap, store, warnings=warnings)
+        result = _drift_result(
+            engine, by_axis, snap, store, warnings=warnings, transform=current_transform
+        )
         result.declaration_drift = declaration_status
         result.pending_offer = offer
         return result
-    result = _drift_result(by_axis, snap, store, warnings=warnings)
+    result = _drift_result(
+        engine, by_axis, snap, store, warnings=warnings, transform=current_transform
+    )
     result.declaration_drift = declaration_status
     return command_args.stamp_spend(result, adapter)
 
@@ -3355,7 +3388,14 @@ def check(
             {a: (f, scope_names) for a, f in by_axis.items()},
             left=left,
         )
-        result = _drift_result(axis_results, checked, store, warnings=warnings)
+        result = _drift_result(
+            engine,
+            axis_results,
+            checked,
+            store,
+            warnings=warnings,
+            transform=current_transform,
+        )
         result.declaration_drift = declaration_status
         result.pending_offer = offer
         return _left_out(result, left, "maintain check")
@@ -3397,7 +3437,14 @@ def check(
         {a: (f, scope_names) for a, f in by_axis.items()},
         left=left,
     )
-    result = _drift_result(axis_results, checked, store, warnings=warnings)
+    result = _drift_result(
+        engine,
+        axis_results,
+        checked,
+        store,
+        warnings=warnings,
+        transform=current_transform,
+    )
     result.declaration_drift = declaration_status
     return command_args.stamp_spend(_left_out(result, left, "maintain check"), adapter)
 
@@ -3605,6 +3652,11 @@ def reconcile(
         pii_overrides=pii_override_paths(engine.config.pii_overrides),
         placement=editable if isinstance(editable, PlacingProject) else None,
         definitions=definitions,
+        applied_plans=(
+            None
+            if view is None
+            else lambda: _applied_plans(engine, view.root, warnings)
+        ),
         reported=reported if left_out is not None else None,
     )
     warnings.extend(build_warnings)
@@ -3649,6 +3701,16 @@ def reconcile(
     if orchestration_findings:
         repaired = _reconcile_orchestration(
             engine, snap, orchestration_findings, intent, result, left_out
+        )
+    if any(p.covered is not None for p in result.proposals) and (
+        any(p.covered is None for p in result.proposals)
+        # What a selection left out has its own warning in `_answered`.
+        or (left_out is None and _drift_elsewhere(report, drift_class))
+    ):
+        result.warnings.append(
+            "`maintain snapshot` re-pins the whole baseline, so re-baselining the "
+            "drift the project already reflects also accepts every other finding in "
+            "the report: settle those first"
         )
     return _answered(engine, store, snap, result, chosen, left_out, edits, repaired)
 
@@ -3746,6 +3808,44 @@ def _answered(
     return result
 
 
+def _drift_elsewhere(report: DriftReport, drift_class: str | None) -> bool:
+    """Whether an axis this run was not asked about holds findings, which nothing
+    else in the result mentions."""
+
+    return drift_class is not None and any(
+        result.findings for axis, result in report.axes.items() if axis != drift_class
+    )
+
+
+def _applied_plans(
+    engine: DexEngine, project_root: str, warnings: list[str]
+) -> list[TransformPlan]:
+    """The plans applied to the project at ``project_root``.
+
+    They only name what absorbed a drift, so a store that holds no plans or cannot
+    read them costs the name and never the reconcile.
+    """
+
+    if engine.repo_root is None or not isinstance(engine.store, Store):
+        return []
+    try:
+        stored = engine.store.list_plans()
+    except Exception as exc:  # a host's own store may raise anything here
+        warnings.append(
+            f"the stored plans could not be read ({type(exc).__name__}), so drift "
+            "the project already reflects names no plan"
+        )
+        return []
+    project = Path(project_root).resolve()
+    return [
+        plan
+        for plan in stored
+        if plan.applied_at is not None
+        and plan.edit_target == "project"
+        and (Path(engine.repo_root) / plan.project_dir).resolve() == project
+    ]
+
+
 def _overlap(
     engine: DexEngine,
     store: MaintainStore,
@@ -3830,7 +3930,7 @@ def _overlap(
             also.update({i: str(result.plan_id) for i in answered})
             for finding in leads:
                 would_edit[finding.finding_id].update(
-                    declarations._declaring(str(finding.identifier))
+                    declarations.declared_in(str(finding.identifier))
                 )
 
     if source is not None and result.semantic_plan_id is not None:
@@ -4618,6 +4718,7 @@ def _detect_free_axis(
         store, snap, connector, {axis: (ranked, scope_names)}, left=left
     )
     result = _drift_result(
+        engine,
         by_axis,
         checked,
         store,
@@ -4724,12 +4825,17 @@ def _record_axes(
 
 
 def _drift_result(
+    engine: DexEngine,
     by_axis: dict[str, drift_mod.AxisResult],
     snap: snapshot_mod.Snapshot,
     store: MaintainStore,
     *,
     warnings: list[str],
+    transform: TransformLayer | None = None,
 ) -> DriftResult:
+    configuration = provenance_mod.compare_configuration(
+        snap.configuration, provenance_mod.configuration_stamp(engine)
+    )
     return DriftResult(
         findings=drift_mod.rank_findings(
             [finding for result in by_axis.values() for finding in result.findings]
@@ -4738,7 +4844,11 @@ def _drift_result(
         snapshot_created_at=snap.created_at,
         warehouse_from=snap.warehouse_from,
         drift_path=store.locator(Document.DRIFT),
-        warnings=warnings,
+        revision=provenance_mod.compare_revision(
+            snap.revision, provenance_mod.read_revision(engine, transform)
+        ),
+        configuration=configuration,
+        warnings=warnings + provenance_mod.configuration_warnings(configuration),
     )
 
 

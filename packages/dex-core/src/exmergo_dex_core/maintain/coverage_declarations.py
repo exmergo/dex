@@ -79,6 +79,8 @@ How each fact kind is judged (dbt test; maintain verify codes):
   model carries one at the declared time and zone.
 - continuity (#1461): dbt's ``dex_continuity`` where the column carries one at
   the declared grain and ``by``; nothing in verify.
+- not_future (#2053): ``future_values``, and dbt's ``dex_not_future`` where the
+  column carries one at the declared time zone and tolerance.
 """
 
 from __future__ import annotations
@@ -88,6 +90,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import dbt_tests
 from ..guards.pii_meta import entry_meta
+from ..semantic_declarations import read_not_future
 from ..transform.claims import claim_id, claim_in
 
 if TYPE_CHECKING:
@@ -108,11 +111,13 @@ KINDS = (
     "population_filter",
     "population_parent",
     "population_rule",
+    "range",
     "unit",
     "additivity",
     "history",
     "freshness",
     "continuity",
+    "not_future",
 )
 
 _CHECKED_UNITS = frozenset({"fraction", "percent"})
@@ -245,6 +250,20 @@ class _Tests:
             except (TypeError, ValueError):
                 continue
         return False
+
+    def not_future(self, model: str, column: str, declared: Any) -> bool:
+        """Whether a ``dex_not_future`` on ``column`` holds the declared rule
+        (#2053): a test in another zone or with another tolerance permits values
+        the declaration forbids, so it does not check it."""
+
+        key = _bare(column)
+        want = (declared.timezone, declared.tolerance_seconds)
+        return any(
+            _base(name) == "dex_not_future"
+            and col == key
+            and (kwargs.get("timezone"), kwargs.get("tolerance_seconds") or 0) == want
+            for name, col, kwargs, _reads, _claim in self.by_model.get(model, [])
+        )
 
     def deadline(self, model: str, column: str, declared: dict) -> bool:
         """Whether an ``elementary.data_freshness_sla`` on the model holds the
@@ -1125,6 +1144,30 @@ def _model_facts(
                 add("null_rule", name, found, [], how, what="never")
             else:
                 prose("null_rule", name)
+        from ..ranges import read_bounds
+
+        bounds = read_bounds(dex.get("range"))
+        if bounds:
+            matches = any(
+                _base(test) == "dex_range"
+                and col == _bare(name)
+                and read_bounds(
+                    {
+                        k: v
+                        for k, v in kwargs.items()
+                        if k not in ("model", "column_name")
+                    }
+                )
+                == bounds
+                for test, col, kwargs, _, _ in tests.by_model.get(uid, [])
+            )
+            add(
+                "range",
+                name,
+                ["dex_range"] if matches else [],
+                ["range_out_of_bounds"],
+                what=tuple(bounds.arguments().items()),
+            )
         unit = dex.get("unit")
         if isinstance(unit, str) and unit.strip():
             checked = unit.strip().lower() in _CHECKED_UNITS
@@ -1172,6 +1215,18 @@ def _model_facts(
                     f"deadline {freshness.get('deadline')} "
                     f"{freshness.get('timezone')} {freshness.get('basis')}"
                     + (f" on {', '.join(map(str, days))}" if days else "")
+                ),
+            )
+        not_future = read_not_future(dex.get("not_future"))
+        if not_future is not None:
+            add(
+                "not_future",
+                name,
+                ["dex_not_future"] if tests.not_future(uid, name, not_future) else [],
+                ["future_values"],
+                what=(
+                    f"{not_future.timezone or 'UTC'} "
+                    f"tolerance {not_future.tolerance or 'none'}"
                 ),
             )
         continuity = dex.get("continuity")

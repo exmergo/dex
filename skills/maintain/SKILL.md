@@ -566,6 +566,14 @@ is not described here.
   against one reference. See the README's "What to commit in `.dex/`" for
   what else in `.dex/` is safe to commit and what must stay out on a
   private-data repo.
+- Commit the project before you snapshot, then commit the snapshot. The baseline
+  records the commit it was taken at and names the project files that commit does
+  not hold (`data.baseline.revision`); relay `uncommitted_changes: true`.
+- When a drift command reports `data.baseline.configuration.status: different`,
+  say so before any finding: the source allowlist, the target or the project
+  settings changed since the baseline, so tables or definitions can read as added
+  or dropped that nobody touched. `not_recorded` and `unchecked` are not a match.
+  A `different` `revision` alone is normal.
 - Never snapshot a state that is already drifted: `check` would then mask the
   very drift that matters. To accept a change as the new normal, re-run
   `explore map` first, then `maintain snapshot`.
@@ -683,8 +691,12 @@ is not described here.
   staging model and into the YAML that already declares it, or into a
   declaration, and leaves every other line alone. Still a reviewable diff. A
   dropped column that hand-written logic reads comes back advisory naming the
-  use, readers further downstream are named in `warnings`, and drift the project
-  already reflects is advisory with a `maintain snapshot` hint.
+  use, and readers further downstream are named in `warnings`.
+- **`covered`** (on an advisory): the project already reflects this drift, so there
+  is no edit. Relay the model and each finding's `plan_id`, the applied plan that
+  made the change (null where none is shown to have). `maintain snapshot` clears it
+  by re-pinning the whole baseline, so settle any other finding first, then run
+  `maintain check` again: the stored report still holds the old drift until then.
 - **`advisory`** (grain, volume, semantic): a decision for the user, at most
   backed by a test edit that makes the break visible in builds. Dex cannot dedup
   a warehouse or decide whether a new `'refunded'` status belongs in a metric, so

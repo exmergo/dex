@@ -742,6 +742,16 @@ what it depends on, what the provider will enforce, and what a build established
 Deciding what to do with that is the host's job, and run identity, freshness
 windows, and who is allowed to approve what are the host's to supply.
 
+## Keep a baseline outside the repository
+
+A host that stores baselines itself does not need to store a commit or a configuration
+digest beside them: the baseline records both. Before treating a drift finding as
+drift, read `data.baseline.configuration.status` on the result that carries it.
+`different` means the allowlist, the target or the project settings changed, and
+`differs` names the part. Treat `not_recorded` and `unchecked` as unknown, never as a
+match. `data.baseline.revision.commit` names the project revision to compare against.
+See [baseline provenance](command-contract.md#baseline-provenance).
+
 ## Check production from a host application
 
 Keep the artifact directory from one completed production dbt invocation immutable.
@@ -817,3 +827,11 @@ plan answers, so do not publish the same edit again for a finding another plan
 already names in it. For the findings `selection.shared_files` names, call it again
 once the earlier plan is applied: a plan made for them before that conflicts
 ([Reconciling selected findings](command-contract.md#reconciling-selected-findings)).
+
+### Range verification
+
+A declared column range gives one scheduled `range` claim per column.
+`DexEngine.verify_codes` reports `range_out_of_bounds` with counts only.
+Changing a bound changes the claim ID. Consumers of the
+[verification schema](orchestration.md#verify-schema-compatibility) should
+tolerate new claim kinds and fields within version 2.

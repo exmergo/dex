@@ -52,6 +52,7 @@ from ..dbt_project import (
 from ..guards.pii_meta import entry_meta
 from ..model_versions import entry_variants, version_map
 from ..values_free import COLUMN_VALUE_FIELDS, withheld_type
+from .provenance import ConfigurationStamp, Revision
 
 #: The ``config.meta`` namespace a declaration lives under. The same string as
 #: ``transform.declarations.DEX_META_KEY``, restated rather than imported so
@@ -566,6 +567,10 @@ class Snapshot(BaseModel):
     #: were read. Its keys can rest on an earlier profile (``Dataset.profiled_at``).
     #: One accepted as gone keeps its entry here and has none in ``warehouse``.
     advanced: dict[str, str] = Field(default_factory=dict)
+    #: The commit and the configuration this was taken at (#2050). ``None`` on a
+    #: baseline that predates them, which reads as not recorded, never as matching.
+    revision: Revision | None = None
+    configuration: ConfigurationStamp | None = None
 
     def warehouse_time(self) -> str:
         """When the warehouse block as a whole was pinned."""

@@ -90,6 +90,11 @@ dex transform build --target dev --verify --for-plan PLAN_ID
 Read `data.outcome` and `data.evidence.coverage`: only `validated` means the
 build ran every node the repair changed.
 
+If the project already reflects a schema drift, there is no edit to apply. The
+proposal carries `covered`, which names the model and, where Dex can show it, the
+applied plan that made the change. Run `dex maintain snapshot` to accept that
+state, after settling any other finding: it replaces the whole baseline.
+
 To review the repair of one finding or one table by itself, name it. The plan
 holds only those edits, and `data.selection` says whether it also answers a
 finding you did not name, or writes a file another finding still needs:
@@ -128,6 +133,22 @@ you intend to record. It does not prove row counts or data quality, and it is
 not a substitute for checking warehouse drift.
 
 </Accordion>
+
+## Check what the baseline was taken at
+
+Commit your project changes, take the snapshot, then commit
+`.dex/snapshot.json`. The baseline then names a commit that holds exactly the
+project it measured. Every drift command reports it under `data.baseline`:
+
+- **`revision`** is the commit that was checked out, and the project files it did
+  not hold. A `different` commit is normal and carries no warning: committing the
+  snapshot itself makes a new commit.
+- **`configuration`** is a digest of the settings that decide what a check reads,
+  such as the source allowlist. When it is `different`, a warning says which part
+  changed, because tables can then read as added or dropped that nobody touched.
+
+A baseline from an earlier release reads `not_recorded`. Take a new snapshot from
+a known-good state to record both.
 
 ## Check what Dagster runs
 

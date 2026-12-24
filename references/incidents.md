@@ -563,7 +563,9 @@ and takes each open incident to a cause, or to none.
   `--project-only` snapshot carried the block forward. A relation advanced on its own
   (`--finding`, `--relation`) is placed by its own time, so the check on one relation
   can be held to another snapshot than the rest: a loader candidate's
-  `measured_against` names the one it used. On a project's first day there is
+  `measured_against` names the one it used. The commit a version is
+  listed under is the one that stored the file, not the one the baseline was taken
+  at, which the snapshot records as its `revision`. On a project's first day there is
   no series (`series: none`), and the whole break is a window no recorded state
   of the warehouse covers (`unseen`, `no_snapshot_series`): a check then
   confirms a cause as present now, not when inside the break it entered. With a

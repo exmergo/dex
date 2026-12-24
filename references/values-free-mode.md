@@ -231,6 +231,10 @@ changes you have not reviewed.
 **Advancing part of it.** `--finding` and `--relation` work in the mode. The parts
 carried forward are stored without their values too, as with `--project-only`.
 
+**What it was taken at.** `data.baseline.revision` and `data.baseline.configuration`
+are reported in the mode as outside it: a commit, the paths of project files, a
+digest of settings, and codes. None is read from a table.
+
 **Types that spell values out.** An enum's type is its value domain: DuckDB
 reports `ENUM('gold', 'silver')`, ClickHouse `Enum8('gold' = 1)`. In a value-free
 baseline, and in every finding the mode reports, a type that quotes anything keeps

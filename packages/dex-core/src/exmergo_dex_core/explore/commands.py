@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -809,7 +810,16 @@ def _profile_into_cache(
     accumulated: list[Dataset] = []
     if command_args.cost_gate(adapter) is not None:
         checkpoint, accumulated = _profile_checkpointer(
-            store, prior, adapter.name, now, withhold=withhold
+            store,
+            prior,
+            adapter.name,
+            now,
+            partial(
+                _annotate_grain,
+                high_null_fraction=config.profile_high_null_fraction,
+                dialect=adapter.dialect,
+            ),
+            withhold=withhold,
         )
     reporter = _reporter(len(identifiers), "profiled", "objects")
     try:
@@ -1245,7 +1255,16 @@ def relationships(
         checkpoint = None
         if command_args.cost_gate(adapter) is not None:
             checkpoint, accumulated = _profile_checkpointer(
-                store, prior, connector, now, withhold=values_free
+                store,
+                prior,
+                connector,
+                now,
+                partial(
+                    _annotate_grain,
+                    high_null_fraction=config.profile_high_null_fraction,
+                    dialect=adapter.dialect,
+                ),
+                withhold=values_free,
             )
 
         profile_reporter = _reporter(len(stale), "profiled", "objects")
@@ -2918,7 +2937,18 @@ def map(
         checkpoint = None
         if command_args.cost_gate(adapter) is not None:
             checkpoint, accumulated = _profile_checkpointer(
-                store, prior, adapter.name, now, withhold=values_free
+                store,
+                prior,
+                adapter.name,
+                now,
+                partial(
+                    _annotate_grain,
+                    orphaned=orphaned,
+                    baselined=baselined,
+                    high_null_fraction=config.profile_high_null_fraction,
+                    dialect=adapter.dialect,
+                ),
+                withhold=values_free,
             )
 
         profile_reporter = _reporter(len(stale), "profiled", "objects")
@@ -6204,6 +6234,7 @@ def _profile_checkpointer(
     prior: DexCache | None,
     connector: str,
     now: datetime,
+    annotate: Callable[[list[Dataset]], None],
     *,
     withhold: bool = False,
 ) -> tuple[Callable[[Dataset], None], list[Dataset]]:
@@ -6214,6 +6245,12 @@ def _profile_checkpointer(
     a ``cmd_profile``-shaped result: fresh profiles folded over the same-connector
     prior, prior relationships preserved, no fabricated stubs. ``accumulated`` is
     returned so the failure handler can report "N of M".
+
+    What is saved has been through ``annotate``, the caller's
+    :func:`_annotate_grain` without the project definitions, because a re-run
+    reuses it as a cache hit and does not annotate it again (#2059). The
+    definitions stay out: ``--use-project`` applies them to a reused profile on
+    every run, and ``explore profile`` never caches them (#926).
     """
 
     accumulated: list[Dataset] = []
@@ -6223,7 +6260,11 @@ def _profile_checkpointer(
             # In place, so the dataset the scan goes on to return is the
             # withheld one too, and nothing later writes its values back.
             withhold_values(ds)
-        accumulated.append(ds)
+        # A copy, because the caller annotates the scan's own datasets once it
+        # finishes, and a second pass would repeat their data-quality notes.
+        saved = ds.model_copy(deep=True)
+        annotate([saved])
+        accumulated.append(saved)
         _save_over_latest(
             store,
             now,

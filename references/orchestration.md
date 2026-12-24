@@ -2107,6 +2107,7 @@ non-blocking: a finding never fails a run and never stops a child.
 | `history` | the scheduled job | declared `history` |
 | `freshness` | the scheduled job | column declaring `freshness.max_lag` |
 | `deadline` | the scheduled job | column declaring `freshness.deadline` |
+| `not_future` | the scheduled job | column declaring `not_future` |
 
 A package's models and an ephemeral model carry none. A grain the project
 states only through a `unique` test, a semantic primary entity or a naming
@@ -2385,3 +2386,12 @@ deployment builds it with
 `dagster-dbt project prepare-and-package --file <module>`, or with
 `dbt parse --target <target>` in the dbt project. `dg dev` prepares it on its
 own.
+
+### Verify schema compatibility
+
+Consumers of `dex.dagster.verify` v2 should ignore unfamiliar fields and
+handle unfamiliar claim kinds as unknown checks. Adding either is compatible
+within v2. Removing a required field or changing its meaning requires a new
+version. Dex validates its own output strictly before publishing metadata,
+including the allowed counts and ratios. Use the published JSON schema for
+forward-compatible reading.

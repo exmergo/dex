@@ -74,12 +74,14 @@ _AXIS_CLASSES: dict[str, frozenset[str]] = {
     # suppresses some of them ("nothing declares a unit") while running others.
     "declaration": frozenset(
         {
+            "range",
             "unit",
             "additivity",
             "population",
             "parent_population",
             "temporal",
             "freshness",
+            "not_future",
         }
     ),
 }
@@ -88,6 +90,7 @@ _AXIS_CLASSES: dict[str, frozenset[str]] = {
 #: code prefix. ``population_delta`` is never named in ``suppressed`` (#1228),
 #: so a baseline that swept the model ran it.
 _CODE_CLASSES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("range_out_of_bounds", frozenset({"range"})),
     ("unit_out_of_range", frozenset({"unit"})),
     ("additivity_contradicted", frozenset({"additivity"})),
     ("population_contradicted", frozenset({"population"})),
@@ -98,6 +101,7 @@ _CODE_CLASSES: tuple[tuple[str, frozenset[str]], ...] = (
     ("policy_missing", frozenset({"temporal"})),
     ("freshness_exceeded", frozenset({"freshness"})),
     ("deadline_missed", frozenset({"freshness"})),
+    ("future_values", frozenset({"not_future"})),
 )
 
 
@@ -234,16 +238,24 @@ _RECORD_AXES = (
     ("parent_population", "declaration"),
     ("temporal_contracts", "declaration"),
     ("freshness", "declaration"),
+    ("not_future", "declaration"),
     ("population_delta", "declaration"),
 )
+
+
+def _not_future_key(column: Any) -> str:
+    """What stands for one column's ``not_future`` where a join's label would."""
+
+    return f"not_future:{str(column or '').lower()}"
 
 
 def unchecked_keys(verification: Mapping[str, Any]) -> list[str]:
     """``axis|model|join`` for every per-model check a sweep left unchecked.
 
     ``verification`` is a sweep's payload. A join record keys on its join, so
-    another join on the same model that was measured still counts as checked;
-    the other records key on the model.
+    another join on the same model that was measured still counts as checked,
+    and a ``not_future`` record on its column, for the same reason; the other
+    records key on the model.
     """
 
     keys: list[str] = []
@@ -252,7 +264,13 @@ def unchecked_keys(verification: Mapping[str, Any]) -> list[str]:
             if not isinstance(record, Mapping) or record.get("status") != "unchecked":
                 continue
             join = record.get("join") if kind == "join_coverage" else None
+            if kind == "not_future":
+                join = _not_future_key(record.get("column"))
             keys.append(f"{axis}|{record.get('model') or ''}|{join or ''}")
+    keys.extend(
+        f"range|{item['model']}|{item['column'].lower()}"
+        for item in verification.get("unchecked_ranges") or []
+    )
     contract = verification.get("column_contract") or {}
     keys.extend(
         f"build|{item.get('model') or ''}|"
@@ -526,16 +544,23 @@ def _left_unchecked(finding: Any, identifier: str, baseline: Baseline) -> bool:
     """Whether the baseline swept the model and left this one check unrun.
 
     A column-contract finding is a ``build`` finding with a ``column_`` code; a
-    join finding matches its own join, or a record that named none.
+    join finding matches its own join, or a record that named none; a
+    ``future_values`` finding matches its own column's record only.
     """
 
     axis = str(_value(finding, "axis") or "")
     code = str(_value(finding, "code") or "")
     if axis == "build" and not code.startswith("column_"):
         return False
+    if code == "future_values":
+        rule = _not_future_key(_value(finding, "column"))
+        return f"{axis}|{identifier}|{rule}" in baseline.unchecked
     data = _value(finding, "data") or {}
     join = data.get("join") if isinstance(data, Mapping) else None
     keys = {f"{axis}|{identifier}|"}
+    if code == "range_out_of_bounds":
+        column = str(_value(finding, "column") or "").lower()
+        keys.add(f"range|{identifier}|{column}")
     if isinstance(join, str):
         keys.add(f"{axis}|{identifier}|{join}")
     return bool(keys & baseline.unchecked)

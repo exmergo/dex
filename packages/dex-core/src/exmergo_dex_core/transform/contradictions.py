@@ -72,6 +72,8 @@ _COLUMN_FIELDS = (
     "references",
     "freshness",
     "continuity",
+    "range",
+    "not_future",
 )
 
 

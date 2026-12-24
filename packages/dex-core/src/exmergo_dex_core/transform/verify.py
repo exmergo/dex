@@ -88,6 +88,9 @@ class BuildVerification:
     temporal_contracts: list[dict] = field(default_factory=list)
     #: One record per declared ``freshness`` among the built models (#1460).
     freshness: list[dict] = field(default_factory=list)
+    unchecked_ranges: list[dict] = field(default_factory=list)
+    #: One record per declared ``not_future`` among the built models (#2053).
+    not_future: list[dict] = field(default_factory=list)
     #: One record per built model measured against a drafted parent, and per
     #: model the plan is about that no parent could be drafted for (#1228).
     population_delta: list[dict] = field(default_factory=list)
@@ -145,8 +148,12 @@ class BuildVerification:
             payload["parent_population"] = self.parent_population
         if self.temporal_contracts:
             payload["temporal_contracts"] = self.temporal_contracts
+        if self.unchecked_ranges:
+            payload["unchecked_ranges"] = self.unchecked_ranges
         if self.freshness:
             payload["freshness"] = self.freshness
+        if self.not_future:
+            payload["not_future"] = self.not_future
         if self.population_delta:
             payload["population_delta"] = self.population_delta
         if self.column_contract is not None:
@@ -1360,6 +1367,14 @@ def _declared_facts(
     result.parent_population = facts.parent_coverage
     result.temporal_contracts = facts.temporal_contracts
     result.freshness = facts.freshness
+    # A measured sibling must not supply a baseline for an unchecked range.
+    result.unchecked_ranges = [
+        {"model": m.model, "column": column}
+        for m in models
+        for column, _ in m.ranges
+        if (m.model, "range", column.lower()) not in facts.measured
+    ]
+    result.not_future = facts.not_future
     result.population_delta.extend(facts.population_delta)
     for finding_class, reason in facts.suppressed.items():
         result.suppressed[finding_class] = reason

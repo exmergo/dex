@@ -21,8 +21,9 @@ writes to the project and human edits stay authoritative at apply time.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from pathlib import PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
@@ -37,12 +38,23 @@ from ..transform.rewrite import (
     RewriteError,
     column_tests,
     output_columns,
-    project_column_in_sql,
-    unproject_column_in_sql,
+)
+from .covered import (
+    CoveredFinding,
+    Covering,
+    PlanHistory,
+    builds,
+    model_reflects,
+    reflects,
+    sole_reader,
+    splice,
 )
 from .declare import Covered, DeclarationEdits, Declined, Placed
 from .drift import DriftFinding
 from .snapshot import Snapshot
+
+if TYPE_CHECKING:
+    from ..transform.plans import TransformPlan
 
 
 class Proposal(BaseModel):
@@ -51,6 +63,10 @@ class Proposal(BaseModel):
     ``kind`` sets the expectation: a mechanical proposal is backed by edits in
     the plan; an advisory one is a surfaced decision, backed by an edit only
     when a test can make the break visible.
+
+    ``covered`` is set where the project already reflects the drift: the model that
+    does, and for each finding the applied plan shown to have made the change. No
+    edit is behind it, so ``plan_id``, which names a plan to apply, stays ``None``.
     """
 
     axis: str
@@ -61,6 +77,7 @@ class Proposal(BaseModel):
     action: str
     paths: list[str] = Field(default_factory=list)
     plan_id: str | None = None
+    covered: Covering | None = None
     #: The findings this proposal is about (#2048): several where one edit folds
     #: a table's drifted columns.
     finding_ids: list[str] = Field(default_factory=list)
@@ -148,6 +165,7 @@ def build(
     pii_overrides: PIIOverrideMatcher | None = None,
     placement: PlacingProject | None = None,
     definitions: ProjectDefinitions | None = None,
+    applied_plans: Callable[[], Sequence[TransformPlan]] | None = None,
     reported: list[DriftFinding] | None = None,
 ) -> tuple[list[Proposal], list[PlanEdit], list[str]]:
     """Map findings to proposals and plan edits. Pure: writes nothing.
@@ -174,6 +192,10 @@ def build(
     way dbt's semantics imply discards it. Neither is an edit worth proposing, so
     without this the module could only propose it and hope.
 
+    ``applied_plans`` reads the plans applied to this project, so drift the project
+    already reflects can name the one that absorbed it (#729). Called at most once,
+    and only when something is covered; ``None`` names no plan.
+
     ``reported`` is the whole check where ``findings`` is a selection of it
     (#2048), so advice about accepting a new baseline still weighs what the
     selection left out."""
@@ -191,6 +213,8 @@ def build(
     schema_patches: dict[str, list[DriftFinding]] = {}
     definition_churn = False
     orphan_identifiers: list[str] = []
+    renames: list[tuple[DriftFinding, Proposal]] = []
+    history = PlanHistory(applied_plans)
     for finding in findings:
         if (
             finding.axis == "schema"
@@ -209,6 +233,8 @@ def build(
             if finding.code == "orphan_relation" and finding.identifier is not None:
                 orphan_identifiers.append(finding.identifier)
             proposals.append(_advisory(finding, semantic_vendor=semantic_vendor))
+            if finding.code == "possible_rename":
+                renames.append((finding, proposals[-1]))
 
     declarations = DeclarationEdits(view, placement)
     for identifier, table_findings in sorted(schema_patches.items()):
@@ -240,6 +266,7 @@ def build(
                     written,
                     proposals,
                     pii_overrides,
+                    history,
                 )
             else:
                 proposals.extend(
@@ -252,6 +279,17 @@ def build(
                 "this project format cannot receive edits"
                 if view is None
                 else f"no dex-scaffolded staging model at {model_path}"
+            )
+            written = _covered_elsewhere(
+                declarations,
+                view,
+                identifier,
+                table,
+                written,
+                proposals,
+                warnings,
+                history,
+                [dataset.identifier for dataset in snap.warehouse.datasets],
             )
             proposals.extend(
                 _schema_advisory(identifier, finding, reason) for finding in written
@@ -290,6 +328,17 @@ def build(
                 f"stg_{table} does not read source(..., '{table}'), "
                 "so dex did not edit it"
             )
+            written = _covered_elsewhere(
+                declarations,
+                view,
+                identifier,
+                table,
+                written,
+                proposals,
+                warnings,
+                history,
+                [dataset.identifier for dataset in snap.warehouse.datasets],
+            )
             proposals.extend(
                 _schema_advisory(identifier, finding, reason) for finding in written
             )
@@ -304,8 +353,10 @@ def build(
             proposals,
             warnings,
             pii_overrides,
+            history,
         )
 
+    _cover_renames(renames, proposals)
     if view is not None:
         # With no project to edit there is nowhere a `unique` test could go,
         # which the warning above already says once (#1293).
@@ -721,6 +772,7 @@ def _declare(
     written: list[DriftFinding],
     proposals: list[Proposal],
     pii_overrides: PIIOverrideMatcher | None,
+    history: PlanHistory,
 ) -> None:
     """Stage the schema drift onto the declaration the format placed.
 
@@ -738,7 +790,14 @@ def _declare(
         _schema_advisory(identifier, finding, reason) for finding, reason in refused
     )
     if covered:
-        proposals.append(_covered_advisory(identifier, covered))
+        proposals.append(
+            _covered_advisory(
+                identifier,
+                placed.model,
+                [history.attribute(placed.path, placed.model, f) for f in covered],
+                [f.finding_id for f in covered],
+            )
+        )
     if not staged:
         return
     changes = _changes(staged)
@@ -770,6 +829,7 @@ def _splice_model(
     proposals: list[Proposal],
     warnings: list[str],
     pii_overrides: PIIOverrideMatcher | None,
+    history: PlanHistory,
 ) -> None:
     """Edit the drifted columns into a staging model and its declaration, and
     nothing else.
@@ -788,8 +848,8 @@ def _splice_model(
     A finding the model's own logic still reads (``checksum as row_checksum``, a
     ``where`` on it) becomes an advisory naming the use, and neither of its halves
     is staged, since dropping only the declaration would leave the two disagreeing.
-    A finding the project already reflects stages nothing, and a table where that
-    is true of every finding is reported as covered rather than as an edit.
+    A finding the project already reflects stages nothing and is reported as
+    covered, beside the edit for the findings it does not reflect yet.
     """
 
     model = PurePosixPath(model_path).stem
@@ -803,14 +863,7 @@ def _splice_model(
         column = finding.column or ""
         content = declarations.content_for(model_path) or ""
         try:
-            if finding.code == "column_added":
-                result = project_column_in_sql(
-                    content, model_path, column, column, through_ctes=True
-                )
-            else:
-                result = unproject_column_in_sql(
-                    content, model_path, column, through_ctes=True
-                )
+            result = splice(content, model_path, finding)
         except RewriteError as exc:
             proposals.append(
                 Proposal(
@@ -849,14 +902,25 @@ def _splice_model(
 
     placed = declarations.resolve(table)
     in_yaml: list[DriftFinding] = []
-    covered: list[DriftFinding] = []
+    in_declaration: list[DriftFinding] = []
     unstaged: list[tuple[DriftFinding, str]] = []
     if isinstance(placed, Placed):
-        in_yaml, covered, unstaged = _stage_declaration(
+        in_yaml, in_declaration, unstaged = _stage_declaration(
             declarations, placed, identifier, settled, pii_overrides
         )
     else:
-        unstaged = [(finding, placed.reason) for finding in settled]
+        # With no declaration anywhere, a column the SQL already lost has no other
+        # half to clean up.
+        undeclared = not declarations.declared_in(model)
+        for finding in settled:
+            if (
+                undeclared
+                and finding.code == "column_dropped"
+                and finding not in in_sql
+            ):
+                in_declaration.append(finding)
+            else:
+                unstaged.append((finding, placed.reason))
 
     changed = [f for f in settled if f in in_sql or f in in_yaml]
     for finding, reason in unstaged:
@@ -870,19 +934,39 @@ def _splice_model(
             )
         else:
             proposals.append(_schema_advisory(identifier, finding, reason))
-    # Warn only for drops that actually change staging output. An absorbed
+    covered = already_reflected + [f for f in in_declaration if f not in changed]
+    # Warn only for drops that change staging output, now or already. An absorbed
     # alias (#983) keeps the contract name, so downstream readers still work.
-    warnings.extend(_downstream_readers(view, model, settled))
+    warnings.extend(
+        _downstream_readers(view, model, [f for f in settled if f not in covered])
+    )
+    warnings.extend(
+        _downstream_readers(
+            view, model, [f for f in settled if f in covered], applied=True
+        )
+    )
 
+    if covered:
+        proposals.append(
+            _covered_advisory(
+                identifier,
+                model,
+                [
+                    history.attribute(
+                        placed.path
+                        if finding.code == "nullability_changed"
+                        and isinstance(placed, Placed)
+                        else model_path,
+                        model,
+                        finding,
+                    )
+                    for finding in covered
+                ],
+                [f.finding_id for f in covered],
+            )
+        )
     if not changed:
-        declined = [finding for finding, _reason in unstaged]
-        already = already_reflected + [f for f in settled if f not in declined]
-        if already:
-            proposals.append(_covered_advisory(identifier, already))
         return
-    already_reflected += [f for f in covered if f not in changed]
-    if already_reflected:
-        proposals.append(_covered_advisory(identifier, already_reflected))
     paths = ([model_path] if in_sql else []) + (
         [placed.path] if isinstance(placed, Placed) and in_yaml else []
     )
@@ -915,25 +999,160 @@ def _changes(findings: list[DriftFinding]) -> str:
     return ", ".join(f"{f.code.replace('_', ' ')} ({f.column})" for f in findings)
 
 
-def _covered_advisory(identifier: str, findings: list[DriftFinding]) -> Proposal:
+def _covered_advisory(
+    identifier: str,
+    model: str,
+    findings: list[CoveredFinding],
+    finding_ids: list[str],
+) -> Proposal:
     """The drift is real and the project already reflects it."""
 
-    return Proposal(
+    proposal = Proposal(
         axis="schema",
         kind="advisory",
         finding_code="schema_drift",
         identifier=identifier,
-        action=(
-            f"the project already reflects this drift ({_changes(findings)}), "
-            "most likely through a plan applied since the baseline, so dex "
-            "proposes no edit; re-run `maintain snapshot` to baseline it"
-        ),
-        finding_ids=[f.finding_id for f in findings],
+        action="",
+        covered=Covering(model=model, findings=findings),
+        finding_ids=finding_ids,
+    )
+    _state_covering(proposal)
+    return proposal
+
+
+def _state_covering(proposal: Proposal) -> None:
+    """Say in ``action`` what ``covered`` holds, so the two cannot disagree."""
+
+    covered = proposal.covered
+    if covered is None:
+        return
+    by_plan: dict[tuple[str, str], list[CoveredFinding]] = {}
+    unattributed: list[CoveredFinding] = []
+    for entry in covered.findings:
+        if entry.plan_id is None:
+            unattributed.append(entry)
+        else:
+            by_plan.setdefault((entry.plan_id, entry.path), []).append(entry)
+    # Which plan did what is only a question where there is more than one answer.
+    several = len(by_plan) + bool(unattributed) > 1
+    causes = [
+        f"applied plan {plan_id} made the change in {path}"
+        + (f" ({_named(entries)})" if several else "")
+        for (plan_id, path), entries in by_plan.items()
+    ]
+    if unattributed:
+        causes.append(
+            "no applied plan on record is shown to have made the change"
+            + (f" for {_named(unattributed)}" if several else "")
+        )
+    proposal.action = (
+        f"the project already reflects this drift in '{covered.model}' "
+        f"({_named(covered.findings)}), so dex proposes no edit; "
+        f"{'; '.join(causes)}. Re-run `maintain snapshot` to baseline it"
     )
 
 
+def _named(entries: list[CoveredFinding]) -> str:
+    return ", ".join(
+        f"{e.finding_code.replace('_', ' ')} ({e.column})" for e in entries
+    )
+
+
+def _covered_elsewhere(
+    declarations: DeclarationEdits,
+    view: Any | None,
+    identifier: str,
+    table: str,
+    findings: list[DriftFinding],
+    proposals: list[Proposal],
+    warnings: list[str],
+    history: PlanHistory,
+    known: Sequence[str],
+) -> list[DriftFinding]:
+    """Report what a model reconcile does not edit already reflects, and return the
+    findings it does not.
+
+    Two models qualify: the one the project builds the drifted relation from, and
+    the only model reading the drifted source, whatever it is called
+    (``stg_github__observations``). Neither is ever edited here.
+    """
+
+    if not isinstance(view, DbtProjectView):
+        return findings
+    path = declarations.built_path(table)
+    built = path is not None and builds(view, node_name(path), identifier)
+    if not built:
+        path = sole_reader(view, identifier, known)
+    if path is None:
+        return findings
+    model = node_name(path)
+    entries: list[CoveredFinding] = []
+    entry_ids: list[str] = []
+    left: list[DriftFinding] = []
+    lost: list[DriftFinding] = []
+    for finding in findings:
+        where = model_reflects(view, path, finding, built=built)
+        if where is None:
+            left.append(finding)
+        else:
+            entries.append(history.attribute(where, model, finding, built=built))
+            entry_ids.append(finding.finding_id)
+            # An alias that keeps the column's name keeps its readers working.
+            if finding.code == "column_dropped" and reflects(
+                view.files[path].content, path, model, finding, built=True
+            ):
+                lost.append(finding)
+    warnings.extend(_downstream_readers(view, model, lost, applied=True))
+    if entries:
+        proposals.append(_covered_advisory(identifier, model, entries, entry_ids))
+    return left
+
+
+def _cover_renames(
+    renames: list[tuple[DriftFinding, Proposal]], proposals: list[Proposal]
+) -> None:
+    """Fold a possible rename into the proposal covering both of its columns.
+
+    Its advice is to update the staging model, which contradicts a proposal saying
+    that model already reflects the drop and the add. With either column still
+    uncovered the decision is open and the advice stands.
+    """
+
+    for finding, advice in renames:
+        candidates = finding.data.get("candidates") or [finding.data.get("renamed_to")]
+        for proposal in proposals:
+            covered = proposal.covered
+            if covered is None or proposal.identifier != finding.identifier:
+                continue
+            held = {(e.finding_code, e.column): e for e in covered.findings}
+            dropped = held.get(("column_dropped", finding.data.get("renamed_from")))
+            added = next(
+                (
+                    held[("column_added", name)]
+                    for name in candidates
+                    if ("column_added", name) in held
+                ),
+                None,
+            )
+            if added is None or dropped is None:
+                continue
+            # One plan made the rename only where it made both halves.
+            entry = added.model_copy(update={"finding_code": finding.code})
+            if dropped.plan_id != added.plan_id:
+                entry.plan_id = entry.applied_at = None
+            covered.findings.append(entry)
+            proposal.finding_ids.append(finding.finding_id)
+            _state_covering(proposal)
+            proposals[:] = [p for p in proposals if p is not advice]
+            break
+
+
 def _downstream_readers(
-    view: DbtProjectView, model: str, findings: list[DriftFinding]
+    view: DbtProjectView,
+    model: str,
+    findings: list[DriftFinding],
+    *,
+    applied: bool = False,
 ) -> list[str]:
     """A warning per dropped column that a model built on ``model`` still reads.
 
@@ -941,7 +1160,7 @@ def _downstream_readers(
     column is gone upstream, so the staging model fails without it. What breaks
     next is every model reading it below, and none of those edits is dex's to
     make, because what a mart should do without a column is a decision about the
-    mart.
+    mart. ``applied`` is a column the staging model has already lost.
     """
 
     dropped = [f.column for f in findings if f.code == "column_dropped" and f.column]
@@ -966,7 +1185,12 @@ def _downstream_readers(
         warnings.append(
             f"'{column}' is gone from the source of {model}, and models built on "
             f"{model} still read it ({shown}{f', and {more} more' if more > 0 else ''})"
-            "; they break once the staging edit is applied, so update them by hand"
+            + (
+                f"; {model} no longer carries it, so update them by hand"
+                if applied
+                else "; they break once the staging edit is applied, so update them "
+                "by hand"
+            )
             + (" (the reference search was incomplete)" if limits else "")
         )
     return warnings
@@ -1138,8 +1362,8 @@ def _grain_test_edits(
             )
             continue
         refusal = declarations.want_tests(placed, proposal.column, add=("unique",))
-        # Covered: another finding on this key staged the same test, and the edit
-        # is behind both.
+        # Another finding on this key may have staged the same test: the edit is
+        # behind both.
         if isinstance(refusal, str):
             warnings.append(
                 f"{refusal}, so the lost unique key on {proposal.identifier} has "

@@ -461,6 +461,41 @@ def test_a_missed_deadline_is_a_warn_on_business_time_and_an_error_on_capture(
     assert entry.high is high
 
 
+def test_a_not_future_is_its_own_claim_with_counts_only(tmp_path: Path):
+    def manifest(rule) -> dict:
+        out = _manifest(freshness={"max_lag": "6h", "basis": "capture"})
+        [model] = out["nodes"].values()
+        dex = model["columns"]["loaded_at"]["config"]["meta"]["dex"]
+        dex["not_future"] = rule
+        return out
+
+    stated = manifest({"timezone": "Europe/Rome", "tolerance": "5m"})
+    root, warehouse = _project(tmp_path, stated)
+    held = _run(root, warehouse, stated, Cadence.SCHEDULED)
+    assert held[("not_future", "loaded_at")].status is vc.CheckStatus.PASSED
+    con = duckdb.connect(str(warehouse))
+    con.execute(
+        "UPDATE main.fct_items SET loaded_at = TIMESTAMP '9999-12-31' WHERE item_id = 1"
+    )
+    con.close()
+    found = _run(root, warehouse, stated, Cadence.SCHEDULED)
+    entry = found[("not_future", "loaded_at")]
+    assert entry.status is vc.CheckStatus.FAILED
+    (finding,) = entry.findings
+    assert finding.code == "future_values"
+    assert finding.counts["future_rows"] == 1
+    assert "9999" not in str(entry.metadata())
+    # The one future row makes the stale column read as fresh: two verdicts.
+    assert found[("freshness", "loaded_at")].status is vc.CheckStatus.PASSED
+
+    kind = ClaimKind.NOT_FUTURE
+    claim = _claim(verify_claims(stated), kind, "loaded_at").claim
+    same = manifest({"timezone": "Europe/Rome", "tolerance": "300s"})
+    moved = manifest({"timezone": "UTC", "tolerance": "5m"})
+    assert _claim(verify_claims(same), kind, "loaded_at").claim == claim
+    assert _claim(verify_claims(moved), kind, "loaded_at").claim != claim
+
+
 # --- the budget gate on a billed connector ----------------------------------------
 
 
@@ -948,3 +983,49 @@ def test_free_text_in_relation_is_withheld(tmp_path: Path):
     assert entry.status is vc.CheckStatus.UNCHECKED
     assert entry.reason == "invalid_identifier"
     assert entry.relation is None
+
+
+@pytest.mark.parametrize("kind", ["range", "date_format", "future_claim"])
+def test_open_reader_strict_writer(kind):
+    jsonschema = pytest.importorskip("jsonschema")
+    entry = {
+        "relation": None,
+        "model": "orders",
+        "claim": "0123456789abcdef",
+        "kind": kind,
+        "cadence": "scheduled",
+        "status": "failed",
+        "future_count": 2,
+        "findings": [{"code": "future_code", "severity": "medium", "extra_count": 1}],
+    }
+    jsonschema.validate(entry, vc.schema())
+    with pytest.raises(ValueError):
+        vc.VerifyCheckCodes.model_validate(entry)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(dict(entry, kind="free text"), vc.schema())
+
+
+def test_scheduled_range_is_separate_from_fraction(tmp_path):
+    manifest = _manifest()
+    model = next(iter(manifest["nodes"].values()))
+    dex = model["columns"]["share"]["config"]["meta"]["dex"]
+    dex["range"] = {"max": 0.5, "max_inclusive": False}
+    root, warehouse = _project(tmp_path, manifest)
+    found = _run(root, warehouse, manifest, Cadence.SCHEDULED)
+    result = found[("range", "share")]
+    assert result.status is vc.CheckStatus.FAILED
+    assert result.findings[0].counts == {"out_of_range_rows": 50, "non_null_count": 50}
+    assert found[("unit", "share")].findings[0].counts["out_of_range_rows"] == 1
+    dex["range"] = {"max": 0.5}
+    assert (
+        _claim(verify_claims(manifest), ClaimKind.RANGE, "share").claim != result.claim
+    )
+
+
+def test_incompatible_live_type_does_not_pass(tmp_path):
+    manifest = _manifest()
+    model = next(iter(manifest["nodes"].values()))
+    model["columns"]["share"]["config"]["meta"]["dex"]["range"] = {"min": "2024-01-01"}
+    root, warehouse = _project(tmp_path, manifest)
+    found = _run(root, warehouse, manifest, Cadence.SCHEDULED)
+    assert found[("range", "share")].status is vc.CheckStatus.UNCHECKED

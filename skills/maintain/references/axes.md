@@ -57,6 +57,17 @@ fingerprints of the dbt project and of the semantic layer.
   axis that reads it warns when that release is not the running one, because
   drift measured across an engine change can reflect the engine as well as the
   warehouse. Re-running `maintain snapshot` re-pins it at the running release.
+- The baseline records what it was taken at. `data.baseline.revision` is the commit
+  checked out, whether project files were uncommitted, and which
+  (`uncommitted_files`, up to 25, with the full `uncommitted_file_count`). Only
+  files the baseline fingerprints count, so a README or a database file never does.
+  `data.baseline.configuration` is a digest of the settings that decide what a check
+  reads. Where one cannot be read it is `null` with a `reason`.
+- Every drift command compares both with now: `status` is `same`, `different`,
+  `not_recorded` (a baseline from before they were recorded) or `unchecked` with a
+  `status_reason`. `configuration.differs` names the part, `warehouse` or `project`,
+  and a warning says what it can do to the findings. `--project-only` keeps the
+  warehouse part, so a changed allowlist still reads as different after it.
 - `--project-only` refreshes the transform and semantic fingerprints without
   opening the warehouse, carrying the existing `warehouse` block,
   `warehouse_from`, and `cache_updated_at` forward. It requires an existing
@@ -550,9 +561,20 @@ Needs no baseline. The classes of finding:
     load of the previous day's events misses every day: the deadline belongs on
     the load time.
 
+  - `future_values` (medium), for a time column declaring `not_future`: rows later
+    than the warehouse's clock plus the declared `tolerance`, as `future_rows` of
+    `non_null_count`. A date, or a timestamp with no zone, is read in the
+    declared `timezone`. Each rule has a record under `data.not_future`;
+    `unchecked` with `timezone_missing` is a date column whose declaration names
+    no zone, and `not_applicable` is a column with no value to judge. Where the
+    finding carries `freshness_declared: true`, do not rely on that column's
+    freshness verdict, a `satisfied` one included: a single future row makes a
+    stale table look fresh. Look upstream for a time zone read wrongly, a swapped
+    day and month, or a placeholder date.
+
   `null_rule: never` is not checked here: it renders as a `not_null` test.
   `data.suppressed` names `unit`, `additivity`, `population`,
-  `parent_population`, `temporal` and `freshness` whenever one
+  `parent_population`, `temporal`, `freshness` and `not_future` whenever one
   did not run: nothing declares it, the relation is empty, the column is all
   NULL or aggregated away, too few observations to call, or the scan is
   offered.
@@ -773,7 +795,7 @@ one coverage number.
   on the selected models: `fact` (`grain`, `key`, `foreign_key`, `references`,
   `null_rule`, `population_filter`, `population_parent`, `population_rule`,
   `unit`, `additivity`, `history`, `freshness` (a lag and a deadline are two
-  records), `continuity`), `column`, and
+  records), `continuity`, `not_future`), `column`, and
   `checked_by`: `dbt_test` (the generic `tests` that assert it run on every `dbt build`), `dex_verify` (the
   `verify` finding codes that can judge it on `maintain verify` or
   `transform build --verify`; that verify *can* judge it, not that it ran), `both`, `none`,
@@ -844,9 +866,22 @@ What the proposals say:
 - A dropped column the model's own logic still reads (`status as order_status`,
   `md5(status)`, a `where` on it) is advisory and names the use, since what that
   logic becomes is a decision. A model downstream that still reads the dropped
-  column is named in `warnings`. Drift the project already reflects (an applied
-  plan added the column) is advisory and stores no plan: re-run
-  `maintain snapshot` to baseline it.
+  column is named in `warnings`.
+- Drift the project already reflects is advisory and stores no plan: the proposal
+  carries `covered`, with the `model` that reflects it and one entry per finding
+  (`finding_code`, `column`, `path`, `plan_id`, `applied_at`). `plan_id` there is
+  the applied plan shown to have made the change: what it wrote reflects the
+  finding and the file it replaced did not. It is null for a hand edit, a
+  `select *` that carried the column all along, and a change made only in YAML
+  that existed before the plan, since `transform apply` keeps no earlier copy of
+  it. The proposal's own `plan_id` stays null, because there is nothing to apply.
+  A model under another name (`stg_github__observations`) counts when it is the
+  only one reading that source and reads nothing else, as does the model the
+  compiled manifest says builds the drifted relation; Dex never edits either from here. A possible rename
+  joins the entry when both of its columns are covered. Re-run `maintain snapshot`
+  to baseline it, then `maintain check` to replace the stored drift report before
+  reconciling again. The snapshot re-pins the whole baseline, so read the full
+  report and settle any other finding first.
 - `advisory`: the decision surfaced, at most backed by a test edit. It declines
   that test where the test would be wrong: if a model declares a composite grain
   covering the column, no column-level `unique` is proposed on it, and the warning
@@ -1038,3 +1073,11 @@ that no metric downstream reads the column.
 
 On DuckDB there is no gate, so `verify` measures every count and its findings
 come back `exact`.
+
+### Declared column ranges
+
+`maintain verify` reports `range_out_of_bounds` with `out_of_range_rows`
+and `non_null_count` for each violated numeric or DATE range. Empty and
+all-NULL inputs provide no evidence. Check notes for incompatible types.
+`maintain coverage` credits `dex_range` only for matching endpoints and
+inclusivity. A fraction check remains a separate fact.
