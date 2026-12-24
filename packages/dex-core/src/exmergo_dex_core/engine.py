@@ -612,6 +612,13 @@ class DexEngine:
         return self.config
 
     @property
+    def mirror_of(self) -> str | None:
+        """The MotherDuck database whose local mirror serves this engine's reads, or
+        ``None`` where they are not served from one."""
+
+        return getattr(self, "_mirror_of", None)
+
+    @property
     def has_declared_config(self) -> bool:
         """Whether a configuration was actually resolved, injected or loaded.
 

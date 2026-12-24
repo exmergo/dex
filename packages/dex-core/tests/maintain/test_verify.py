@@ -1690,6 +1690,7 @@ def test_verify_reports_a_compile_failure_first_and_suppresses_the_rest(
         "parent_population",
         "temporal",
         "freshness",
+        "not_future",
         # Whether it runs as scheduled is judged on the project's graph too (#1737).
         "orchestration",
         "orchestration_load",

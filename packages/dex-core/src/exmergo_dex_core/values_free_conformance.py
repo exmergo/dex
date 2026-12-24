@@ -483,6 +483,7 @@ _FACT_KINDS = (
     "history",
     "freshness",
     "continuity",
+    "not_future",
 )
 _CHECKERS = ("dbt_test", "dex_verify", "both", "none", "prose")
 
@@ -1068,6 +1069,36 @@ _FINDING = (
 )
 
 
+#: The commit and the configuration a baseline was taken at (#2050): object names,
+#: paths of project files, digests of settings and codes.
+_REVISION = (
+    "",
+    ".commit",
+    ".uncommitted_changes",
+    ".uncommitted_file_count",
+    ".uncommitted_files",
+    ".uncommitted_files[]",
+    ".reason",
+)
+_CONFIGURATION = ("", ".digest", ".reason")
+_PROVENANCE = tuple(
+    [f".revision{path}" for path in _REVISION]
+    + [f".configuration{path}" for path in _CONFIGURATION]
+)
+_PROVENANCE_COMPARED = (
+    *_PROVENANCE,
+    *(f".revision.current{path}" for path in _REVISION),
+    *(f".configuration.current{path}" for path in _CONFIGURATION),
+    *(
+        f".{block}.{name}"
+        for block in ("revision", "configuration")
+        for name in ("status", "status_reason")
+    ),
+    ".configuration.differs",
+    ".configuration.differs[]",
+)
+
+
 def _drift_fields(axis: str) -> frozenset[str]:
     return (
         _COMMON
@@ -1091,6 +1122,7 @@ def _drift_fields(axis: str) -> frozenset[str]:
                 "drift_path",
             }
         )
+        | _under("baseline", *_PROVENANCE_COMPARED)
         | _under("excluded", *_EXCLUDED)
     )
 
@@ -1111,6 +1143,7 @@ KNOWN_FIELDS["snapshot"] = (
         ".column_detail_count",
         ".cache_updated_at",
         ".carried_forward",
+        *_PROVENANCE,
         *(
             f".profile_check{path}"
             for path in (

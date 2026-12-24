@@ -894,7 +894,7 @@ def _check(
                 f"'{model}.{name}' is a foreign_key with no `references`, so no "
                 "relationships test was written for it"
             )
-        for field in ("freshness", "continuity"):
+        for field in ("freshness", "continuity", "not_future"):
             if getattr(column, field) is not None:
                 _check_time_field(model, name, column, files, field)
             elif (
@@ -917,6 +917,7 @@ def _check(
                 f"'{model}.{name}' declares continuity by itself; `by` names the "
                 "key columns gaps are searched per value of, never the time column"
             )
+    warnings.extend(_check_not_future(declaration, files, sql_path, cache))
 
     warnings.extend(_check_date_formats(declaration, files, sql_path, cache))
 
@@ -1781,6 +1782,62 @@ def _check_time_field(
     )
 
 
+def _check_not_future(
+    declaration: Declaration, files: Mapping[str, str], sql_path: str, cache: Any
+) -> list[str]:
+    """Refuse a ``not_future`` (#2053) with no ``timezone`` on a column known to
+    be a date, and warn where the type could not be read. A rule the
+    YAML already states is held to the SQL this plan writes wherever the plan
+    declares the model, on every version."""
+
+    from ..maintain.freshness import temporal_kind
+    from ..semantic_declarations import read_not_future
+    from .drafting import read_declared
+    from .partition_window import time_column_type
+
+    warnings: list[str] = []
+    shared = mv.lookup(mv.cached_version_map(files), declaration.model)
+    for label, path in _partition_sql_paths(declaration.model, files, sql_path):
+        prior = read_declared(files, label).get("columns", {})
+        rules = {
+            name.lower(): (name, read_not_future(fields.get("not_future")))
+            for name, fields in prior.items()
+        }
+        for name, column in declaration.columns.items():
+            if shared and label not in mv.column_versions(shared.entry, name):
+                # The version excludes this column or supplies its own entry.
+                continue
+            if column.not_future is not None:
+                rules[name.lower()] = (name, column.not_future)
+        for name, rule in rules.values():
+            if rule is None or rule.timezone is not None:
+                continue
+            data_type, source = time_column_type(files, label, path, name, cache)
+            # A profile of the last build does not settle what this SQL gives.
+            built = source == "the exploration cache's profile of the model"
+            date = data_type is not None and temporal_kind("", data_type) == "date"
+            if date and not built:
+                raise DeclarationError(
+                    f"'{label}.{name}' declares not_future on a date ({source}) "
+                    "with no timezone, and which day is today depends on it; "
+                    "declare not_future: {timezone: <IANA zone>} (for example "
+                    "'Europe/Rome')"
+                )
+            if date or data_type is None:
+                read = (
+                    f"{source} says it is a date"
+                    if date
+                    else "its type could not be read"
+                )
+                warnings.append(
+                    f"'{label}.{name}' declares not_future with no timezone and "
+                    f"{read}: a date column needs one, or the generated test "
+                    "errors and `maintain verify` leaves the rule unchecked; a "
+                    "timestamp with no zone is read as UTC"
+                )
+    return warnings
+
+
 def _yaml_column_role(files: Mapping[str, str], model: str, column: str) -> str | None:
     """The role the model's YAML already declares for ``column``, if any."""
 
@@ -1906,7 +1963,8 @@ def render(
     (:func:`.join_reading.read_model_joins`), which ``dex_join_coverage`` reads
     (#1456); ``None`` reads none. A generated test already in the YAML is not
     removed by the switch: it decides what renders, not what stays. The one
-    removal is a superseded ``dex_freshness`` or ``dex_continuity`` that is
+    removal is a superseded ``dex_freshness``, ``dex_continuity`` or
+    ``dex_not_future`` that is
     exactly Dex's render and whose replacement is listed, reported ``retired``
     (#1551; :func:`_retire_stale_column_tests`). A listed
     ``dex_join_coverage`` whose join the model's SQL no longer writes is
@@ -1997,7 +2055,7 @@ def render(
         for name, column in declaration.columns.items()
         if column.freshness is not None and column.freshness.max_lag is None
     )
-    for test in (gt.FRESHNESS, gt.CONTINUITY, gt.RANGE, gt.DATE_FORMAT):
+    for test in _STALE_REASONS:
         # Read from the rendered text, not the file as it was: a version that
         # overrides an inherited column carries the shared entry's tests into
         # its own entry (#1551), and the test it carried is stale there.
@@ -2343,6 +2401,7 @@ def _stale_note(row: Mapping[str, Any]) -> str:
             gt.FRESHNESS: "lag",
             gt.CONTINUITY: "grain or `by` columns",
             gt.DATE_FORMAT: "date format",
+            gt.NOT_FUTURE: "time zone or tolerance",
         }[row["test"]]
         return (
             f"'{row['model']}.{row['column']}': this plan removes the {row['test']} "
@@ -2373,6 +2432,10 @@ def _stale_note(row: Mapping[str, Any]) -> str:
                 "date_format it no longer declares; it still holds the column to "
                 "the old format"
             ),
+            gt.NOT_FUTURE: (
+                "not_future it no longer declares (its time zone or its tolerance "
+                "changed); it still holds the column to the old limit"
+            ),
         }[row["test"]]
         return (
             f"'{row['model']}.{row['column']}' lists a {row['test']} test (claim "
@@ -2385,6 +2448,13 @@ def _stale_note(row: Mapping[str, Any]) -> str:
             f"{row['claim']}) for a freshness it no longer declares (its max_lag "
             "changed, or was dropped for a deadline); it still holds the column "
             "to the old lag, so remove it from the YAML"
+        )
+    if row["test"] == gt.NOT_FUTURE:
+        return (
+            f"'{row['model']}.{row['column']}' lists a {gt.NOT_FUTURE} test (claim "
+            f"{row['claim']}) for a not_future it no longer declares (its time zone "
+            "or its tolerance changed); it still holds the column to the old "
+            "limit, so remove it from the YAML"
         )
     if row["test"] == gt.CONTINUITY:
         return (
@@ -2554,6 +2624,7 @@ _STALE_REASONS: Mapping[str, tuple[str, str]] = {
     gt.FRESHNESS: ("freshness_changed", gt.EVERY_RUN),
     gt.CONTINUITY: ("continuity_changed", gt.SCHEDULED),
     gt.DATE_FORMAT: ("date_format_changed", gt.EVERY_RUN),
+    gt.NOT_FUTURE: ("not_future_changed", gt.EVERY_RUN),
 }
 
 
@@ -2567,7 +2638,8 @@ def _stale_column_tests(
     """The ``test`` tests a column lists whose claim the declaration no longer
     gives: a ``dex_freshness`` whose ``max_lag`` changed (#1460), a
     ``dex_continuity`` whose grain or ``by`` changed (#1461), a
-    ``dex_date_format`` whose format changed (#2052), so the test still
+    ``dex_date_format`` whose format changed (#2052), a ``dex_not_future``
+    whose zone or tolerance changed (#2053), so the test still
     holds the column to the old fact. Each is a ``data.generated_tests`` row
     with ``status: stale``, a ``reason`` and the kind's cadence
     (:data:`_STALE_REASONS`). Only the
@@ -2801,6 +2873,20 @@ def _claims_for_arguments(
                         {"check": name, "max_lag_seconds": seconds, "basis": basis},
                     )
                 )
+    elif name == gt.NOT_FUTURE:
+        seconds = arguments.get("tolerance_seconds", 1)
+        zone = arguments.get("timezone", "")
+        if (
+            set(arguments) - {"timezone", "tolerance_seconds"}
+            or type(seconds) is not int
+            or seconds <= 0
+            or not isinstance(zone, str)
+        ):
+            return out
+        for label in labels:
+            out.add(
+                claim_id(label, "not_future", [column], {"check": name, **arguments})
+            )
     elif name == gt.CONTINUITY:
         grain = arguments.get("grain")
         by = arguments.get("by", [])
@@ -3318,6 +3404,8 @@ def _rendered_columns(
             )
         if column.continuity is not None:
             entry["dex"]["continuity"] = column.continuity.model_dump(mode="json")
+        if column.not_future is not None:
+            entry["dex"]["not_future"] = column.not_future.model_dump(mode="json")
         if column.null_rule is not None and column.null_rule.strip().lower() == "never":
             entry["tests"].append(
                 _unsampled(

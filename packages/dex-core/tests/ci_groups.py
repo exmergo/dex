@@ -266,6 +266,16 @@ GROUPS: dict[str, tuple[str, ...]] = {
         # What each generated test costs per production run (#1462).
         f"{_T}test_generated_test_cost.py",
     ),
+    # dex_not_future (#2053): its parity rows and its own file, whose last
+    # cases each run a dbt build.
+    "transform-parity-not-future": (
+        *_tests(
+            "test_generated_parity.py",
+            "test_the_not_future_rows_agree_and_the_plan_writes_their_macro",
+            "test_a_not_future_macro_that_disagrees_fails_the_harness",
+        ),
+        f"{_T}test_not_future.py",
+    ),
     # dex_continuity (#1461): its parity rows, its planted macros, and its own
     # file, whose last cases each run a dbt build.
     "transform-parity-continuity": (

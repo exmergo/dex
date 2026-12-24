@@ -111,6 +111,8 @@ COUNTS = frozenset(
         "rows",
         "lag_seconds",
         "stale",
+        # not in the future
+        "future_rows",
         # temporal contracts
         "compared",
         "mismatched_entities",
@@ -156,6 +158,7 @@ CODE_KINDS: Mapping[str, ClaimKind] = {
     "parent_population_unexpected": ClaimKind.POPULATION_PARENT,
     "freshness_exceeded": ClaimKind.FRESHNESS,
     "deadline_missed": ClaimKind.DEADLINE,
+    "future_values": ClaimKind.NOT_FUTURE,
     "temporal_transition_count_mismatch": ClaimKind.HISTORY,
     "temporal_latest_transition_mismatch": ClaimKind.HISTORY,
     "temporal_first_attainment_mismatch": ClaimKind.HISTORY,
@@ -568,6 +571,14 @@ def _measured(
             r
             for r in result.temporal_contracts or ()
             if str(r.get("model") or "").lower() == model
+        ]
+        return _from_records(records)
+    if kind is ClaimKind.NOT_FUTURE:
+        records = [
+            r
+            for r in result.not_future or ()
+            if str(r.get("model") or "").lower() == model
+            and str(r.get("column") or "").lower() == column
         ]
         return _from_records(records)
     # freshness and deadline

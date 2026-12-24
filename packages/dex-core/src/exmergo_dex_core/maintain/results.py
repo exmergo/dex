@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from ..explore.summary import ExcludedObjects
 from ..results import Result
 from .drift import AxisResult, DriftFinding
+from .provenance import configuration_data, revision_data
 from .reconcile import Proposal
 from .selection import PlanAnswer, Selection
 from .snapshot import Snapshot
@@ -119,6 +120,12 @@ class SnapshotResult(Result):
                 "cache_updated_at": self.cache_updated_at,
                 "carried_forward": self.warehouse_carried_forward,
                 "profile_check": self.profile_check,
+                "revision": revision_data(
+                    self.snapshot.revision if self.snapshot else None
+                ),
+                "configuration": configuration_data(
+                    self.snapshot.configuration if self.snapshot else None
+                ),
                 **(
                     {"values": self.baseline_values}
                     if self.baseline_values is not None
@@ -168,6 +175,10 @@ class DriftResult(Result):
     #: ``none``, or ``withheld`` where it does and this run left them out of what
     #: it read. ``None`` outside the mode, which leaves the key out.
     baseline_values: Literal["none", "withheld"] | None = None
+    #: The commit and the configuration the baseline was taken at, each held to the
+    #: current one (#2050): see :mod:`.provenance`.
+    revision: dict[str, Any] = Field(default_factory=dict)
+    configuration: dict[str, Any] = Field(default_factory=dict)
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -184,6 +195,8 @@ class DriftResult(Result):
             "baseline": {
                 "snapshot_created_at": self.snapshot_created_at,
                 "from": self.warehouse_from,
+                "revision": self.revision,
+                "configuration": self.configuration,
             },
             "drift_path": self.drift_path,
         }
@@ -227,6 +240,8 @@ class VerifyResult(Result):
     temporal_contracts: list[dict] | None = None
     #: One record per declared ``freshness`` on a time column (#1460).
     freshness: list[dict] | None = None
+    #: One record per declared ``not_future`` on a time column (#2053).
+    not_future: list[dict] | None = None
     #: One record per declared grain key (#1223): ``proven``, ``broken``,
     #: ``not_applicable``, ``unchecked`` or ``not_planned``, each with a
     #: ``reason`` code where it was not judged. ``None`` when the grain class
@@ -263,6 +278,8 @@ class VerifyResult(Result):
             payload["temporal_contracts"] = self.temporal_contracts
         if self.freshness:
             payload["freshness"] = self.freshness
+        if self.not_future:
+            payload["not_future"] = self.not_future
         if self.target is not None:
             payload["target"] = self.target
         if self.judged_namespace is not None:

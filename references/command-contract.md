@@ -893,7 +893,11 @@ dex maintain snapshot [--project-only]
                                      and per column) is fingerprinted as one hash per field, counted in
                                      transform_layer.declared_model_count;
                                      allowed in values-free mode, where the baseline is stored with
-                                     no value read from a table (data.baseline.values: none)
+                                     no value read from a table (data.baseline.values: none);
+                                     records the commit checked out, the project files it does not
+                                     hold, and a digest of the configuration that decides what a
+                                     check reads (data.baseline.revision|configuration), which every
+                                     drift command compares with now
 dex maintain check                -> sweep every drift axis vs the snapshot; ranked report (read-only;
                                      two-phase on billed connectors: free axes now, one estimate for scans)
   [<objects>]                        narrows every axis; a relation named here is checked whatever it is
@@ -1005,6 +1009,11 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      its timezone and on a day its days include, with no value from
                                      today in the column; counts only; not_applicable before the
                                      deadline or on an unscheduled day; #1486),
+                                     future_values (rows of a time column declared not_future later
+                                     than the warehouse's clock plus the tolerance, a date read in the
+                                     declared timezone; counts only, one data.not_future record per
+                                     column; medium, with freshness_declared where the column's
+                                     freshness verdict cannot be relied on; #2053),
                                      population_delta (a built model declaring no parent, against the
                                      parent dex drafts for it: orphan_keys, missing_parents, empty_rows,
                                      one data.population_delta record per model, needs_decision listed
@@ -1938,7 +1947,18 @@ default, or a filter or operator after it is refused. A key naming a location
   retired the same way, or kept `stale`, `reason: continuity_changed`, with
   `kept`. Each is read from the entry as the plan leaves it, so a version that
   overrides an inherited column retires the copy of the shared test it carried
-  into its own entry, and the other versions keep theirs.
+  into its own entry, and the other versions keep theirs. It renders
+  `dex_not_future` (#2053) under each column declaring `not_future` (the column
+  with role `time`; `true`, or `{timezone, tolerance}` with either or both),
+  tagged `dex_every_run`, on every connector, with `timezone` and
+  `tolerance_seconds` as its arguments where stated: it fails with the number of
+  rows later than the warehouse's clock plus the tolerance, equal to
+  `future_values`'s `future_rows`, and returns that count and never a value. A
+  date is held to the zone's date and a timestamp with no zone to its wall clock
+  (UTC where none is stated). A date column with no `timezone` is refused where
+  the plan reads the type and warned about where it cannot, and errors the test.
+  A listed one whose zone or tolerance changed is retired the same way, or kept
+  `stale`, `reason: not_future_changed`, with `kept`.
   The plan writes each
   kind's generic test macro as a `macro_sql` diff where the project defines none; a `macro_sql` file may hold
   `{% test %}` blocks beside its macros, as dbt reads them from macro paths.
@@ -2597,7 +2617,9 @@ default, or a filter or operator after it is refused. A key naming a location
   per contract under `data.verification.temporal_contracts`), and a time
   column's declared `freshness` to the warehouse's clock (`freshness_exceeded`,
   #1460, and a declared daily `deadline`, `deadline_missed`, #1486, one record
-  per declared check under `data.verification.freshness`). A
+  per declared check under `data.verification.freshness`), and a declared
+  `not_future` to the same clock (`future_values`, #2053, one record per column
+  under `data.verification.not_future`). A
   built model that
   declares no parent is measured against the parent dex drafts for it (#1228):
   orphan keys, missing parents and rows whose child columns are all NULL or zero
@@ -2606,7 +2628,8 @@ default, or a filter or operator after it is refused. A key naming a location
   `completion.obligations.needs_decision` where the counts ask which rows belong.
   Only the plan's models with `--for-plan`, at most 25 without. Every class that
   did not run is named in `suppressed` (`grain`, `unit`, `additivity`,
-  `population`, `parent_population`, `temporal`, `freshness`); `population_delta` never is,
+  `population`, `parent_population`, `temporal`, `freshness`, `not_future`);
+  `population_delta` never is,
   since each model it considered has its own record.
 
   **Join coverage.** Every equality join the built models write is measured as
@@ -3401,6 +3424,84 @@ honored or named in an error, never dropped. `--project` and `--dataset` are
 BigQuery vocabulary and error on any other connector; DuckDB has no namespace to
 scope and refuses all three (its target is `--path`).
 
+## Baseline provenance
+
+A baseline records what it was taken at, so a difference that comes from another
+revision or another configuration can be told from drift (#2050). `maintain snapshot`
+returns the record under `data.baseline`. `maintain check`, `schema`, `volume`, `grain`
+and `semantic` return it held to the current state:
+
+```json
+{
+  "revision": {
+    "commit": "3f0137203f4c...", "uncommitted_changes": true,
+    "uncommitted_file_count": 1, "uncommitted_files": ["models/stg_orders.sql"],
+    "reason": null,
+    "status": "different", "status_reason": null,
+    "current": {"commit": "c3012b4d9a1e...", "uncommitted_changes": false,
+                "uncommitted_file_count": 0, "uncommitted_files": [], "reason": null}
+  },
+  "configuration": {
+    "digest": "sha256:9d1c...", "reason": null,
+    "status": "different", "status_reason": null, "differs": ["warehouse"],
+    "current": {"digest": "sha256:41aa...", "reason": null}
+  }
+}
+```
+
+| `status` | Meaning |
+|---|---|
+| `same` | Both sides are known and equal. For a revision, the same commit with no uncommitted project file on either side |
+| `different` | Both sides are known and differ. A different configuration also adds a warning; a different commit never does, since committing the baseline makes a new one |
+| `not_recorded` | The baseline was written before Dex recorded it. Never read it as a match |
+| `unchecked` | One side is not known, and `status_reason` says why: one of the reasons below, `uncommitted_changes`, or `other_digest_version` (the baseline's digest covers another list of settings) |
+
+**The revision** is the commit checked out where the project is.
+`uncommitted_changes` says whether that commit does not hold the project as the baseline
+fingerprinted it, and `uncommitted_files` names up to 25 of the files. Only files a
+baseline fingerprints count: `dbt_project.yml`, `packages.yml`, `dependencies.yml`, the
+SQL, YAML and CSV files in the dbt project's configured folders, the files a native
+semantic layer lists, `dex_schedule.yml` and each `defs.yaml`. One counts when it
+differs from the commit, staged or not, when it was deleted, and when `git` does not
+track it, ignored files included. `profiles.yml` never counts, because it is often kept
+out of `git` on purpose. The commit that stored `snapshot.json`, which
+`maintain diagnose` reads, is a different and later one.
+
+A field that cannot be read is `null` with a `reason`: `not_recorded`, `no_repo_root`,
+`not_a_repository`, `no_commit`, `git_unavailable`, `no_project`,
+`project_files_not_read` (a project format other than dbt, on a command that reads no
+project layer), `project_files_unreadable`, `several_repositories` (the dbt project and
+the other configured files are in different repositories, so one commit cannot stand for
+both) or `commit_changed` (another commit was checked out while the snapshot read the
+project).
+
+**The configuration** is a digest over two parts:
+
+- **`warehouse`**: the connector; the target's path, project, location, account, host,
+  port, database, workgroup, cluster, region and named connection, profile or service;
+  MotherDuck's `read_from` and `mirror`; the source allowlist, MotherDuck's too where a
+  local mirror serves the read; and
+  `maintain.grain_min_rows`. `--scope`, `--dataset`, `--project` and `--path` count as
+  what they put in force for the command.
+- **`project`**: `project.format` and its options, `dbt_project_dir`, `semantic.vendor`
+  and the settings that name its files, and, with orchestration on, the settings the
+  schedule is derived from and `instance.url`.
+
+The digest is over the settings as Dex reads them, so a comment, the order of keys or
+the order of an allowlist does not change it. A DuckDB path inside the repository is
+taken from its root, so two checkouts agree. Everything else is left out, including
+budgets, prices, compute, user names, the dev and prod namespaces, PII overrides and the
+profiling settings.
+
+`maintain snapshot --project-only` keeps the warehouse part, which describes the side it
+carries forward, and renews the project part and the revision. Over a baseline that
+recorded no configuration, the digest is `null` with `carried_part_not_recorded`.
+
+Two limits. Connection details found outside the configuration, such as `PGHOST`, are
+not in the digest. And the digest is of the configuration when the snapshot was taken:
+after changing the allowlist or the target, run `explore map` before `maintain snapshot`,
+or the baseline pins tables mapped under the earlier one.
+
 ## Maintain finding codes
 
 Use `code` to route built-in findings in `data.findings` and
@@ -3573,6 +3674,7 @@ a plan for one stale entry re-derives every stale entry.
 | Declared facts and history | `population_delta` | Comparison with an inferred parent found a population difference to resolve. | `identifier` |
 | Declared facts and history | `freshness_exceeded` | The latest observation exceeds the allowed lag. | `identifier`, `column` |
 | Declared facts and history | `deadline_missed` | The model missed its declared freshness deadline. | `identifier`, `column` |
+| Declared facts and history | `future_values` | Values are later than the warehouse's clock in a column declared `not_future`. | `identifier`, `column` |
 | Declared facts and history | `temporal_transition_count_mismatch` | A transition count disagrees with the declared history. | `identifier` |
 | Declared facts and history | `temporal_latest_transition_mismatch` | The latest target transition time disagrees with history. | `identifier` |
 | Declared facts and history | `temporal_first_attainment_mismatch` | The first target attainment time disagrees with history. | `identifier` |

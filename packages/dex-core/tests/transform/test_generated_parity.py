@@ -30,6 +30,9 @@ from transform.generated_parity import (
     JOIN_COVERAGE_INNER,
     JOIN_COVERAGE_LEFT,
     JOIN_COVERAGE_NO_MATCH,
+    NOT_FUTURE_CLOCK,
+    NOT_FUTURE_DATE,
+    NOT_FUTURE_TIMESTAMP,
     PARENT_MISSING,
     PARENT_MISSING_FILTERED,
     PARENT_MISSING_UNAPPLIED,
@@ -880,6 +883,59 @@ def test_a_freshness_macro_reading_the_limit_as_exclusive_fails_the_harness(
         f"{FRESHNESS_AT_LIMIT.label} on {clean}: the test should pass on the "
         "clean fixture, dbt says 'fail'"
     ]
+
+
+# --- dex_not_future (#2053) ------------------------------------------------------
+
+NOT_FUTURE_ROWS = (NOT_FUTURE_CLOCK, NOT_FUTURE_TIMESTAMP, NOT_FUTURE_DATE)
+
+#: The clock read as exclusive: a value equal to it fails.
+CLOCK_EXCLUSIVE = """select dex_violating_rows from (
+    select count(case when {{ column_name }} >= current_timestamp then 1 end)
+        as dex_violating_rows
+    from {{ model }}
+) as dex_counted where dex_violating_rows > 0"""
+
+#: A flag in place of a count.
+FUTURE_FLAG = """select 1 as dex_violating_rows
+from (select max({{ column_name }}) as newest from {{ model }}) as dex_newest
+where newest > current_timestamp"""
+
+NOT_FUTURE_SIGNATURE = "model, column_name, timezone, tolerance_seconds"
+
+
+def test_the_not_future_rows_agree_and_the_plan_writes_their_macro(
+    repo: Path, dbt_project_dir: Path, capsys
+):
+    report = run_parity(
+        _runner(capsys), repo, dbt_project_dir, connector="duckdb", rows=NOT_FUTURE_ROWS
+    )
+
+    assert report.disagreements == [], report.disagreements
+    assert report.agreed == [row.label for row in NOT_FUTURE_ROWS]
+    assert "macros/dex_not_future.sql" in report.envelopes["plan"]["data"]["paths"]
+
+
+@pytest.mark.parametrize(
+    ("row", "planted", "side"),
+    [
+        (NOT_FUTURE_CLOCK, CLOCK_EXCLUSIVE, "clean"),
+        (NOT_FUTURE_TIMESTAMP, FUTURE_FLAG, "violating"),
+    ],
+)
+def test_a_not_future_macro_that_disagrees_fails_the_harness(
+    repo: Path, dbt_project_dir: Path, capsys, row, planted: str, side: str
+):
+    report = run_parity(
+        _runner(capsys),
+        repo,
+        dbt_project_dir,
+        connector="duckdb",
+        rows=(row,),
+        extra_edits=[_planted("duckdb", planted, gt.NOT_FUTURE, NOT_FUTURE_SIGNATURE)],
+    )
+    [disagreement] = report.disagreements
+    assert row.model(side) in disagreement
 
 
 # --- dex_continuity (#1461): no maintain verify twin, dbt's count is the verdict --

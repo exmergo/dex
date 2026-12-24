@@ -447,6 +447,13 @@ class DriftCode(StrEnum):
         "The model missed its declared freshness deadline.",
         ("identifier", "column"),
     )
+    FUTURE_VALUES = (
+        "future_values",
+        "Declared facts and history",
+        "Values are later than the warehouse's clock in a column declared "
+        "`not_future`.",
+        ("identifier", "column"),
+    )
     TEMPORAL_TRANSITION_COUNT_MISMATCH = (
         "temporal_transition_count_mismatch",
         "Declared facts and history",

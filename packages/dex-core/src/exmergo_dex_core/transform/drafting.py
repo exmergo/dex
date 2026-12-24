@@ -68,6 +68,7 @@ _COLUMN_FIELDS = (
     "freshness",
     "continuity",
     "range",
+    "not_future",
 )
 
 _INTEGER_TYPES = ("int", "integer", "bigint", "smallint", "tinyint", "hugeint")

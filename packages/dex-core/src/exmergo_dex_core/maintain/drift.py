@@ -538,6 +538,8 @@ _DECLARATION_WEIGHT = {
     "freshness": "high",
     # Whether a gap is a failure, and at which grain and key (#1461).
     "continuity": "high",
+    # Whether a value ahead of the clock is a failure, and by how much (#2053).
+    "not_future": "high",
     # Which window one run builds, and from which day (#1738).
     "partitions": "high",
     "description": "low",

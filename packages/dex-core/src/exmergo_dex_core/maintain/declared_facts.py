@@ -49,7 +49,7 @@ so a class that did not run is never an empty, clean-looking list.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -61,6 +61,7 @@ from ..dbt_project import manifest_node_label, strip_relation_quoting
 from ..guards.pii_meta import entry_meta
 from ..ranges import Bounds, read_bounds
 from . import freshness as freshness_mod
+from . import not_future as not_future_mod
 from . import temporal_contracts as temporal_mod
 from .drift import DriftFinding
 from .drift_codes import DriftCode
@@ -75,6 +76,7 @@ CLASSES = (
     "parent_population",
     "temporal",
     "freshness",
+    "not_future",
 )
 
 #: The units this module can check. Anything else (``currency:EUR``, ``count``,
@@ -158,6 +160,8 @@ class DeclaredModel:
     history: temporal_mod.HistoryRule | None = None
     #: Each declared ``freshness`` on a time column (#1460).
     freshness: tuple[freshness_mod.FreshnessRule, ...] = ()
+    #: Each declared ``not_future`` on a time column (#2053).
+    not_future: tuple[not_future_mod.NotFutureRule, ...] = ()
 
     def declares(self, finding_class: str) -> bool:
         return bool(
@@ -171,6 +175,7 @@ class DeclaredModel:
                 and not self.parent.drafted,
                 "temporal": self.history,
                 "freshness": self.freshness,
+                "not_future": self.not_future,
             }[finding_class]
         )
 
@@ -289,6 +294,7 @@ def plan(
             uid,
         )
         freshness = _freshness_rules(node)
+        not_future = _not_future_rules(node)
         if not (
             ranges
             or units
@@ -299,6 +305,7 @@ def plan(
             or parent
             or history
             or freshness
+            or not_future
         ):
             continue
         models.append(
@@ -318,6 +325,7 @@ def plan(
                 parent=parent,
                 history=history,
                 freshness=freshness,
+                not_future=not_future,
             )
         )
     return sorted(models, key=lambda m: m.model), []
@@ -401,18 +409,34 @@ def _freshness_rules(node: dict[str, Any]) -> tuple[freshness_mod.FreshnessRule,
     """Each check each column's declared ``freshness`` states (#1460, #1486),
     in column order."""
 
-    out: list[freshness_mod.FreshnessRule] = []
+    # A lag, a deadline (#1486), or both: one rule per check.
+    return tuple(
+        rule
+        for name, dex in _column_dex(node)
+        for rule in freshness_mod.read_rules(name, dex.get("freshness"))
+    )
+
+
+def _not_future_rules(
+    node: dict[str, Any],
+) -> tuple[not_future_mod.NotFutureRule, ...]:
+    """Each column's declared ``not_future`` (#2053), in column order."""
+
+    rules = (not_future_mod.read_rule(name, dex) for name, dex in _column_dex(node))
+    return tuple(rule for rule in rules if rule is not None)
+
+
+def _column_dex(node: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Each column of ``node`` with a ``config.meta.dex``, in column order."""
+
     columns = node.get("columns")
     for key, column in columns.items() if isinstance(columns, dict) else []:
         if not isinstance(column, dict):
             continue
         name = column.get("name") if isinstance(column.get("name"), str) else key
         dex = entry_meta(column).get("dex")
-        if not isinstance(name, str) or not name or not isinstance(dex, dict):
-            continue
-        # A lag, a deadline (#1486), or both: one rule per check.
-        out.extend(freshness_mod.read_rules(name, dex.get("freshness")))
-    return tuple(out)
+        if isinstance(name, str) and name and isinstance(dex, dict):
+            yield name, dex
 
 
 def _values(raw: Any) -> tuple[Any, ...] | None:
@@ -454,6 +478,8 @@ class _Probe:
     temporal: temporal_mod.Written | None = None
     #: The freshness statement (#1460) and the rules it measures.
     freshness: freshness_mod.Written | None = None
+    #: The not-in-the-future statement (#2053) and the rules it measures.
+    not_future: not_future_mod.Written | None = None
 
     def statements(self) -> list[str]:
         return [
@@ -464,6 +490,7 @@ class _Probe:
                 self.parent_sql,
                 self.temporal.sql if self.temporal else None,
                 self.freshness.sql if self.freshness else None,
+                self.not_future.sql if self.not_future else None,
             )
             if s
         ]
@@ -496,6 +523,12 @@ class Prepared:
     #: no statement could be written for, by (model, column, check), with why.
     freshness_models: list[DeclaredModel] = field(default_factory=list)
     freshness_unwritten: dict[tuple[str, str, str], tuple[str, str]] = field(
+        default_factory=dict
+    )
+    #: Every model in scope that declares a ``not_future`` (#2053), and each
+    #: column no statement could be written for, with why.
+    not_future_models: list[DeclaredModel] = field(default_factory=list)
+    not_future_unwritten: dict[tuple[str, str], tuple[str, str]] = field(
         default_factory=dict
     )
     #: Each parent check no statement could be written for, with code and why.
@@ -553,6 +586,7 @@ def prepare(
     prepared.parent_models = [m for m in models if m.parent is not None]
     prepared.temporal_models = [m for m in models if m.history is not None]
     prepared.freshness_models = [m for m in models if m.freshness]
+    prepared.not_future_models = [m for m in models if m.not_future]
 
     for model in models:
         grain_here = check_grain and (tested_grain or grain_untested(model))
@@ -620,6 +654,14 @@ def prepare(
         if model.freshness:
             freshness_mod.write_probe(
                 probe, live, adapter.dialect, prepared, pii_overrides
+            )
+        if model.not_future:
+            not_future_mod.write_probe(
+                probe,
+                live,
+                adapter.dialect,
+                prepared,
+                pricing=live_identifiers is None,
             )
         if probe.statements():
             prepared.probes.append(probe)
@@ -1265,6 +1307,8 @@ class DeclaredFactsResult:
     temporal_contracts: list[dict] = field(default_factory=list)
     #: One record per declared freshness, measured or not (#1460).
     freshness: list[dict] = field(default_factory=list)
+    #: One record per declared ``not_future``, measured or not (#2053).
+    not_future: list[dict] = field(default_factory=list)
     #: One record per drafted parent, measured or not (#1228): the population
     #: a model with no declared parent holds against the entity dex drafted.
     population_delta: list[dict] = field(default_factory=list)
@@ -1293,6 +1337,7 @@ def nothing_declared(finding_class: str, where: str) -> str:
         "parent_population": f"no model {where} declares a population.parent",
         "temporal": f"no model {where} declares a history temporal contract",
         "freshness": f"no model {where} declares a freshness on a time column",
+        "not_future": f"no model {where} declares a not_future on a time column",
     }[finding_class]
 
 
@@ -1353,6 +1398,7 @@ def findings(
             _unchecked_parents(prepared, result, "scan_offered", reason)
             temporal_mod.record_unmeasured(prepared, result, "scan_offered", reason)
             freshness_mod.record_unmeasured(prepared, result, "scan_offered", reason)
+            not_future_mod.record_unmeasured(prepared, result, "scan_offered", reason)
             return result
 
     checked: dict[str, int] = dict.fromkeys(CLASSES, 0)
@@ -1401,6 +1447,10 @@ def findings(
                 timeout_seconds,
                 pii_overrides,
             )
+        if probe.not_future is not None:
+            not_future_mod.run_probe(
+                adapter, probe, result, checked, prepared, timeout_seconds
+            )
         if probe.cumulative is not None:
             try:
                 fractions = cumulative_mod.measure_fractions(
@@ -1426,6 +1476,7 @@ def findings(
     _unchecked_parents(prepared, result, "not_measured", None)
     temporal_mod.record_unmeasured(prepared, result, "not_measured", None)
     freshness_mod.record_unmeasured(prepared, result, "not_measured", None)
+    not_future_mod.record_unmeasured(prepared, result, "not_measured", None)
     for finding_class in CLASSES:
         if finding_class in result.suppressed:
             continue
