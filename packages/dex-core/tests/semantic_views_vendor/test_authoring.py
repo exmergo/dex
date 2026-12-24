@@ -826,3 +826,11 @@ def test_a_companion_is_never_configured_as_a_view(tmp_path, capsys):
     rc, envelope = run(capsys, tmp_path, "explore", "semantic", "list")
     assert rc == 1
     assert "companion file" in errors(envelope)
+
+
+def test_emptying_a_view_does_not_strand_its_limits(tmp_path, capsys):
+    layered(tmp_path)
+    put(tmp_path, BESIDE, LIMITED)
+    rc, envelope = plan(capsys, tmp_path, "update", {SHOP_FILE: ""})
+    assert rc == 1
+    assert "is no metric of" in errors(envelope)

@@ -114,7 +114,7 @@ def semantic_layer(
                 name=catalog_mod.member_token(cube.name, measure.name),
                 path=cube.file,
                 content_sha256=_hash(measure.raw),
-            ).annotate(native_annotations(measure.raw.get("meta")))
+            ).annotate(native_annotations(measure.raw.get("meta")), hashed=False)
             for measure in cube.measures
         )
         for join in cube.joins:

@@ -2131,6 +2131,8 @@ def verify(
             suppressed.update(dict.fromkeys(facts_mod.CLASSES, reason))
     else:
         model_relations = dict(definitions.model_relations)
+        if limits is not None:
+            limits.model_relations = model_relations
         if wanted:
             # A bare model name selects every version of it, the way dbt's own
             # `--select dim_customers` does; `dim_customers.v2` selects one

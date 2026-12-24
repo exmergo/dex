@@ -322,6 +322,74 @@ def test_a_selector_names_a_metric_or_the_model_it_reads(monkeypatch, scope, exp
         assert result.suppressed == "no metric in scope declares a limit"
 
 
+def test_a_selector_names_a_model_built_under_another_name(monkeypatch):
+    """The catalog names an aliased model by its alias; the project's relations
+    say which model that is."""
+
+    check = _check(
+        monkeypatch, Layer(), _metric(semantic_models=["filings"]), scope={"fct_x"}
+    )
+    view = check._engine.semantic_catalog_source().semantic_catalog()
+    view.semantic_models[0].relation = "wh.main.public_name"
+    check.model_relations = {"fct_x": "main.public_name", "other": "main.other"}
+    assert [r["metric"] for r in _run(check).records] == ["late"]
+
+
+def test_a_period_before_the_calendar_leaves_the_other_limits_judged(monkeypatch):
+    far = _metric(limit={"max": 1, "period": {"grain": "year", "last": 3660}})
+    result = _run(_check(monkeypatch, Layer(("other",)), far, _metric("other")))
+    assert result.records[0]["reason_code"] == "period_unsupported"
+    assert result.records[1]["status"] == "satisfied"
+
+
+def test_a_dbt_limit_that_is_not_compiled_yet_is_unchecked(monkeypatch, tmp_path):
+    """One annotated metric in the old manifest does not vouch for the rest."""
+
+    import os
+
+    def metric(name, limit=None):
+        meta = {"config": {"meta": {"dex": {"limit": limit}}}} if limit else {}
+        return {"name": name, "type": "simple", "type_params": {}, **meta}
+
+    old = {"max": 1, "period": "all"}
+    (tmp_path / "models").mkdir()
+    (tmp_path / "target").mkdir()
+    (tmp_path / "dbt_project.yml").write_text("name: p\nversion: '1'\nprofile: p\n")
+    manifest = tmp_path / "target" / "semantic_manifest.json"
+    metrics = [metric("kept", old), metric("changed", old), metric("added")]
+    manifest.write_text(
+        json.dumps({"semantic_models": [{"name": "m"}], "metrics": metrics})
+    )
+    new = [metric("kept", old), metric("changed", {**old, "max": 2})]
+    models = tmp_path / "models" / "m.yml"
+    models.write_text(json.dumps({"metrics": [*new, metric("added", old)]}))
+    os.utime(manifest, (1, 1))
+
+    engine = SimpleNamespace(
+        config=SimpleNamespace(semantic=SimpleNamespace(vendor="dbt")),
+        project_dir=lambda: tmp_path,
+        semantic_catalog_source=lambda: SimpleNamespace(
+            name="dbt",
+            semantic_catalog=lambda: SemanticCatalogView(
+                metrics=[
+                    _metric("kept", old),
+                    _metric("changed", old),
+                    MetricInfo("added", "simple"),
+                ]
+            ),
+        ),
+    )
+    import exmergo_dex_core.explore.semantic as semantic
+
+    monkeypatch.setattr(
+        semantic, "governed_layer", lambda *_a, **_k: Layer(("kept",), [[0]])
+    )
+    records = {r["metric"]: r for r in _run(LimitCheck(engine)).records}
+    assert records["kept"]["status"] == "satisfied"
+    for name in ("added", "changed"):
+        assert records[name]["reason_code"] == "stale_definition"
+
+
 # --- the period, in each layer's dialect ----------------------------------------
 
 MONTH = {
@@ -400,6 +468,24 @@ def test_a_slayer_transform_reads_past_its_period():
     )
     with pytest.raises(PeriodUnsupportedError):
         slayer_period_query(metric, PeriodRequest(**MONTH))
+
+
+def test_a_slayer_formula_over_a_windowed_measure_is_windowed():
+    running = _metric(
+        "orders.running",
+        type="formula",
+        composition=MetricComposition(expr="cumsum(sum(amount))"),
+    )
+    share = _metric(
+        "orders.share",
+        type="formula",
+        time_axis=["ordered_at"],
+        composition=MetricComposition(expr="running / total"),
+    )
+    with pytest.raises(PeriodUnsupportedError):
+        slayer_period_query(
+            share, PeriodRequest(**MONTH, metrics={"orders.running": running})
+        )
 
 
 # --- end to end, with no transformation project ---------------------------------

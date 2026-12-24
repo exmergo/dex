@@ -71,6 +71,9 @@ _SLAYER_TRANSFORM = re.compile(
     r"consecutive_periods|rank|percent_rank|dense_rank|ntile)\s*\("
 )
 
+_SLAYER_FORMULA = "formula"
+_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+
 
 def windowed(metric: Any, metrics: Mapping[str, Any]) -> bool:
     """Whether ``metric``, or a metric it is built from, reads past its period."""
@@ -101,6 +104,10 @@ def windowed(metric: Any, metrics: Mapping[str, Any]) -> bool:
             composition.denominator,
             *(composition.input_metrics or ()),
         )
+        if current.type == _SLAYER_FORMULA:
+            # A SLayer formula names the saved measures it reads in its text
+            # alone, so every name in it that is one is followed.
+            inputs += tuple(_NAME.findall(expression))
         pending.extend(
             metrics.get(name) or metrics.get(f"{owner}.{name}")
             for name in inputs

@@ -395,18 +395,21 @@ class MetricDef(BaseModel):
     #: #2055), as :meth:`~..metric_annotations.AnnotatedMetric.data` spells it.
     annotations: dict[str, Any] | None = None
 
-    def annotate(self, found: AnnotatedMetric | None) -> MetricDef:
+    def annotate(
+        self, found: AnnotatedMetric | None, *, hashed: bool = True
+    ) -> MetricDef:
         """Record ``found`` on this metric, and return it.
 
         An annotation in the metric's own metadata is already in its content
-        hash. One in a companion file is folded in here, so a changed limit is
-        ``definition_changed`` in every layer; a metric with none keeps the hash
-        an existing baseline pinned."""
+        hash, unless the layer leaves metadata out of it (``hashed=False``,
+        Cube). That one, and one in a companion file, is folded in here, so a
+        changed limit is ``definition_changed`` in every layer; a metric with none
+        keeps the hash an existing baseline pinned."""
 
         if found is None:
             return self
         self.annotations = found.data()
-        if found.source.kind is AnnotationKind.COMPANION_FILE:
+        if not hashed or found.source.kind is AnnotationKind.COMPANION_FILE:
             stated = {k: v for k, v in self.annotations.items() if k != "source"}
             self.content_sha256 = _definition_hash(
                 {"definition": self.content_sha256, "annotations": stated}

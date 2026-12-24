@@ -1110,9 +1110,12 @@ limit and the period. It runs in every layer, with or without a dbt project.
 - `maintain verify <metric>` checks one metric. A model name selects the metrics
   that read it, where the layer names its model.
 - `period.first_day` and `period.last_day` are both included. The period in
-  progress is never judged. Periods are cut on UTC dates.
+  progress is left out, except under `period: all`, which reads every row.
+- Periods are cut on UTC dates, and Dex reads the session in UTC. Databricks has
+  no such setting in Dex, so there a zoned timestamp follows the workspace's.
 - With `group_by`, `groups_outside` lists up to 20 groups and
-  `groups_outside_count` counts them all.
+  `groups_outside_count` counts them all. With `complete: false` the result was
+  cut, so both cover only the groups that came back.
 - On a billed connector the queries join the one `data.offer` verify makes.
 - `transform build --verify` does not run this check, because dev often holds only
   part of the data. It names `metric_limit` under `suppressed`.
@@ -1127,6 +1130,7 @@ limit and the period. It runs in every layer, with or without a dbt project.
 | `period_unsupported` | the metric is cumulative, rolling or offset in time, so the period is not one value |
 | `time_required` | the layer has no default time dimension and the limit names no `time` |
 | `invalid_limit` | the declared limit could not be read |
+| `stale_definition` | the limit in the YAML is not in the compiled dbt layer yet; run `dbt parse` |
 | `refused` | a guard refused the query, such as a group-by on a personal-data column |
 | `query_failed` | the layer or the warehouse could not answer; `detail` says why |
 
@@ -1134,8 +1138,9 @@ Dex executes the query itself by default, so the cost ceiling applies: on Cube
 Cloud, Cube renders the SQL and Dex runs it. dbt Cloud runs its own queries, so
 its limits are `cost_not_boundable`. Two flags change that for one run:
 
-- `--local` has Dex render and run the metric from the repository's dbt project,
-  under the cost guard.
+- `--local` has Dex run the metric under the cost guard. For dbt Cloud it is
+  rendered from the repository's dbt project; for Cube, by the configured Cube
+  deployment, which is already the default.
 - `--api` has the vendor run it. No ceiling can apply, and each result says so.
   Choosing it is the person's decision, never the agent's: relay the record and
   its `command` instead.

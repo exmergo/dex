@@ -127,7 +127,10 @@ def metrics_by_file(
 
     from .catalog import metric_tokens, resolution
 
-    return metric_tokens(loaded, resolution(loaded, layer.connector))
+    # A file left declaring no view still has its companion judged, or a limit
+    # would outlive the metric it was written for.
+    found = metric_tokens(loaded, resolution(loaded, layer.connector))
+    return {name: found.get(name, []) for name in layer.files}
 
 
 def validate_plan(

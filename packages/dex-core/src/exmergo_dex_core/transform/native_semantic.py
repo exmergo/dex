@@ -137,12 +137,16 @@ def _refuse_malformed_annotations(edits: list[PlanEdit]) -> None:
     problems: list[str] = []
     for edit in edits:
         # The layer validated the document already, with its own reader.
-        with contextlib.suppress(yaml.YAMLError):
+        # Read as that reader does: JSON's `1e-06` is a number, YAML's is text.
+        text = edit.new_content or ""
+        with contextlib.suppress(yaml.YAMLError, ValueError):
+            document = (
+                json.loads(text)
+                if edit.path.endswith(".json")
+                else yaml.safe_load(text)
+            )
             problems += [
-                f"{edit.path}: {problem}"
-                for problem in annotation_problems(
-                    yaml.safe_load(edit.new_content or "")
-                )
+                f"{edit.path}: {problem}" for problem in annotation_problems(document)
             ]
     if problems:
         raise ValueError(

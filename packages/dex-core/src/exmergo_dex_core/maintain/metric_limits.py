@@ -16,19 +16,24 @@ the value the semantic layer gives it over the declared period.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import math
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from ..errors import DexError, ProjectError
+import yaml
+
+from ..cache import match_identifier
+from ..errors import DexError
 from ..guards.cost_guard import CostGuardError
 from ..metric_annotations import AnnotatedMetric, MetricLimit
+from ..semantic_catalog import MetricInfo
 from .declared_facts import _refusal
 from .drift import DriftFinding
 from .drift_codes import DriftCode
@@ -56,6 +61,7 @@ class LimitReason(str, Enum):
     PERIOD_UNSUPPORTED = "period_unsupported"
     TIME_REQUIRED = "time_required"
     INVALID_LIMIT = "invalid_limit"
+    STALE_DEFINITION = "stale_definition"
     REFUSED = "refused"
     QUERY_FAILED = "query_failed"
 
@@ -117,6 +123,12 @@ class LimitCheck:
         self._scope = scope
         self._api = api
         self._local = local
+        #: Each project model's label to the relation it builds, where the caller
+        #: has read them: a semantic model names its relation, which an ``alias``
+        #: spells unlike the model.
+        self.model_relations: Mapping[str, str] = {}
+        #: The dbt metrics whose limit in YAML is not the compiled one.
+        self._stale: set[str] = set()
         self._checks: list[_Check] | None = None
         self._backend: Any = None
         self._planned = False
@@ -146,7 +158,15 @@ class LimitCheck:
                 annotated = metric.annotations
                 if annotated is None or not self._selected(metric, models):
                     continue
-                self._checks.append(self._check(metric, annotated, metrics))
+                if metric.name not in self._stale:
+                    self._checks.append(self._check(metric, annotated, metrics))
+            self._checks.extend(
+                self._stale_check(metrics.get(name) or MetricInfo(name=name, type=""))
+                for name in sorted(self._stale)
+                if self._selected(
+                    metrics.get(name) or MetricInfo(name=name, type=""), models
+                )
+            )
             if not self._checks:
                 self.result.suppressed = "no metric " + (
                     "in scope declares a limit"
@@ -187,18 +207,27 @@ class LimitCheck:
         stale = dbt_project.stale_semantic_files(project)
         path = dbt_project.semantic_manifest_file(project)
         found = read_semantic_manifest(project, path)
-        annotated = found is not None and any(
-            native_annotations(entry_meta(entry)) is not None
-            for entry in found[0].get("metrics") or []
-        )
-        if stale and not annotated:
-            # Where a limit was just applied, "no metric declares one" would be a
-            # statement about the old layer.
-            raise ProjectError(
-                f"the compiled semantic manifest is older than {', '.join(stale[:3])}, "
-                "so a limit declared there is not in it yet; re-run `dbt parse`"
-            )
-        return annotated
+
+        def stated(entries: Any) -> dict[str, Any]:
+            read = {
+                str(entry.get("name")): native_annotations(entry_meta(entry))
+                for entry in entries or []
+                if isinstance(entry, dict)
+            }
+            return {name: a.data() if a else None for name, a in read.items()}
+
+        compiled = stated(found[0].get("metrics")) if found is not None else {}
+        # The repository is what declares a limit, so one the compiled layer does
+        # not hold yet is unchecked, never judged as it was or left out.
+        for name in stale:
+            with contextlib.suppress(OSError, UnicodeDecodeError, yaml.YAMLError):
+                raw = yaml.safe_load((project / name).read_text(encoding="utf-8"))
+                self._stale |= {
+                    metric
+                    for metric, limit in stated(raw.get("metrics")).items()
+                    if limit != compiled.get(metric)
+                }
+        return bool(self._stale) or any(compiled.values())
 
     def _selected(self, metric: Any, models: dict[str, Any]) -> bool:
         if self._scope is None:
@@ -206,10 +235,28 @@ class LimitCheck:
         names = {metric.name.lower()}
         for name in metric.semantic_models or ():
             names.add(name.lower())
-            ref = getattr(models.get(name), "model_ref", None)
-            if ref:
+            model = models.get(name)
+            if ref := getattr(model, "model_ref", None):
                 names.add(str(ref).lower())
+            if relation := getattr(model, "relation", None):
+                names.update(
+                    label.lower()
+                    for label, built in self.model_relations.items()
+                    if match_identifier(built, [relation])
+                )
         return bool(names & self._scope)
+
+    def _stale_check(self, metric: Any) -> _Check:
+        check = _Check(
+            metric=metric,
+            record={"metric": metric.name, "source": {"kind": "native_metadata"}},
+        )
+        check.unchecked(
+            LimitReason.STALE_DEFINITION,
+            "its declared limit changed after the semantic manifest was compiled; "
+            "re-run `dbt parse`, then verify again",
+        )
+        return check
 
     def _check(
         self, metric: Any, annotated: AnnotatedMetric, metrics: dict[str, Any]
@@ -234,7 +281,15 @@ class LimitCheck:
             record["period"] = limit.period
             request = PeriodRequest(group_by=group_by, metrics=metrics)
         else:
-            start, end = limit.period.bounds(_today())
+            try:
+                start, end = limit.period.bounds(_today())
+            except (ValueError, OverflowError):
+                record["period"] = limit.period.model_dump()
+                check.unchecked(
+                    LimitReason.PERIOD_UNSUPPORTED,
+                    "the period reaches back before the calendar begins",
+                )
+                return check
             record["period"] = {
                 **limit.period.model_dump(),
                 "first_day": str(start),

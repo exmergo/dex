@@ -230,12 +230,12 @@ class GovernedSql:
             estimate = estimate_fn(sql) if estimate_fn else 0.0
 
         def execute():
-            # A borrowed session is pinned only now, once the command that lent
-            # it has run every statement that expects its own time zone.
-            if (
-                utc_session
-                and self._borrowed is not None
-                and (pin := getattr(adapter, "pin_utc_session", None))
+            # A lent session is always read in UTC: a declared period is cut on UTC
+            # dates, and a bare date literal beside a zoned timestamp is read in
+            # the session's zone. Pinned only now, once the command that lent it
+            # has run every statement that expects its own zone.
+            if self._borrowed is not None and (
+                pin := getattr(adapter, "pin_utc_session", None)
             ):
                 pin()
             result = adapter.run_query(

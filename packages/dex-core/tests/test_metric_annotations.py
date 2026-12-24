@@ -223,3 +223,30 @@ def test_updated_metrics_names_what_changed():
     assert updated_metrics({BESIDE: GOOD}, {BESIDE: after}, METRICS) == ["orders.late"]
     assert updated_metrics({}, {BESIDE: GOOD}, METRICS) == METRICS[VIEW]
     assert updated_metrics({BESIDE: GOOD}, {BESIDE: GOOD}, METRICS) == []
+
+
+def test_a_json_document_keeps_its_numbers():
+    """`1e-06` is a number in JSON and text in YAML 1.1 (#2055)."""
+
+    import json
+
+    from exmergo_dex_core.transform.native_semantic import (
+        _refuse_malformed_annotations,
+    )
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    limit = {"max": 1e-06, "period": "all"}
+    body = {"metrics": [{"name": "m", "ai_context": {"dex": {"limit": limit}}}]}
+
+    def refuse(document):
+        edit = PlanEdit(
+            path="m.ossie.json",
+            kind=EditKind.SEMANTIC_DOCUMENT,
+            new_content=json.dumps(document),
+        )
+        _refuse_malformed_annotations([edit])
+
+    refuse(body)
+    limit["max"] = "a lot"
+    with pytest.raises(ValueError, match="metric 'm'"):
+        refuse(body)
