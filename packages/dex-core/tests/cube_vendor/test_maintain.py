@@ -512,6 +512,34 @@ def test_a_baseline_that_never_recorded_them_flags_nothing(tmp_path: Path, capsy
 # --- reconcile ----------------------------------------------------------------------
 
 
+def test_a_confirmed_rename_never_cuts_the_member_that_reads_it(repo: Path, capsys):
+    """Nor the view that includes the member (#2054)."""
+
+    _cli(repo, capsys, "maintain", "snapshot")
+    _sql(repo, "ALTER TABLE orders RENAME COLUMN status TO state")
+    _cli(repo, capsys, "maintain", "schema")
+    assert "semantic_plan_id" in _cli(repo, capsys, "maintain", "reconcile")["data"]
+
+    payload = _cli(
+        repo, capsys, "maintain", "reconcile", "--rename", "main.orders.status=state"
+    )
+
+    assert payload["_exit"] == 0, payload
+    assert "semantic_plan_id" not in payload["data"]
+    declared = [
+        p
+        for p in payload["data"]["proposals"]
+        if p["finding_code"].startswith("declared_")
+    ]
+    assert {p["finding_code"] for p in declared} == {
+        "declared_column_missing",
+        "declared_dependency_dropped",
+    }
+    assert {(p["kind"], p["reason_code"]) for p in declared} == {
+        ("advisory", "rename_not_placed")
+    }
+
+
 def test_reconcile_plans_the_removal_through_semantic_cube(repo: Path, capsys):
     _cli(repo, capsys, "maintain", "snapshot")
     _sql(repo, "ALTER TABLE orders DROP COLUMN status")

@@ -35,10 +35,12 @@ from ..explore.profile import detect_pii
 from ..references import ReferenceIndex
 from ..transform.plans import EditKind, PlanEdit
 from ..transform.rewrite import (
+    DecisionNeededError,
     RewriteError,
     column_tests,
     output_columns,
 )
+from .advisory_codes import AdvisoryCode, for_finding
 from .covered import (
     CoveredFinding,
     Covering,
@@ -67,6 +69,11 @@ class Proposal(BaseModel):
     ``covered`` is set where the project already reflects the drift: the model that
     does, and for each finding the applied plan shown to have made the change. No
     edit is behind it, so ``plan_id``, which names a plan to apply, stays ``None``.
+
+    ``reason_code`` (:class:`.AdvisoryCode`) says why an advisory carries no edit
+    and ``needs`` what it is waiting for. Both are ``None`` on a mechanical one. Build
+    an advisory with :meth:`advisory`, and change ``kind`` with :meth:`planned` or
+    :meth:`demote`, so the code always agrees with it.
     """
 
     axis: str
@@ -78,6 +85,8 @@ class Proposal(BaseModel):
     paths: list[str] = Field(default_factory=list)
     plan_id: str | None = None
     covered: Covering | None = None
+    reason_code: str | None = None
+    needs: str | None = None
     #: The findings this proposal is about (#2048): several where one edit folds
     #: a table's drifted columns.
     finding_ids: list[str] = Field(default_factory=list)
@@ -91,6 +100,46 @@ class Proposal(BaseModel):
             self.finding_ids = [self.finding.finding_id]
         if self.kind == "mechanical" and not self.edited:
             self.edited = {path: list(self.finding_ids) for path in self.paths}
+        if self.kind == "advisory":
+            # A third-party provider's proposal may carry its own code, or none.
+            self.reason_code = self.reason_code or AdvisoryCode.UNSPECIFIED.value
+            self.needs = self.needs or _needs(self.reason_code)
+
+    @classmethod
+    def advisory(cls, *, code: AdvisoryCode | str, **fields: Any) -> Proposal:
+        """A built-in advisory. An unlisted ``code`` raises."""
+
+        listed = AdvisoryCode(code)
+        return cls(
+            kind="advisory",
+            reason_code=listed.value,
+            needs=listed.needs.value,
+            **fields,
+        )
+
+    def recode(self, code: AdvisoryCode) -> None:
+        self.reason_code, self.needs = code.value, code.needs.value
+
+    def planned(self, plan_id: str, paths: list[str]) -> None:
+        """An edit in ``plan_id`` now backs this proposal."""
+
+        self.kind = "mechanical"
+        self.plan_id, self.paths = plan_id, paths
+        self.reason_code = self.needs = None
+
+    def demote(self, code: AdvisoryCode) -> None:
+        """The edit this proposal stood for did not come to be."""
+
+        self.kind = "advisory"
+        self.paths, self.edited = [], {}
+        self.recode(code)
+
+
+def _needs(code: str) -> str:
+    try:
+        return AdvisoryCode(code).needs.value
+    except ValueError:
+        return AdvisoryCode.UNSPECIFIED.needs.value
 
 
 # Schema findings reconcile reads off the schema axis.
@@ -270,7 +319,12 @@ def build(
                 )
             else:
                 proposals.extend(
-                    _schema_advisory(identifier, finding, placed.reason)
+                    _schema_advisory(
+                        identifier,
+                        finding,
+                        placed.reason,
+                        AdvisoryCode.DECLARATION_NOT_PLACED,
+                    )
                     for finding in written
                 )
             continue
@@ -279,6 +333,11 @@ def build(
                 "this project format cannot receive edits"
                 if view is None
                 else f"no dex-scaffolded staging model at {model_path}"
+            )
+            code = (
+                AdvisoryCode.PROJECT_NOT_EDITABLE
+                if view is None
+                else AdvisoryCode.MODEL_NOT_FOUND
             )
             written = _covered_elsewhere(
                 declarations,
@@ -292,7 +351,8 @@ def build(
                 [dataset.identifier for dataset in snap.warehouse.datasets],
             )
             proposals.extend(
-                _schema_advisory(identifier, finding, reason) for finding in written
+                _schema_advisory(identifier, finding, reason, code)
+                for finding in written
             )
             continue
         if model_path != _placed(None, EditKind.MODEL_SQL, table):
@@ -301,9 +361,9 @@ def build(
             # into a file dex has no reason to think is dbt. Placement alone cannot
             # open that channel; refuse rather than write the mismatch.
             proposals.extend(
-                Proposal(
+                Proposal.advisory(
+                    code=AdvisoryCode.MODEL_NOT_PLACED,
                     axis="schema",
-                    kind="advisory",
                     finding_code=finding.code,
                     identifier=identifier,
                     column=finding.column,
@@ -340,7 +400,10 @@ def build(
                 [dataset.identifier for dataset in snap.warehouse.datasets],
             )
             proposals.extend(
-                _schema_advisory(identifier, finding, reason) for finding in written
+                _schema_advisory(
+                    identifier, finding, reason, AdvisoryCode.MODEL_NOT_FOUND
+                )
+                for finding in written
             )
             continue
         _splice_model(
@@ -363,7 +426,9 @@ def build(
         warnings.extend(_grain_test_edits(proposals, declarations, definitions))
     edits.extend(declarations.edits())
     warnings.extend(declarations.warnings)
-    _drop_empty_proposals(proposals, {edit.path for edit in edits})
+    _drop_empty_proposals(
+        proposals, {edit.path for edit in edits}, declarations.refused
+    )
 
     if definition_churn:
         warnings.append(_definition_churn_warning(reported or findings))
@@ -419,9 +484,9 @@ def withheld_advisory(finding: DriftFinding) -> Proposal:
     """A finding recorded in values-free mode without the fields an edit is built
     from (#2047): how to get them, rather than an edit from what is left."""
 
-    return Proposal(
+    return Proposal.advisory(
+        code=AdvisoryCode.FINDING_FIELDS_WITHHELD,
         axis=finding.axis,
-        kind="advisory",
         finding_code=finding.code,
         identifier=finding.identifier,
         column=finding.column,
@@ -443,9 +508,9 @@ def _advisory(
         operation_args = _run_operation_args(
             [finding.identifier] if finding.identifier else []
         )
-        return Proposal(
+        return Proposal.advisory(
+            code=AdvisoryCode.ORPHAN_UNCONFIRMED,
             axis=finding.axis,
-            kind="advisory",
             finding_code=finding.code,
             identifier=finding.identifier,
             column=finding.column,
@@ -474,9 +539,9 @@ def _advisory(
             investigation += (
                 "; the distinct counts are approximate, not proof of changed values"
             )
-        return Proposal(
+        return Proposal.advisory(
+            code=AdvisoryCode.CARDINALITY_UNEXPLAINED,
             axis=finding.axis,
-            kind="advisory",
             finding_code=finding.code,
             identifier=finding.identifier,
             column=finding.column,
@@ -497,8 +562,10 @@ def _advisory(
             "repoint the declaration and decide the downstream models' fate"
         ),
         "possible_rename": (
-            "if this is a rename, update the staging model and downstream "
-            "references to the new name instead of dropping the column"
+            "if this is a rename, confirm it by naming the new column "
+            f"(`maintain reconcile --rename {_rename_example(finding)}`) and dex "
+            "plans the staging model and the references; until then it is treated "
+            "as a drop and an add"
         ),
         "row_count_changed": (
             "check the load or pipeline; if the new volume is expected, re-run "
@@ -662,9 +729,9 @@ def _advisory(
             )
             + ". dex proposes no edit, because which side is wrong is a decision"
         )
-    return Proposal(
+    return Proposal.advisory(
+        code=for_finding(finding.code),
         axis=finding.axis,
-        kind="advisory",
         finding_code=finding.code,
         identifier=finding.identifier,
         column=finding.column,
@@ -675,10 +742,21 @@ def _advisory(
     )
 
 
-def _schema_advisory(identifier: str, finding: DriftFinding, reason: str) -> Proposal:
-    return Proposal(
+def _rename_example(finding: DriftFinding) -> str:
+    """The ``--rename`` value that confirms ``finding``. The new column is a
+    placeholder where there are several, since the choice is the person's."""
+
+    several = len(finding.data.get("candidates") or []) > 1
+    new = "<new column>" if several else finding.data.get("renamed_to")
+    return f"{finding.identifier}.{finding.data.get('renamed_from')}={new}"
+
+
+def _schema_advisory(
+    identifier: str, finding: DriftFinding, reason: str, code: AdvisoryCode
+) -> Proposal:
+    return Proposal.advisory(
+        code=code,
         axis="schema",
-        kind="advisory",
         finding_code=finding.code,
         identifier=identifier,
         column=finding.column,
@@ -707,9 +785,9 @@ def _retype_advisory(
         return _advisory(finding, semantic_vendor=semantic_vendor)
     before = finding.data.get("type_before", "?")
     after = finding.data.get("type_after", "?")
-    return Proposal(
+    return Proposal.advisory(
+        code=AdvisoryCode.TYPE_NOT_CANONICAL,
         axis=finding.axis,
-        kind="advisory",
         finding_code=finding.code,
         identifier=finding.identifier,
         column=finding.column,
@@ -787,7 +865,10 @@ def _declare(
         declarations, placed, identifier, written, pii_overrides
     )
     proposals.extend(
-        _schema_advisory(identifier, finding, reason) for finding, reason in refused
+        _schema_advisory(
+            identifier, finding, reason, AdvisoryCode.DECLARATION_NOT_PLACED
+        )
+        for finding, reason in refused
     )
     if covered:
         proposals.append(
@@ -866,9 +947,13 @@ def _splice_model(
             result = splice(content, model_path, finding)
         except RewriteError as exc:
             proposals.append(
-                Proposal(
+                Proposal.advisory(
+                    code=(
+                        AdvisoryCode.COLUMN_READ_BY_LOGIC
+                        if isinstance(exc, DecisionNeededError)
+                        else AdvisoryCode.REWRITE_REFUSED
+                    ),
                     axis="schema",
-                    kind="advisory",
                     finding_code=finding.code,
                     identifier=identifier,
                     column=finding.column,
@@ -933,7 +1018,11 @@ def _splice_model(
                 f"declaration; update the YAML that documents '{model}' by hand"
             )
         else:
-            proposals.append(_schema_advisory(identifier, finding, reason))
+            proposals.append(
+                _schema_advisory(
+                    identifier, finding, reason, AdvisoryCode.DECLARATION_NOT_PLACED
+                )
+            )
     covered = already_reflected + [f for f in in_declaration if f not in changed]
     # Warn only for drops that change staging output, now or already. An absorbed
     # alias (#983) keeps the contract name, so downstream readers still work.
@@ -1007,9 +1096,9 @@ def _covered_advisory(
 ) -> Proposal:
     """The drift is real and the project already reflects it."""
 
-    proposal = Proposal(
+    proposal = Proposal.advisory(
+        code=AdvisoryCode.ALREADY_REFLECTED,
         axis="schema",
-        kind="advisory",
         finding_code="schema_drift",
         identifier=identifier,
         action="",
@@ -1228,7 +1317,9 @@ def _added_column(
     )
 
 
-def _drop_empty_proposals(proposals: list[Proposal], written: set[str]) -> None:
+def _drop_empty_proposals(
+    proposals: list[Proposal], written: set[str], refused: set[str]
+) -> None:
     """Demote a mechanical proposal whose paths produced no edit.
 
     The fold drops an edit that reproduced the file it already had, and a splice
@@ -1241,9 +1332,19 @@ def _drop_empty_proposals(proposals: list[Proposal], written: set[str]) -> None:
     for index, proposal in enumerate(proposals):
         if proposal.kind != "mechanical" or set(proposal.paths) & written:
             continue
+        stopped = sorted(set(proposal.paths) & refused)
+        if stopped:
+            proposal.action += (
+                f". dex could not write that into {', '.join(stopped)} predictably, so "
+                "no edit is proposed: make it by hand or with `transform plan`"
+            )
+            proposal.demote(AdvisoryCode.REWRITE_REFUSED)
+            continue
         proposals[index] = proposal.model_copy(
             update={
                 "kind": "advisory",
+                "reason_code": AdvisoryCode.ALREADY_REFLECTED.value,
+                "needs": AdvisoryCode.ALREADY_REFLECTED.needs.value,
                 "action": (
                     f"{proposal.action}. dex proposed no edit in the end: what it "
                     "would have written is what the project already holds, so the "

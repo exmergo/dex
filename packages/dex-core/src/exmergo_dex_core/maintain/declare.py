@@ -151,6 +151,8 @@ class DeclarationEdits:
         self._placement = placement
         self._staged: dict[str, _Staged] = {}
         self.warnings: list[str] = []
+        #: Files whose staged change could not be written, as `edits` last found.
+        self.refused: set[str] = set()
 
     # --- resolution ----------------------------------------------------------
 
@@ -509,6 +511,7 @@ class DeclarationEdits:
         """
 
         built: list[PlanEdit] = []
+        self.refused.clear()
         for path, staged in sorted(self._staged.items()):
             base = staged.whole
             if base is None:
@@ -525,6 +528,7 @@ class DeclarationEdits:
                     "was proposed for that file; make the change by hand or with "
                     "`transform plan`"
                 )
+                self.refused.add(path)
                 continue
             # Only a splice needs proving. A whole-file replacement is content dex
             # generated for a file dex owns, and it is not YAML in the first place
@@ -536,6 +540,7 @@ class DeclarationEdits:
                     f"intended ({detail}), so nothing was proposed for that file; "
                     "make the change by hand or with `transform plan`"
                 )
+                self.refused.add(path)
                 continue
             original = (
                 self._view.files[path].content

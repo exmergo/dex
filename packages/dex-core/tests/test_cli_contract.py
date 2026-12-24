@@ -1096,6 +1096,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "drift_class": "drift_class",
             "findings": "findings",
             "relations": "relations",
+            "renames": "renames",
         },
     },
     ("demo", None): {

@@ -1483,3 +1483,8 @@ the repository root with
 Follow the [stability policy](references/command-contract.md#maintain-finding-codes)
 before changing an existing code or its
 [identity](references/command-contract.md#finding-identity).
+
+A new reason for an advisory reconcile proposal is a member of
+`maintain/advisory_codes.py`, with what it `needs` and a meaning. Build the proposal
+with `Proposal.advisory(code=...)`. The same script refreshes its table, and the same
+policy covers its stability.

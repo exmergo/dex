@@ -1989,6 +1989,14 @@ def _build_parser() -> argparse.ArgumentParser:
                             metavar=metavar,
                             help=f"reconcile only {what}; repeatable, comma-separated",
                         )
+                    sp.add_argument(
+                        "--rename",
+                        dest="renames",
+                        action="append",
+                        default=None,
+                        metavar="RELATION.OLD=NEW",
+                        help="confirm a possible_rename; repeatable, comma-separated",
+                    )
     return parser
 
 

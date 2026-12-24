@@ -206,7 +206,7 @@ def sole_reader(
     twins = {
         name.lower() for name in known if name.lower().split(".")[-2:] == parts[-2:]
     }
-    declared = _source_relations(view)
+    declared = source_relations(view)
     root = Path(view.root)
     readers: list[tuple[str, str]] = []
     for path, source in sorted(view.files.items()):
@@ -301,7 +301,7 @@ class _SourceRelation(NamedTuple):
     table: str
 
 
-def _source_relations(
+def source_relations(
     view: DbtProjectView,
 ) -> dict[tuple[str | None, ...], _SourceRelation]:
     found: dict[tuple[str | None, ...], _SourceRelation] = {}
@@ -376,5 +376,6 @@ __all__ = [
     "model_reflects",
     "reflects",
     "sole_reader",
+    "source_relations",
     "splice",
 ]

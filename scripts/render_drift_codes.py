@@ -1,29 +1,47 @@
-"""Refresh the built-in finding table in the public command contract."""
+"""Refresh the finding and advisory code tables in the public command contract."""
 
 from pathlib import Path
 
+from exmergo_dex_core.maintain.advisory_codes import AdvisoryCode
 from exmergo_dex_core.maintain.drift_codes import DriftCode
 
 CONTRACT = Path(__file__).resolve().parents[1] / "references/command-contract.md"
 
 
-def render(document: str) -> str:
-    start = "<!-- drift-codes:begin -->"
-    end = "<!-- drift-codes:end -->"
+def _between(document: str, name: str, table: list[str]) -> str:
+    start = f"<!-- {name}:begin -->"
+    end = f"<!-- {name}:end -->"
     before, rest = document.split(start)
     _, after = rest.split(end)
-    lines = [
-        start,
-        "",
-        "| Category | Code | Meaning | Identity |",
-        "|---|---|---|---|",
-    ]
-    lines.extend(
-        f"| {code.category} | `{code.value}` | {code.description} "
-        f"| {', '.join(f'`{field}`' for field in code.identity) or 'one per report'} |"
-        for code in DriftCode
+    return before + "\n".join([start, "", *table, "", end]) + after
+
+
+def render(document: str) -> str:
+    document = _between(
+        document,
+        "drift-codes",
+        [
+            "| Category | Code | Meaning | Identity |",
+            "|---|---|---|---|",
+            *(
+                f"| {code.category} | `{code.value}` | {code.description} "
+                f"| {', '.join(f'`{f}`' for f in code.identity) or 'one per report'} |"
+                for code in DriftCode
+            ),
+        ],
     )
-    return before + "\n".join([*lines, "", end]) + after
+    return _between(
+        document,
+        "advisory-codes",
+        [
+            "| `needs` | `reason_code` | Meaning |",
+            "|---|---|---|",
+            *(
+                f"| `{code.needs.value}` | `{code.value}` | {code.description} |"
+                for code in AdvisoryCode
+            ),
+        ],
+    )
 
 
 if __name__ == "__main__":
