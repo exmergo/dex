@@ -157,6 +157,41 @@ def test_reconcile_re_derives_the_stale_entry_as_a_plan(tmp_path, monkeypatch):
     assert _check(root) == []
 
 
+def test_one_stale_entry_selected_names_the_others_its_plan_re_derives(
+    tmp_path, monkeypatch
+):
+    """The schedule is derived as a whole, so the plan for one entry says it
+    answers the rest (#2048)."""
+
+    pin_clock(monkeypatch)
+
+    def declared(at: str) -> str:
+        fresh = {"deadline": at, "timezone": ROME, "basis": "capture"}
+        return schema({m: {"loaded_at": dict(fresh)} for m in ("stg_a", "stg_b")})
+
+    root = repo(tmp_path, {"stg_a": "select 1 as id\n", "stg_b": "select 1 as id\n"})
+    duckdb.connect(str(root / "dev.duckdb")).close()
+    apply(root, plan(root, yml(declared("07:00"))).plan_id)
+    _snapshot(root)
+    (root / "analytics" / "models" / "schema.yml").write_text(
+        declared("08:30"), encoding="utf-8"
+    )
+    ids = {f["identifier"]: f["finding_id"] for f in _check(root)}
+    assert set(ids) == {"stg_a", "stg_b"}
+
+    with DexEngine.from_repo(str(root)) as engine:
+        data = engine.reconcile(findings=[ids["stg_a"]]).data()
+
+    assert data["selection"]["also_answered"] == [ids["stg_b"]]
+    assert data["answers"] == [
+        {
+            "plan_id": data["orchestration_plan_id"],
+            "paths": [SCHEDULE],
+            "finding_ids": [ids["stg_a"], ids["stg_b"]],
+        }
+    ]
+
+
 # --- a hand-edited cron ------------------------------------------------------------
 
 

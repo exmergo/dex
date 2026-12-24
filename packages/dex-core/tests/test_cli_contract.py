@@ -1092,7 +1092,11 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     },
     ("maintain", "reconcile"): {
         "method": "reconcile",
-        "args": {"drift_class": "drift_class"},
+        "args": {
+            "drift_class": "drift_class",
+            "findings": "findings",
+            "relations": "relations",
+        },
     },
     ("demo", None): {
         "reason": (

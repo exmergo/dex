@@ -1640,10 +1640,24 @@ class DexEngine:
 
         return maintain.semantic_drift(self, objects)
 
-    def reconcile(self, drift_class: str | None = None) -> ReconcileResult:
+    def reconcile(
+        self,
+        drift_class: str | None = None,
+        *,
+        findings: list[str] | None = None,
+        relations: list[str] | None = None,
+    ) -> ReconcileResult:
+        """The edits that reconcile detected drift, as stored plans.
+
+        ``findings`` (``finding_id`` values) and ``relations`` select part of the
+        drift report (#2048); a name that matches no finding is refused.
+        """
+
         from .maintain import commands as maintain
 
-        return maintain.reconcile(self, drift_class)
+        return maintain.reconcile(
+            self, drift_class, findings=findings, relations=relations
+        )
 
     def verify(
         self,

@@ -932,6 +932,8 @@ dex maintain semantic [<objects>] -> definition drift and dangling refs (free) +
                                      definition is compared by content alone (compiled_only_changed)
 dex maintain reconcile [<class>]  -> propose the edits that reconcile detected drift, as a stored plan
                                      of diffs tagged mechanical/advisory (applied with transform apply);
+                                     --finding <id> and --relation <name> plan only the findings they
+                                     name; data.answers lists the findings each plan holds edits for;
                                      a SLayer or Cube layer's own removals as a second plan,
                                      semantic_plan_id;
                                      cardinality advisories distinguish expansion from contraction
@@ -3439,6 +3441,50 @@ breaking change under the rule above. A code outside the table is identified by
 the order they were detected (`-2`, `-3`), which keeps them apart in one report
 only: when the first is repaired, the next takes its number. A semantic provider
 whose findings have to be followed across runs sets `finding_id` on them itself.
+
+### Reconciling selected findings
+
+`maintain reconcile --finding <finding_id>` and `--relation <name>` plan part of
+the drift report, so one plan can be one reviewable change:
+
+```bash
+dex maintain reconcile --finding 5a0c39d0c3b1a7de42f6b8e19c7d2a10
+dex maintain reconcile schema --relation raw.orders --relation raw.customers
+```
+
+Both repeat or take a comma-separated list, a finding named by either is
+selected, and a drift class narrows both. In Python the same selection is
+`DexEngine.reconcile(drift_class, findings=[...], relations=[...])`, with the same
+`data`. Every name has to match: one that matches no finding, an empty selection,
+or a finding of another class than the one given is refused with
+`reason: request`, naming it, and nothing is planned. The drift report is read and
+never changed, so the findings left out are still there for the next call.
+
+`data.answers` is on every result that stored a plan, selected or not: one entry
+per plan, with its `plan_id`, `paths` and `finding_ids`. A finding is listed when
+the plan holds an edit it calls for. That includes the `unique` test proposed for
+a lost key, which makes the break visible and does not repair it: read `kind` on
+the proposal. A selected finding in no entry got an advisory proposal, or none.
+
+`data.selection` says what the plans mean for the findings that were not selected:
+
+| Field | What it holds |
+|---|---|
+| `finding_ids` | the selected findings |
+| `left_out` | how many findings of the report were not selected |
+| `also_answered` | findings outside the selection that a plan here repairs too, because they need the same edit; `data.answers` lists them as well |
+| `shared_files` | each file a plan writes that findings outside the selection still need edited, with that `plan_id` and those `finding_ids` |
+
+Plans that write no file in common apply in any order. A plan is pinned to each
+file as it was, so where `shared_files` is not empty, apply this plan first and
+then reconcile the findings it names: a plan for them made earlier conflicts.
+Two drifted columns of one table share its model file, and two tables documented
+in one YAML file share that file.
+
+Some edits cannot be made for one finding alone, and their other findings are in
+`also_answered`. A native semantic layer (SLayer, Cube, Databricks, Snowflake) has
+one removal computed for a whole model, and the schedule is derived as a whole, so
+a plan for one stale entry re-derives every stale entry.
 
 ### The codes
 

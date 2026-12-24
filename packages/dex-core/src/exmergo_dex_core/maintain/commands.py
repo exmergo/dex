@@ -60,6 +60,7 @@ from . import drift as drift_mod
 from . import foreign_keys as fk_mod
 from . import orchestration_contract
 from . import package_relations as package_mod
+from . import selection as selection_mod
 from . import snapshot as snapshot_mod
 from . import stale_profiles as stale_mod
 from . import verify as verify_mod
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
     from ..adapters.project import ExploreProject, MaintainProject
     from ..dbt_project import ProjectDefinitions
     from ..engine import DexEngine
+    from ..transform.plans import PlanEdit
     from .reconcile import Proposal
     from .snapshot import SemanticLayer, TransformLayer
 
@@ -2909,8 +2911,18 @@ def cmd_check(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     )
 
 
-def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileResult:
+def reconcile(
+    engine: DexEngine,
+    drift_class: str | None = None,
+    *,
+    findings: list[str] | None = None,
+    relations: list[str] | None = None,
+) -> ReconcileResult:
     """Propose the edits that reconcile detected drift.
+
+    ``findings`` (ids) and ``relations`` select part of the report (#2048): the
+    plans then hold those findings' edits, and ``selection`` says what they mean
+    for the rest. The drift report itself is never changed.
 
     Reads the last drift report, never re-scans, and writes nothing to the
     project: applying is ``transform apply <plan-id>``, so the human-edit
@@ -2933,6 +2945,8 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
     from ..transform import plans as plans_mod
     from . import reconcile as reconcile_mod
 
+    wanted_ids = selection_mod.terms(findings, "finding")
+    wanted_relations = selection_mod.terms(relations, "relation")
     store = _maintain_store(engine)
     snap = _require_baseline(store)
     report = _stored_drift(store)
@@ -2950,25 +2964,45 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
             "current baseline"
         )
 
-    findings = drift_mod.rank_findings(
-        [
-            finding
-            for axis, result in report.axes.items()
-            if drift_class is None or axis == drift_class
-            for finding in result.findings
-        ]
+    reported = drift_mod.rank_findings(
+        [finding for result in report.axes.values() for finding in result.findings]
     )
+    intent = (
+        f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
+    )
+    if wanted_ids is None and wanted_relations is None:
+        chosen = [f for f in reported if drift_class in (None, f.axis)]
+        left_out = None
+    else:
+        chosen = selection_mod.select(
+            reported,
+            drift_class=drift_class,
+            finding_ids=wanted_ids,
+            relations=wanted_relations,
+        )
+        kept = {f.finding_id for f in chosen}
+        left_out = [f for f in reported if f.finding_id not in kept]
+        intent += "".join(
+            f" {flag} {','.join(names)}"
+            for flag, names in (
+                ("--finding", wanted_ids),
+                ("--relation", wanted_relations),
+            )
+            if names
+        )
+        warnings.extend(selection_mod.rename_cautions(chosen, left_out))
     # The orchestration layer's findings take their own route (#1736): its
     # stale entries re-derived into a plan of their own, hand edits advisory.
-    orchestration_findings = [f for f in findings if f.axis == "orchestration"]
-    findings = [f for f in findings if f.axis != "orchestration"]
-    if not findings:
+    orchestration_findings = [f for f in chosen if f.axis == "orchestration"]
+    pending = [f for f in chosen if f.axis != "orchestration"]
+    if not pending:
         result = ReconcileResult(warnings=warnings)
+        repaired: dict[str, str] = {}
         if orchestration_findings:
-            _reconcile_orchestration(
-                engine, snap, orchestration_findings, drift_class, result
+            repaired = _reconcile_orchestration(
+                engine, snap, orchestration_findings, intent, result, left_out
             )
-        return result
+        return _answered(engine, store, snap, result, chosen, left_out, [], repaired)
 
     # One construction for the whole command, reused for the write tier and the
     # declarations below. Three separate reads is three loads of the same
@@ -3054,22 +3088,23 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
     definitions = _composed_definitions(engine, project)
     # A finding recorded in values-free mode names what it left out (#2047), and
     # an edit is never built from what is not there.
-    reduced = [f for f in findings if f.data.get(withheld_mod.WITHHELD_FIELDS)]
-    findings = [f for f in findings if f not in reduced]
+    reduced = [f for f in pending if f.data.get(withheld_mod.WITHHELD_FIELDS)]
+    pending = [f for f in pending if f not in reduced]
     semantic_findings = [
         f
-        for f in findings
+        for f in pending
         if semantic_source is not None and semantic_source.handles_finding(f)
     ]
-    findings = [f for f in findings if f not in semantic_findings]
+    pending = [f for f in pending if f not in semantic_findings]
     proposals, edits, build_warnings = reconcile_mod.build(
-        findings,
+        pending,
         snap,
         cache,
         view,
         pii_overrides=pii_override_paths(engine.config.pii_overrides),
         placement=editable if isinstance(editable, PlacingProject) else None,
         definitions=definitions,
+        reported=reported if left_out is not None else None,
     )
     warnings.extend(build_warnings)
     # Reconcile was the one project-reading command that dropped these, and the
@@ -3088,9 +3123,6 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
         # Only the plan store needs the repo root, so asking for it here keeps the
         # advisory-only path reachable for an engine that has none.
         repo_root = engine.require_repo_root("storing a reconcile plan")
-        intent = (
-            f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
-        )
         plan, diffs, plan_warnings = plans_mod.plan(
             intent,
             edits,
@@ -3111,23 +3143,214 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
             if p.kind == "mechanical":
                 p.plan_id = plan.plan_id
     if semantic_findings:
-        _reconcile_semantic(
-            engine, semantic_source, semantic_findings, drift_class, result
-        )
+        _reconcile_semantic(engine, semantic_source, semantic_findings, intent, result)
+    repaired = {}
     if orchestration_findings:
-        _reconcile_orchestration(
-            engine, snap, orchestration_findings, drift_class, result
+        repaired = _reconcile_orchestration(
+            engine, snap, orchestration_findings, intent, result, left_out
+        )
+    return _answered(engine, store, snap, result, chosen, left_out, edits, repaired)
+
+
+def _answered(
+    engine: DexEngine,
+    store: MaintainStore,
+    snap: snapshot_mod.Snapshot,
+    result: ReconcileResult,
+    chosen: list[drift_mod.DriftFinding],
+    left_out: list[drift_mod.DriftFinding] | None,
+    edits: list[PlanEdit],
+    repaired: dict[str, str],
+) -> ReconcileResult:
+    """``result`` with the findings each plan answers and, for a selection, what
+    the plans mean for the findings it left out (#2048).
+
+    ``edits`` are the project plan's, and ``repaired`` the unselected schedule
+    entries a plan re-derives, each with that plan.
+    """
+
+    answers: list[selection_mod.PlanAnswer] = []
+    for plan_id in (
+        result.plan_id,
+        result.semantic_plan_id,
+        result.orchestration_plan_id,
+        result.deadline_plan_id,
+    ):
+        if plan_id is None:
+            continue
+        if plan_id == result.plan_id:
+            # Read off the edits: a test edit backs a proposal that is advisory.
+            ids = selection_mod.edited_paths(result.proposals, edits)
+            paths = [edit.path for edit in edits]
+        else:
+            behind = [p for p in result.proposals if p.plan_id == plan_id]
+            ids = {i: set() for p in behind for i in p.finding_ids}
+            paths = [path for p in behind for path in p.paths]
+        answers.append(
+            selection_mod.PlanAnswer(
+                plan_id=plan_id, paths=sorted(set(paths)), finding_ids=sorted(ids)
+            )
+        )
+    result.answers = answers
+    if left_out is None:
+        return result
+
+    selection = selection_mod.Selection(
+        finding_ids=[f.finding_id for f in chosen], left_out=len(left_out)
+    )
+    result.selection = selection
+    if answers and left_out:
+        would_edit, also = _overlap(
+            engine, store, snap, result, chosen, left_out, edits
+        )
+        also.update(repaired)
+        for answer in answers:
+            answer.finding_ids.extend(
+                sorted(i for i, plan_id in also.items() if plan_id == answer.plan_id)
+            )
+        selection.also_answered = sorted(also)
+        selection.shared_files = selection_mod.shared_files(
+            answers, would_edit, set(also)
+        )
+        if also:
+            result.warnings.append(
+                f"{len(also)} finding(s) outside the selection need the same edit, so "
+                "the plan answers them too: `selection.also_answered` names them"
+            )
+        for shared in selection.shared_files:
+            result.warnings.append(
+                f"{len(shared.finding_ids)} finding(s) outside the selection also "
+                f"need {shared.path} edited: a plan is pinned to the file as it was, "
+                f"so after {shared.plan_id} is applied, reconcile them again rather "
+                "than apply a plan made before it"
+            )
+    if left_out and any(
+        "maintain snapshot" in text
+        for text in [*(p.action for p in result.proposals), *result.warnings]
+    ):
+        result.warnings.append(
+            "`maintain snapshot` re-pins the whole baseline, so it also accepts the "
+            f"{len(left_out)} finding(s) outside the selection"
         )
     return result
+
+
+def _overlap(
+    engine: DexEngine,
+    store: MaintainStore,
+    snap: snapshot_mod.Snapshot,
+    result: ReconcileResult,
+    chosen: list[drift_mod.DriftFinding],
+    left_out: list[drift_mod.DriftFinding],
+    edits: list[PlanEdit],
+) -> tuple[dict[str, set[str]], dict[str, str]]:
+    """Per finding outside the selection, the files it would edit, and the plan
+    that already answers it where one does. Plans nothing."""
+
+    from ..adapters.project import EditableProject, PlacingProject
+    from . import reconcile as reconcile_mod
+    from .declare import DeclarationEdits
+
+    would_edit: dict[str, set[str]] = {}
+    also: dict[str, str] = {}
+    source, _ = _semantic_schema_source(engine)
+    in_layer = [f for f in left_out if source is not None and source.handles_finding(f)]
+    in_project = [
+        f
+        for f in left_out
+        if f.axis != "orchestration"
+        and f not in in_layer
+        and not f.data.get(withheld_mod.WITHHELD_FIELDS)
+    ]
+    leads = [f for f in left_out if f.data.get("proposed_lead")]
+    # The schedule is one derivation, so each entry is an edit of its one file.
+    for finding in left_out:
+        if finding.code == "orchestration_stale" or finding in leads:
+            would_edit[finding.finding_id] = {str(finding.data.get("schedule"))}
+
+    project, _ = _read_project(engine)
+    if isinstance(project, EditableProject) and isinstance(project, PlacingProject):
+        try:
+            view = project.load()
+        except (ProjectError, ValueError) as exc:
+            view = None
+            if in_project and source is None:
+                result.warnings.append(
+                    f"the project does not read ({exc}), so whether the findings "
+                    "outside the selection need the same files was not checked"
+                )
+        if view is not None:
+            cache = readable_cache(store)
+            definitions = _composed_definitions(engine, project)
+            before, answered = selection_mod.project_overlap(
+                lambda at: reconcile_mod.build(
+                    in_project,
+                    snap,
+                    cache,
+                    at,
+                    pii_overrides=pii_override_paths(engine.config.pii_overrides),
+                    placement=project,
+                    definitions=definitions,
+                )[:2],
+                view,
+                edits if result.plan_id is not None else [],
+                chosen,
+                in_project,
+            )
+            would_edit.update(before)
+            also.update({i: str(result.plan_id) for i in answered})
+            declarations = DeclarationEdits(cast(Any, view), project)
+            for finding in leads:
+                would_edit[finding.finding_id].update(
+                    declarations._declaring(str(finding.identifier))
+                )
+
+    if source is not None and result.semantic_plan_id is not None:
+        selected = [f for f in chosen if source.handles_finding(f)]
+        try:
+            before, answered = selection_mod.layer_overlap(
+                lambda wanted: source.schema_reconcile(wanted)[:2],
+                selected,
+                in_layer,
+                source.schema_reconcile(selected)[1],
+            )
+        except (DexError, OSError, ValueError) as exc:
+            result.warnings.append(
+                "whether the semantic findings outside the selection need the same "
+                f"edits was not checked: {exc}"
+            )
+        else:
+            would_edit.update(before)
+            also.update(dict.fromkeys(answered, result.semantic_plan_id))
+        # A reference the layer's plan removes is a finding of its own.
+        references = [
+            reconcile_mod._advisory(f) for f in in_project if f.axis == "semantic"
+        ]
+        _link_covered_advisories(
+            references,
+            [p for p in result.proposals if p.plan_id == result.semantic_plan_id],
+            result.semantic_plan_id,
+            "semantic",
+        )
+        also.update(
+            {
+                i: result.semantic_plan_id
+                for p in references
+                if p.plan_id is not None
+                for i in p.finding_ids
+            }
+        )
+    return would_edit, also
 
 
 def _reconcile_orchestration(
     engine: DexEngine,
     snap: snapshot_mod.Snapshot,
     findings: list[drift_mod.DriftFinding],
-    drift_class: str | None,
+    intent: str,
     result: ReconcileResult,
-) -> None:
+    left_out: list[drift_mod.DriftFinding] | None = None,
+) -> dict[str, str]:
     """The schedule's stale entries re-derived as a plan of their own (#1736).
 
     The derivation is read again rather than taken from the report, since a
@@ -3135,6 +3358,10 @@ def _reconcile_orchestration(
     partitioning is metadata). Only the entries Dex wrote move: every hand
     edit is kept as written and proposed as advisory, as is a ``defs.yaml``
     change, which the derivation does not write.
+
+    The schedule is derived as a whole, so a plan for one stale entry re-derives
+    them all: returned are the ``left_out`` findings a plan here answers anyway,
+    each with that plan (#2048).
     """
 
     from ..transform.commands import _make_plan
@@ -3185,10 +3412,19 @@ def _reconcile_orchestration(
                 finding=finding,
             )
         )
-    lead_plan = _reconcile_leads(engine, proposals, drift_class, result)
+    lead_plan = _reconcile_leads(engine, proposals, intent, result)
     stale = [p for p in proposals if p.finding_code == "orchestration_stale"]
-    drift = orchestration_drift(engine, snap) if stale else None
+    others = [f for f in left_out or () if f.code == "orchestration_stale"]
+    also: dict[str, str] = {}
+    drift = (
+        orchestration_drift(engine, snap)
+        if stale or (others and lead_plan is not None)
+        else None
+    )
     comparison = drift.comparison if drift is not None else None
+    if lead_plan is not None and others:
+        written = _repaired_by(engine, lead_plan, comparison)
+        also = {f.finding_id: lead_plan for f in others if f.identifier in written}
     if lead_plan is not None and stale:
         # The lead plan derives the whole schedule again, and a second plan on
         # the same file would conflict with it. It reads what Dex wrote from
@@ -3221,9 +3457,6 @@ def _reconcile_orchestration(
             f"{comparison.unwritten}"
         )
     elif stale and comparison is not None and comparison.text is not None:
-        intent = (
-            f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
-        )
         edit = PlanEdit(
             path=comparison.path,
             kind=EditKind.ORCHESTRATION_YML,
@@ -3267,7 +3500,13 @@ def _reconcile_orchestration(
                         proposal.kind = "mechanical"
                         proposal.paths = [comparison.path]
                         proposal.plan_id = planned.plan_id
+                also = {
+                    f.finding_id: planned.plan_id
+                    for f in others
+                    if f.identifier in still
+                }
     result.proposals = _mechanical_first([*result.proposals, *proposals])
+    return also
 
 
 def _pin_compared(
@@ -3377,7 +3616,7 @@ def _lead_columns(
 def _reconcile_leads(
     engine: DexEngine,
     proposals: list[Any],
-    drift_class: str | None,
+    intent: str,
     result: ReconcileResult,
 ) -> str | None:
     """Each proposed lead (#1734) as the deadline's own ``lead``, declared on
@@ -3446,13 +3685,10 @@ def _reconcile_leads(
         planned.append(proposal)
     if not declarations:
         return None
-    intent = (
-        f"maintain reconcile {drift_class}: deadline leads"
-        if drift_class
-        else "maintain reconcile: deadline leads"
-    )
     try:
-        plan = transform_commands.plan(engine, intent, declarations=declarations)
+        plan = transform_commands.plan(
+            engine, f"{intent}: deadline leads", declarations=declarations
+        )
     except (DexError, ValueError) as exc:
         result.warnings.append(
             f"the proposed deadline leads were refused, so no plan is stored: {exc}"
@@ -3513,7 +3749,7 @@ def _reconcile_semantic(
     engine: DexEngine,
     source,
     findings: list[drift_mod.DriftFinding],
-    drift_class: str | None,
+    intent: str,
     result: ReconcileResult,
 ) -> None:
     """The vendor's own proposals, its edits planned through its authoring route.
@@ -3537,9 +3773,6 @@ def _reconcile_semantic(
     result.warnings.extend(warnings)
     if edits:
         vendor = native_semantic.configured_vendor(engine)
-        intent = (
-            f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
-        )
         try:
             planned = native_semantic.semantic_native(
                 engine, vendor, intent, edits, mode="update"
@@ -3767,10 +4000,18 @@ def _mechanical_first(proposals):
 def cmd_reconcile(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     drift_class = getattr(args, "drift_class", None)
     try:
-        result = reconcile(engine, drift_class)
+        result = reconcile(
+            engine,
+            drift_class,
+            findings=getattr(args, "findings", None),
+            relations=getattr(args, "relations", None),
+        )
     except (NoBaselineError, BaselineUnreadableError, ProjectError) as exc:
         return env.error_for(exc)
     if not result.proposals:
+        if result.selection is not None:
+            hint = "the selected findings call for no edit and no decision of their own"
+            return to_envelope(result, hints={"hint": hint})
         scope = f" for the '{drift_class}' axis" if drift_class else ""
         return to_envelope(result, hints={"hint": f"no drift{scope} to reconcile"})
     plan_ids = [

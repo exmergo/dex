@@ -482,7 +482,10 @@ fetches the engine's dependencies from PyPI or your configured index.
 4. **Reconcile.** `maintain reconcile [<class>]` stores the proposed edits as a
    plan and prints a `plan_id`. Read each proposal's `kind` (rules below), then
    apply with `transform apply <plan-id>`. A human edit made since detection
-   comes back as a conflict, never an overwrite.
+   comes back as a conflict, never an overwrite. To repair one finding or table
+   and leave the rest, add `--finding <finding_id>` or `--relation <name>`, and
+   relay `data.selection`: what the plan also answers, and which files the
+   findings left out still need.
 5. **Re-baseline** once the result is known-good: `explore map`, then
    `maintain snapshot`.
 

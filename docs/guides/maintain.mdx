@@ -90,6 +90,15 @@ dex transform build --target dev --verify --for-plan PLAN_ID
 Read `data.outcome` and `data.evidence.coverage`: only `validated` means the
 build ran every node the repair changed.
 
+To review the repair of one finding or one table by itself, name it. The plan
+holds only those edits, and `data.selection` says whether it also repairs a
+finding you did not name, or writes a file another finding still needs:
+
+```bash
+dex maintain reconcile --finding FINDING_ID
+dex maintain reconcile --relation raw.orders
+```
+
 Only refresh the baseline after the result is accepted. Taking a new snapshot
 before investigating drift makes the changed state the new comparison point.
 

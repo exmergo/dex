@@ -810,3 +810,9 @@ Each finding in that report, and in a drift report, carries a
 [`finding_id`](command-contract.md#finding-identity). Key a stored record on it to
 recognise the finding on the next run, beside the project, connector and target
 the run read.
+
+To publish one reviewable change per drift finding, call
+`DexEngine.reconcile(findings=[finding_id])` for each. `answers` lists what each
+plan answers, so skip a finding another plan already names in it, and publish the
+plans that `selection.shared_files` ties together one after the other
+([Reconciling selected findings](command-contract.md#reconciling-selected-findings)).

@@ -61,7 +61,19 @@ class Proposal(BaseModel):
     action: str
     paths: list[str] = Field(default_factory=list)
     plan_id: str | None = None
+    #: The findings this proposal is about (#2048): several where one edit folds
+    #: a table's drifted columns.
+    finding_ids: list[str] = Field(default_factory=list)
     finding: Any | None = Field(default=None, exclude=True)
+    #: Per file, the findings with an edit there. ``paths`` says which files the
+    #: proposal touches, not which of its findings touches each.
+    edited: dict[str, list[str]] = Field(default_factory=dict, exclude=True)
+
+    def model_post_init(self, _context: Any) -> None:
+        if self.finding is not None and not self.finding_ids:
+            self.finding_ids = [self.finding.finding_id]
+        if self.kind == "mechanical" and not self.edited:
+            self.edited = {path: list(self.finding_ids) for path in self.paths}
 
 
 # Schema findings reconcile reads off the schema axis.
@@ -136,6 +148,7 @@ def build(
     pii_overrides: PIIOverrideMatcher | None = None,
     placement: PlacingProject | None = None,
     definitions: ProjectDefinitions | None = None,
+    reported: list[DriftFinding] | None = None,
 ) -> tuple[list[Proposal], list[PlanEdit], list[str]]:
     """Map findings to proposals and plan edits. Pure: writes nothing.
 
@@ -159,7 +172,11 @@ def build(
     something the project explicitly does not claim: dbt runs both tests and the
     new one fails every build forever, while a format that resolves the two the
     way dbt's semantics imply discards it. Neither is an edit worth proposing, so
-    without this the module could only propose it and hope."""
+    without this the module could only propose it and hope.
+
+    ``reported`` is the whole check where ``findings`` is a selection of it
+    (#2048), so advice about accepting a new baseline still weighs what the
+    selection left out."""
 
     proposals: list[Proposal] = []
     edits: list[PlanEdit] = []
@@ -257,6 +274,7 @@ def build(
                         "dex cannot author one for it; update "
                         f"stg_{table} wherever that model is defined"
                     ),
+                    finding=finding,
                 )
                 for finding in written
             )
@@ -297,7 +315,7 @@ def build(
     _drop_empty_proposals(proposals, {edit.path for edit in edits})
 
     if definition_churn:
-        warnings.append(_definition_churn_warning(findings))
+        warnings.append(_definition_churn_warning(reported or findings))
     if len(orphan_identifiers) > 1:
         warnings.append(
             f"{len(orphan_identifiers)} orphan relations found this run; once "
@@ -388,6 +406,7 @@ def _advisory(
                 "project does not have it yet, then run dbt run-operation "
                 f"drop_orphan_relations --args '{operation_args}'"
             ),
+            finding=finding,
         )
     if finding.code == "dimension_cardinality_changed":
         before = finding.data.get("distinct_before")
@@ -411,6 +430,7 @@ def _advisory(
             identifier=finding.identifier,
             column=finding.column,
             action=investigation,
+            finding=finding,
         )
     actions = {
         "table_added": (
@@ -735,6 +755,7 @@ def _declare(
                 "the matching change wherever that model is defined"
             ),
             paths=[placed.path],
+            finding_ids=[f.finding_id for f in staged],
         )
     )
 
@@ -799,6 +820,7 @@ def _splice_model(
                     identifier=identifier,
                     column=finding.column,
                     action=str(exc),
+                    finding=finding,
                 )
             )
             continue
@@ -874,6 +896,15 @@ def _splice_model(
                 "the model and its declaration is left as it is"
             ),
             paths=paths,
+            finding_ids=[f.finding_id for f in changed],
+            edited={
+                path: [f.finding_id for f in landed]
+                for path, landed in (
+                    (model_path, in_sql),
+                    (placed.path if isinstance(placed, Placed) else "", in_yaml),
+                )
+                if landed
+            },
         )
     )
 
@@ -895,6 +926,7 @@ def _covered_advisory(identifier: str, findings: list[DriftFinding]) -> Proposal
             "most likely through a plan applied since the baseline, so dex "
             "proposes no edit; re-run `maintain snapshot` to baseline it"
         ),
+        finding_ids=[f.finding_id for f in findings],
     )
 
 
@@ -994,6 +1026,7 @@ def _drop_empty_proposals(proposals: list[Proposal], written: set[str]) -> None:
                     "snapshot` to baseline it"
                 ),
                 "paths": [],
+                "edited": {},
             }
         )
 
@@ -1110,6 +1143,7 @@ def _grain_test_edits(
             )
             continue
         proposal.paths.append(placed.path)
+        proposal.edited[placed.path] = list(proposal.finding_ids)
         proposal.action += _TEST_EDIT_CLAUSE
     return warnings
 

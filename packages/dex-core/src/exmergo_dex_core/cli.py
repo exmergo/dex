@@ -1972,6 +1972,23 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=None,
                         help="reconcile only this drift class (default: all)",
                     )
+                    for flag, dest, metavar, what in (
+                        ("--finding", "findings", "ID", "this finding_id"),
+                        (
+                            "--relation",
+                            "relations",
+                            "NAME",
+                            "findings on this relation",
+                        ),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            dest=dest,
+                            action="append",
+                            default=None,
+                            metavar=metavar,
+                            help=f"reconcile only {what}; repeatable, comma-separated",
+                        )
     return parser
 
 
