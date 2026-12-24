@@ -92,7 +92,7 @@ the enabling variables named in the skip reason.
 
 CI runs the same suite split into parallel groups, defined in
 `tests/ci_groups.py`: by test file, and test by test (`file::test_name`) for
-the few dbt-heavy files too slow for one job, so every job stays under five
+the few dbt-heavy files too slow for one job, aiming for jobs under five
 minutes. A new test file needs nothing: it lands in the catch-all group until
 someone moves it. To reproduce one group locally, run
 `uv run pytest --ci-group <name>`. The `tests` check stays red unless the groups,
