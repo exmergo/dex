@@ -166,6 +166,21 @@ class TestColumnRename:
         assert "field: order_key" in other.new_content
         assert "- name: order_id" in other.new_content
 
+    def test_a_tests_arguments_win_over_the_keys_beside_them(self, project: Path):
+        """dbt reads `amount` here, so the direct `field` names nothing."""
+
+        _write(
+            project / "models/staging/other.yml",
+            "version: 2\nmodels:\n  - name: stg_customers\n    data_tests:\n"
+            "      - relationships:\n          field: order_id\n          arguments:\n"
+            "            to: ref('stg_orders')\n            field: amount\n",
+        )
+        by_id = _propagate(project, "column", "stg_orders.order_id", "order_key")
+        assert not [e for e in by_id.edits if e.path.endswith("other.yml")]
+        by_amount = _propagate(project, "column", "stg_orders.amount", "total")
+        other = next(e for e in by_amount.edits if e.path.endswith("other.yml"))
+        assert "field: total" in other.new_content
+
 
 class TestSameNameInAnotherInput:
     """A rename is made by name, so every use has to be the renamed column."""

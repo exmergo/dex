@@ -1083,10 +1083,10 @@ def _walk_test(
         )
         # Since dbt 1.10 a test's inputs sit under `arguments:`, over the keys beside
         # it, as `dbt_project._test_arguments` reads them.
-        inputs = _mapping(body)
-        inputs += _mapping(dict(inputs).get("arguments"))
-        related = _scalar_value(dict(inputs).get("to"))
-        for key, value in inputs:
+        inputs = dict(_mapping(body))
+        inputs.update(_mapping(inputs.get("arguments")))
+        related = _scalar_value(inputs.get("to"))
+        for key, value in inputs.items():
             if key == "to":
                 target = _relation_target(_scalar_value(value))
                 if target is not None:
