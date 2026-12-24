@@ -9,7 +9,10 @@
 {% set bare = column_name | replace('"','') | replace('`','') %}
 {% if execute %}
   {% for col in adapter.get_columns_in_relation(model) if col.name | lower == bare | lower %}
-    {% set dtype = col.dtype | upper %}
+    {% set dtype = col.dtype | upper | trim %}
+    {% if dtype.startswith('NULLABLE(') or dtype.startswith('LOWCARDINALITY(') %}
+      {% set dtype = dtype.split('(', 1)[1][:-1] %}
+    {% endif %}
     {% set numeric = modules.re.match('^(U?(TINY|SMALL|MEDIUM|BIG|HUGE)?INT(EGER|[0-9]+)?|FIXED|NUMBER|BIGNUMERIC|NUMERIC|DECIMAL[0-9]*|DOUBLE( PRECISION)?|REAL|FLOAT[0-9]*)([(][0-9, ]+[)])?$', dtype) %}
     {% if (calendar and dtype not in ['DATE','DATE32']) or (not calendar and not numeric) %}
       {{ exceptions.raise_compiler_error('dex_range: incompatible column type ' ~ dtype) }}

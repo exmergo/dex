@@ -32,6 +32,10 @@ class Bounds(BaseModel):
         if self.min is not None and self.max is not None:
             if isinstance(self.min, str) != isinstance(self.max, str):
                 raise ValueError("range cannot mix dates and numbers")
+            if isinstance(self.min, str) and isinstance(self.max, str):
+                gap = (date.fromisoformat(self.max) - date.fromisoformat(self.min)).days
+                if gap < int(not self.min_inclusive) + int(not self.max_inclusive):
+                    raise ValueError("range contains no calendar day")
             if self.min > self.max or (
                 self.min == self.max and not (self.min_inclusive and self.max_inclusive)
             ):
@@ -48,6 +52,15 @@ class Bounds(BaseModel):
             if key not in out:
                 del out[key + "_inclusive"]
         return out
+
+    def fits_fraction(self) -> bool:
+        for value in (self.min, self.max):
+            if isinstance(value, str) or (value is not None and not 0 <= value <= 1):
+                return False
+        return not (
+            (self.min == 1 and not self.min_inclusive)
+            or (self.max == 0 and not self.max_inclusive)
+        )
 
     def accepts(self, dtype: str) -> bool:
         t = re.sub(

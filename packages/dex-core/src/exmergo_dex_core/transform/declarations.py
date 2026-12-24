@@ -881,44 +881,8 @@ def _check(
                     "model"
                 )
 
+    warnings.extend(_check_ranges(declaration, files, sql_path, cache))
     for name, column in declaration.columns.items():
-        if column.range is not None or column.unit is not None:
-            prior = _yaml_column_dex(files, model, name)
-            bounds = column.range or read_bounds(prior.get("range"))
-            if bounds is not None:
-                from sqlglot import exp
-
-                from .partition_window import _projection, time_column_type
-
-                unit = column.unit or prior.get("unit") or ""
-                if str(unit).strip().lower() == "fraction" and (
-                    bounds.calendar
-                    or any(
-                        v is not None and (v < 0 or v > 1)
-                        for v in (bounds.min, bounds.max)
-                    )
-                    or (bounds.min == 1 and not bounds.min_inclusive)
-                    or (bounds.max == 0 and not bounds.max_inclusive)
-                ):
-                    raise DeclarationError(
-                        f"{model}.{name}: fraction range must lie within 0 to 1"
-                    )
-                dtype, _ = time_column_type(files, model, sql_path, name, cache)
-                expr = _projection(files.get(sql_path, ""), name)
-                if isinstance(expr, exp.Alias):
-                    expr = expr.this
-                if isinstance(expr, exp.Literal):
-                    dtype = "VARCHAR" if expr.is_string else "NUMERIC"
-                if isinstance(expr, exp.Boolean):
-                    dtype = "BOOLEAN"
-                if dtype and not bounds.accepts(dtype):
-                    raise DeclarationError(
-                        f"{model}.{name}: incompatible range for {dtype}"
-                    )
-                if not dtype:
-                    warnings.append(
-                        f"{model}.{name}: unknown range column type, checked at runtime"
-                    )
         if column.references is not None:
             warnings.extend(
                 _check_reference(model, name, column.references, files, view)
@@ -982,6 +946,63 @@ def _check(
     declared_columns = _declared_column_roles(files, declaration.model)
     declared_columns.update(name.lower() for name in declaration.columns)
     warnings.extend(_partial_intent(declaration, produced, declared_columns))
+    return warnings
+
+
+def _check_ranges(
+    declaration: Declaration, files: Mapping[str, str], sql_path: str, cache: Any
+) -> list[str]:
+    """Check each effective range, including inherited rules on versioned SQL."""
+    from sqlglot import exp
+
+    from .drafting import read_declared
+    from .partition_window import _projection, time_column_type
+
+    warnings = []
+    model = declaration.model
+    for label, path in _partition_sql_paths(model, files, sql_path):
+        prior = read_declared(files, label).get("columns", {})
+        columns = {name.lower(): (name, dict(fields)) for name, fields in prior.items()}
+        for name, column in declaration.columns.items():
+            _, fields = columns.setdefault(name.lower(), (name, {}))
+            if column.range is not None:
+                fields["range"] = column.range.arguments()
+            if column.unit is not None:
+                fields["unit"] = column.unit
+        for name, fields in columns.values():
+            if "range" not in fields:
+                continue
+            bounds = read_bounds(fields["range"])
+            if bounds is None:
+                raise DeclarationError(f"{label}.{name}: invalid declared range")
+            if (
+                str(fields.get("unit")).strip().lower() == "fraction"
+                and not bounds.fits_fraction()
+            ):
+                raise DeclarationError(
+                    f"{label}.{name}: fraction range must lie within 0 to 1"
+                )
+            dtype, source = time_column_type(files, label, path, name, cache)
+            expr = _projection(files.get(path, ""), name)
+            if isinstance(expr, exp.Alias):
+                expr = expr.this
+            if isinstance(expr, exp.Literal):
+                dtype = "VARCHAR" if expr.is_string else "NUMERIC"
+            elif isinstance(expr, exp.Boolean):
+                dtype = "BOOLEAN"
+            elif isinstance(expr, (exp.Cast, exp.TryCast)):
+                dtype = expr.to.sql(dialect="duckdb")
+            elif source == "the exploration cache's profile of the model":
+                # A previous build says nothing about an edited expression.
+                dtype = None
+            if dtype and not bounds.accepts(dtype):
+                raise DeclarationError(
+                    f"{label}.{name}: incompatible range for {dtype}"
+                )
+            if not dtype:
+                warnings.append(
+                    f"{label}.{name}: unknown range column type, checked at runtime"
+                )
     return warnings
 
 

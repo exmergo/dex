@@ -424,3 +424,33 @@ def test_range_plan(dbt_project_dir, tmp_path, capsys, expr, bounds, unit, ok):
         assert "macros/dex_range.sql" in plan["data"]["paths"]
     if expr == "abs(1)":
         assert "unknown range column type" in str(plan["warnings"])
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_changed_range_preserves_custom_checks(custom):
+    def payload(bounds):
+        return {"model": "fct_orders", "columns": {"amount": {"range": bounds}}}
+
+    original = payload({"min": 0, "max": 100})
+    once = _render(original, True)
+    assert _render(original, True, content=once) == once
+    if custom:
+        once = once.replace("tags:", "severity: warn\n                tags:")
+    rows = []
+    rendered = _render(payload({"max": 99}), True, content=once, generated=rows)
+    column = yaml.safe_load(rendered)["models"][0]["columns"][0]
+    assert column["config"]["meta"]["dex"]["range"] == {
+        "max": 99,
+        "max_inclusive": True,
+    }
+    assert len(column["data_tests"]) == (2 if custom else 1)
+    assert ("stale" if custom else "retired") in {row["status"] for row in rows}
+
+
+def test_range_on_adjacent_exclusive_days_is_empty():
+    from exmergo_dex_core.ranges import Bounds
+
+    with pytest.raises(ValueError, match="calendar day"):
+        Bounds(
+            min="2024-02-29", max="2024-03-01", min_inclusive=False, max_inclusive=False
+        )
