@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from ..explore.summary import ExcludedObjects
 from ..results import Result
+from .advance import Advance
 from .drift import AxisResult, DriftFinding
 from .reconcile import Proposal
 from .selection import PlanAnswer, Selection
@@ -90,6 +91,10 @@ class SnapshotResult(Result):
     #: value read from a table. ``None`` outside the mode, where nothing is
     #: claimed and the key is left out.
     baseline_values: Literal["none"] | None = None
+    #: What moved and what was carried forward, on a snapshot of selected findings or
+    #: relations (#2049). ``None`` on a whole one, which leaves the key out. Its
+    #: ``carried_forward`` is complete here and capped in the payload.
+    advance: Advance | None = None
 
     def _orchestration_data(self) -> dict[str, Any] | None:
         """The orchestration layer pinned (#1736), as counts: ``None`` where
@@ -136,6 +141,7 @@ class SnapshotResult(Result):
                 else None
             ),
             "orchestration_layer": self._orchestration_data(),
+            **({"advance": self.advance.data()} if self.advance is not None else {}),
         }
 
 

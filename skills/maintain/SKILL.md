@@ -487,8 +487,10 @@ fetches the engine's dependencies from PyPI or your configured index.
    relay `data.selection`: what the plan also answers, and which files the
    findings left out still need.
 5. **Re-baseline** once the result is known-good: `explore map`, then
-   `maintain snapshot`. It accepts every finding in the report, so after a
-   selected repair settle the findings left out first.
+   `maintain snapshot`. It accepts every finding in the report. After a selected
+   repair, accept only that one: `maintain snapshot --finding <finding_id>` or
+   `--relation <name>`, then relay `data.advance` (`accepted_findings`,
+   `still_reported`, and the relations carried forward with open findings).
 
 For a question about the tests rather than the data ("which models have no
 tests", "would our tests catch a bug", "did they pass"), run `maintain coverage`.
@@ -574,6 +576,10 @@ is not described here.
   `maintain snapshot --project-only`. It opens no connection and carries the
   warehouse evidence forward unchanged, reporting `data.baseline.carried_forward: true`,
   so it never launders a stale warehouse into a fresh one.
+- While other drift is open, advance only the settled part with `--finding` or
+  `--relation`. A refusal names findings on the same table that would be accepted
+  too: relay them, and never add them or switch to `--relation` just to get past it.
+  Accepting drift is the user's decision.
 - When a scheduled job checks a different warehouse than the one the committed
   snapshot measured (production, a data branch), keep two baselines. The committed
   `.dex/snapshot.json` holds the reviewed project definitions; the job keeps its

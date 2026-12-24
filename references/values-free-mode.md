@@ -228,6 +228,9 @@ its values and keeps the warehouse side drift is measured against; it re-pins th
 project's own files as they are now, so check `maintain schema` first for model
 changes you have not reviewed.
 
+**Advancing part of it.** `--finding` and `--relation` work in the mode. The parts
+carried forward are stored without their values too, as with `--project-only`.
+
 **Types that spell values out.** An enum's type is its value domain: DuckDB
 reports `ENUM('gold', 'silver')`, ClickHouse `Enum8('gold' = 1)`. In a value-free
 baseline, and in every finding the mode reports, a type that quotes anything keeps

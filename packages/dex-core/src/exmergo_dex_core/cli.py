@@ -564,8 +564,9 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("maintain", "snapshot"): (
         "capture the known-good baseline in .dex/snapshot.json",
         "Pin the current map and fingerprint the project layers as the "
-        "baseline drift is measured against. --project-only opens no "
-        "connection.",
+        "baseline drift is measured against. --finding and --relation advance "
+        "only what they name and carry the rest forward. --project-only opens "
+        "no connection.",
     ),
     ("maintain", "check"): (
         "sweep every drift axis against the snapshot",
@@ -889,6 +890,23 @@ def _build_parser() -> argparse.ArgumentParser:
                             "refingerprint only the project layers; opens no connection"
                         ),
                     )
+                    for flag, dest, metavar, what in (
+                        (
+                            "--finding",
+                            "findings",
+                            "ID",
+                            "the part this finding_id is on",
+                        ),
+                        ("--relation", "relations", "NAME", "this warehouse relation"),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            dest=dest,
+                            action="append",
+                            default=None,
+                            metavar=metavar,
+                            help=f"advance only {what}; repeatable, comma-separated",
+                        )
                 if group == "explore" and name == "inventory":
                     sp.add_argument(
                         "--rank",

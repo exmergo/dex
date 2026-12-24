@@ -908,3 +908,36 @@ def test_a_pre_declaration_baseline_is_unchecked_until_project_only(repo: Path, 
     payload = _cli(repo, capsys, "maintain", "semantic")
     assert payload["data"]["declaration_drift"]["checked"] is True
     assert _declarations(payload) == []
+
+
+def test_one_slayer_definition_advances_with_its_declaration(repo: Path, capsys):
+    """The baseline accepts one model's edit and still reports the other's (#2049)."""
+
+    _cli(repo, capsys, "maintain", "snapshot")
+    for name in ("orders", "customers"):
+        [path] = [p for p in repo.rglob(f"{name}.y*ml") if ".dex" not in p.parts]
+        path.write_text(path.read_text() + "description: reworded\n")
+    ids = {
+        f["data"]["name"]: f["finding_id"]
+        for f in _cli(repo, capsys, "maintain", "check")["data"]["findings"]
+        if f["code"] == "definition_changed"
+    }
+    edited, other = ids["orders"], ids["customers"]
+
+    # The relation under a definition is another part of the baseline.
+    table = _cli(repo, capsys, "maintain", "snapshot", "--relation", "orders")
+    assert table["data"]["advance"]["accepted_findings"] == []
+    assert table["data"]["advance"]["still_reported"] == []
+
+    advance = _cli(repo, capsys, "maintain", "snapshot", "--finding", edited)["data"][
+        "advance"
+    ]
+    assert advance["accepted_findings"] == [edited]
+    assert [(p["kind"], p["name"]) for p in advance["advanced"]] == [
+        ("definition", "orders")
+    ]
+    left = {
+        f["finding_id"]
+        for f in _cli(repo, capsys, "maintain", "check")["data"]["findings"]
+    }
+    assert edited not in left and other in left

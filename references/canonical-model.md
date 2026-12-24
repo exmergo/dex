@@ -73,7 +73,9 @@ informs proposals, never the source of truth:
                   by `maintain snapshot`; the drift detectors diff current reality against it,
                   and warn when the tool_version it records is another engine release.
                   Pinned from the cache it holds each profile's minimum, maximum and value
-                  domain; pinned with `--values-free` it holds none.
+                  domain; pinned with `--values-free` it holds none. `--finding` and
+                  `--relation` advance part of it: `advanced` then dates each relation
+                  pinned on its own, and `warehouse_pinned_at` the rest.
   queries.jsonl   the `explore query` audit log: one line per firewall decision (allowed,
                   refused, or failed) with the SQL text and result counts, never result
                   values. A decision that profiled an object on demand first names it

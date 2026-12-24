@@ -62,6 +62,17 @@ fingerprints of the dbt project and of the semantic layer.
   `warehouse_from`, and `cache_updated_at` forward. It requires an existing
   snapshot and refuses connection-target flags (`--connector`, `--path`,
   `--scope`, `--project`, `--dataset`).
+- `--finding <finding_id>` and `--relation <name>` advance part of an existing
+  baseline and carry the rest forward with its findings. A warehouse relation, a
+  model with its declaration, a semantic definition or a `defs.yaml` advances whole.
+  `--finding` is refused, and nothing is written, where its part holds another finding
+  you did not name; `--relation` accepts all of them and lists them. Read
+  `data.advance`: `accepted_findings`, `carried_forward`, and `still_reported`, whose
+  `reason` says what clears each one: `not_measured_against_baseline` takes a repair,
+  `evidence_not_refreshed` takes `explore profile <relation> --refresh` (and
+  `explore relationships --verify` for a join) before advancing again, `whole_layer`
+  takes `--project-only`. It needs a `maintain check` on the current baseline for
+  `--finding`, reads free metadata and scans nothing.
 - `--values-free` stores a baseline that holds no value read from a table: no
   minimum, maximum or value domain, and an enum's labels as a digest. Use it
   where `.dex/snapshot.json` is committed and its values may not be public. Every

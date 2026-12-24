@@ -128,7 +128,16 @@ class ProfileCheck:
             "elided": len(self.stale) - len(listed),
         }
 
-    def warnings(self) -> list[str]:
+    def warnings(self, advancing: bool = False) -> list[str]:
+        """What the check found, in words. ``advancing`` where only named relations
+        were pinned (#2049), so pinning again names them too."""
+
+        def again(identifiers: list[str]) -> str:
+            if not advancing:
+                return "`maintain snapshot`"
+            flags = " ".join(f"--relation {i}" for i in identifiers[:5])
+            return f"`maintain snapshot {flags}`"
+
         out: list[str] = []
         changed = [s.identifier for s in self.stale if s.reason == "schema_changed"]
         rebuilt_entries = [s for s in self.stale if s.reason == "rebuilt_after_profile"]
@@ -140,7 +149,7 @@ class ProfileCheck:
                 "instead, so the schema and volume axes compare against the "
                 "relation as it is now, and the grain and cardinality axes have no "
                 "baseline for them; run `explore profile "
-                f"{' '.join(changed[:5])} --refresh` and `maintain snapshot` again "
+                f"{' '.join(changed[:5])} --refresh` and {again(changed)} again "
                 "to give them one"
             )
         if rebuilt:
@@ -158,7 +167,7 @@ class ProfileCheck:
                 f"successful build ({_names(rebuilt)}): {counts}, but their keys and "
                 "distinct counts may describe the data before that build; run "
                 f"`explore profile {' '.join(rebuilt[:5])} --refresh` and "
-                "`maintain snapshot` again to pin the data as it is now"
+                f"{again(rebuilt)} again to pin the data as it is now"
             )
         if self.schema_status != "checked":
             why = (

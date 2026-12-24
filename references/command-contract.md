@@ -879,7 +879,7 @@ dex semantic snowflake define|update|plan
                                      write), each logical table and derived metric classified defined,
                                      updated or unchanged, applied atomically with transform apply,
                                      never deployed
-dex maintain snapshot [--project-only]
+dex maintain snapshot [--project-only] [--finding <id>...] [--relation <name>...]
                                   -> capture/refresh the known-good baseline in .dex/snapshot.json;
                                      --project-only re-fingerprints only project layers and carries the
                                      existing warehouse baseline and its timestamps forward without opening
@@ -893,7 +893,9 @@ dex maintain snapshot [--project-only]
                                      and per column) is fingerprinted as one hash per field, counted in
                                      transform_layer.declared_model_count;
                                      allowed in values-free mode, where the baseline is stored with
-                                     no value read from a table (data.baseline.values: none)
+                                     no value read from a table (data.baseline.values: none);
+                                     --finding and --relation advance only what they name, carry the
+                                     rest forward and report both under data.advance
 dex maintain check                -> sweep every drift axis vs the snapshot; ranked report (read-only;
                                      two-phase on billed connectors: free axes now, one estimate for scans)
   [<objects>]                        narrows every axis; a relation named here is checked whatever it is
@@ -3403,6 +3405,48 @@ semantic provider may supply codes outside the host's vocabulary. This table
 covers built-in drift and verification findings, including those shared with
 build verification. Build-only checks, incident causes, proposal metadata and
 refusal reasons have separate vocabularies.
+
+### Advancing part of a baseline
+
+`maintain snapshot --finding <finding_id>` and `--relation <name>`, or
+`DexEngine.snapshot(findings=[...], relations=[...])`, accept one repair without
+accepting the rest of what drifted. A baseline is made of parts, and a part advances
+whole:
+
+| Part | What it holds | Selected by |
+|---|---|---|
+| `relation` | a warehouse relation's columns, counts and keys, and the joins that start from it | `--relation`, or a finding on it |
+| `model` | a model's file and its declaration | a `model_*` or `declaration_*` finding |
+| `definition` | one semantic definition and its declaration | a `definition_*`, `compiled_only_changed` or native `declaration_*` finding |
+| `orchestration_definition` | one `defs.yaml` | an `orchestration_definition_changed` finding |
+
+- **Everything else is carried forward unchanged**, and its findings stay in
+  `.dex/drift.json`, measured against the new baseline. The accepted ones leave it.
+- **Nothing is accepted unnamed.** With `--finding`, a part that also holds a finding
+  you did not select is refused, naming each, and nothing is written. `--relation`
+  accepts everything on the relation and lists it in `accepted_findings`.
+- **`still_reported` lists the findings on an advanced part that the next check
+  reports again**, with a `reason`:
+  - `not_measured_against_baseline`: the finding compares the project or the data with
+    a declaration (`dangling_reference`, `declared_grain_not_unique`,
+    `fully_null_column`), so only a repair clears it.
+  - `evidence_not_refreshed`: the newest profile of the relation still shows the old
+    state. Keys and distinct counts come from a profile, and a snapshot scans nothing:
+    run `explore profile <relation> --refresh`, and `explore relationships --verify`
+    for a join, then advance again.
+  - `whole_layer`: the semantic layer changed vendor or format, so its definitions
+    advance together, with `--project-only`.
+
+  When no selected finding would clear, the command refuses and writes nothing.
+- **Each part has its own age.** `created_at` in the baseline is when the document was
+  written. `warehouse_pinned_at` is when the part carried forward was pinned, and
+  `advanced` maps each relation pinned since to when its state was measured.
+  `maintain diagnose` places a relation by its own time. `cache_updated_at`,
+  `warehouse_from` and `tool_version` describe the part carried forward.
+- `--finding` needs a drift report measured against the current baseline. It cannot be
+  combined with `--project-only`, and a baseline pinned on another connector is refused.
+- Two runs of `maintain snapshot` on one baseline are not serialized: a host that
+  advances several findings runs them one after another.
 
 ### Finding identity
 

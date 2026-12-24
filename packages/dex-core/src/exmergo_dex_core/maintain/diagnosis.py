@@ -78,15 +78,23 @@ class SnapshotPoint(Value):
     ``maintain snapshot --project-only`` writes a fresh ``created_at`` over the
     previous measurement) or pinned from an exploration cache profiled earlier.
     A snapshot is placed against the break by when the warehouse was measured.
+
+    ``advanced`` holds the relations a ``maintain snapshot --finding`` or
+    ``--relation`` pinned on their own (#2049), each with its own time, so a check on
+    one relation asks for that relation's. Left out of the payload, which places the
+    snapshot as a whole.
     """
 
     commit: str
     created_at: datetime
     measured_at: datetime | None = None
+    advanced: dict[str, datetime] = Field(default_factory=dict, exclude=True)
 
-    def placed_at(self) -> datetime:
-        """When the warehouse state it holds was measured."""
+    def placed_at(self, relation: str | None = None) -> datetime:
+        """When the warehouse state it holds was measured, or ``relation``'s."""
 
+        if relation is not None and relation in self.advanced:
+            return self.advanced[relation]
         return self.measured_at if self.measured_at is not None else self.created_at
 
 
@@ -220,12 +228,17 @@ class Series:
     reason: str | None = None
 
 
-def bound(series: Series, span: DiagnosisRange) -> SnapshotBounds:
+def bound(
+    series: Series, span: DiagnosisRange, relation: str | None = None
+) -> SnapshotBounds:
     """The snapshots that bound ``span``: the newest captured at or before its
     last observed pass, and the oldest captured at or after its first failure.
 
     With no observed pass (``after`` unknown) or no time on it, no snapshot can
     be placed before the break: the cause's check then has no measured before.
+
+    ``relation`` places each snapshot by when it holds that relation as of, which a
+    partly advanced baseline dates apart from the rest. Ties go to the later written.
     """
 
     if series.status != "read" or not series.points:
@@ -235,17 +248,20 @@ def bound(series: Series, span: DiagnosisRange) -> SnapshotBounds:
             or "no maintain snapshot baseline is committed to the repository",
             count=0,
         )
-    points = sorted(series.points, key=lambda p: (utc(p.placed_at()), p.commit))
+    points = sorted(
+        series.points,
+        key=lambda p: (utc(p.placed_at(relation)), utc(p.created_at), p.commit),
+    )
     before: SnapshotPoint | None = None
     after_at = span.after.at if span.after != UNKNOWN else None
     if after_at is not None:
         limit = utc(after_at)
-        earlier = [p for p in points if utc(p.placed_at()) <= limit]
+        earlier = [p for p in points if utc(p.placed_at(relation)) <= limit]
         before = earlier[-1] if earlier else None
     later: SnapshotPoint | None = None
     if span.through.at is not None:
         limit = utc(span.through.at)
-        later = next((p for p in points if utc(p.placed_at()) >= limit), None)
+        later = next((p for p in points if utc(p.placed_at(relation)) >= limit), None)
     return SnapshotBounds(series="read", count=len(points), before=before, after=later)
 
 

@@ -103,9 +103,21 @@ Two repairs cannot be split. The Dagster schedule is derived as a whole, and a
 native semantic model is repaired as a whole, so a plan for one of their findings
 can hold the edits of others. `data.selection.also_answered` names them.
 
-Only refresh the baseline after the result is accepted, and after every other
-finding is settled too: a snapshot accepts them all, not only the one repaired. Taking a new snapshot
+Only refresh the baseline after the result is accepted. Taking a new snapshot
 before investigating drift makes the changed state the new comparison point.
+
+A whole snapshot accepts every finding, not only the one repaired. To accept one
+repair while other drift is still open, name it:
+
+```bash
+dex maintain snapshot --finding FINDING_ID
+dex maintain snapshot --relation raw.orders
+```
+
+The next check still reports everything else. A table advances as a whole, so Dex
+refuses `--finding` when the same table holds drift you did not name, and tells you
+which. `--relation` accepts all of it. `data.advance` lists what was accepted and what
+was carried forward.
 
 <Accordion title="Check repository changes without scanning the warehouse">
 

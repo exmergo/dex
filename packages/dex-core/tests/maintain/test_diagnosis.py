@@ -339,6 +339,40 @@ def test_a_carried_forward_warehouse_keeps_the_time_it_was_measured():
     assert [p.placed_at() for p in placed] == [_at(1), _at(1)]
 
 
+def test_a_relation_advanced_on_its_own_is_placed_at_its_own_time():
+    from exmergo_dex_core.maintain.snapshot import Snapshot
+    from exmergo_dex_core.maintain.snapshot_series import _measured
+
+    first = Snapshot(created_at=_at(1).isoformat(), warehouse_from="metadata")
+    partial = first.model_copy(
+        update={
+            "created_at": _at(5).isoformat(),
+            "warehouse_pinned_at": _at(1).isoformat(),
+            "advanced": {"db.main.orders": _at(5).isoformat()},
+        }
+    )
+    commits = ["1" * 40, "2" * 40]
+    placed = _measured(
+        [
+            diag.SnapshotPoint(commit=commits[0], created_at=_at(1)),
+            diag.SnapshotPoint(commit=commits[1], created_at=_at(5)),
+        ],
+        dict(zip(commits, (first, partial), strict=True)),
+    )
+    series = diag.Series("read", points=tuple(placed))
+    span = diag.bisect(_onset({2: "good", 3: "bad"}))
+
+    # The carried relation is as old in both, and the later file still holds it.
+    carried = diag.bound(series, span, "db.main.customers")
+    assert carried.before is not None and carried.before.commit == commits[1]
+    assert carried.after is None
+    # The advanced one had its new state only after the break.
+    advanced = diag.bound(series, span, "db.main.orders")
+    assert advanced.before is not None and advanced.before.commit == commits[0]
+    assert advanced.after is not None and advanced.after.commit == commits[1]
+    assert "advanced" not in advanced.after.model_dump(mode="json")
+
+
 def test_a_cache_pinned_warehouse_is_placed_at_the_cache_time():
     from exmergo_dex_core.maintain.snapshot import Snapshot
     from exmergo_dex_core.maintain.snapshot_series import _measured
