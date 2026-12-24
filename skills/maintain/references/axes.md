@@ -77,6 +77,14 @@ fingerprints of the dbt project and of the semantic layer.
 Sweeps every axis against the snapshot and returns one report ranked by blast
 radius. Read-only. `check` warns when the baseline looks stale.
 
+Every finding carries a `finding_id`: the same on the next run while the same
+divergence lasts, even as its counts, severity or wording move, and never shared
+by two findings in one report. Say "still open" or "new since the last check" by
+comparing it, not by comparing `detail`, and only against the last run that
+covered the same scope and axes: an unconfirmed check on a billed connector has
+not looked at the scanning ones. `maintain verify` and
+`transform build --verify` findings carry one too.
+
 On MotherDuck, `maintain` reads the database live and priced by default: the
 schema and volume axes are free catalog reads, and the grain axis is offered
 with an estimate. A view has no catalog row count, so volume names it as not
@@ -788,13 +796,31 @@ one coverage number.
   column keeps its claim on purpose, so its history stays with it: leave it as
   it is.
 
-## `maintain reconcile [<class>]`
+## `maintain reconcile [<class>] [--finding <id>] [--relation <name>]`
 
 Proposes the dbt edits that bring the project back in sync, as reviewable diffs,
 optionally scoped to `schema`, `volume`, `grain`, `semantic` or `orchestration`
 (the last re-derives a stale schedule; see the orchestration layer above). It composes every
 layer's declarations first, so a grain the semantic layer already declares is not
 proposed as though nothing declared it.
+
+To repair part of the drift, name it: `--finding <finding_id>` or
+`--relation <name>`, each repeatable or comma-separated. The plan holds only those
+findings' edits and the rest stay in the drift report. A name that matches no
+finding is refused; do not drop the flag to get past it, since that plans
+everything. `data.answers` lists the findings each plan holds an edit for. Then
+read `data.selection`:
+
+- `also_answered`: findings you did not name that need the same edit, so the plan
+  answers them too. For a lost key that edit is a test, and the duplicates are
+  still to settle. Relay them with the plan.
+- `shared_files`: files the plan writes that other findings still need edited.
+  Apply this plan, then reconcile those findings again: a plan made for them
+  before conflicts.
+- A dropped column that may be a rename warns when the `possible_rename` finding
+  was not selected. Settle that before applying.
+
+What the proposals say:
 
 - `mechanical`: on a dex-scaffolded staging model it edits each drifted column
   into the model and nothing else: one projection added to or removed from the

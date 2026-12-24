@@ -95,7 +95,21 @@ proposal carries `covered`, which names the model and, where Dex can show it, th
 applied plan that made the change. Run `dex maintain snapshot` to accept that
 state, after settling any other finding: it replaces the whole baseline.
 
-Only refresh the baseline after the result is accepted. Taking a new snapshot
+To review the repair of one finding or one table by itself, name it. The plan
+holds only those edits, and `data.selection` says whether it also answers a
+finding you did not name, or writes a file another finding still needs:
+
+```bash
+dex maintain reconcile --finding FINDING_ID
+dex maintain reconcile --relation raw.orders
+```
+
+Two repairs cannot be split. The Dagster schedule is derived as a whole, and a
+native semantic model is repaired as a whole, so a plan for one of their findings
+can hold the edits of others. `data.selection.also_answered` names them.
+
+Only refresh the baseline after the result is accepted, and after every other
+finding is settled too: a snapshot accepts them all, not only the one repaired. Taking a new snapshot
 before investigating drift makes the changed state the new comparison point.
 
 <Accordion title="Check repository changes without scanning the warehouse">

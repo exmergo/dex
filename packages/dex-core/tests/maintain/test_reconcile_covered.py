@@ -476,3 +476,25 @@ def test_a_rename_nobody_absorbed_keeps_its_advice(maintain_repo):
     assert any(
         p["finding_code"] == "possible_rename" for p in payload["data"]["proposals"]
     )
+
+
+def test_a_covered_proposal_names_every_finding_it_holds(maintain_repo):
+    """The rename it folds in included, so a selection of them is answered whole."""
+
+    _drift(maintain_repo, "ALTER TABLE orders RENAME COLUMN status TO state")
+    plan_id = _apply(
+        maintain_repo,
+        STG_SQL,
+        _sql("order_id", "customer_id", "amount", "ordered_at", "state"),
+    )
+    (whole,) = _covered(_reconcile(maintain_repo))
+    assert len(whole["finding_ids"]) == len(whole["covered"]["findings"]) == 3
+
+    _rc, payload = maintain_repo.dex(
+        "maintain", "reconcile", "--finding", ",".join(whole["finding_ids"])
+    )
+
+    assert payload["status"] == "ok", payload["errors"]
+    (selected,) = _covered(payload)
+    assert selected["finding_ids"] == whole["finding_ids"]
+    assert set(_credits(payload).values()) == {plan_id}

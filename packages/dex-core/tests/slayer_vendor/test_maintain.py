@@ -613,6 +613,40 @@ def test_reconcile_plans_the_removal_through_semantic_slayer(repo: Path, capsys)
     assert len(before.splitlines()) - len(after.splitlines()) == 2
 
 
+def test_a_selected_finding_plans_its_model_and_names_what_that_answers(
+    repo: Path, capsys
+):
+    """SLayer computes one removal per model, so a second finding on the model is
+    answered by the same edit, and one on another model is left out (#2048)."""
+
+    _cli(repo, capsys, "maintain", "snapshot")
+    _sql(
+        repo,
+        "ALTER TABLE orders DROP COLUMN status",
+        "ALTER TABLE orders DROP COLUMN amount",
+        "ALTER TABLE customers DROP COLUMN region",
+    )
+    found = {
+        f["column"]: f["finding_id"]
+        for f in _cli(repo, capsys, "maintain", "schema")["data"]["findings"]
+        if f["code"] == "declared_column_missing"
+    }
+
+    data = _cli(repo, capsys, "maintain", "reconcile", "--finding", found["status"])[
+        "data"
+    ]
+
+    assert data["selection"]["also_answered"] == [found["amount"]]
+    assert data["selection"]["shared_files"] == []
+    assert data["answers"] == [
+        {
+            "plan_id": data["semantic_plan_id"],
+            "paths": [ORDERS],
+            "finding_ids": [found["status"], found["amount"]],
+        }
+    ]
+
+
 def test_reconcile_never_removes_a_whole_model(repo: Path, capsys):
     _cli(repo, capsys, "maintain", "snapshot")
     _sql(repo, "DROP TABLE customers")

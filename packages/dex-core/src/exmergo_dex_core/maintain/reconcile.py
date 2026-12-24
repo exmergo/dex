@@ -78,7 +78,19 @@ class Proposal(BaseModel):
     paths: list[str] = Field(default_factory=list)
     plan_id: str | None = None
     covered: Covering | None = None
+    #: The findings this proposal is about (#2048): several where one edit folds
+    #: a table's drifted columns.
+    finding_ids: list[str] = Field(default_factory=list)
     finding: Any | None = Field(default=None, exclude=True)
+    #: Per file, the findings with an edit there. ``paths`` says which files the
+    #: proposal touches, not which of its findings touches each.
+    edited: dict[str, list[str]] = Field(default_factory=dict, exclude=True)
+
+    def model_post_init(self, _context: Any) -> None:
+        if self.finding is not None and not self.finding_ids:
+            self.finding_ids = [self.finding.finding_id]
+        if self.kind == "mechanical" and not self.edited:
+            self.edited = {path: list(self.finding_ids) for path in self.paths}
 
 
 # Schema findings reconcile reads off the schema axis.
@@ -154,6 +166,7 @@ def build(
     placement: PlacingProject | None = None,
     definitions: ProjectDefinitions | None = None,
     applied_plans: Callable[[], Sequence[TransformPlan]] | None = None,
+    reported: list[DriftFinding] | None = None,
 ) -> tuple[list[Proposal], list[PlanEdit], list[str]]:
     """Map findings to proposals and plan edits. Pure: writes nothing.
 
@@ -181,7 +194,11 @@ def build(
 
     ``applied_plans`` reads the plans applied to this project, so drift the project
     already reflects can name the one that absorbed it (#729). Called at most once,
-    and only when something is covered; ``None`` names no plan."""
+    and only when something is covered; ``None`` names no plan.
+
+    ``reported`` is the whole check where ``findings`` is a selection of it
+    (#2048), so advice about accepting a new baseline still weighs what the
+    selection left out."""
 
     proposals: list[Proposal] = []
     edits: list[PlanEdit] = []
@@ -295,6 +312,7 @@ def build(
                         "dex cannot author one for it; update "
                         f"stg_{table} wherever that model is defined"
                     ),
+                    finding=finding,
                 )
                 for finding in written
             )
@@ -348,7 +366,7 @@ def build(
     _drop_empty_proposals(proposals, {edit.path for edit in edits})
 
     if definition_churn:
-        warnings.append(_definition_churn_warning(findings))
+        warnings.append(_definition_churn_warning(reported or findings))
     if len(orphan_identifiers) > 1:
         warnings.append(
             f"{len(orphan_identifiers)} orphan relations found this run; once "
@@ -439,6 +457,7 @@ def _advisory(
                 "project does not have it yet, then run dbt run-operation "
                 f"drop_orphan_relations --args '{operation_args}'"
             ),
+            finding=finding,
         )
     if finding.code == "dimension_cardinality_changed":
         before = finding.data.get("distinct_before")
@@ -462,6 +481,7 @@ def _advisory(
             identifier=finding.identifier,
             column=finding.column,
             action=investigation,
+            finding=finding,
         )
     actions = {
         "table_added": (
@@ -775,6 +795,7 @@ def _declare(
                 identifier,
                 placed.model,
                 [history.attribute(placed.path, placed.model, f) for f in covered],
+                [f.finding_id for f in covered],
             )
         )
     if not staged:
@@ -793,6 +814,7 @@ def _declare(
                 "the matching change wherever that model is defined"
             ),
             paths=[placed.path],
+            finding_ids=[f.finding_id for f in staged],
         )
     )
 
@@ -851,6 +873,7 @@ def _splice_model(
                     identifier=identifier,
                     column=finding.column,
                     action=str(exc),
+                    finding=finding,
                 )
             )
             continue
@@ -939,6 +962,7 @@ def _splice_model(
                     )
                     for finding in covered
                 ],
+                [f.finding_id for f in covered],
             )
         )
     if not changed:
@@ -958,6 +982,15 @@ def _splice_model(
                 "the model and its declaration is left as it is"
             ),
             paths=paths,
+            finding_ids=[f.finding_id for f in changed],
+            edited={
+                path: [f.finding_id for f in landed]
+                for path, landed in (
+                    (model_path, in_sql),
+                    (placed.path if isinstance(placed, Placed) else "", in_yaml),
+                )
+                if landed
+            },
         )
     )
 
@@ -967,7 +1000,10 @@ def _changes(findings: list[DriftFinding]) -> str:
 
 
 def _covered_advisory(
-    identifier: str, model: str, findings: list[CoveredFinding]
+    identifier: str,
+    model: str,
+    findings: list[CoveredFinding],
+    finding_ids: list[str],
 ) -> Proposal:
     """The drift is real and the project already reflects it."""
 
@@ -978,6 +1014,7 @@ def _covered_advisory(
         identifier=identifier,
         action="",
         covered=Covering(model=model, findings=findings),
+        finding_ids=finding_ids,
     )
     _state_covering(proposal)
     return proposal
@@ -1050,6 +1087,7 @@ def _covered_elsewhere(
         return findings
     model = node_name(path)
     entries: list[CoveredFinding] = []
+    entry_ids: list[str] = []
     left: list[DriftFinding] = []
     lost: list[DriftFinding] = []
     for finding in findings:
@@ -1058,6 +1096,7 @@ def _covered_elsewhere(
             left.append(finding)
         else:
             entries.append(history.attribute(where, model, finding, built=built))
+            entry_ids.append(finding.finding_id)
             # An alias that keeps the column's name keeps its readers working.
             if finding.code == "column_dropped" and reflects(
                 view.files[path].content, path, model, finding, built=True
@@ -1065,7 +1104,7 @@ def _covered_elsewhere(
                 lost.append(finding)
     warnings.extend(_downstream_readers(view, model, lost, applied=True))
     if entries:
-        proposals.append(_covered_advisory(identifier, model, entries))
+        proposals.append(_covered_advisory(identifier, model, entries, entry_ids))
     return left
 
 
@@ -1102,6 +1141,7 @@ def _cover_renames(
             if dropped.plan_id != added.plan_id:
                 entry.plan_id = entry.applied_at = None
             covered.findings.append(entry)
+            proposal.finding_ids.append(finding.finding_id)
             _state_covering(proposal)
             proposals[:] = [p for p in proposals if p is not advice]
             break
@@ -1212,6 +1252,7 @@ def _drop_empty_proposals(proposals: list[Proposal], written: set[str]) -> None:
                     "snapshot` to baseline it"
                 ),
                 "paths": [],
+                "edited": {},
             }
         )
 
@@ -1321,13 +1362,16 @@ def _grain_test_edits(
             )
             continue
         refusal = declarations.want_tests(placed, proposal.column, add=("unique",))
-        if refusal is not None:
+        # Another finding on this key may have staged the same test: the edit is
+        # behind both.
+        if isinstance(refusal, str):
             warnings.append(
                 f"{refusal}, so the lost unique key on {proposal.identifier} has "
                 "no test edit; act on the drift that removed the column instead"
             )
             continue
         proposal.paths.append(placed.path)
+        proposal.edited[placed.path] = list(proposal.finding_ids)
         proposal.action += _TEST_EDIT_CLAUSE
     return warnings
 

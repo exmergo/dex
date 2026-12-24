@@ -488,7 +488,7 @@ def build_status_findings(
                     identifier=name,
                     severity="low",
                     detail=f"'{name}' warned rather than failed: {message}{said}",
-                    data={"status": status, "run": run_data},
+                    data={"unique_id": uid, "status": status, "run": run_data},
                 )
             )
             continue
@@ -502,7 +502,7 @@ def build_status_findings(
                     identifier=name,
                     severity="high",
                     detail=f"'{name}' failed to build: {message}{said}",
-                    data={"status": status, "run": run_data},
+                    data={"unique_id": uid, "status": status, "run": run_data},
                 )
             )
             continue
@@ -526,9 +526,9 @@ def build_status_findings(
                     )
                     + said,
                     data=(
-                        {"caused_by": cause, "run": run_data}
+                        {"unique_id": uid, "caused_by": cause, "run": run_data}
                         if cause
-                        else {"run": run_data}
+                        else {"unique_id": uid, "run": run_data}
                     ),
                 )
             )

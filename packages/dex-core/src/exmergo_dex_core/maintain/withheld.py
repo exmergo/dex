@@ -21,6 +21,7 @@ from typing import Any
 from ..values_free import withheld_type
 from .drift import DriftFinding
 from .drift_codes import DriftCode
+from .finding_identity import distinct
 
 #: The ``data`` key naming what a values-free finding left out.
 WITHHELD_FIELDS = "withheld_fields"
@@ -67,9 +68,12 @@ _VENDOR_CODES = frozenset(
 
 
 def withhold_findings(findings: Iterable[DriftFinding]) -> list[DriftFinding]:
-    """``findings`` with every field that can hold a value left out and named."""
+    """``findings`` with every field that can hold a value left out and named.
 
-    return [_withhold(finding) for finding in findings]
+    Told apart first: two that differ only in what is left out would otherwise
+    read as one finding repeated, and one would be lost."""
+
+    return [_withhold(finding) for finding in distinct(findings)]
 
 
 def _withhold(finding: DriftFinding) -> DriftFinding:

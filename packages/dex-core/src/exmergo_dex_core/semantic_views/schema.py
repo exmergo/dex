@@ -314,6 +314,7 @@ def declared_schema_drift(
                             {
                                 "reason": "key_reads_dropped",
                                 "element": element,
+                                "key_columns": [fold(c) for c in columns],
                                 "column": fold(column),
                                 "identifier": live.identifier,
                             }
@@ -672,7 +673,13 @@ def _view_findings(
                     what,
                     held["column"],
                     held["identifier"],
-                    context,
+                    # Which key, since `element` is only its position in the list.
+                    context
+                    | (
+                        {"key_columns": held["key_columns"]}
+                        if "key_columns" in held
+                        else {}
+                    ),
                     consequence,
                 )
             )
