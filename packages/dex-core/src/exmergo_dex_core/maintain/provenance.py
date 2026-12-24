@@ -65,6 +65,9 @@ RevisionReason = Literal[
     "git_unavailable",
     "no_project",
     "project_files_not_read",
+    "project_files_unreadable",
+    "several_repositories",
+    "commit_changed",
 ]
 Status = Literal["same", "different", "not_recorded", "unchecked"]
 
@@ -311,6 +314,13 @@ def _warehouse_settings(engine: DexEngine) -> dict[str, Any]:
     host = settings.get("host")
     if isinstance(host, str):
         settings["host"] = host.rpartition("@")[2]  # never a userinfo part
+    if engine.mirror_of is not None:
+        # Served from the local mirror: the file's path says nothing of the MotherDuck
+        # allowlist that decided what was copied into it.
+        settings["mirror_of"] = {
+            name: _canonical(getattr(config.motherduck, name, None))
+            for name in TARGET_SETTINGS["motherduck"]
+        }
     return {
         "connector": connector,
         "target": settings,
@@ -384,7 +394,10 @@ class _Surface:
 
 
 def read_revision(
-    engine: DexEngine, transform: TransformLayer | None = None
+    engine: DexEngine,
+    transform: TransformLayer | None = None,
+    *,
+    since: Revision | None = None,
 ) -> Revision:
     """The commit checked out where the project is, and the project files it does not
     hold as they are now.
@@ -392,19 +405,25 @@ def read_revision(
     ``transform`` is the project layer the command already read. A dbt project's files
     are listed from its folders, so it is not needed; another format's are the ones its
     layer names, and a command that reads no layer (``volume``, ``grain``) does not load
-    one for this: ``project_files_not_read``."""
+    one for this: ``project_files_not_read``.
+
+    ``since`` is the revision read before the project was fingerprinted. Where another
+    commit was checked out in between, neither is known to hold what was read."""
 
     if engine.repo_root is None:
         return Revision(reason="no_repo_root")
     root = Path(engine.repo_root).resolve()
-    surfaces = [
-        s
-        for s in (
-            _project_files(engine, root, transform),
-            _configured_files(engine, root),
-        )
-        if s
-    ]
+    try:
+        surfaces = [
+            s
+            for s in (
+                _project_files(engine, root, transform),
+                _configured_files(engine, root),
+            )
+            if s
+        ]
+    except OSError:
+        return Revision(reason="project_files_unreadable")
     base = surfaces[0].root if surfaces else root
     if not any((folder / ".git").exists() for folder in (base, *base.parents)):
         return Revision(reason="not_a_repository")
@@ -412,6 +431,8 @@ def read_revision(
     if head is None or head.returncode not in (0, 1):
         return Revision(reason="git_unavailable")
     commit = head.stdout.strip() or None
+    if since is not None and since.commit != commit:
+        return Revision(reason="commit_changed")
     revision = Revision(commit=commit, reason=None if commit else "no_commit")
     if not _is_dbt(engine) and transform is None:
         revision.reason = revision.reason or "project_files_not_read"
@@ -419,9 +440,17 @@ def read_revision(
     if not surfaces:
         revision.reason = revision.reason or "no_project"
         return revision
+    tops = [_top(surface.root) for surface in surfaces]
+    if None in tops:
+        revision.reason = revision.reason or "git_unavailable"
+        return revision
+    if len(set(tops)) > 1:
+        # A project in a submodule, say: its commit does not hold the other files.
+        revision.reason = "several_repositories"
+        return revision
     found: set[str] = set()
-    for surface in surfaces:
-        uncommitted = _uncommitted(surface, commit)
+    for surface, top in zip(surfaces, tops, strict=True):
+        uncommitted = _uncommitted(surface, top or root, commit)
         if uncommitted is None:
             revision.reason = revision.reason or "git_unavailable"
             return revision
@@ -432,7 +461,16 @@ def read_revision(
     return revision
 
 
-def _uncommitted(surface: _Surface, commit: str | None) -> set[str] | None:
+def _top(folder: Path) -> Path | None:
+    """The working tree ``folder`` is in."""
+
+    done = _git(folder, "rev-parse", "--show-toplevel")
+    if done is None or done.returncode != 0:
+        return None
+    return Path(done.stdout.rstrip("\n")).resolve()
+
+
+def _uncommitted(surface: _Surface, top: Path, commit: str | None) -> set[str] | None:
     """The surface's files ``commit`` does not hold as they are, or ``None`` where
     ``git`` could not say. An ignored file on disk is untracked, so it counts."""
 
@@ -447,13 +485,16 @@ def _uncommitted(surface: _Surface, commit: str | None) -> set[str] | None:
         "--no-renames",
         "--no-ext-diff",
         "--ignore-submodules=all",
-        "--relative",
+        "--no-relative",
         "HEAD",
         "--",
         *surface.pathspecs,
     )
     if tracked is None or changed is None:
         return None
+    # Named from the top of the working tree, since `--relative` leaves out a configured
+    # folder beside the project (`macro-paths: ["../macros"]`).
+    changed = {_shown(top / name, surface.root) for name in changed}
     return (surface.present - tracked) | {p for p in changed if surface.counts(p)}
 
 

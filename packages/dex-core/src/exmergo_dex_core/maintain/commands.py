@@ -751,6 +751,7 @@ def snapshot(
                     "to give the grain and cardinality axes a baseline"
                 )
 
+    before = provenance_mod.read_revision(engine)
     transform_layer, semantic_layer, no_project = _read_layers(engine)
     if no_project is not None:
         warnings.append(
@@ -778,7 +779,7 @@ def snapshot(
             if engine.repo_root is not None
             else None
         ),
-        revision=provenance_mod.read_revision(engine, transform_layer),
+        revision=provenance_mod.read_revision(engine, transform_layer, since=before),
         configuration=configuration,
     )
     if values_free:

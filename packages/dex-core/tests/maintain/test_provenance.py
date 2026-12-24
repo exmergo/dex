@@ -18,6 +18,7 @@ from exmergo_dex_core import config as config_mod
 from exmergo_dex_core.config import DexConfig, load_config
 from exmergo_dex_core.engine import DexEngine
 from exmergo_dex_core.maintain import provenance
+from exmergo_dex_core.maintain.commit_history import git_env
 from exmergo_dex_core.maintain.provenance import (
     ConfigurationStamp,
     Revision,
@@ -49,6 +50,7 @@ def git(root: Path, *args: str) -> str:
         capture_output=True,
         text=True,
         check=True,
+        env=git_env(),  # a GIT_DIR the test run inherits must never be written to
     ).stdout.strip()
 
 
@@ -645,3 +647,93 @@ def test_another_project_format_is_judged_by_the_layer_it_was_read_through(tmp_p
     (root / "models" / "a.sql").write_text("select 4\n")
     (root / "models" / "b.sql").write_text("select 4\n")
     assert read_revision(built, layer).uncommitted_files == ["models/a.sql"]
+
+
+def test_a_configured_folder_beside_the_project_counts(tmp_path):
+    root = tmp_path / "r"
+    project(root / "analytics")
+    (root / "analytics" / "dbt_project.yml").write_text(
+        "name: shop\nprofile: shop\nmacro-paths: [../macros]\n"
+    )
+    (root / "macros").mkdir()
+    (root / "macros" / "m.sql").write_text("one\n")
+    git(root, "init", "-q")
+    commit_all(root)
+    assert uncommitted(root) == []
+    (root / "macros" / "m.sql").write_text("two\n")
+    assert uncommitted(root) == ["macros/m.sql"]
+    (root / "macros" / "m.sql").unlink()
+    assert uncommitted(root) == ["macros/m.sql"]
+
+
+def test_a_project_in_a_repository_of_its_own_is_not_vouched_for_by_one_commit(
+    tmp_path,
+):
+    root = tmp_path / "r"
+    inner = committed(root / "analytics")
+    (root / "cube.yml").write_text("cubes: []\n")
+    git(root, "init", "-q")
+    git(root, "add", "cube.yml")
+    git(root, "commit", "-qm", "outer")
+    config = DexConfig.model_validate(
+        {"semantic": {"vendor": "cube", "cube": {"files": ["cube.yml"]}}}
+    )
+    revision = read_revision(engine(root, config))
+    assert revision.commit == git(inner, "rev-parse", "HEAD")
+    assert revision.reason == "several_repositories"
+    assert compare_revision(revision, revision)["status"] == "unchecked"
+
+
+def test_a_folder_that_cannot_be_searched_is_a_reason_not_a_crash(
+    tmp_path, monkeypatch
+):
+    root = committed(tmp_path / "r")
+
+    def refused(*_args):
+        raise PermissionError("no")
+
+    monkeypatch.setattr(provenance, "_project_files", refused)
+    assert read_revision(engine(root)) == Revision(reason="project_files_unreadable")
+
+
+def test_a_commit_checked_out_while_the_project_was_read_is_not_recorded(
+    repo, monkeypatch
+):
+    from exmergo_dex_core.maintain import commands
+
+    real = commands._read_layers
+
+    def moving(*args, **kwargs):
+        layers = real(*args, **kwargs)
+        (repo.root / "README.md").write_text("moved\n")
+        commit_all(repo.root)
+        return layers
+
+    monkeypatch.setattr(commands, "_read_layers", moving)
+    revision = repo.snapshot()["data"]["baseline"]["revision"]
+    assert (revision["commit"], revision["reason"]) == (None, "commit_changed")
+
+
+def test_the_allowlist_decides_the_digest_of_a_mirror_served_read(tmp_path):
+    """The mirror is one file whatever was copied into it."""
+
+    def served(schemas: list[str]) -> str:
+        built = engine(
+            tmp_path,
+            DexConfig.model_validate(
+                {
+                    "connector": "motherduck",
+                    "motherduck": {
+                        "database": "d",
+                        "schemas": schemas,
+                        "read_from": "mirror",
+                    },
+                }
+            ),
+        )
+        built.serve_from_mirror(required=False)
+        assert built.config.connector == "duckdb"
+        return configuration_stamp(built).digest
+
+    assert served(["raw", "ops"]) == served(["ops", "raw"])
+    assert served(["raw", "ops"]) != served(["raw"])

@@ -3432,15 +3432,19 @@ out of `git` on purpose. The commit that stored `snapshot.json`, which
 `maintain diagnose` reads, is a different and later one.
 
 A field that cannot be read is `null` with a `reason`: `not_recorded`, `no_repo_root`,
-`not_a_repository`, `no_commit`, `git_unavailable`, `no_project`, or
+`not_a_repository`, `no_commit`, `git_unavailable`, `no_project`,
 `project_files_not_read` (a project format other than dbt, on a command that reads no
-project layer).
+project layer), `project_files_unreadable`, `several_repositories` (the dbt project and
+the other configured files are in different repositories, so one commit cannot stand for
+both) or `commit_changed` (another commit was checked out while the snapshot read the
+project).
 
 **The configuration** is a digest over two parts:
 
 - **`warehouse`**: the connector; the target's path, project, location, account, host,
   port, database, workgroup, cluster, region and named connection, profile or service;
-  MotherDuck's `read_from` and `mirror`; the source allowlist; and
+  MotherDuck's `read_from` and `mirror`; the source allowlist, MotherDuck's too where a
+  local mirror serves the read; and
   `maintain.grain_min_rows`. `--scope`, `--dataset`, `--project` and `--path` count as
   what they put in force for the command.
 - **`project`**: `project.format` and its options, `dbt_project_dir`, `semantic.vendor`
