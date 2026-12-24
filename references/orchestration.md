@@ -2183,10 +2183,10 @@ miss on a capture-time column (`high`) errors. The full report stays with
 Dex's own build through Dagster ("Building through Dagster on the dev target")
 defines none of these checks: `transform build --verify` verifies that build.
 
-### `dex_verify`, version 1
+### `dex_verify`, version 2
 
-`dex.dagster.verify` version 1, published as
-`exmergo_dex_core/schemas/dagster-verify.v1.json` and loaded with
+`dex.dagster.verify` version 2, published as
+`exmergo_dex_core/schemas/dagster-verify.v2.json` and loaded with
 `exmergo_dex_core.maintain.verify_codes.schema()`. Codes, counts and manifest
 identifiers; no free text. A finding's counts are copied only under the names
 the module lists (rows, keys, entities, seconds), so a minimum, a maximum or a
@@ -2194,12 +2194,17 @@ sampled value a finding holds never leaves.
 
 | Field | Holds |
 |---|---|
-| `schema`, `version` | `dex.dagster.verify`, `1` |
+| `schema`, `version` | `dex.dagster.verify`, `2` |
+| `relation` | Full live identifier of the judged model, or `null` for unchecked, inapplicable, unresolved or unsafe identifiers. Inspect `reason` for the cause. |
 | `model`, `column` | the model's label, and the column of a column-level claim |
 | `claim`, `kind`, `cadence` | the claim id, its kind, and `materialization` or `scheduled` |
 | `status`, `reason` | `passed`, `failed`, `not_applicable` or `unchecked`, and the code for the last two |
 | `findings` | per finding: its `code`, `severity`, the `columns` it names, a `reason` code where it states one (a missed deadline's `not_today`), `counts` and `ratios` |
 | `paradigm`, `lock_scope` | the connector's cost paradigm, and how far the store's spend lock reaches |
+
+The closed v1 schema remains available through `schema(1)`. Dispatch on
+`version` when reading historical results. Direct hosts can follow the
+[production verification guide](host-integration.md#check-production-from-a-host-application).
 
 ## Orchestration edits (`orchestration_yml`)
 

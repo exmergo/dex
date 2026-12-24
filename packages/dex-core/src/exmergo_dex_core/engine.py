@@ -1800,7 +1800,7 @@ class DexEngine:
     ) -> list[VerifyCheckCodes]:
         """:meth:`verify`, one entry of codes and counts per claim (#1728): the
         ``dex_verify`` entries the Dex Dagster component's asset checks write,
-        versioned as ``dex.dagster.verify`` 1.
+        versioned as ``dex.dagster.verify`` 2.
 
         Runs the classes ``cadence`` holds for ``claims``' models: the free
         ones read only metadata and free counts; the paid ones run on a billed

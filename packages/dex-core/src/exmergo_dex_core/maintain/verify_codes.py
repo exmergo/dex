@@ -4,8 +4,8 @@ The Dex Dagster component gives each model's asset a check per claim
 (:mod:`~exmergo_dex_core.verify_claims`). This module runs ``maintain verify``
 for a batch of those claims on the component's values-free engine, and reduces
 what it found to one :class:`VerifyCheckCodes` per claim: the ``dex_verify``
-entry each check result carries, versioned as ``dex.dagster.verify`` 1 and
-published as ``schemas/dagster-verify.v1.json``.
+entry each check result carries, versioned as ``dex.dagster.verify`` 2 and
+published as ``schemas/dagster-verify.v2.json``.
 
 - **Unmeasured never reads as passed.** A claim is ``passed`` only where verify
   measured it (a record, a compared count, a read relation) and found nothing;
@@ -60,10 +60,10 @@ __all__ = [
 ]
 
 SCHEMA: Literal["dex.dagster.verify"] = "dex.dagster.verify"
-VERSION: Literal[1] = 1
+VERSION: Literal[2] = 2
 
 #: The file the schema ships as, in ``exmergo_dex_core.schemas``.
-SCHEMA_RESOURCE = "dagster-verify.v1.json"
+SCHEMA_RESOURCE = "dagster-verify.v2.json"
 
 #: The command the verify statements are gated, admitted and ledgered under.
 COMMAND = "maintain verify"
@@ -197,12 +197,13 @@ class FindingCodes(Value):
 
 
 class VerifyCheckCodes(Value):
-    """One ``dex_verify`` entry: ``dex.dagster.verify``, version 1."""
+    """One ``dex_verify`` entry: ``dex.dagster.verify``, version 2."""
 
     model_config = Value.model_config | {"populate_by_name": True}
 
     schema_: Literal["dex.dagster.verify"] = Field(default=SCHEMA, alias="schema")
-    version: Literal[1] = VERSION
+    version: Literal[2] = VERSION
+    relation: Identifier | None
     model: Identifier
     claim: ClaimId
     kind: ClaimKind
@@ -249,7 +250,7 @@ def json_schema() -> dict[str, Any]:
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://github.com/exmergo/dex/schemas/" + SCHEMA_RESOURCE,
         **generated,
-        "title": "dex_verify, dex.dagster.verify version 1",
+        "title": "dex_verify, dex.dagster.verify version 2",
         "description": (
             "One Dex verify check on a dbt model's asset: the claim it checks, "
             "what maintain verify established about it, and the findings' codes "
@@ -259,13 +260,17 @@ def json_schema() -> dict[str, Any]:
     }
 
 
-def schema() -> dict[str, Any]:
+def schema(version: int = VERSION) -> dict[str, Any]:
     """The published JSON schema of one ``dex_verify`` entry."""
 
     import json
     from importlib import resources
 
-    text = resources.files("exmergo_dex_core.schemas").joinpath(SCHEMA_RESOURCE)
+    if version not in (1, VERSION):
+        raise ValueError(f"Unknown verify schema version {version}")
+    text = resources.files("exmergo_dex_core.schemas").joinpath(
+        f"dagster-verify.v{version}.json"
+    )
     return json.loads(text.read_text(encoding="utf-8"))
 
 
@@ -366,6 +371,7 @@ def verify_codes(
             )
     if failure is not None or result is None:
         return all_unchecked(failure or "unexpected_error")
+    evidence["relations"] = {m.lower(): r for m, r in result.model_relations.items()}
     current = evidence.get("claims")
     entries = [
         _entry(claim, CheckStatus.UNCHECKED, "claim_changed", (), common)
@@ -409,6 +415,7 @@ def _judge(
     cadence: Cadence,
     common: Mapping[str, Any],
 ) -> VerifyCheckCodes:
+    relation = evidence["relations"].get(claim.model.lower())
     findings = [f for f in result.findings if _about(f, claim)]
     if findings:
         return _entry(
@@ -417,9 +424,10 @@ def _judge(
             None,
             tuple(_finding_codes(f) for f in findings),
             common,
+            relation,
         )
     status, reason = _measured(claim, result, evidence, cadence)
-    return _entry(claim, status, reason, (), common)
+    return _entry(claim, status, reason, (), common, relation)
 
 
 def _about(finding: Any, claim: VerifyClaim) -> bool:
@@ -454,16 +462,11 @@ def _measured(
     column = (claim.column or "").lower()
     kind = claim.kind
     if kind is ClaimKind.RELATION:
-        from ..cache import match_identifier
-
-        relations = {
-            name.lower(): relation
-            for name, relation in (evidence.get("model_relations") or {}).items()
-        }
-        relation = relations.get(model)
-        if relation is None:
+        if model in evidence.get("ambiguous", ()):
+            return CheckStatus.UNCHECKED, "ambiguous"
+        if model not in evidence["relations"]:
             return CheckStatus.UNCHECKED, "no_relation_declared"
-        if match_identifier(relation, list(evidence.get("live") or [])):
+        if evidence["relations"][model] is not None:
             return CheckStatus.PASSED, None
         return CheckStatus.UNCHECKED, "outside_allowlist"
     if kind is ClaimKind.COLUMNS:
@@ -703,8 +706,19 @@ def _entry(
     reason: str | None,
     findings: tuple[FindingCodes, ...],
     common: Mapping[str, Any],
+    relation: str | None = None,
 ) -> VerifyCheckCodes:
+    if status in (CheckStatus.UNCHECKED, CheckStatus.NOT_APPLICABLE):
+        relation = None
+    elif relation is None:
+        reason = reason or "no_relation"
+    elif _identifier(relation) is None:
+        relation = None
+        reason = "invalid_identifier"
+    if status is CheckStatus.PASSED and relation is None:
+        status = CheckStatus.UNCHECKED
     return VerifyCheckCodes(
+        relation=relation,
         model=_identifier(claim.model) or "unmapped",
         claim=claim.claim,
         kind=claim.kind,

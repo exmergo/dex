@@ -299,6 +299,8 @@ definition changing.
 
 ## `maintain verify [<selector>]`: is the project right now
 
+Check `data.model_relations` for the full warehouse name behind each scoped model. A null match or absent entry cannot establish coverage.
+
 Needs no baseline. The classes of finding:
 
 - **Build status**: nodes that failed; nodes skipped because a parent failed

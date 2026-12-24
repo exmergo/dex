@@ -670,3 +670,67 @@ The engine does not implement admission policy. It reports what a plan contains,
 what it depends on, what the provider will enforce, and what a build established.
 Deciding what to do with that is the host's job, and run identity, freshness
 windows, and who is allowed to approve what are the host's to supply.
+
+## Check production from a host application
+
+Keep the artifact directory from one completed production dbt invocation immutable.
+Pass the directory containing its `manifest.json` as `artifacts` on every call.
+A shared `target/` can be overwritten by a development run. Claim IDs stay the
+same across deployments and the manifest can omit `target_name`. Compare each
+returned relation against the deployment you expect, independently of the manifest.
+
+Use a read-only warehouse identity. Include the production namespace and required
+inputs in the connector's source allowlist. Setting `prod` alone does not grant
+access. For example, a BigQuery host could bill one project and read another:
+
+```yaml
+connector: bigquery
+bigquery:
+  project: billing-project
+  datasets: [analytics-project.production]
+  location: US
+```
+
+For paid checks on billed connectors, have the operator commit a
+`budget.ceiling` and settle the daily session limit before unattended execution.
+BigQuery uses bytes. The example assumes confirmation is authorized within those
+limits. Use a configured project checkout as the working directory.
+
+```python
+import json
+from pathlib import Path
+
+from exmergo_dex_core.engine import DexEngine
+from exmergo_dex_core.verify_claims import Cadence, verify_claims
+
+artifacts = Path("/runs/production/123/target")
+expected = "analytics-project.production.stg_shipments"
+claims = [
+    c
+    for c in verify_claims(json.loads((artifacts / "manifest.json").read_text()))
+    if c.model == "stg_shipments"
+]
+if not claims:
+    raise RuntimeError("Missing production claims")
+
+for cadence in Cadence:
+    engine = DexEngine.from_repo(".", result_mode="values_free", confirmed=True)
+    for entry in engine.verify_codes(claims, cadence=cadence, artifacts=artifacts):
+        if entry.status == "not_applicable":
+            print(entry.claim, "nothing to judge", entry.reason)
+        elif entry.status == "unchecked" or entry.relation != expected:
+            raise RuntimeError((entry.claim, entry.reason, entry.relation))
+        elif entry.status == "failed":
+            raise RuntimeError((entry.claim, entry.findings))
+```
+
+`verify_codes` runs no dbt and closes its connection on return. Materialization
+checks use metadata and free counts. Scheduled checks include paid aggregates.
+An `unchecked` claim establishes no verdict. Inspect its reason, such as
+`no_committed_budget` or `outside_allowlist`. A missing relation can itself
+fail a claim. A null relation cannot establish production coverage. Check the
+expected claim set separately if your deployment requires specific declarations.
+
+For a full report, `maintain verify` uses the project's artifacts and reports
+`data.model_relations`. It can run dbt and remains unavailable in values-free
+mode. The CLI's `--target` remains development only.
