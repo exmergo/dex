@@ -7,6 +7,7 @@ answer over the files a baseline hashes, and a stub would only repeat our readin
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -413,7 +414,9 @@ def test_a_repository_named_in_the_environment_is_not_the_one_read(
 def test_reading_the_revision_writes_nothing(tmp_path):
     root = committed(tmp_path / "r")
     index = root / ".git" / "index"
-    (root / "models" / "a.sql").touch()  # a stale stat is what git would refresh
+    # A stale stat is what git would refresh. Set well in the past: a plain touch can
+    # land in the second git already recorded, where it sees nothing to do.
+    os.utime(root / "models" / "a.sql", (1_600_000_000, 1_600_000_000))
     before = index.read_bytes()
     assert uncommitted(root) == []
     assert index.read_bytes() == before
