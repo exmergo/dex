@@ -405,6 +405,12 @@ class DriftCode(StrEnum):
         "fall within 0 to 1 and may use the wrong scale.",
         ("identifier", "column"),
     )
+    DATE_FORMAT_MISMATCH = (
+        "date_format_mismatch",
+        "Declared facts and history",
+        "Non-null text is not a date in the column's declared format.",
+        ("identifier", "column"),
+    )
     POPULATION_CONTRADICTED = (
         "population_contradicted",
         "Declared facts and history",

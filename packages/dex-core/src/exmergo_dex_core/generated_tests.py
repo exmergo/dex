@@ -555,6 +555,44 @@ register(
     )
 )
 
+DATE_FORMAT = "dex_date_format"
+
+
+def _declared_date_formats(declaration: Any) -> list[Instance]:
+    """One column test per column declaring ``date_format`` (#2052): it fails
+    with the count of non-NULL values that are not a date in that format, as
+    ``maintain verify``'s ``date_format_mismatch`` does. The format is the
+    declaration's own text, whose case is part of it, so it goes into the claim
+    as written."""
+
+    out: list[Instance] = []
+    for name, column in (getattr(declaration, "columns", None) or {}).items():
+        stated = getattr(column, "date_format", None)
+        if stated is None:
+            continue
+        out.append(
+            Instance(
+                column=str(name),
+                field="date_format",
+                columns=(str(name),),
+                params={"check": DATE_FORMAT, "format": [stated]},
+                arguments={"format": stated},
+            )
+        )
+    return out
+
+
+register(
+    GeneratedTestKind(
+        DATE_FORMAT,
+        EVERY_RUN,
+        _declared_date_formats,
+        macro=DATE_FORMAT,
+        dialects=ALL_CONNECTORS,
+        named_by_claim=True,
+    )
+)
+
 JOIN_COVERAGE = "dex_join_coverage"
 
 

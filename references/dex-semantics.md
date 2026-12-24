@@ -123,6 +123,7 @@ leaves the warehouse):
 | `population.parent` | `parent_population_missing` and `parent_population_unexpected`, as distinct-key counts |
 | `range` with a minimum or maximum | `range_out_of_bounds`, with the violating row count |
 | `unit: fraction` or `percent` | `unit_out_of_range`, with the observed range |
+| `date_format` on a text column | `date_format_mismatch`, with the count of values that are not dates written that way |
 | `additivity: additive` on a running total | `additivity_contradicted` |
 | `not_future` on a time column | `future_values`, with the count of rows later than the warehouse's clock |
 | `history` on a snapshot-derived model | the temporal contract findings, as entity counts |

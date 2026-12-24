@@ -10,6 +10,9 @@ relation dbt built, with one aggregate statement per relation:
   ``unit_out_of_range``. The first is arithmetic; the second is a diagnostic,
   since a column of genuinely small percentages lands there too, and the
   finding says so rather than calling it proof.
+- **Date format** (#2052). A non-NULL value of a text column that is not a date
+  in its declared ``date_format``, an impossible date included, is
+  ``date_format_mismatch``, stated as a count and never as the text.
 - **Additivity.** A column declared ``additive`` that the cumulative detector
   (:mod:`~..explore.cumulative`) reads as a running total is
   ``additivity_contradicted``: summing it multiplies the true value, which is
@@ -52,6 +55,8 @@ from pathlib import Path
 from typing import Any
 
 from ..cache import match_identifier
+from ..date_formats import accepts as holds_text
+from ..date_formats import mismatch, read_format
 from ..dbt_project import manifest_node_label, strip_relation_quoting
 from ..guards.pii_meta import entry_meta
 from ..ranges import Bounds, read_bounds
@@ -65,6 +70,7 @@ from .drift_codes import DriftCode
 CLASSES = (
     "range",
     "unit",
+    "date_format",
     "additivity",
     "population",
     "parent_population",
@@ -76,6 +82,10 @@ CLASSES = (
 #: The units this module can check. Anything else (``currency:EUR``, ``count``,
 #: a plain unit) has no range to check against.
 _CHECKED_UNITS = frozenset({"fraction", "percent"})
+
+#: The classes the one aggregate statement measures, so an empty relation or a
+#: refused statement leaves each of them unmeasured.
+_AGGREGATE_CLASSES = ("range", "unit", "date_format", "population")
 
 #: How many of a filter's values a finding names before counting the rest.
 _VALUES_SHOWN = 5
@@ -135,6 +145,9 @@ class DeclaredModel:
     relation: str
     ranges: tuple[tuple[str, Bounds | None], ...] = ()
     units: tuple[tuple[str, str], ...] = ()
+    #: (column, format) per declared ``date_format`` (#2052), the format ``None``
+    #: where the YAML states one dex cannot read.
+    date_formats: tuple[tuple[str, str | None], ...] = ()
     additive: tuple[str, ...] = ()
     filters: tuple[PopulationRule, ...] = ()
     grain: tuple[str, ...] = ()
@@ -155,6 +168,7 @@ class DeclaredModel:
             {
                 "range": self.ranges,
                 "unit": self.units,
+                "date_format": self.date_formats,
                 "additivity": self.additive,
                 "population": self.filters,
                 "parent_population": self.parent is not None
@@ -249,7 +263,17 @@ def plan(
         declared = _read(node)
         if declared is None:
             continue
-        ranges, units, additive, filters, grain, roles, types, stated_parent = declared
+        (
+            ranges,
+            units,
+            formats,
+            additive,
+            filters,
+            grain,
+            roles,
+            types,
+            stated_parent,
+        ) = declared
         parent = (
             ParentRule(
                 model=stated_parent[0],
@@ -274,6 +298,7 @@ def plan(
         if not (
             ranges
             or units
+            or formats
             or additive
             or filters
             or grain
@@ -290,6 +315,7 @@ def plan(
                 relation=strip_relation_quoting(relation),
                 ranges=ranges,
                 units=units,
+                date_formats=formats,
                 additive=additive,
                 filters=filters,
                 grain=grain,
@@ -310,6 +336,7 @@ def _read(node: dict[str, Any]):
     model_dex = model_dex if isinstance(model_dex, dict) else {}
     ranges = []
     units: list[tuple[str, str]] = []
+    formats: list[tuple[str, str | None]] = []
     additive: list[str] = []
     roles: list[tuple[str, str]] = []
     types: list[tuple[str, str]] = []
@@ -330,6 +357,8 @@ def _read(node: dict[str, Any]):
         unit = dex.get("unit")
         if isinstance(unit, str) and unit.strip().lower() in _CHECKED_UNITS:
             units.append((name, unit.strip().lower()))
+        if dex.get("date_format") is not None:
+            formats.append((name, read_format(dex["date_format"])))
         if dex.get("additivity") == "additive":
             additive.append(name)
         if isinstance(dex.get("role"), str):
@@ -366,6 +395,7 @@ def _read(node: dict[str, Any]):
     return (
         tuple(ranges),
         tuple(units),
+        tuple(formats),
         tuple(additive),
         tuple(filters),
         grain_columns,
@@ -428,6 +458,7 @@ class _Probe:
     aggregate_sql: str | None = None
     ranges: list[tuple[int, str]] = field(default_factory=list)
     units: list[tuple[int, str, str, str | None]] = field(default_factory=list)
+    date_formats: list[tuple[int, str, str]] = field(default_factory=list)
     filters: list[tuple[int, PopulationRule, str]] = field(default_factory=list)
     grain: list[str] | None = None
     cumulative: Any = None
@@ -749,6 +780,32 @@ def _probe(
             )
         probe.units.append((index, column, unit, data_type))
 
+    for index, (column, stated) in enumerate(model.date_formats):
+        if stated is None:
+            prepared.notes.append(
+                f"the declared date_format of {model.model}.{column} was not checked: "
+                "it is not a format dex supports"
+            )
+            continue
+        resolved = resolve(column)
+        if resolved is None:
+            missing.setdefault("date_format", []).append(column)
+            continue
+        spelled, data_type = resolved
+        if data_type is not None and not holds_text(data_type):
+            prepared.notes.append(
+                f"the declared date_format of {model.model}.{column} was not checked: "
+                f"the column is {data_type}, not text"
+            )
+            continue
+        q = _quote(spelled)
+        # The rows dex_date_format fails with, by the same comparison.
+        parts.append(
+            f"COUNT({q}) AS dex_fmt_n_{index}, "
+            f"COUNT(CASE WHEN {mismatch(q, stated)} THEN 1 END) AS dex_fmt_{index}"
+        )
+        probe.date_formats.append((index, column, stated))
+
     for index, rule in enumerate(model.filters):
         resolved = resolve(rule.column)
         if resolved is None:
@@ -809,7 +866,13 @@ def _probe(
             )
         )
 
-    if probe.ranges or probe.units or probe.filters or probe.grain:
+    if (
+        probe.ranges
+        or probe.units
+        or probe.date_formats
+        or probe.filters
+        or probe.grain
+    ):
         sql = f"SELECT {', '.join(parts)} FROM {_quote_relation(identifier)}"  # noqa: S608
         probe.aggregate_sql = assert_select_only(
             _transpile(sql, dialect), dialect=dialect
@@ -834,17 +897,14 @@ def _probe(
                 dialect=dialect,
             )
 
-    for finding_class in ("unit", "population", "range"):
-        if (
-            model.declares(finding_class)
-            and not (
-                {
-                    "unit": probe.units,
-                    "range": probe.ranges,
-                    "population": probe.filters,
-                }[finding_class]
-            )
-        ):
+    probed = {
+        "range": probe.ranges,
+        "unit": probe.units,
+        "date_format": probe.date_formats,
+        "population": probe.filters,
+    }
+    for finding_class in _AGGREGATE_CLASSES:
+        if model.declares(finding_class) and not probed[finding_class]:
             prepared.dropped[finding_class].append(
                 f"{model.model}: no declared column could be measured"
             )
@@ -1269,6 +1329,7 @@ def nothing_declared(finding_class: str, where: str) -> str:
     return {
         "range": f"no model {where} declares a range",
         "unit": f"no model {where} declares a column's unit as fraction or percent",
+        "date_format": f"no model {where} declares a column's date_format",
         "additivity": f"no model {where} declares a column additive",
         "population": (
             f"no model {where} declares population filters with includes or excludes"
@@ -1361,7 +1422,7 @@ def findings(
                     result.grain_coverage.append(
                         _grain_record(model, probe.grain, "unchecked", "refused")
                     )
-                for finding_class in ("unit", "population", "range"):
+                for finding_class in _AGGREGATE_CLASSES:
                     if probe.model.declares(finding_class):
                         prepared.dropped[finding_class].append(reason)
             else:
@@ -1880,7 +1941,7 @@ def _judge_aggregate(
             f"the declared facts on {model} were not checked: the built relation "
             "has no rows, so there is nothing for a declaration to be wrong about yet"
         )
-        for finding_class in ("unit", "population", "range"):
+        for finding_class in _AGGREGATE_CLASSES:
             if probe.model.declares(finding_class):
                 prepared.dropped[finding_class].append(reason)
         return
@@ -1961,6 +2022,25 @@ def _judge_aggregate(
         )
     if unit_checked:
         checked["unit"] += 1
+
+    format_checked = False
+    for index, column, stated in probe.date_formats:
+        non_null = int(row.get(f"dex_fmt_n_{index}") or 0)
+        if non_null == 0:
+            result.notes.append(
+                f"the declared date_format of {model}.{column} was not checked: the "
+                "column holds no non-NULL value"
+            )
+            continue
+        format_checked = True
+        result.measured.add((model, "date_format", column.lower()))
+        mismatched = int(row.get(f"dex_fmt_{index}") or 0)
+        if mismatched:
+            result.findings.append(
+                _date_format_finding(model, column, stated, mismatched, non_null)
+            )
+    if format_checked:
+        checked["date_format"] += 1
 
     population_checked = False
     for index, rule, _column in probe.filters:
@@ -2052,6 +2132,33 @@ def _unit_finding(
         severity="medium",
         detail=detail,
         data=data,
+    )
+
+
+def _date_format_finding(
+    model: str, column: str, stated: str, mismatched: int, non_null: int
+) -> DriftFinding:
+    """A count and the declared format, never the text that failed (#2052)."""
+
+    return DriftFinding.builtin(
+        axis="declaration",
+        code=DriftCode.DATE_FORMAT_MISMATCH,
+        identifier=model,
+        column=column,
+        severity="medium",
+        detail=(
+            f"'{model}.{column}' is declared as dates written {stated}, but "
+            f"{mismatched} of its {non_null} non-NULL value(s) are not: the text has "
+            "another shape, or names a date the calendar does not have. A cast to a "
+            "date fails on those rows or returns NULL"
+        ),
+        data={
+            "model": model,
+            "column": column,
+            "declared_format": stated,
+            "non_null_count": non_null,
+            "mismatched_rows": mismatched,
+        },
     )
 
 

@@ -2432,6 +2432,7 @@ _DECLINED = object()
 _FACT_FIELDS = (
     ("range", "ranges", ()),
     ("unit", "units", ()),
+    ("date_format", "date_formats", ()),
     ("additivity", "additive", ()),
     ("population", "filters", ()),
     ("parent_population", "parent", None),

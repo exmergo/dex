@@ -991,6 +991,8 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      a higher-ranked source displaced; #1223). Declared facts, checked with
                                      aggregate-only statements: unit_out_of_range (a fraction outside
                                      0..1, a percent wholly inside it, with the observed min and max),
+                                     date_format_mismatch (text that is not a date in its declared
+                                     format, as a count; #2052),
                                      additivity_contradicted (an additive column the cumulative
                                      detector reads as a running total), population_contradicted (an
                                      excluded value still present, as a count), parent_population_missing
@@ -1841,7 +1843,17 @@ default, or a filter or operator after it is refused. A key naming a location
   a boolean, a date or time) is checked by neither. A column declared
   `unit: percent` renders nothing, `not_rendered` with `reason: heuristic_only`,
   because `maintain verify`'s percent rule (every value within 0 to 1) is a
-  question correct small percentages also raise. It renders
+  question correct small percentages also raise. It renders `dex_date_format`
+  (#2052) under each text column declaring `date_format`, tagged `dex_every_run`
+  and named by its claim, on every connector, with `format` as its argument: it
+  fails with the count of non-NULL values that are not a date written that way,
+  which equals `date_format_mismatch`'s `mismatched_rows`. Neither side calls a
+  warehouse's date parser, so an impossible date, a one-digit month and
+  surrounding space fail alike everywhere. An unsupported format, or a column
+  known not to hold text, is refused; a type the plan cannot read is a warning.
+  A listed `dex_date_format` whose claim the declared format no longer gives is
+  `retired`, or kept `stale`, `reason: date_format_changed`, with `kept`, as a
+  changed freshness is below. It renders
   `dex_join_coverage` (#1456) on the model entry for each INNER join a
   `references` requires (a key column declaring a `references` that names the
   joined model, read by `maintain verify`'s own `join_policy`), tagged
@@ -2594,7 +2606,8 @@ default, or a filter or operator after it is refused. A key naming a location
   key elsewhere still ranks on its counts.
 
   **Declared facts.** The sweep checks what each built model's declaration
-  says (#496): `unit_out_of_range`, `additivity_contradicted` and
+  says (#496): `unit_out_of_range`, `date_format_mismatch` (#2052),
+  `additivity_contradicted` and
   `population_contradicted`, exactly as `maintain verify` reports them, plus a
   declared grain no `unique` test in the build already checks (a composite
   grain always), reported as `grain_broken` with `source: declaration`. A
@@ -3803,6 +3816,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Declared facts and history | `additivity_contradicted` | A declared additive measure behaves like a balance or running total. | `identifier`, `column` |
 | Declared facts and history | `range_out_of_bounds` | Non-null rows fall outside a declared range. | `identifier`, `column` |
 | Declared facts and history | `unit_out_of_range` | A fraction falls outside 0 to 1, or all observed percentages fall within 0 to 1 and may use the wrong scale. | `identifier`, `column` |
+| Declared facts and history | `date_format_mismatch` | Non-null text is not a date in the column's declared format. | `identifier`, `column` |
 | Declared facts and history | `population_contradicted` | Rows violate a declared population filter. | `identifier`, `column`, `data.includes`, `data.excludes` |
 | Declared facts and history | `parent_population_missing` | Expected parent keys are absent from the model. | `identifier` |
 | Declared facts and history | `parent_population_unexpected` | Model keys are absent from the declared parent. | `identifier` |

@@ -1684,6 +1684,7 @@ def test_verify_reports_a_compile_failure_first_and_suppresses_the_rest(
         "join_contract",
         "unit",
         "additivity",
+        "date_format",
         "range",
         "population",
         "parent_population",

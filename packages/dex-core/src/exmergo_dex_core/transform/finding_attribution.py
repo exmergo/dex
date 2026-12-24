@@ -76,6 +76,7 @@ _AXIS_CLASSES: dict[str, frozenset[str]] = {
         {
             "range",
             "unit",
+            "date_format",
             "additivity",
             "population",
             "parent_population",
@@ -92,6 +93,7 @@ _AXIS_CLASSES: dict[str, frozenset[str]] = {
 _CODE_CLASSES: tuple[tuple[str, frozenset[str]], ...] = (
     ("range_out_of_bounds", frozenset({"range"})),
     ("unit_out_of_range", frozenset({"unit"})),
+    ("date_format_mismatch", frozenset({"date_format"})),
     ("additivity_contradicted", frozenset({"additivity"})),
     ("population_contradicted", frozenset({"population"})),
     ("population_delta", frozenset()),

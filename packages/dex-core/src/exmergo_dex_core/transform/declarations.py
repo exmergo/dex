@@ -46,6 +46,8 @@ import yaml
 
 from .. import generated_tests as gt
 from .. import model_versions as mv
+from ..date_formats import accepts as holds_text
+from ..date_formats import parse_format, read_format
 from ..dbt_project import DbtProjectView
 from ..guards.pii_meta import entry_meta
 from ..ranges import read_bounds
@@ -917,6 +919,8 @@ def _check(
             )
     warnings.extend(_check_not_future(declaration, files, sql_path, cache))
 
+    warnings.extend(_check_date_formats(declaration, files, sql_path, cache))
+
     if declaration.population is not None:
         _check_filters(model, declaration.population, cache, pii_overrides)
         parent = declaration.population.parent
@@ -947,6 +951,85 @@ def _check(
     declared_columns = _declared_column_roles(files, declaration.model)
     declared_columns.update(name.lower() for name in declaration.columns)
     warnings.extend(_partial_intent(declaration, produced, declared_columns))
+    return warnings
+
+
+def states_date_format(declaration: Declaration, files: Mapping[str, str]) -> bool:
+    """Whether the declaration, or the YAML it is merged into, gives a column a
+    ``date_format`` (#2052), whose type check reads the exploration cache."""
+
+    from .drafting import read_declared
+
+    if any(c.date_format is not None for c in declaration.columns.values()):
+        return True
+    labels = [label for label, _ in _partition_sql_paths(declaration.model, files, "")]
+    return any(
+        "date_format" in fields
+        for label in labels
+        for fields in (read_declared(files, label).get("columns") or {}).values()
+    )
+
+
+def _check_date_formats(
+    declaration: Declaration, files: Mapping[str, str], sql_path: str, cache: Any
+) -> list[str]:
+    """Refuse a ``date_format`` (#2052) on a column known not to hold text, and
+    say so where the type cannot be read. Checked as the plan leaves the
+    project: this declaration's format over the one the YAML already states,
+    against each version's SQL."""
+
+    from sqlglot import exp
+
+    from .drafting import read_declared
+    from .partition_window import _projection, time_column_type
+
+    warnings: list[str] = []
+    model = declaration.model
+    shared = mv.lookup(mv.cached_version_map(files), model)
+    for label, path in _partition_sql_paths(model, files, sql_path):
+        stated: dict[str, tuple[str, Any]] = {
+            name.lower(): (name, fields.get("date_format"))
+            for name, fields in (
+                read_declared(files, label).get("columns") or {}
+            ).items()
+        }
+        for name, column in declaration.columns.items():
+            if shared and label not in mv.column_versions(shared.entry, name):
+                # The version excludes this column or supplies its own entry.
+                continue
+            if column.date_format is not None:
+                stated[name.lower()] = (name, column.date_format)
+        for name, value in stated.values():
+            if value is None:
+                continue
+            try:
+                parse_format(value)
+            except ValueError as exc:
+                raise DeclarationError(
+                    f"'{label}.{name}' states a date_format dex cannot check: {exc}"
+                ) from exc
+            projection = _projection(files.get(path) or "", name)
+            inner = projection.this if isinstance(projection, exp.Alias) else projection
+            if isinstance(inner, exp.Literal) and inner.is_string:
+                continue
+            data_type, source = time_column_type(files, label, path, name, cache)
+            if data_type is not None and holds_text(data_type):
+                continue
+            # The model's own profile is of its last build, which an edited
+            # SELECT may no longer match: it can clear a type, not refuse one.
+            if data_type is None or source.endswith("profile of the model"):
+                warnings.append(
+                    f"'{label}.{name}' declares a date_format, and its type could "
+                    "not be confirmed as text from the plan; the format applies to "
+                    "text only, so on another type its test errors and `maintain "
+                    "verify` reports it not checked"
+                )
+                continue
+            raise DeclarationError(
+                f"'{label}.{name}' declares a date_format, but {source} gives it "
+                f"the type {data_type}; a date_format states how text is written, so "
+                "declare it on the text column, before the cast, or leave it out"
+            )
     return warnings
 
 
@@ -2316,8 +2399,10 @@ def _stale_note(row: Mapping[str, Any]) -> str:
     if row.get("status") == "retired":
         what = {
             gt.FRESHNESS: "lag",
+            gt.CONTINUITY: "grain or `by` columns",
+            gt.DATE_FORMAT: "date format",
             gt.NOT_FUTURE: "time zone or tolerance",
-        }.get(row["test"], "grain or `by` columns")
+        }[row["test"]]
         return (
             f"'{row['model']}.{row['column']}': this plan removes the {row['test']} "
             f"test with claim {row['claim']}, which held the column to its old "
@@ -2334,18 +2419,24 @@ def _stale_note(row: Mapping[str, Any]) -> str:
         )
     kept = row.get("kept")
     if kept in _KEPT_NOTES and row["test"] in _STALE_REASONS:
-        what = (
-            "freshness it no longer declares (its max_lag changed, or was dropped "
-            "for a deadline); it "
-            "still holds the column to the old lag"
-            if row["test"] == gt.FRESHNESS
-            else "not_future it no longer declares (its time zone or its tolerance "
-            "changed); it still holds the column to the old limit"
-            if row["test"] == gt.NOT_FUTURE
-            else "continuity it no longer declares (its grain or its `by` columns "
-            "changed); it still "
-            "searches the old buckets"
-        )
+        what = {
+            gt.FRESHNESS: (
+                "freshness it no longer declares (its max_lag changed, or was "
+                "dropped for a deadline); it still holds the column to the old lag"
+            ),
+            gt.CONTINUITY: (
+                "continuity it no longer declares (its grain or its `by` columns "
+                "changed); it still searches the old buckets"
+            ),
+            gt.DATE_FORMAT: (
+                "date_format it no longer declares; it still holds the column to "
+                "the old format"
+            ),
+            gt.NOT_FUTURE: (
+                "not_future it no longer declares (its time zone or its tolerance "
+                "changed); it still holds the column to the old limit"
+            ),
+        }[row["test"]]
         return (
             f"'{row['model']}.{row['column']}' lists a {row['test']} test (claim "
             f"{row['claim']}) for a {what}. {_KEPT_NOTES[kept][0].upper()}"
@@ -2371,6 +2462,12 @@ def _stale_note(row: Mapping[str, Any]) -> str:
             f"{row['claim']}) for a continuity it no longer declares (its grain or "
             "its `by` columns changed); it still searches the old buckets, so "
             "remove it from the YAML"
+        )
+    if row["test"] == gt.DATE_FORMAT:
+        return (
+            f"'{row['model']}.{row['column']}' lists a {gt.DATE_FORMAT} test (claim "
+            f"{row['claim']}) for a date_format it no longer declares; it still "
+            "holds the column to the old format, so remove it from the YAML"
         )
     if row["test"] == gt.TEMPORAL_CONTRACT:
         return (
@@ -2526,6 +2623,7 @@ _STALE_REASONS: Mapping[str, tuple[str, str]] = {
     gt.RANGE: ("range_changed", gt.EVERY_RUN),
     gt.FRESHNESS: ("freshness_changed", gt.EVERY_RUN),
     gt.CONTINUITY: ("continuity_changed", gt.SCHEDULED),
+    gt.DATE_FORMAT: ("date_format_changed", gt.EVERY_RUN),
     gt.NOT_FUTURE: ("not_future_changed", gt.EVERY_RUN),
 }
 
@@ -2540,7 +2638,8 @@ def _stale_column_tests(
     """The ``test`` tests a column lists whose claim the declaration no longer
     gives: a ``dex_freshness`` whose ``max_lag`` changed (#1460), a
     ``dex_continuity`` whose grain or ``by`` changed (#1461), a
-    ``dex_not_future`` whose zone or tolerance changed (#2053), so the test still
+    ``dex_date_format`` whose format changed (#2052), a ``dex_not_future``
+    whose zone or tolerance changed (#2053), so the test still
     holds the column to the old fact. Each is a ``data.generated_tests`` row
     with ``status: stale``, a ``reason`` and the kind's cadence
     (:data:`_STALE_REASONS`). Only the
@@ -2600,9 +2699,10 @@ def _retire_stale_column_tests(
     """``text`` with each stale ``rows`` test Dex can provably replace taken
     out, and the rows as they then stand (#1551).
 
-    A stale ``dex_freshness`` or ``dex_continuity`` still runs as written, so a
-    loosened lag keeps failing the build on the old one. It is retired, in the
-    same ``schema_yml`` edit that renders its replacement, only where both hold:
+    A stale ``dex_freshness``, ``dex_continuity`` or ``dex_date_format`` still
+    runs as written, so a loosened lag keeps failing the build on the old one. It
+    is retired, in the same ``schema_yml`` edit that renders its replacement, only
+    where both hold:
 
     - it is exactly the test Dex renders, claim and all: a claim and nothing
       else Dex would not write, so it is Dex's and nobody configured it;
@@ -2723,7 +2823,9 @@ def _is_exact_render(
     if claim is None or not isinstance(test, Mapping) or len(test) != 1:
         return False
     body = test.get(name)
-    if not isinstance(body, Mapping) or set(body) - {"arguments", "config", "name"}:
+    named = f"{name}_{claim}" if name in (gt.RANGE, gt.DATE_FORMAT) else None
+    allowed = {"arguments", "config"} | ({"name"} if named else set())
+    if not isinstance(body, Mapping) or set(body) - allowed:
         return False
     arguments = body.get("arguments")
     if arguments is not None and not isinstance(arguments, Mapping):
@@ -2735,18 +2837,18 @@ def _is_exact_render(
         cadence=cadence,
         claim=claim,
         arguments=arguments or None,
-        test_name=f"{name}_{claim}" if name == gt.RANGE else None,
+        test_name=named,
     )
 
 
 def _claims_for_arguments(
     name: str, model: str, column: str, arguments: Mapping[str, Any]
 ) -> set[str]:
-    """Every claim id Dex derives for a ``dex_freshness`` or ``dex_continuity``
-    rendered with ``arguments`` on ``column``: under the model's label and, for
-    a version, under the shared entry's name it may have carried the test from;
-    for freshness under either basis, which is in the claim and not the
-    arguments. Empty where the arguments are not a shape Dex renders."""
+    """Every claim id Dex derives for a ``dex_freshness``, ``dex_continuity`` or
+    ``dex_date_format`` rendered with ``arguments`` on ``column``: under the
+    model's label and, for a version, under the shared entry's name it may have
+    carried the test from; for freshness under either basis, which is in the claim
+    and not the arguments. Empty where the arguments are not a shape Dex renders."""
 
     labels = {model, mv.split_label(model)[0]}
     out: set[str] = set()
@@ -2806,6 +2908,16 @@ def _claims_for_arguments(
                         "grain": grain,
                         "by": sorted(key.lower() for key in by),
                     },
+                )
+            )
+    elif name == gt.DATE_FORMAT:
+        stated = read_format(arguments.get("format"))
+        if stated is None or set(arguments) != {"format"}:
+            return out
+        for label in labels:
+            out.add(
+                claim_id(
+                    label, "date_format", [column], {"check": name, "format": [stated]}
                 )
             )
     return out
@@ -3279,6 +3391,7 @@ def _rendered_columns(
                 ("aggregation", column.aggregation),
                 ("additivity", column.additivity),
                 ("unit", column.unit),
+                ("date_format", column.date_format),
                 ("references", column.references),
             )
             if value is not None

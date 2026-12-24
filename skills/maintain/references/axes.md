@@ -496,6 +496,11 @@ Needs no baseline. The classes of finding:
     outside 0 to 1, or declared `percent` whose values all sit within 0 to 1.
     States the observed `min` and `max`; the second case is a question, not
     proof, since genuinely small percentages land there too.
+  - `date_format_mismatch` (medium): a text column declaring a `date_format`
+    with non-NULL values that are not a date written that way, an impossible
+    date (`2026-02-30`) included. States `mismatched_rows` and
+    `non_null_count`, never the text. NULLs do not count. A column that is not
+    text, or holds only NULLs, is named in a note and is not checked.
   - `additivity_contradicted` (medium): a column declared `additive` that the
     cumulative detector reads as a running total. The probe orders by the
     declaration's own entity and time columns (a composite grain, or the

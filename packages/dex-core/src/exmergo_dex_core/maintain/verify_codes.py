@@ -105,6 +105,8 @@ COUNTS = frozenset(
         "null_rows",
         "non_null_count",
         "out_of_range_rows",
+        # date formats
+        "mismatched_rows",
         # freshness
         "rows",
         "lag_seconds",
@@ -149,6 +151,7 @@ CODE_KINDS: Mapping[str, ClaimKind] = {
     "grain_broken": ClaimKind.GRAIN,
     "range_out_of_bounds": ClaimKind.RANGE,
     "unit_out_of_range": ClaimKind.UNIT,
+    "date_format_mismatch": ClaimKind.DATE_FORMAT,
     "additivity_contradicted": ClaimKind.ADDITIVITY,
     "population_contradicted": ClaimKind.POPULATION_FILTER,
     "parent_population_missing": ClaimKind.POPULATION_PARENT,
@@ -542,6 +545,7 @@ def _measured(
     if kind in (
         ClaimKind.RANGE,
         ClaimKind.UNIT,
+        ClaimKind.DATE_FORMAT,
         ClaimKind.ADDITIVITY,
         ClaimKind.POPULATION_FILTER,
     ):

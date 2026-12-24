@@ -489,7 +489,7 @@ def _uncommitted(surface: _Surface, top: Path, commit: str | None) -> set[str] |
     changed = _listed(
         surface.root,
         "diff",
-        "--name-only",
+        "--numstat",
         "-z",
         "--no-renames",
         "--no-ext-diff",
@@ -503,7 +503,9 @@ def _uncommitted(surface: _Surface, top: Path, commit: str | None) -> set[str] |
         return None
     # Named from the top of the working tree, since `--relative` leaves out a configured
     # folder beside the project (`macro-paths: ["../macros"]`).
-    changed = {_shown(top / name, surface.root) for name in changed}
+    # Counts rather than names only: with the index left as it is, a file whose time
+    # moved and whose content did not is still listed by name, and has no counts.
+    changed = {_shown(top / row.split("\t", 2)[2], surface.root) for row in changed}
     return (surface.present - tracked) | {p for p in changed if surface.counts(p)}
 
 
@@ -627,6 +629,10 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str] | None:
                 "--literal-pathspecs",
                 "-c",
                 "core.fsmonitor=false",
+                # `git diff` rewrites the index over a stale time, even with optional
+                # locks off.
+                "-c",
+                "diff.autoRefreshIndex=false",
                 *args,
             ],
             capture_output=True,
