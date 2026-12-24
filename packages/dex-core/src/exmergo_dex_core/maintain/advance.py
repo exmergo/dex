@@ -180,15 +180,13 @@ class Parts:
         if part is None:
             return False
         kind, name = part
-        return (
-            name
-            in {
-                "relation": self.relations,
-                "model": self.models,
-                "definition": self.definitions,
-                "orchestration_definition": self.files,
-            }[kind]
-        )
+        held: dict[PartKind, set[Any]] = {
+            "relation": self.relations,
+            "model": self.models,
+            "definition": self.definitions,
+            "orchestration_definition": self.files,
+        }
+        return name in held[kind]
 
     def add(self, finding: DriftFinding) -> None:
         part = part_of(finding)
@@ -616,7 +614,9 @@ def accepted_scanned(
             if join is None or join.orphan_fraction is None:
                 return True
             return join.orphan_fraction >= (data.get("orphan_fraction_after") or 0.0)
-        check = new_counts.get((data.get("semantic_model"), data.get("dimension")))
+        check = new_counts.get(
+            (str(data.get("semantic_model")), str(data.get("dimension")))
+        )
         return check is None or not _count_moved(
             check, data.get("distinct_after", check.baseline_distinct)
         )
@@ -647,8 +647,8 @@ def accepted_scanned(
                     column=key[0],
                     detail=f"{key[0]} on {identifier} is no longer unique",
                 )
-    for key, rel in old_joins.items():
-        fresh = new_joins.get(key)
+    for pair, rel in old_joins.items():
+        fresh = new_joins.get(pair)
         if (
             rel.from_dataset in relations
             and rel.orphan_fraction is not None
