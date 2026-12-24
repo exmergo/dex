@@ -3525,7 +3525,8 @@ rebuilt.
 Dex writes the whole rename or none of it. Where it cannot, the proposal is advisory
 with `reason_code: rename_not_placed` and the reason in `action`, and neither half is
 planned as a drop or an add. That happens where a model joins another input that has,
-or may have, a column of the old name, where the new name is already taken, where a
+or may have, a column of the old name, or uses it in `USING`, where the new name is
+already taken, where a source does not say which database and schema it is in, where a
 `config()`, a macro argument or a computed semantic expression names the column as
 text, where a Python model or an installed package's model reads it, and in a native
 semantic layer.
@@ -3552,6 +3553,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | `needs` | `reason_code` | Meaning |
 |---|---|---|
 | `decision` | `rename_unconfirmed` | A dropped column may have been renamed. Confirm it with `--rename`, or treat it as a drop and an add. |
+| `decision` | `renamed_column_not_read` | The rename is confirmed, and the project names neither the old column nor the new one. Decide whether it should read it. |
 | `decision` | `relation_unmodeled` | A new relation appeared. Decide whether it enters the project. |
 | `decision` | `relation_gone` | A relation the project or its semantic layer reads is gone. Repoint or retire what reads it. |
 | `decision` | `orphan_unconfirmed` | Nothing declares the relation any more. Confirm nothing reads it before dropping it. |
@@ -3572,7 +3574,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | `edit` | `model_not_found` | Dex found no staging model it can edit for the relation. |
 | `edit` | `model_not_placed` | The project format keeps its staging model where Dex cannot author one. |
 | `edit` | `declaration_not_placed` | Dex could not place the change in the YAML that declares the model. |
-| `edit` | `rewrite_refused` | Dex could not rewrite the model's SQL without guessing. |
+| `edit` | `rewrite_refused` | Dex could not rewrite the model's SQL or YAML without guessing. |
 | `edit` | `rename_not_placed` | The rename is confirmed, and Dex could not write every edit it needs, so it wrote none. |
 | `edit` | `semantic_edit_not_placed` | Dex could not write the change into the native semantic layer's file. |
 | `edit` | `semantic_plan_refused` | The native semantic layer's own validation refused the edit. |

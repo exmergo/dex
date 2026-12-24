@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..cache import match_identifier
-from ..dbt_project import DbtProjectView, backed_relation_names
+from ..dbt_project import DbtProjectView, backed_relation_names, jinja_calls
 from ..errors import DexError, RequestError
 from .advisory_codes import AdvisoryCode
 from .covered import source_relations
@@ -248,6 +248,12 @@ def plan_renames(
             )
         )
         warnings.extend(changed.notes)
+        if not _reads(view, names, rename.new):
+            warnings.append(
+                f"the rename {rename.change} edits only declarations: no model reading "
+                f"this relation selects '{rename.new}'. Add it to the staging model if "
+                "the project should have it"
+            )
         if changed.renamed_outputs:
             warnings.append(
                 f"the rename {rename.change} changes an output column of "
@@ -264,7 +270,30 @@ def plan_renames(
     return RenamePlan(proposals, list(held.values()), warnings, view, absorbed)
 
 
-def already_reflected(rename: ConfirmedRename) -> Proposal:
+def without_edits(
+    rename: ConfirmedRename, view: DbtProjectView, snap: Snapshot
+) -> Proposal:
+    """A confirmed rename whose old name the project does not use. That alone does not
+    say the new one is read: the old one may have been taken out and not replaced."""
+
+    names = _source_names(
+        view, rename.identifier, [d.identifier for d in snap.warehouse.datasets]
+    )
+    if not _reads(view, names, rename.new):
+        return Proposal.advisory(
+            code=AdvisoryCode.RENAMED_COLUMN_NOT_READ,
+            axis="schema",
+            finding_code=rename.finding.code,
+            identifier=rename.identifier,
+            column=rename.new,
+            action=(
+                f"the rename {rename.change} is confirmed, and no model reading this "
+                f"relation names '{rename.old}' or '{rename.new}'. If the project "
+                f"should have the column, add '{rename.new}' to its staging model with "
+                "`transform plan`; if not, there is nothing to edit"
+            ),
+            finding_ids=rename.finding_ids,
+        )
     return Proposal.advisory(
         code=AdvisoryCode.ALREADY_REFLECTED,
         axis="schema",
@@ -278,6 +307,30 @@ def already_reflected(rename: ConfirmedRename) -> Proposal:
         ),
         finding_ids=rename.finding_ids,
     )
+
+
+def _reads(view: DbtProjectView, names: Iterable[str], column: str) -> bool:
+    """Whether a model reading one of the sources ``names`` selects ``column``, by
+    name or through a star it does not narrow."""
+
+    from ..transform.rewrite import RewriteError, output_columns
+
+    for path, source in view.files.items():
+        if not path.endswith(".sql") or not any(
+            call.callee == "source"
+            and None not in call.args[-2:]
+            and ".".join(str(a) for a in call.args[-2:]) in names
+            for call in jinja_calls(source.content)
+        ):
+            continue
+        if re.search(rf"\b{re.escape(column)}\b", source.content, re.IGNORECASE):
+            return True
+        try:
+            if output_columns(source.content, path, through_ctes=True) is None:
+                return True
+        except RewriteError:
+            continue
+    return False
 
 
 def held_in_layer(
@@ -349,7 +402,18 @@ def _source_names(
     database = parts[-3] if len(parts) > 2 else None
     twins = [name for name in known if name.casefold().split(".")[-1] == table]
     named: list[str] = []
+    compiled = {
+        f"{node.get('source_name')}.{node.get('name')}": node
+        for node in ((view.manifest or {}).get("sources") or {}).values()
+    }
     for (source, entry), relation in source_relations(view).items():
+        node = compiled.get(f"{source}.{entry}")
+        if node is not None and "{" in relation.schema + relation.database:
+            # dbt has already rendered what the YAML writes in Jinja.
+            relation = relation._replace(
+                database=str(node.get("database") or "").lower(),
+                schema=str(node.get("schema") or "").lower(),
+            )
         if relation.table != table:
             continue
         settled = "{" not in relation.schema + relation.database
@@ -363,10 +427,12 @@ def _source_names(
                 and name.casefold().split(".")[-2:] == parts[-2:]
                 for name in twins
             )
-        if not settled and len(twins) > 1:
+        if not settled:
             raise RequestError(
-                f"source {source}.{entry} does not say which of {', '.join(twins)} "
-                "it reads. Write its database and schema out, then reconcile again"
+                f"source {source}.{entry} does not say which database and schema its "
+                f"'{table}' is in, so it may or may not be {identifier}. Write them "
+                "out, or run `dbt parse` so the manifest holds them, then reconcile "
+                "again"
             )
         named.append(f"{source}.{entry}")
     if not named:

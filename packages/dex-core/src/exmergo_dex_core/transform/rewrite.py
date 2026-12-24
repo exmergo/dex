@@ -872,7 +872,11 @@ def _walk_node_entry(entry: Any, found: list[YamlName]) -> None:
 
 
 def _walk_declaration(
-    fields: dict[str, Any], found: list[YamlName], owner: str | None
+    fields: dict[str, Any],
+    found: list[YamlName],
+    owner: str | None,
+    versions: list[str] | None = None,
+    version: str | None = None,
 ) -> None:
     """The columns a model's ``meta.dex`` declaration names (#2054): its grain, its
     population's filters and parent key, its assumptions and its partitions."""
@@ -902,6 +906,8 @@ def _walk_declaration(
                 kind="column",
                 span=_span(node),
                 owner=owner,
+                versions=versions,
+                version=version,
             )
             for node in named
             if isinstance(node, yaml.ScalarNode)
@@ -986,11 +992,14 @@ def _walk_versioned_entry(
     for key in ("tests", "data_tests"):
         for test in _sequence(fields.get(key)):
             _walk_test(test, found, owner, shared)
+    labels = [_version_label(owner, i) for i in _sequence(fields.get("versions"))]
+    _walk_declaration(fields, found, owner, [label for label in labels if label])
     for item in _sequence(fields.get("versions")):
         label = _version_label(owner, item)
         if label is None:
             continue
         item_fields = dict(_mapping(item))
+        _walk_declaration(item_fields, found, owner, [label], label)
         element = _include_element(item_fields.get("columns"))
         for key, form in (
             ("include", "yaml_version_include"),
@@ -1072,8 +1081,12 @@ def _walk_test(
         found.append(
             YamlName(name=name[0], form="yaml_test_ref", kind="macro", span=name[1])
         )
-        related = _scalar_value(dict(_mapping(body)).get("to"))
-        for key, value in _mapping(body):
+        # Since dbt 1.10 a test's inputs sit under `arguments:`, over the keys beside
+        # it, as `dbt_project._test_arguments` reads them.
+        inputs = _mapping(body)
+        inputs += _mapping(dict(inputs).get("arguments"))
+        related = _scalar_value(dict(inputs).get("to"))
+        for key, value in inputs:
             if key == "to":
                 target = _relation_target(_scalar_value(value))
                 if target is not None:

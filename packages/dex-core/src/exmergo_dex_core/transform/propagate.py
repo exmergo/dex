@@ -1005,11 +1005,13 @@ class _Builder:
         others = sorted(set(found.versions) - self.in_scope)
         line = content.count("\n", 0, found.span[0]) + 1
         if found.form != "yaml_column" or found.version is not None:
+            declared = found.form == "yaml_declaration_column"
+            what = "declaration" if declared else "test"
             raise PropagationRefusedError(
                 f"{path}:{line} names '{found.name}' for {', '.join(found.versions)}, "
                 f"and this change reaches only {', '.join(reached)}. dex will not "
-                "split one test between versions: give each version its own "
-                "tests, or change the column on every version, and re-run"
+                f"split one {what} between versions: give each version its own "
+                f"{what}s, or change the column on every version, and re-run"
             )
         for label in reached:
             try:
@@ -1240,17 +1242,31 @@ class _Builder:
         return _FAMILY_KINDS.get(family or "model", EditKind.MODEL_SQL)
 
 
+#: Settings whose text never names a column, so the word in one means nothing.
+_LABELS = frozenset(
+    {"meta", "tags", "alias", "schema", "database", "group", "materialized", "docs"}
+)
+_LABEL_ARGUMENT = re.compile(
+    r"""\b(?:tags|alias|schema|database|group|materialized)\s*=\s*"""
+    r"""(?:\[[^\]]*\]|'[^']*'|"[^"]*")"""
+)
+
+
 def _named_as_text(view: DbtProjectView, column: str, nodes: set[str]) -> list[str]:
     """``path:line`` of every place in ``nodes`` that names ``column`` as text."""
 
-    wanted = column.casefold()
-    quoted = re.compile(rf"""(["']){re.escape(column)}\1""", re.IGNORECASE)
+    quoted = re.compile(
+        rf"""'[^']*\b{re.escape(column)}\b[^']*'|"[^"]*\b{re.escape(column)}\b[^"]*\"""",
+        re.IGNORECASE,
+    )
     word = re.compile(rf"\b{re.escape(column)}\b", re.IGNORECASE)
     found: list[str] = []
 
     def values(value: Any) -> list[str]:
         if isinstance(value, dict):
-            return [v for k, item in value.items() if k != "meta" for v in values(item)]
+            return [
+                v for k, item in value.items() if k not in _LABELS for v in values(item)
+            ]
         if isinstance(value, list):
             return [v for item in value for v in values(item)]
         return [str(value)]
@@ -1261,7 +1277,7 @@ def _named_as_text(view: DbtProjectView, column: str, nodes: set[str]) -> list[s
                 f"{path}:{region.line} (config)"
                 for region in jinja_regions(source.content)[0]
                 if any(call.callee == "config" for call in region.calls)
-                and quoted.search(region.body)
+                and quoted.search(_LABEL_ARGUMENT.sub("", region.body))
             )
     for parsed, path in yaml_documents(view):
         for key in ("models", "snapshots", "seeds"):
@@ -1270,7 +1286,7 @@ def _named_as_text(view: DbtProjectView, column: str, nodes: set[str]) -> list[s
                 if not _names_node(entry, nodes):
                     continue
                 if any(
-                    value.casefold() == wanted
+                    word.search(value)
                     for item in settings
                     for value in values(item.get("config") or {})
                 ):

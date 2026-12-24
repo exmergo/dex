@@ -322,6 +322,113 @@ def test_an_incremental_model_is_named_for_a_full_refresh(shop):
     assert any("fct_orders" in w and "--full-refresh" in w for w in warnings)
 
 
+CUSTOMERS = "join {{ source('main', 'customers') }} c on o.customer_id = c.id\n"
+JOINED = "from {{ source('main', 'orders') }} o\n" + CUSTOMERS
+
+
+def test_a_star_over_another_input_does_not_carry_the_column(shop):
+    shop.edit("models/marts/joined.sql", "select c.*\n" + JOINED)
+    # Whatever this `status` is, it is not the renamed one.
+    below = "select status from {{ ref('joined') }}\n"
+    shop.edit("models/marts/below.sql", below)
+    _check(shop, RENAME)
+    payload = _reconcile(shop, *CONFIRM)
+    assert not {"models/marts/joined.sql", "models/marts/below.sql"} & {
+        d["path"] for d in payload["diffs"]
+    }
+
+
+def test_a_star_over_the_renamed_input_carries_it(shop):
+    shop.edit("models/marts/joined.sql", "select o.*\n" + JOINED)
+    shop.edit("models/marts/below.sql", "select status from {{ ref('joined') }}\n")
+    _check(shop, RENAME)
+    _apply(shop, _reconcile(shop, *CONFIRM))
+    assert "select state from" in _read(shop, "models/marts/below.sql")
+
+
+def test_a_star_that_may_bring_two_is_not_written(shop):
+    shop.edit(
+        "models/marts/joined.sql",
+        "select * from {{ ref('stg_orders') }} o\n"
+        "join {{ source('elsewhere', 'unknown') }} u on true\n",
+    )
+    _check(shop, RENAME)
+    assert "Name the columns" in _advisory(_reconcile(shop, *CONFIRM))["action"]
+
+
+@pytest.mark.parametrize(("column", "written"), [("name", True), ("email", False)])
+def test_the_new_name_in_another_source_is_a_collision(shop, column, written):
+    """`email` is a customers column, so an unqualified one would be ambiguous."""
+
+    shop.edit("models/marts/joined.sql", "select status\n" + JOINED)
+    new = "email" if not written else "state"
+    _check(shop, f"ALTER TABLE orders RENAME COLUMN status TO {new}")
+    payload = _reconcile(shop, "--rename", f"main.orders.status={new}")
+    assert ("plan_id" in payload["data"]) is written
+    if not written:
+        assert "leave two" in _advisory(payload)["action"]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "select o.order_id from {{ ref('stg_orders') }} o\n"
+        "join {{ source('main', 'labels') }} l using (status)\n",
+        "with c(status) as (select status from {{ ref('stg_orders') }})\n"
+        "select status from c\n",
+    ],
+)
+def test_a_name_the_rewrite_does_not_reach_refuses(shop, sql):
+    shop.edit("models/marts/odd.sql", sql)
+    _check(shop, RENAME)
+    proposal = _advisory(_reconcile(shop, *CONFIRM))
+    assert "does not rewrite" in proposal["action"]
+
+
+@pytest.mark.parametrize(
+    ("config", "refused"),
+    [
+        ("post_hook='delete from {{ this }} where status is null'", True),
+        ("incremental_predicates=['t.status is not null']", True),
+        ("tags=['status'], alias='status'", False),
+    ],
+)
+def test_sql_in_a_config_counts_and_a_label_does_not(shop, config, refused):
+    shop.edit(MART, "{{ config(" + config + ") }}\n" + MART_SQL)
+    _check(shop, RENAME)
+    assert ("plan_id" not in _reconcile(shop, *CONFIRM)["data"]) is refused
+
+
+def test_a_source_dex_cannot_place_refuses(shop):
+    """One relation in the baseline does not say where another source points."""
+
+    shop.edit(
+        "models/staging/archive.yml",
+        "version: 2\nsources:\n  - name: archive\n"
+        "    schema: \"{{ var('archive_schema') }}\"\n    tables:\n"
+        "      - name: orders\n",
+    )
+    _check(shop, RENAME)
+    proposal = _advisory(_reconcile(shop, *CONFIRM))
+    assert "archive.orders" in proposal["action"]
+    assert proposal["reason_code"] == "rename_not_placed"
+
+
+def test_a_column_taken_out_and_not_replaced_is_a_decision(shop):
+    """No old name left does not mean the new one is there."""
+
+    shop.edit(SQL, _read(shop, SQL).replace("        status,\n", ""))
+    shop.edit(SOURCES, _read(shop, SOURCES).replace("          - name: status\n", ""))
+    for path in (MART, MART_YML, SEMANTIC):
+        (shop.root / path).unlink()
+    _check(shop, RENAME)
+    proposal = _advisory(_reconcile(shop, *CONFIRM))
+    assert (proposal["reason_code"], proposal["needs"]) == (
+        "renamed_column_not_read",
+        "decision",
+    )
+
+
 def test_a_computed_semantic_expression_is_named(shop):
     shop.edit(
         SEMANTIC,
@@ -357,7 +464,8 @@ def test_tests_fixtures_and_declarations_follow(shop):
         "models/staging/other.yml",
         "version: 2\n\nmodels:\n  - name: other\n    columns:\n"
         "      - name: status\n        tests:\n          - relationships:\n"
-        "              to: ref('stg_orders')\n              field: status\n",
+        "              arguments:\n"
+        "                to: ref('stg_orders')\n                field: status\n",
     )
     shop.edit("tests/no_blank.sql", "select status from {{ ref('stg_orders') }}\n")
     _check(shop, RENAME)

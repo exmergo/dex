@@ -826,8 +826,9 @@ narrow the plan. The new column is always named and has to be one of the finding
 candidates. The plan covers the source's YAML, every model reading it, and the
 models, tests, unit test rows, `meta.dex` declarations and dbt semantic models
 below; it stops at a model that gives the column another name, and a semantic
-member keeps its name and gets an `expr`. It is refused where the report is out of
-date (re-run `maintain check`). Where part of it cannot be written, none is:
+member keeps its name and gets an `expr`. It is refused where the report was measured
+against another baseline. Reconcile reads the stored report and not the warehouse, so
+run `maintain check` first where the warehouse may have changed since. Where part of it cannot be written, none is:
 `rename_not_placed` gives the reason, such as a join to another input with a column
 of the old name, or a `config()` naming the column. Make the change with
 `transform plan` instead, with that part included.

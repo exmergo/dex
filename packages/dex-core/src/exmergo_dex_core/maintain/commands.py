@@ -3155,7 +3155,7 @@ def reconcile(
         proposals.extend(
             found
             if found and all(p.covered is not None for p in found)
-            else [renames_mod.already_reflected(rename)]
+            else [renames_mod.without_edits(rename, renamed.view, snap)]
         )
     proposals = [
         *renamed.proposals,

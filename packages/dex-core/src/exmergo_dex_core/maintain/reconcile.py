@@ -426,7 +426,9 @@ def build(
         warnings.extend(_grain_test_edits(proposals, declarations, definitions))
     edits.extend(declarations.edits())
     warnings.extend(declarations.warnings)
-    _drop_empty_proposals(proposals, {edit.path for edit in edits})
+    _drop_empty_proposals(
+        proposals, {edit.path for edit in edits}, declarations.refused
+    )
 
     if definition_churn:
         warnings.append(_definition_churn_warning(reported or findings))
@@ -1315,7 +1317,9 @@ def _added_column(
     )
 
 
-def _drop_empty_proposals(proposals: list[Proposal], written: set[str]) -> None:
+def _drop_empty_proposals(
+    proposals: list[Proposal], written: set[str], refused: set[str]
+) -> None:
     """Demote a mechanical proposal whose paths produced no edit.
 
     The fold drops an edit that reproduced the file it already had, and a splice
@@ -1327,6 +1331,14 @@ def _drop_empty_proposals(proposals: list[Proposal], written: set[str]) -> None:
 
     for index, proposal in enumerate(proposals):
         if proposal.kind != "mechanical" or set(proposal.paths) & written:
+            continue
+        stopped = sorted(set(proposal.paths) & refused)
+        if stopped:
+            proposal.action += (
+                f". dex could not write that into {', '.join(stopped)} predictably, so "
+                "no edit is proposed: make it by hand or with `transform plan`"
+            )
+            proposal.demote(AdvisoryCode.REWRITE_REFUSED)
             continue
         proposals[index] = proposal.model_copy(
             update={

@@ -103,6 +103,18 @@ class _Model:
             if column.name.casefold() == name.casefold()
         ]
 
+    def unrewritten(self, name: str) -> str | None:
+        """Where the model names the column other than as a column or an alias, the
+        two uses a rename rewrites: a join's ``USING`` or a CTE's column list."""
+
+        for tree in self.trees or []:
+            for node in tree.find_all(exp.Join, exp.TableAlias):
+                using = isinstance(node, exp.Join)
+                listed = node.args.get("using" if using else "columns") or []
+                if any(item.name.casefold() == name.casefold() for item in listed):
+                    return "a join's USING" if using else "a CTE's column list"
+        return None
+
     def relation_of(self, table: exp.Table) -> str | None:
         start = table.this.meta.get("start") if table.this is not None else None
         return self.relations.get(start) if start is not None else None
@@ -172,15 +184,25 @@ class _Origins:
                         if column.name.casefold() == self.name
                     ]
                     return RENAMED if set(read) == {RENAMED} else OTHER
-            stars = [p for p in query.expressions if _is_star(p)]
-            if not stars:
-                return ABSENT
-            found = {self.of_input(item) for item in _inputs(query)} - {ABSENT}
+            found = self.of_stars(query) - {ABSENT}
             if not found:
                 return ABSENT
             return RENAMED if found == {RENAMED} else OTHER
         finally:
             self._open.discard(id(query))
+
+    def of_stars(self, select: exp.Select) -> set[str]:
+        """What each input a star of ``select`` expands brings: ``c.*`` only c."""
+
+        found: set[str] = set()
+        for star in (p for p in select.expressions if _is_star(p)):
+            named = star.table.casefold() if isinstance(star, exp.Column) else ""
+            found |= {
+                self.of_input(item)
+                for item in _inputs(select)
+                if not named or named in self._names(item)
+            }
+        return found
 
     def _names(self, item: exp.Expression) -> set[str]:
         if item.alias:
@@ -269,39 +291,14 @@ def column_scope(
 
     python = index.python_models()
     scope = ColumnScope(carriers={*roots, *sources})
-    pending = list(scope.carriers)
-    seen: set[str] = set()
-    while pending:
-        parent = pending.pop()
-        for node in readers(parent):
-            if node in seen or node in scope.carriers:
-                continue
-            seen.add(node)
-            scope.reached.add(node)
-            if node in python:
-                scope.unread.add(node)
-                continue
-            if node not in paths and _package_may_read(view, index, node, old):
-                scope.packaged.add(node)
-            model = model_of(node)
-            if model is not None:
-                mentioned = old.casefold() in model.content.casefold()
-                star = "*" in model.content
-                if not mentioned and not star:
-                    continue
-                if model.trees is not None:
-                    reads = bool(model.columns(old))
-                    outs = outputs(node)
-                    if reads:
-                        scope.edited.add(node)
-                    if outs is not None and (not reads or old.casefold() not in outs):
-                        continue
-                    if outs is None and not reads and not _stars(model):
-                        continue
-                else:
-                    scope.edited.add(node)
-            scope.carriers.add(node)
-            pending.append(node)
+
+    def has_new(relation: str | None) -> bool:
+        """Whether an input that is not renamed is shown to have the new name."""
+
+        if relation is None or relation in scope.carriers:
+            return False
+        columns = source_columns(relation) if "." in relation else outputs(relation)
+        return new.casefold() in (columns or ())
 
     def carries(name: str) -> Callable[[str | None], str]:
         def verdict(relation: str | None) -> str:
@@ -316,6 +313,54 @@ def column_scope(
 
         return verdict
 
+    pending = list(scope.carriers)
+
+    def star_carries(model: _Model) -> bool:
+        """Whether a star in the model's output brings the renamed column."""
+
+        origins = _Origins(model, old, carries(old))
+        for tree in model.trees or []:
+            if not isinstance(tree, exp.Select):
+                return True
+            if any(p.alias_or_name.casefold() == old.casefold() for p in tree.selects):
+                return True
+            if RENAMED not in origins.of_stars(tree):
+                return False
+        return True
+
+    # A model is judged again for each carrier it reads: what a star over a join
+    # brings depends on which of the inputs carry the column.
+    while pending:
+        parent = pending.pop()
+        for node in readers(parent):
+            if node in scope.carriers:
+                continue
+            scope.reached.add(node)
+            if node in python:
+                scope.unread.add(node)
+                continue
+            if node not in paths and _package_may_read(view, index, node, old):
+                scope.packaged.add(node)
+            model = model_of(node)
+            if model is not None:
+                mentioned = old.casefold() in model.content.casefold()
+                star = "*" in model.content
+                if not mentioned and not star:
+                    continue
+                if model.trees is not None:
+                    reads = bool(model.columns(old) or model.unrewritten(old))
+                    outs = outputs(node)
+                    if reads:
+                        scope.edited.add(node)
+                    if outs is not None and (not reads or old.casefold() not in outs):
+                        continue
+                    if outs is None and not star_carries(model):
+                        continue
+                else:
+                    scope.edited.add(node)
+            scope.carriers.add(node)
+            pending.append(node)
+
     defining = set(roots)
     for node in sorted(scope.nodes):
         model = model_of(node)
@@ -323,7 +368,9 @@ def column_scope(
             continue
         if node not in defining:
             _refuse_other_input(model, old, _Origins(model, old, carries(old)))
-        _refuse_collision(model, old, new, lambda r: _has(r, new, outputs, scope))
+            _refuse_unrewritten(model, old)
+            _refuse_mixed_star(model, old, _Origins(model, old, carries(old)))
+        _refuse_collision(model, old, new, has_new)
     return scope
 
 
@@ -340,26 +387,26 @@ def _package_may_read(
     return name.casefold() in content.casefold()
 
 
-def _has(
-    relation: str | None,
-    name: str,
-    outputs: Callable[[str], set[str] | None],
-    scope: ColumnScope,
-) -> bool:
-    """Whether another input is shown to output ``name``."""
-
-    if relation is None or "." in relation or relation in scope.carriers:
-        return False
-    return name.casefold() in (outputs(relation) or ())
+def _refuse_unrewritten(model: _Model, old: str) -> None:
+    where = model.unrewritten(old)
+    if where:
+        raise RewriteError(
+            f"{model.path}: '{old}' is named in {where}, which dex does not rewrite. "
+            "Rename the uses in this model by hand"
+        )
 
 
-def _stars(model: _Model) -> bool:
-    return any(
-        _is_star(projection)
-        for tree in model.trees or []
-        for select in tree.find_all(exp.Select)
-        for projection in select.expressions
-    )
+def _refuse_mixed_star(model: _Model, old: str, origins: _Origins) -> None:
+    """A star over the renamed column and another input that has, or may have, one of
+    the same name leaves the readers below unable to tell which they read."""
+
+    for tree in model.trees or []:
+        if isinstance(tree, exp.Select) and origins.of_stars(tree) >= {RENAMED, OTHER}:
+            raise RewriteError(
+                f"{model.path}: its `*` brings the renamed column and what is, or may "
+                f"be, another input's '{old}'. Name the columns it selects, then "
+                "re-run"
+            )
 
 
 def _refuse_other_input(model: _Model, old: str, origins: _Origins) -> None:

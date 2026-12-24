@@ -42,6 +42,12 @@ class AdvisoryCode(StrEnum):
         "A dropped column may have been renamed. Confirm it with `--rename`, or "
         "treat it as a drop and an add.",
     )
+    RENAMED_COLUMN_NOT_READ = (
+        "renamed_column_not_read",
+        Needs.DECISION,
+        "The rename is confirmed, and the project names neither the old column nor "
+        "the new one. Decide whether it should read it.",
+    )
     RELATION_UNMODELED = (
         "relation_unmodeled",
         Needs.DECISION,
@@ -154,7 +160,7 @@ class AdvisoryCode(StrEnum):
     REWRITE_REFUSED = (
         "rewrite_refused",
         Needs.EDIT,
-        "Dex could not rewrite the model's SQL without guessing.",
+        "Dex could not rewrite the model's SQL or YAML without guessing.",
     )
     RENAME_NOT_PLACED = (
         "rename_not_placed",

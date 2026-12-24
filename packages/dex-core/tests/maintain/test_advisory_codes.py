@@ -14,7 +14,7 @@ from exmergo_dex_core.maintain.advisory_codes import (
 )
 from exmergo_dex_core.maintain.drift import DriftFinding
 from exmergo_dex_core.maintain.drift_codes import DriftCode
-from exmergo_dex_core.maintain.reconcile import Proposal, build
+from exmergo_dex_core.maintain.reconcile import Proposal, _drop_empty_proposals, build
 from exmergo_dex_core.maintain.snapshot import Snapshot
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -67,6 +67,17 @@ def test_a_retype_says_the_type_is_not_canonical():
     (proposal,), edits, _ = build([finding], Snapshot(created_at="now"), None, None)
     assert (proposal.reason_code, proposal.needs) == ("type_not_canonical", "edit")
     assert edits == []
+
+
+def test_an_edit_dex_could_not_write_is_not_reported_as_reflected():
+    def drained(refused):
+        proposal = Proposal(kind="mechanical", paths=["a.yml"], **FIELDS)
+        proposals = [proposal]
+        _drop_empty_proposals(proposals, set(), refused)
+        return proposals[0].reason_code, proposals[0].needs
+
+    assert drained({"a.yml"}) == ("rewrite_refused", "edit")
+    assert drained(set()) == ("already_reflected", "nothing")
 
 
 def test_every_finding_code_named_is_published():
