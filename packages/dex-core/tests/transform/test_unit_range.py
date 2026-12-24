@@ -376,3 +376,51 @@ def test_a_uuid_column_is_not_compared(tmp_path: Path):
     status, failures, sql = _failures(tmp_path, _shares("uuid()"))
     assert (status, failures) == ("pass", 0)
     assert "1 = 0" in sql
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        {},
+        {"min": True},
+        {"min": "2024-02-30"},
+        {"max": float("inf")},
+        {"min": 0, "max": "2020-01-01"},
+        {"max": 1, "min_inclusive": True},
+        {"min": 2, "max": 1},
+        {"min": 1, "max": 1, "min_inclusive": False},
+    ],
+)
+def test_invalid_range(bounds):
+    from exmergo_dex_core.ranges import Bounds
+
+    with pytest.raises(ValueError):
+        Bounds.model_validate(bounds)
+
+
+@pytest.mark.parametrize(
+    ("expr", "bounds", "unit", "ok"),
+    [
+        ("1", {"max": 1}, None, True),
+        ("1", {"min": "2024-01-01"}, None, False),
+        ("cast('2024-01-01' as date)", {"min": 1}, None, False),
+        ("'text'", {"max": 1}, None, False),
+        ("1", {"max": 2}, "fraction", False),
+        ("1", {"min": 1, "min_inclusive": False}, "fraction", False),
+        ("1", {"min": 0.1}, "fraction", True),
+        ("abs(1)", {"max": 1}, None, True),
+    ],
+)
+def test_range_plan(dbt_project_dir, tmp_path, capsys, expr, bounds, unit, ok):
+    column = {"range": bounds, "unit": unit}
+    plan = _plan(
+        _repo(tmp_path, "true"),
+        capsys,
+        f"select {expr} as rate\n",
+        {"model": "fct_orders", "columns": {"rate": column}},
+    )
+    assert (plan["status"] == "ok") == ok, plan["errors"]
+    if ok:
+        assert "macros/dex_range.sql" in plan["data"]["paths"]
+    if expr == "abs(1)":
+        assert "unknown range column type" in str(plan["warnings"])

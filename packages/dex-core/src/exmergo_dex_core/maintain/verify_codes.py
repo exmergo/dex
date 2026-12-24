@@ -145,6 +145,7 @@ CODE_KINDS: Mapping[str, ClaimKind] = {
     "join_field_all_null": ClaimKind.JOINS,
     "join_field_newly_null": ClaimKind.JOINS,
     "grain_broken": ClaimKind.GRAIN,
+    "range_out_of_bounds": ClaimKind.RANGE,
     "unit_out_of_range": ClaimKind.UNIT,
     "additivity_contradicted": ClaimKind.ADDITIVITY,
     "population_contradicted": ClaimKind.POPULATION_FILTER,
@@ -535,7 +536,12 @@ def _measured(
         return CheckStatus.UNCHECKED, _code(
             reasons[0] if reasons else None, "not_measured"
         )
-    if kind in (ClaimKind.UNIT, ClaimKind.ADDITIVITY, ClaimKind.POPULATION_FILTER):
+    if kind in (
+        ClaimKind.RANGE,
+        ClaimKind.UNIT,
+        ClaimKind.ADDITIVITY,
+        ClaimKind.POPULATION_FILTER,
+    ):
         fact_class = VERIFY_CLASS[kind]
         measured = {
             (m.lower(), c, col) for m, c, col in evidence.get("facts_measured") or ()

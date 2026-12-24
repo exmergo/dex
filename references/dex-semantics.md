@@ -121,6 +121,7 @@ leaves the warehouse):
 | `grain` | `grain_broken`, with the duplicate count |
 | `population.filters` | `population_contradicted`, with the count of rows that should not be there |
 | `population.parent` | `parent_population_missing` and `parent_population_unexpected`, as distinct-key counts |
+| `range` with a minimum or maximum | `range_out_of_bounds`, with the violating row count |
 | `unit: fraction` or `percent` | `unit_out_of_range`, with the observed range |
 | `additivity: additive` on a running total | `additivity_contradicted` |
 | `history` on a snapshot-derived model | the temporal contract findings, as entity counts |

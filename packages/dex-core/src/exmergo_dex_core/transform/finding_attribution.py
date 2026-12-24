@@ -74,6 +74,7 @@ _AXIS_CLASSES: dict[str, frozenset[str]] = {
     # suppresses some of them ("nothing declares a unit") while running others.
     "declaration": frozenset(
         {
+            "range",
             "unit",
             "additivity",
             "population",
@@ -88,6 +89,7 @@ _AXIS_CLASSES: dict[str, frozenset[str]] = {
 #: code prefix. ``population_delta`` is never named in ``suppressed`` (#1228),
 #: so a baseline that swept the model ran it.
 _CODE_CLASSES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("range_out_of_bounds", frozenset({"range"})),
     ("unit_out_of_range", frozenset({"unit"})),
     ("additivity_contradicted", frozenset({"additivity"})),
     ("population_contradicted", frozenset({"population"})),

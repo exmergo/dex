@@ -1,0 +1,1 @@
+Declare numeric and date ranges on model columns. The optional `dex_range` test and `maintain verify` count violating rows, and `maintain coverage` identifies matching tests. Dagster verification schema v2 accepts new claim kinds and fields.

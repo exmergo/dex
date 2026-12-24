@@ -72,6 +72,7 @@ _COLUMN_FIELDS = (
     "references",
     "freshness",
     "continuity",
+    "range",
 )
 
 

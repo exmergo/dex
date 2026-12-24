@@ -48,6 +48,7 @@ from .. import generated_tests as gt
 from .. import model_versions as mv
 from ..dbt_project import DbtProjectView
 from ..guards.pii_meta import entry_meta
+from ..ranges import read_bounds
 
 # The declaration model and its parser live in a leaf (#927), so a semantic
 # layer's own authoring route can read a declaration without importing the dbt
@@ -881,6 +882,43 @@ def _check(
                 )
 
     for name, column in declaration.columns.items():
+        if column.range is not None or column.unit is not None:
+            prior = _yaml_column_dex(files, model, name)
+            bounds = column.range or read_bounds(prior.get("range"))
+            if bounds is not None:
+                from sqlglot import exp
+
+                from .partition_window import _projection, time_column_type
+
+                unit = column.unit or prior.get("unit") or ""
+                if str(unit).strip().lower() == "fraction" and (
+                    bounds.calendar
+                    or any(
+                        v is not None and (v < 0 or v > 1)
+                        for v in (bounds.min, bounds.max)
+                    )
+                    or (bounds.min == 1 and not bounds.min_inclusive)
+                    or (bounds.max == 0 and not bounds.max_inclusive)
+                ):
+                    raise DeclarationError(
+                        f"{model}.{name}: fraction range must lie within 0 to 1"
+                    )
+                dtype, _ = time_column_type(files, model, sql_path, name, cache)
+                expr = _projection(files.get(sql_path, ""), name)
+                if isinstance(expr, exp.Alias):
+                    expr = expr.this
+                if isinstance(expr, exp.Literal):
+                    dtype = "VARCHAR" if expr.is_string else "NUMERIC"
+                if isinstance(expr, exp.Boolean):
+                    dtype = "BOOLEAN"
+                if dtype and not bounds.accepts(dtype):
+                    raise DeclarationError(
+                        f"{model}.{name}: incompatible range for {dtype}"
+                    )
+                if not dtype:
+                    warnings.append(
+                        f"{model}.{name}: unknown range column type, checked at runtime"
+                    )
         if column.references is not None:
             warnings.extend(
                 _check_reference(model, name, column.references, files, view)
@@ -1851,7 +1889,7 @@ def render(
         for name, column in declaration.columns.items()
         if column.freshness is not None and column.freshness.max_lag is None
     )
-    for test in (gt.FRESHNESS, gt.CONTINUITY):
+    for test in (gt.FRESHNESS, gt.CONTINUITY, gt.RANGE):
         # Read from the rendered text, not the file as it was: a version that
         # overrides an inherited column carries the shared entry's tests into
         # its own entry (#1551), and the test it carried is stale there.
@@ -2187,6 +2225,11 @@ _KEPT_NOTES: Mapping[str, str] = {
 
 
 def _stale_note(row: Mapping[str, Any]) -> str:
+    if row["test"] == gt.RANGE:
+        return (
+            f"{row['model']}.{row['column']}: superseded dex_range "
+            f"{row['claim']} is {row['status']} {row.get('kept') or ''}"
+        ).strip()
     if row.get("status") == "retired":
         what = "lag" if row["test"] == gt.FRESHNESS else "grain or `by` columns"
         return (
@@ -2384,6 +2427,7 @@ def _listed_entry(content: str | None, model: str) -> Mapping[str, Any] | None:
 
 #: The reason a listed column test is stale, and its cadence, per kind.
 _STALE_REASONS: Mapping[str, tuple[str, str]] = {
+    gt.RANGE: ("range_changed", gt.EVERY_RUN),
     gt.FRESHNESS: ("freshness_changed", gt.EVERY_RUN),
     gt.CONTINUITY: ("continuity_changed", gt.SCHEDULED),
 }
@@ -2581,7 +2625,7 @@ def _is_exact_render(
     if claim is None or not isinstance(test, Mapping) or len(test) != 1:
         return False
     body = test.get(name)
-    if not isinstance(body, Mapping) or set(body) - {"arguments", "config"}:
+    if not isinstance(body, Mapping) or set(body) - {"arguments", "config", "name"}:
         return False
     arguments = body.get("arguments")
     if arguments is not None and not isinstance(arguments, Mapping):
@@ -2589,7 +2633,11 @@ def _is_exact_render(
     if claim not in _claims_for_arguments(name, model, column, arguments or {}):
         return False
     return test == generated_spec(
-        name, cadence=cadence, claim=claim, arguments=arguments or None
+        name,
+        cadence=cadence,
+        claim=claim,
+        arguments=arguments or None,
+        test_name=f"{name}_{claim}" if name == gt.RANGE else None,
     )
 
 
@@ -2604,6 +2652,13 @@ def _claims_for_arguments(
 
     labels = {model, mv.split_label(model)[0]}
     out: set[str] = set()
+    if name == gt.RANGE:
+        bounds = read_bounds(arguments)
+        if bounds and bounds.arguments() == arguments:
+            return {
+                claim_id(label, "range", [column], {"check": name, **arguments})
+                for label in labels
+            }
     if name == gt.FRESHNESS:
         seconds = arguments.get("max_lag_seconds")
         if set(arguments) != {"max_lag_seconds"} or type(seconds) is not int:
@@ -3116,6 +3171,8 @@ def _rendered_columns(
             )
             if value is not None
         }
+        if column.range is not None:
+            entry["dex"]["range"] = column.range.arguments()
         if column.freshness is not None:
             entry["dex"]["freshness"] = column.freshness.model_dump(
                 mode="json", exclude_none=True
