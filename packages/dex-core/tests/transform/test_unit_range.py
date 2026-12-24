@@ -494,6 +494,8 @@ models:
         [{"model": "m", "columns": {"x": {"range": {"min": 1}}}}]
     )
     assert _check_ranges(decl, files, "models/m.yml", None) == []
+
+
 def test_a_list_column_is_not_checked_as_is_numeric_type_does_not(tmp_path: Path):
     """A container is not a number as ``is_numeric_type`` reads one, so the
     test checks nothing on it rather than comparing a list to a scalar."""
