@@ -1013,3 +1013,34 @@ def test_a_continuity_macro_counting_an_edge_fails_on_the_clean_fixture(
         f"{CONTINUITY_DAY.label} on {clean}: the test should pass on the clean "
         "fixture, dbt says 'fail'",
     ]
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_range_parity(repo, dbt_project_dir, capsys, broken):
+    from transform.generated_parity import RANGE_DATE, RANGE_NUMERIC
+
+    edits = (
+        [
+            _planted(
+                "duckdb",
+                ONLY_ABOVE_ONE,
+                gt.RANGE,
+                "model, column_name, min, max, min_inclusive, max_inclusive",
+            )
+        ]
+        if broken
+        else []
+    )
+    report = run_parity(
+        _runner(capsys),
+        repo,
+        dbt_project_dir,
+        connector="duckdb",
+        rows=(RANGE_NUMERIC,) if broken else (RANGE_NUMERIC, RANGE_DATE),
+        extra_edits=edits,
+    )
+    if broken:
+        assert report.disagreements
+    else:
+        assert not report.disagreements, report.disagreements
+        assert len(report.agreed) == 2

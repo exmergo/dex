@@ -642,6 +642,22 @@ def test_every_unattributed_high_finding_reaches_completion():
     ]
 
 
+def test_unchecked_range_does_not_hide_measured_sibling():
+    keys = attr.unchecked_keys(
+        {"unchecked_ranges": [{"model": "fct_orders", "column": "cost"}]}
+    )
+    baseline = _baseline(unchecked=frozenset(keys))
+
+    def judged(column):
+        finding = _finding(
+            "fct_orders", code="range_out_of_bounds", axis="declaration", column=column
+        )
+        return attr.classify(finding, baseline, None).attribution
+
+    assert judged("cost") == "unattributed"
+    assert judged("amount") == "introduced"
+
+
 def test_an_unchecked_not_future_covers_its_own_column_only():
     """One date column left unchecked says nothing about a timestamp the same
     sweep measured, nor about the model's other declared facts."""

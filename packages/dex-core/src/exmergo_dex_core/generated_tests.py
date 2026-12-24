@@ -482,6 +482,38 @@ register(
     )
 )
 
+RANGE = "dex_range"
+
+
+def _ranges(declaration: Any) -> list[Instance]:
+    out = []
+    for name, column in (getattr(declaration, "columns", None) or {}).items():
+        bounds = getattr(column, "range", None)
+        if bounds is not None:
+            args = bounds.arguments()
+            out.append(
+                Instance(
+                    column=name,
+                    field="range",
+                    columns=(name,),
+                    params={"check": RANGE, **args},
+                    arguments=args,
+                )
+            )
+    return out
+
+
+register(
+    GeneratedTestKind(
+        RANGE,
+        EVERY_RUN,
+        _ranges,
+        macro=RANGE,
+        dialects=ALL_CONNECTORS,
+        named_by_claim=True,
+    )
+)
+
 UNIT_RANGE = "dex_unit_range"
 #: The declared units ``maintain verify`` checks, folded as it folds them.
 RANGE_UNITS: tuple[str, ...] = ("fraction", "percent")

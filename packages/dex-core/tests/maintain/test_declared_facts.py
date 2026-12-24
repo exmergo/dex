@@ -1115,3 +1115,22 @@ def test_unchecked_parents_preserves_parent_unwritten_over_scan_offer():
     assert by_model["rpt_orders"]["reason"] == "orders was not built"
     assert by_model["rpt_users"]["reason_code"] == "scan_offered"
     assert by_model["rpt_users"]["reason"] == "a scan is required"
+
+
+def test_malformed_range_is_reported_beside_measured_sibling(tmp_path):
+    result = _run(
+        tmp_path,
+        {
+            "model.shop.bounds": _model(
+                "bounds",
+                columns={
+                    "x": {"range": {"min": 2, "max": 1}},
+                    "y": {"range": {"min": 0}},
+                },
+            )
+        },
+        "create table bounds as select 1 as x, 2 as y",
+    )
+    assert ("bounds", "range", "y") in result.measured
+    assert ("bounds", "range", "x") not in result.measured
+    assert any("bounds.x: invalid declared range" in note for note in result.notes)

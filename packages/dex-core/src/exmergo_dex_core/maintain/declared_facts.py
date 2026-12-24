@@ -54,6 +54,7 @@ from typing import Any
 from ..cache import match_identifier
 from ..dbt_project import manifest_node_label, strip_relation_quoting
 from ..guards.pii_meta import entry_meta
+from ..ranges import Bounds, read_bounds
 from . import freshness as freshness_mod
 from . import not_future as not_future_mod
 from . import temporal_contracts as temporal_mod
@@ -62,6 +63,7 @@ from .drift_codes import DriftCode
 
 #: The declared-fact finding classes this module owns, as `suppressed` names them.
 CLASSES = (
+    "range",
     "unit",
     "additivity",
     "population",
@@ -131,6 +133,7 @@ class DeclaredModel:
     model: str
     unique_id: str
     relation: str
+    ranges: tuple[tuple[str, Bounds | None], ...] = ()
     units: tuple[tuple[str, str], ...] = ()
     additive: tuple[str, ...] = ()
     filters: tuple[PopulationRule, ...] = ()
@@ -150,6 +153,7 @@ class DeclaredModel:
     def declares(self, finding_class: str) -> bool:
         return bool(
             {
+                "range": self.ranges,
                 "unit": self.units,
                 "additivity": self.additive,
                 "population": self.filters,
@@ -245,7 +249,7 @@ def plan(
         declared = _read(node)
         if declared is None:
             continue
-        units, additive, filters, grain, roles, types, stated_parent = declared
+        ranges, units, additive, filters, grain, roles, types, stated_parent = declared
         parent = (
             ParentRule(
                 model=stated_parent[0],
@@ -268,7 +272,8 @@ def plan(
         freshness = _freshness_rules(node)
         not_future = _not_future_rules(node)
         if not (
-            units
+            ranges
+            or units
             or additive
             or filters
             or grain
@@ -283,6 +288,7 @@ def plan(
                 model=name,
                 unique_id=uid,
                 relation=strip_relation_quoting(relation),
+                ranges=ranges,
                 units=units,
                 additive=additive,
                 filters=filters,
@@ -302,6 +308,7 @@ def plan(
 def _read(node: dict[str, Any]):
     model_dex = entry_meta(node).get("dex")
     model_dex = model_dex if isinstance(model_dex, dict) else {}
+    ranges = []
     units: list[tuple[str, str]] = []
     additive: list[str] = []
     roles: list[tuple[str, str]] = []
@@ -318,6 +325,8 @@ def _read(node: dict[str, Any]):
         dex = entry_meta(column).get("dex")
         if not isinstance(dex, dict):
             continue
+        if "range" in dex:
+            ranges.append((name, read_bounds(dex["range"])))
         unit = dex.get("unit")
         if isinstance(unit, str) and unit.strip().lower() in _CHECKED_UNITS:
             units.append((name, unit.strip().lower()))
@@ -355,6 +364,7 @@ def _read(node: dict[str, Any]):
         else ()
     )
     return (
+        tuple(ranges),
         tuple(units),
         tuple(additive),
         tuple(filters),
@@ -416,6 +426,7 @@ class _Probe:
     model: DeclaredModel
     identifier: str
     aggregate_sql: str | None = None
+    ranges: list[tuple[int, str]] = field(default_factory=list)
     units: list[tuple[int, str, str, str | None]] = field(default_factory=list)
     filters: list[tuple[int, PopulationRule, str]] = field(default_factory=list)
     grain: list[str] | None = None
@@ -692,6 +703,27 @@ def _probe(
     parts = ["COUNT(*) AS dex_rows"]
     missing: dict[str, list[str]] = {}
 
+    for index, (column, bounds) in enumerate(model.ranges):
+        if bounds is None:
+            reason = f"{model.model}.{column}: invalid declared range, not checked"
+            prepared.notes.append(reason)
+            prepared.dropped["range"].append(reason)
+            continue
+        resolved = resolve(column)
+        if not resolved or not resolved[1] or not bounds.accepts(resolved[1]):
+            reason = (
+                f"the declared range of {model.model}.{column} was not checked: "
+                "missing column or incompatible or unknown type"
+            )
+            prepared.notes.append(reason)
+            prepared.dropped["range"].append(reason)
+            continue
+        q = _quote(resolved[0])
+        parts.append(
+            f"COUNT({q}) AS dex_range_n_{index}, "
+            f"COUNT(CASE WHEN {bounds.predicate(q)} THEN 1 END) AS dex_bad_{index}"
+        )
+        probe.ranges.append((index, column))
     for index, (column, unit) in enumerate(model.units):
         resolved = resolve(column)
         if resolved is None:
@@ -777,7 +809,7 @@ def _probe(
             )
         )
 
-    if probe.units or probe.filters or probe.grain:
+    if probe.ranges or probe.units or probe.filters or probe.grain:
         sql = f"SELECT {', '.join(parts)} FROM {_quote_relation(identifier)}"  # noqa: S608
         probe.aggregate_sql = assert_select_only(
             _transpile(sql, dialect), dialect=dialect
@@ -802,9 +834,16 @@ def _probe(
                 dialect=dialect,
             )
 
-    for finding_class in ("unit", "population"):
-        if model.declares(finding_class) and not (
-            probe.units if finding_class == "unit" else probe.filters
+    for finding_class in ("unit", "population", "range"):
+        if (
+            model.declares(finding_class)
+            and not (
+                {
+                    "unit": probe.units,
+                    "range": probe.ranges,
+                    "population": probe.filters,
+                }[finding_class]
+            )
         ):
             prepared.dropped[finding_class].append(
                 f"{model.model}: no declared column could be measured"
@@ -1228,6 +1267,7 @@ class DeclaredFactsResult:
 
 def nothing_declared(finding_class: str, where: str) -> str:
     return {
+        "range": f"no model {where} declares a range",
         "unit": f"no model {where} declares a column's unit as fraction or percent",
         "additivity": f"no model {where} declares a column additive",
         "population": (
@@ -1321,7 +1361,7 @@ def findings(
                     result.grain_coverage.append(
                         _grain_record(model, probe.grain, "unchecked", "refused")
                     )
-                for finding_class in ("unit", "population"):
+                for finding_class in ("unit", "population", "range"):
                     if probe.model.declares(finding_class):
                         prepared.dropped[finding_class].append(reason)
             else:
@@ -1840,11 +1880,42 @@ def _judge_aggregate(
             f"the declared facts on {model} were not checked: the built relation "
             "has no rows, so there is nothing for a declaration to be wrong about yet"
         )
-        for finding_class in ("unit", "population"):
+        for finding_class in ("unit", "population", "range"):
             if probe.model.declares(finding_class):
                 prepared.dropped[finding_class].append(reason)
         return
 
+    range_checked = False
+    for index, column in probe.ranges:
+        n = int(row.get(f"dex_range_n_{index}") or 0)
+        bad = row.get(f"dex_bad_{index}")
+        if not n or bad is None:
+            reason = f"the declared range of {model}.{column} was not checked: "
+            reason += "no non-NULL observations"
+            result.notes.append(reason)
+            prepared.dropped["range"].append(reason)
+            continue
+        range_checked = True
+        result.measured.add((model, "range", column.lower()))
+        if int(bad):
+            result.findings.append(
+                DriftFinding.builtin(
+                    axis="declaration",
+                    code=DriftCode.RANGE_OUT_OF_BOUNDS,
+                    identifier=model,
+                    column=column,
+                    severity="medium",
+                    detail=f"{model}.{column}: {int(bad)} rows outside range",
+                    data={
+                        "model": model,
+                        "column": column,
+                        "non_null_count": n,
+                        "out_of_range_rows": int(bad),
+                    },
+                )
+            )
+    if range_checked:
+        checked["range"] += 1
     unit_checked = False
     for index, column, unit, data_type in probe.units:
         non_null = int(row.get(f"dex_n_{index}") or 0)

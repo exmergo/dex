@@ -392,6 +392,12 @@ class DriftCode(StrEnum):
         "A declared additive measure behaves like a balance or running total.",
         ("identifier", "column"),
     )
+    RANGE_OUT_OF_BOUNDS = (
+        "range_out_of_bounds",
+        "Declared facts and history",
+        "Non-null rows fall outside a declared range.",
+        ("identifier", "column"),
+    )
     UNIT_OUT_OF_RANGE = (
         "unit_out_of_range",
         "Declared facts and history",

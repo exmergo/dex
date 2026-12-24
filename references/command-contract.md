@@ -3570,6 +3570,7 @@ a plan for one stale entry re-derives every stale entry.
 | Project verification | `join_field_all_null` | A field supplied by a join is entirely null. | `identifier`, `column` |
 | Project verification | `join_field_newly_null` | A joined field is entirely null after a previous profile found values. | `identifier`, `column` |
 | Declared facts and history | `additivity_contradicted` | A declared additive measure behaves like a balance or running total. | `identifier`, `column` |
+| Declared facts and history | `range_out_of_bounds` | Non-null rows fall outside a declared range. | `identifier`, `column` |
 | Declared facts and history | `unit_out_of_range` | A fraction falls outside 0 to 1, or all observed percentages fall within 0 to 1 and may use the wrong scale. | `identifier`, `column` |
 | Declared facts and history | `population_contradicted` | Rows violate a declared population filter. | `identifier`, `column`, `data.includes`, `data.excludes` |
 | Declared facts and history | `parent_population_missing` | Expected parent keys are absent from the model. | `identifier` |
