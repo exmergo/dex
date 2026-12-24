@@ -149,6 +149,37 @@ not a substitute for checking warehouse drift.
 
 </Accordion>
 
+## Accept a finding that is by design
+
+Some findings are correct and intended, such as a join to a short exception list that
+matches few rows. Record that once, with the reason, instead of reading past it on
+every run. Copy `finding_id`, `code`, `identifier` and the measured share from the
+finding:
+
+```yaml
+maintain:
+  acknowledged_findings:
+    - finding_id: 5a0c39d0c3b1a7de42f6b8e19c7d2a10
+      code: join_zero_overlap
+      identifier: int_release_candidates__enriched
+      reason: Exception seed; most releases have no exception.
+      measured: 0.92
+```
+
+`dex config set maintain.acknowledged_findings '<list>'` writes it: it shows the diff
+first and changes the file only with `--confirm`. The list is set whole, so include the
+entries it already holds.
+
+The finding moves to `data.acknowledged`, with your reason, in `maintain check`,
+`maintain verify` and `transform build --verify`. It is reported again when its share
+moves by more than five points in either direction. Change that limit for the project
+with `maintain.acknowledged_tolerance`, or for one entry with `tolerance`.
+
+Only sparse joins, mostly NULL columns, lost rows and multiplied rows can be accepted
+this way, because they have a share that can move. For a change since the baseline,
+take a new snapshot. For a finding that contradicts a declaration, correct the
+declaration or the model.
+
 ## Check what the baseline was taken at
 
 Commit your project changes, take the snapshot, then commit

@@ -1336,7 +1336,9 @@ def _declare(
             and getattr(found.grain, "value", found.grain) == "hour"
             for d in parsed
         )
-        if filtered or hourly or monitor_gate is not None:
+        # A date_format holds on text only, so its column's type is read too (#2052).
+        formatted = any(declarations_mod.states_date_format(d, texts) for d in parsed)
+        if filtered or hourly or formatted or monitor_gate is not None:
             from ..storage import CacheUnreadableError
 
             # An unreadable cache narrows the filter check to column names, and
@@ -7985,6 +7987,7 @@ def _verify_build(
             suppressed=result.suppressed,
             fingerprints=result.fingerprints,
             unchecked=unchecked_keys(result.payload()),
+            acknowledged=result.acknowledged_fingerprints,
             invocation_id=invocation_id,
             plan_id=plan_id,
             document_digest=document_digest,

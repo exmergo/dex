@@ -991,6 +991,8 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      a higher-ranked source displaced; #1223). Declared facts, checked with
                                      aggregate-only statements: unit_out_of_range (a fraction outside
                                      0..1, a percent wholly inside it, with the observed min and max),
+                                     date_format_mismatch (text that is not a date in its declared
+                                     format, as a count; #2052),
                                      additivity_contradicted (an additive column the cumulative
                                      detector reads as a running total), population_contradicted (an
                                      excluded value still present, as a count), parent_population_missing
@@ -1026,7 +1028,8 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      priced into the same single offer on a metered connector. Join
                                      contract: every equality join's coverage, rows and distinct keys
                                      apart, one data.join_coverage record per join (satisfied,
-                                     contradicted, not_applicable for an empty input, unchecked with a
+                                     contradicted, acknowledged where the config accepts its
+                                     finding (#646), not_applicable for an empty input, unchecked with a
                                      reason_code), a side read through a simple WHERE-only CTE measured
                                      over its filtered rows with effective_input on the record (#1085),
                                      and a side grouped by exactly the join's key columns measured over
@@ -1845,7 +1848,17 @@ default, or a filter or operator after it is refused. A key naming a location
   a boolean, a date or time) is checked by neither. A column declared
   `unit: percent` renders nothing, `not_rendered` with `reason: heuristic_only`,
   because `maintain verify`'s percent rule (every value within 0 to 1) is a
-  question correct small percentages also raise. It renders
+  question correct small percentages also raise. It renders `dex_date_format`
+  (#2052) under each text column declaring `date_format`, tagged `dex_every_run`
+  and named by its claim, on every connector, with `format` as its argument: it
+  fails with the count of non-NULL values that are not a date written that way,
+  which equals `date_format_mismatch`'s `mismatched_rows`. Neither side calls a
+  warehouse's date parser, so an impossible date, a one-digit month and
+  surrounding space fail alike everywhere. An unsupported format, or a column
+  known not to hold text, is refused; a type the plan cannot read is a warning.
+  A listed `dex_date_format` whose claim the declared format no longer gives is
+  `retired`, or kept `stale`, `reason: date_format_changed`, with `kept`, as a
+  changed freshness is below. It renders
   `dex_join_coverage` (#1456) on the model entry for each INNER join a
   `references` requires (a key column declaring a `references` that names the
   joined model, read by `maintain verify`'s own `join_policy`), tagged
@@ -2598,7 +2611,8 @@ default, or a filter or operator after it is refused. A key naming a location
   key elsewhere still ranks on its counts.
 
   **Declared facts.** The sweep checks what each built model's declaration
-  says (#496): `unit_out_of_range`, `additivity_contradicted` and
+  says (#496): `unit_out_of_range`, `date_format_mismatch` (#2052),
+  `additivity_contradicted` and
   `population_contradicted`, exactly as `maintain verify` reports them, plus a
   declared grain no `unique` test in the build already checks (a composite
   grain always), reported as `grain_broken` with `source: declaration`. A
@@ -3602,6 +3616,84 @@ the order they were detected (`-2`, `-3`), which keeps them apart in one report
 only: when the first is repaired, the next takes its number. A semantic provider
 whose findings have to be followed across runs sets `finding_id` on them itself.
 
+### Acknowledged findings
+
+Some findings are correct and intended: a join to an exception list that matches
+few rows, a column that is NULL on most rows by design. `maintain.acknowledged_findings`
+in `.dex/config.yml` records that a person accepts one, and why (#646):
+
+```yaml
+maintain:
+  acknowledged_tolerance: 0.05   # the default
+  acknowledged_findings:
+    - finding_id: 5a0c39d0c3b1a7de42f6b8e19c7d2a10
+      code: join_zero_overlap
+      identifier: int_release_candidates__enriched
+      reason: Exception seed; most releases have no exception.
+      measured: 0.92
+      tolerance: 0.02            # optional, for this entry only
+```
+
+| Key | What it is |
+|---|---|
+| `finding_id` | the finding, and the only key matched |
+| `code`, `identifier` | the finding's own, so the entry reads in a diff. Where they differ from the finding `finding_id` names, the entry is not applied |
+| `reason` | why the finding is intended, required |
+| `measured` | the finding's share when it was accepted, as a fraction, copied from its `data` |
+| `tolerance` | how far the share may move, either way, before the finding returns; `maintain.acknowledged_tolerance` where absent, five points by default |
+
+Only a finding with a share can be acknowledged, because the share is what brings it
+back:
+
+| Code | `measured` is its |
+|---|---|
+| `join_zero_overlap`, `join_orphans`, `declared_join_orphans` | `data.orphan_fraction` |
+| `mostly_null_column` | `data.null_fraction` |
+| `row_loss`, `row_fanout` | `data.change_fraction`, compared by size |
+
+An entry with any other code is refused as an invalid configuration, naming the
+remedy: `maintain snapshot` for a change since the baseline, the declaration for a
+finding that contradicts one, a repair for the rest.
+
+`dex config set maintain.acknowledged_findings '<list>'` sets the list whole, existing
+entries included. It answers with the diff and writes only on `--confirm`. That
+confirmation is a person's decision, never an agent's.
+
+`maintain check`, `schema`, `volume`, `grain`, `semantic`, `maintain verify` and
+`transform build --verify` all report it the same way:
+
+- **`data.acknowledged`** holds each acknowledged finding with an `acknowledgement`
+  (`reason`, `measured`, `tolerance`). It is no longer in `data.findings`, in
+  `data.axes.<axis>.findings` or in any count or severity. The list is always present.
+- **`data.acknowledgements_not_applied`**, present where it is not empty, holds each
+  entry that names a finding of this report and does not cover it. The finding stays in
+  `data.findings` and a warning says why. `reason_code` is `moved` (with `current`, the
+  share now), `label_mismatch`, `declared_required` (the model declares that every row
+  of the join matches, so the declaration is what to change) or `not_measured`.
+- A join's `data.join_coverage` record has the status `acknowledged`, with its counts,
+  and a record with a finding carries that finding's `finding_id`.
+- A full run that judged the entry's relation and no longer reports the finding says so
+  in `notes`, so the entry can be removed. A run on named objects, or one that offered
+  or suppressed the check, does not.
+
+On a build, an acknowledged finding is not `introduced` and does not make `outcome`
+read `built_unverified`. A finding that a plan moves past its tolerance is `introduced`
+again where the last `--verify` build held it as acknowledged.
+
+Three limits:
+
+- A finding whose code changes is another finding. A join that goes from few matches to
+  none (`join_no_match`) or a column that becomes NULL throughout (`fully_null_column`)
+  is always reported.
+- `mostly_null_column` begins at 95%, so five points never bring it back before it is
+  `fully_null_column`. Give that entry a smaller `tolerance`, such as `0.01`.
+- `maintain check` and `maintain verify` can both report one sparse join, under
+  different codes. Each finding has its own entry.
+
+`.dex/drift.json` keeps acknowledged findings, so removing an entry takes effect on the
+next command. `maintain reconcile` proposes nothing for them unless `--finding` names
+one. `explore profile` describes the data rather than judging it, and is not affected.
+
 ### Reconciling selected findings
 
 `maintain reconcile --finding <finding_id>` and `--relation <name>` plan part of
@@ -3808,6 +3900,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Declared facts and history | `range_out_of_bounds` | Non-null rows fall outside a declared range. | `identifier`, `column` |
 | Declared facts and history | `metric_out_of_bounds` | A metric's value over its declared period is outside its declared limit. | `identifier` |
 | Declared facts and history | `unit_out_of_range` | A fraction falls outside 0 to 1, or all observed percentages fall within 0 to 1 and may use the wrong scale. | `identifier`, `column` |
+| Declared facts and history | `date_format_mismatch` | Non-null text is not a date in the column's declared format. | `identifier`, `column` |
 | Declared facts and history | `population_contradicted` | Rows violate a declared population filter. | `identifier`, `column`, `data.includes`, `data.excludes` |
 | Declared facts and history | `parent_population_missing` | Expected parent keys are absent from the model. | `identifier` |
 | Declared facts and history | `parent_population_unexpected` | Model keys are absent from the declared parent. | `identifier` |

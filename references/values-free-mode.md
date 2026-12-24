@@ -252,6 +252,9 @@ published meaning of their code as `detail`. Notes and errors from a project
 reader are replaced by a sentence saying they were withheld. A finding's
 [`finding_id`](command-contract.md#finding-identity) is the same in the mode and
 out of it; it is a digest of names, never of a value.
+`data.acknowledged` is always empty in the mode: no finding of the schema or volume
+axis can be [acknowledged](command-contract.md#acknowledged-findings), so the reason
+a person wrote for one is never returned.
 
 The findings are written to `.dex/drift.json` like any others, one axis at a time:
 an axis an earlier run recorded and this one did not run is kept as it was.

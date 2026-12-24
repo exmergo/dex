@@ -25,6 +25,7 @@ from pydantic import (
 
 from .cron import valid_cron
 from .errors import ConfigurationError
+from .maintain.acknowledgeable import DEFAULT_TOLERANCE, MEASURES, UNBOUNDED, refusal
 from .semantic_declarations import lag_seconds, normalized_lag, valid_timezone
 from .session_cap import SessionCeilingCap, ceiling_in_force, ceiling_source
 from .storage import DEX_DIR
@@ -925,6 +926,48 @@ class ClusterLimits(BaseModel):
     timeout_seconds: float = 60.0
 
 
+class AcknowledgedFinding(BaseModel):
+    """One maintain finding a person has reviewed and accepts as intended (#646).
+
+    ``finding_id`` is the match. ``code`` and ``identifier`` say in a diff what it
+    is, and are held to the finding it names. ``measured`` is the finding's share
+    when it was acknowledged: the finding returns once the share has moved by more
+    than ``tolerance``, or by more than ``maintain.acknowledged_tolerance`` where
+    the entry sets none. Only a finding with such a share can be acknowledged
+    (:mod:`.maintain.acknowledgeable`).
+    """
+
+    finding_id: str
+    code: str
+    identifier: str
+    reason: str
+    measured: float = Field(allow_inf_nan=False)
+    tolerance: float | None = Field(default=None, ge=0, le=1)
+
+    @field_validator("finding_id", "code", "identifier", "reason")
+    @classmethod
+    def _check_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be empty")
+        return value
+
+    @model_validator(mode="after")
+    def _check_code(self) -> AcknowledgedFinding:
+        why = refusal(self.code)
+        if why is not None:
+            raise ValueError(
+                f"'{self.code}' cannot be acknowledged: {why}. The codes that can "
+                f"be are {', '.join(sorted(MEASURES))}"
+            )
+        if self.code not in UNBOUNDED and abs(self.measured) > 1:
+            raise ValueError(
+                f"measured is a share, the finding's data.{MEASURES[self.code]}: "
+                f"write 0.92 for 92%, not {self.measured:g}"
+            )
+        return self
+
+
 class MaintainConfig(BaseModel):
     """Tuning for `maintain`'s detectors.
 
@@ -937,9 +980,25 @@ class MaintainConfig(BaseModel):
     fifth row repeats a value. The finding is never dropped, only downgraded,
     and the damping is named in the finding's own `data` so nothing about
     the run is silent.
+
+    ``acknowledged_findings``: findings a person accepts as intended, reported
+    apart with their reason (#646). ``acknowledged_tolerance``: how far such a
+    finding's share may move, either way, before it is reported again.
     """
 
     grain_min_rows: int = 100
+    acknowledged_tolerance: float = Field(default=DEFAULT_TOLERANCE, ge=0, le=1)
+    acknowledged_findings: list[AcknowledgedFinding] = Field(default_factory=list)
+
+    @field_validator("acknowledged_findings")
+    @classmethod
+    def _check_distinct(
+        cls, entries: list[AcknowledgedFinding]
+    ) -> list[AcknowledgedFinding]:
+        ids = [entry.finding_id for entry in entries]
+        if repeated := sorted({i for i in ids if ids.count(i) > 1}):
+            raise ValueError(f"{', '.join(repeated)} is acknowledged more than once")
+        return entries
 
 
 class PIIOverride(BaseModel):

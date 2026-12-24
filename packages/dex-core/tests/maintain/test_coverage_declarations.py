@@ -1438,6 +1438,19 @@ def test_a_grain_unique_with_a_stale_claim_still_checks_it_by_kind_and_column() 
 
 
 @pytest.mark.parametrize(
+    ("tested", "expected"), [("YYYY-MM-DD", "both"), ("DD/MM/YYYY", "dex_verify")]
+)
+def test_a_date_format_is_checked_by_a_test_at_that_format_only(tested, expected):
+    """#2052: a test left at another format checks another fact."""
+
+    model = _model("orders", columns={"day": {"date_format": "YYYY-MM-DD"}})
+    test = _test("dex_date_format", "orders", "day", kwargs={"format": tested})
+    fact = _fact(_run(_manifest([model], [test])), "date_format", "day")
+    assert fact["checked_by"] == expected
+    assert fact["verify"] == ["date_format_mismatch"]
+
+
+@pytest.mark.parametrize(
     ("args", "expected"),
     [
         ({"min": 0}, "both"),

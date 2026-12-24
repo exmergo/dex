@@ -107,6 +107,27 @@ covered the same scope and axes: an unconfirmed check on a billed connector has
 not looked at the scanning ones. `maintain verify` and
 `transform build --verify` findings carry one too.
 
+A person can accept a finding as intended in `maintain.acknowledged_findings`
+(`.dex/config.yml`). It then moves from `data.findings` to `data.acknowledged` with
+its `reason`, on every drift command, on `maintain verify` and on
+`transform build --verify`. Only a finding with a measured share qualifies:
+`join_zero_overlap`, `join_orphans`, `declared_join_orphans` (`measured` is
+`data.orphan_fraction`), `mostly_null_column` (`data.null_fraction`), `row_loss` and
+`row_fanout` (`data.change_fraction`). Any other code is refused with its remedy. The
+finding comes back when:
+
+- its share moves more than the entry's `tolerance`, or
+  `maintain.acknowledged_tolerance` (0.05) without one: `moved`;
+- the entry's `code` or `identifier` is not the finding's: `label_mismatch`;
+- the model declares that every row of the join matches: `declared_required`, so
+  change the declaration if that is not meant;
+- its code changes, since that is another finding: a join that now matches nothing, a
+  column now NULL throughout.
+
+The first three are listed in `data.acknowledgements_not_applied` with a warning.
+`mostly_null_column` starts at 95%, so give it a `tolerance` such as `0.01`. A note
+that an acknowledged finding is no longer reported means its entry can be removed.
+
 On MotherDuck, `maintain` reads the database live and priced by default: the
 schema and volume axes are free catalog reads, and the grain axis is offered
 with an estimate. A view has no catalog row count, so volume names it as not
@@ -445,8 +466,9 @@ Needs no baseline. The classes of finding:
     aggregate the model does not project is not treated as supplied. A grouping by anything else (an extra column, a
     subset of a composite key, an expression, or a grouping inside another
     grouping) stays `filtered_cte`.
-  - `status`: `satisfied`, `contradicted` (with the finding), `not_applicable`
-    (an empty input or all-NULL keys: no coverage, which is not full coverage)
+  - `status`: `satisfied`, `contradicted` (with the finding and its
+    `finding_id`), `acknowledged` (a person accepted that finding),
+    `not_applicable` (an empty input or all-NULL keys: no coverage, which is not full coverage)
     or `unchecked`, with a `reason_code`: `non_equality_join`,
     `unsupported_key_expression` (a key rewritten by a function other than a
     cast, `lower`, `upper` or `trim`), `no_safe_cast_on_connector` (a cast key
@@ -496,6 +518,11 @@ Needs no baseline. The classes of finding:
     outside 0 to 1, or declared `percent` whose values all sit within 0 to 1.
     States the observed `min` and `max`; the second case is a question, not
     proof, since genuinely small percentages land there too.
+  - `date_format_mismatch` (medium): a text column declaring a `date_format`
+    with non-NULL values that are not a date written that way, an impossible
+    date (`2026-02-30`) included. States `mismatched_rows` and
+    `non_null_count`, never the text. NULLs do not count. A column that is not
+    text, or holds only NULLs, is named in a note and is not checked.
   - `additivity_contradicted` (medium): a column declared `additive` that the
     cumulative detector reads as a running total. The probe orders by the
     declaration's own entity and time columns (a composite grain, or the

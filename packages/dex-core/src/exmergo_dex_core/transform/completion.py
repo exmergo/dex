@@ -292,6 +292,9 @@ class VerificationSummary(BaseModel):
     by_attribution: dict[str, int] | None = None
     finding_count: int = 0
     findings_dropped: int = 0
+    #: Findings the config acknowledges (#646), in none of the counts here;
+    #: absent where there are none.
+    acknowledged: int | None = None
     by_severity: dict[str, int] = Field(default_factory=dict)
     top: list[FindingRef] = Field(default_factory=list)
     suppressed: list[str] = Field(default_factory=list)
@@ -879,7 +882,9 @@ def _checked(
                 if not record.get("model"):
                     continue
                 model = str(record["model"])
-                if record.get("status") == "satisfied":
+                # An acknowledged join was measured, and a person accepted what
+                # it measured (#646).
+                if record.get("status") in ("satisfied", "acknowledged"):
                     passed.add(model)
                 elif record.get("status") == "contradicted":
                     failed.add(model)
@@ -1003,6 +1008,7 @@ def _verification(
         by_attribution=by_attribution,
         finding_count=len(findings) + dropped,
         findings_dropped=dropped,
+        acknowledged=len(verification.get("acknowledged") or []) or None,
         by_severity=dict(sorted(severities.items())),
         top=[ref(f) for f in findings[:_NAMES]],
         suppressed=sorted((verification.get("suppressed") or {}).keys()),

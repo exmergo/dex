@@ -5460,7 +5460,7 @@ def _judge_coverage(
 
     record["status"] = "contradicted"
     record["finding"] = code
-    return DriftFinding.builtin(
+    finding = DriftFinding.builtin(
         axis="join_contract",
         code=code,
         identifier=model,
@@ -5471,6 +5471,8 @@ def _judge_coverage(
         detail=detail,
         data=data,
     )
+    record["finding_id"] = finding.finding_id
+    return finding
 
 
 def _judge_derived_nulls(

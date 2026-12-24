@@ -532,6 +532,8 @@ _DECLARATION_WEIGHT = {
     "additivity": "high",
     "unit": "high",
     "aggregation": "high",
+    # Which text counts as a date: DD/MM and MM/DD read one value two ways (#2052).
+    "date_format": "high",
     # How old the newest row may be: a looser lag silences an alert (#1460).
     "freshness": "high",
     # Whether a gap is a failure, and at which grain and key (#1461).

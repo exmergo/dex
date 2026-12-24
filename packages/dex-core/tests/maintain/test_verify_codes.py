@@ -985,6 +985,29 @@ def test_free_text_in_relation_is_withheld(tmp_path: Path):
     assert entry.relation is None
 
 
+def test_a_scheduled_date_format_reports_counts_only(tmp_path: Path):
+    """#2052: the claim fails with the count, and carries none of the text."""
+
+    manifest = _manifest()
+    [model] = manifest["nodes"].values()
+    dex = model["columns"]["carrier"]["config"]["meta"]["dex"] = {
+        "date_format": "YYYY-MM-DD"
+    }
+    root, warehouse = _project(tmp_path, manifest)
+    entry = _run(root, warehouse, manifest, Cadence.SCHEDULED)[
+        ("date_format", "carrier")
+    ]
+    assert entry.status is vc.CheckStatus.FAILED
+    [finding] = entry.findings
+    assert finding.code == "date_format_mismatch"
+    assert finding.counts == {"mismatched_rows": 50, "non_null_count": 50}
+    assert SENTINEL not in json.dumps(entry.metadata())
+
+    dex["date_format"] = "DD/MM/YYYY"
+    changed = _claim(verify_claims(manifest), ClaimKind.DATE_FORMAT, "carrier")
+    assert changed.claim != entry.claim
+
+
 @pytest.mark.parametrize("kind", ["range", "date_format", "future_claim"])
 def test_open_reader_strict_writer(kind):
     jsonschema = pytest.importorskip("jsonschema")

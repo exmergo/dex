@@ -69,6 +69,8 @@ How each fact kind is judged (dbt test; maintain verify codes):
 - population.rule with no filter or parent: ``prose``.
 - unit ``fraction`` or ``percent``: ``unit_out_of_range``; any other unit:
   nothing.
+- date_format (#2052): ``date_format_mismatch``, and dbt's ``dex_date_format``
+  where the column carries one at the declared format.
 - additivity ``additive``: ``additivity_contradicted``; any other: nothing
   (``transform plan`` flags a SUM over a semi- or non-additive column, verify
   does not).
@@ -89,6 +91,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from .. import dbt_tests
+from ..date_formats import read_format
 from ..guards.pii_meta import entry_meta
 from ..semantic_declarations import read_not_future
 from ..transform.claims import claim_id, claim_in
@@ -113,6 +116,7 @@ KINDS = (
     "population_rule",
     "range",
     "unit",
+    "date_format",
     "additivity",
     "history",
     "freshness",
@@ -319,6 +323,18 @@ class _Tests:
             ):
                 return True
         return False
+
+    def date_format(self, model: str, column: str, declared: str) -> bool:
+        """Whether a ``dex_date_format`` on ``column`` checks the declared format
+        (#2052): one left at another format checks another fact."""
+
+        key = _bare(column)
+        return any(
+            _base(name) == "dex_date_format"
+            and col == key
+            and kwargs.get("format") == declared
+            for name, col, kwargs, _reads, _claim in self.by_model.get(model, [])
+        )
 
     def combination(self, model: str, columns: list[str]) -> str | None:
         wanted = {_bare(c) for c in columns}
@@ -1178,6 +1194,12 @@ def _model_facts(
                 ["unit_out_of_range"] if checked else [],
                 what=_lower(unit),
             )
+        date_format = read_format(dex.get("date_format"))
+        if date_format is not None:
+            found = (
+                ["dex_date_format"] if tests.date_format(uid, name, date_format) else []
+            )
+            add("date_format", name, found, ["date_format_mismatch"], what=date_format)
         additivity = dex.get("additivity")
         if isinstance(additivity, str) and additivity.strip():
             add(

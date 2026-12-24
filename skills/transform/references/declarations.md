@@ -44,6 +44,7 @@ exist.
 | `role` | `key`, `foreign_key`, `dimension`, `time`, `measure`, `attribute` |
 | `additivity` | `additive`; `semi_additive` (does not add across time: a balance, a running or season-to-date total); `non_additive` (a ratio, a share, a distinct count) |
 | `unit` | `currency:<ISO code>`, `fraction` (0 to 1), `percent` (0 to 100), `count`, or a plain unit such as `days` |
+| `date_format` | on a text column that holds dates: the one format they are written in, such as `YYYY-MM-DD` or `YYYY-MM-DDTHH:MI:SS.FF3Z` ([the tokens](#dex_date_format-a-text-columns-date-format)) |
 | `null_rule` | `never`, or a sentence saying what NULL means in this column |
 | `freshness` | on the column with role `time` only: `{"max_lag": "<n><unit>", "deadline": "HH:MM", "timezone": "<IANA zone>", "days": [...], "lead": "<n><unit>", "basis": "business" \| "capture"}`, how far the column's newest value may trail the warehouse's clock, by when each day it must hold that day's data, or both ([below](#freshness-how-old-the-newest-row-may-be)). `max_lag` is a whole number and one of `s`, `m`, `h`, `d`, `w` (`30m`, `6h`, `2d`), written back in its largest unit (`360m` is `6h`); `deadline` is a 24-hour time of day (`07:00`), `timezone` is required with it, and `days` (`mon` to `sun`, or the full names) limits it to those weekdays; `lead` (with a `deadline` only, a minute or more and under a day) is how long before the deadline the model's run is triggered where it is not `orchestration.deadline_lead`, the lead `maintain reconcile` proposes for a deadline at risk; a block states a `max_lag`, a `deadline`, or both; `basis` is `business` where the column is the event's own time and `capture` where it is when the row was loaded |
 | `continuity` | on the column with role `time` only: `{"grain": "<grain>", "by": ["<column>", ...]}`, that the column has no gap ([below](#continuity-no-gap-in-the-time-column)). `grain` is `second`, `minute`, `hour`, `day` (the default), `week` (ISO, starting Monday), `month`, `quarter` or `year`; `by` names the key columns gaps are searched per value of, and is empty by default (the whole model) |
@@ -79,7 +80,7 @@ the models that read it.
 | `references`, whatever the `role` | a `relationships` test (`arguments: {to, field}`): every non-null value exists in the parent, and `maintain verify` holds a join the model makes into that parent to the same claim, on a LEFT join too |
 | a fact a generated test checks, where `declarations.render_tests` turns it on | that generated test, tagged with its cadence ([below](#generated-tests-an-opt-in-switch-and-a-cadence-tag)) |
 | `grain`, `population`, `assumptions` | model `config.meta.dex` |
-| `role`, `null_rule`, `aggregation`, `additivity`, `unit`, `references`, `freshness`, `continuity`, `not_future` | column `config.meta.dex` |
+| `role`, `null_rule`, `aggregation`, `additivity`, `unit`, `date_format`, `references`, `freshness`, `continuity`, `not_future` | column `config.meta.dex` |
 
 A PII stamp is not a declaration field and never needs one: on a model the plan
 creates, every column that carries a flagged input through gets
@@ -212,15 +213,16 @@ test keeps failing, and the last run in which a claim was checked and passed.
 
 The three tests above are the **built-ins**. They always render. A **generated
 test** is one Dex writes for a declared fact the built-ins cannot check: a
-composite grain, a population filter, a parent's population, a fraction's
-range, an INNER join's coverage, a referenced key's uniqueness, a history's
-measures, a numeric or date range, a time column's freshness, its continuity, and
-that it does not lie in the future. This release renders eleven,
+composite grain, a population filter, a parent's population, a fraction's range,
+a declared range, a text column's date format, an INNER join's coverage, a
+referenced key's uniqueness, a history's measures, a time column's freshness, its
+continuity, and that it does not lie in the future. This release renders twelve,
 [`dex_unique_combination`](#dex_unique_combination-a-composite-grain),
 [`dex_population_filter`](#dex_population_filter-a-population-filter),
 [`dex_parent_population`](#dex_parent_population-a-parents-population),
 [`dex_unit_range`](#dex_unit_range-a-fraction),
 [`dex_range`](#declaring-numeric-and-date-ranges),
+[`dex_date_format`](#dex_date_format-a-text-columns-date-format),
 [`dex_join_coverage`](#dex_join_coverage-a-join-a-references-requires),
 [`dex_referenced_key`](#dex_referenced_key-a-key-a-references-names),
 [`dex_temporal_contract`](#dex_temporal_contract-a-historys-measures),
@@ -604,6 +606,67 @@ A column the model's SQL provably does not output renders no test
 `macros/dex_unit_range.sql` (the [shipped macro](macros.md#dex_unit_range)) as
 a `macro_sql` diff where neither the project nor the plan defines the test; a
 plan declaring only percent columns writes none.
+
+#### `dex_date_format`: a text column's date format
+
+A text column declaring `date_format` renders `dex_date_format` under it, tagged
+`dex_every_run`:
+
+```json
+{"model": "stg_orders", "columns": {"ordered_on": {"date_format": "YYYY-MM-DD"}}}
+```
+
+```yaml
+columns:
+  - name: ordered_on
+    data_tests:
+      - dex_date_format:
+          name: dex_date_format_<id>
+          arguments: {format: YYYY-MM-DD}
+          config:
+            tags: [dex_every_run]
+            meta:
+              disable_test_samples: true
+              dex: {claim: <id>}
+```
+
+The format is written in capitals from these tokens, whatever the warehouse:
+
+| Token | Text it accepts |
+|---|---|
+| `YYYY`, `MM`, `DD` | a date the calendar has, years 0001 to 9999; each token once, in any order |
+| `-`, `/`, `.`, a space, or nothing | itself, between two date tokens |
+| `HH`, `MI`, `SS` | 00 to 23, 00 to 59, 00 to 59; after the date and a space, a `T` or nothing. `HH` needs `MI`, `SS` is optional, and the `:` may be left out |
+| `FF1` to `FF9` | exactly that many digits, after `SS` and an optional `.` |
+| `Z` | itself, last, after a time |
+
+A month name, a two-digit year, a 12-hour clock and a numeric offset (`+02:00`)
+are refused when the plan is made. `MI` is minutes; `MM` is always the month.
+
+The test fails with the count of non-NULL values that are not written that way,
+the `mismatched_rows` that `maintain verify`'s `date_format_mismatch` states, and
+it agrees with that finding on every connector:
+
+- **One strictness everywhere.** Warehouses' own date parsers disagree on
+  `2026-2-3` or a leading space, so neither side calls one. Both compare the
+  text with the calendar, so `2026-02-30`, `2026-2-3`, a space around the date
+  and a time the format does not state all fail on every warehouse.
+- **A NULL is no value** and never counts; declare `null_rule: never` for that.
+  An empty string is a value, and fails.
+- **Text only.** A column known to hold another type is refused when the plan is
+  made. Where the plan cannot read the type it warns, the test errors on a
+  column that turns out not to be text, and `maintain verify` reports it not
+  checked. To check a column a model casts, declare the format on the text
+  column upstream of the cast.
+- **Counts only.** The test returns the count, its name carries the claim id
+  rather than its arguments, and no output carries the text that failed.
+
+A `date_format` that changes retires the test Dex rendered for the old one, or
+keeps it `stale` (`date_format_changed`) where someone customized it. A column
+the model's SQL provably does not output renders no test (`column_not_output`).
+Its macro reaches the project as the others' do: `macros/dex_date_format.sql`
+(the [shipped macro](macros.md#dex_date_format)) as a `macro_sql` diff where
+neither the project nor the plan defines the test.
 
 #### `dex_join_coverage`: a join a `references` requires
 
@@ -1692,6 +1755,7 @@ warehouse):
 | `grain` | `grain_broken`, `data.source: declaration`, with the duplicate count | high (low below `maintain.grain_min_rows`) |
 | `unit: fraction` with a value outside 0 to 1 | `unit_out_of_range`, with the observed `min` and `max` | medium |
 | `unit: percent` with every value within 0 to 1 | `unit_out_of_range`; a question rather than proof, since small percentages land here too | medium |
+| `date_format` with non-NULL text that is not a date in that format | `date_format_mismatch`, with `mismatched_rows` and `non_null_count`, never the text | medium |
 | `additivity: additive` on a running total | `additivity_contradicted`, with the entity, the ordering column and the decrease fraction | medium |
 | `population.filters` value still present | `population_contradicted`, with the count of contradicting rows, never the rows | high |
 | `population.parent`, eligible parent keys absent from the model | `parent_population_missing`, distinct-key counts, `excluded_by_filters` for parents a declared filter rules out | high (medium when a declared filter's column is not on the parent) |
