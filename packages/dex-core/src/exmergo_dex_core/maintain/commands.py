@@ -60,6 +60,7 @@ from . import drift as drift_mod
 from . import foreign_keys as fk_mod
 from . import orchestration_contract
 from . import package_relations as package_mod
+from . import provenance as provenance_mod
 from . import selection as selection_mod
 from . import snapshot as snapshot_mod
 from . import stale_profiles as stale_mod
@@ -758,6 +759,11 @@ def snapshot(
             "axis and reconcile need one"
         )
 
+    # Read after the adapter could have opened, which is what names the target where
+    # nothing configured one.
+    configuration = provenance_mod.configuration_stamp(engine)
+    if project_only:
+        configuration = configuration.carrying(previous.configuration)
     now = datetime.now(UTC)
     snap = snapshot_mod.Snapshot(
         created_at=now.isoformat(),
@@ -772,6 +778,8 @@ def snapshot(
             if engine.repo_root is not None
             else None
         ),
+        revision=provenance_mod.read_revision(engine, transform_layer),
+        configuration=configuration,
     )
     if values_free:
         snap = snap.without_values()
@@ -935,9 +943,11 @@ def schema_drift(
         store, snap, connector, {"schema": (ranked, scope_names)}, left=left
     )
     result = _drift_result(
+        engine,
         by_axis,
         checked,
         store,
+        transform=current_transform,
         warnings=warnings
         + _column_detail_warnings(checked)
         + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
@@ -1072,6 +1082,7 @@ def grain_drift(
         store, snap, connector, {"grain": (ranked, scope_names)}, left=left
     )
     result = _drift_result(
+        engine,
         by_axis,
         checked,
         store,
@@ -2640,11 +2651,15 @@ def semantic_drift(engine: DexEngine, objects: list[str] | None = None) -> Drift
     if offer is not None:
         # The free half is complete and real, so it returns as the answer it is,
         # with the scanning half offered on top rather than gating it.
-        result = _drift_result(by_axis, snap, store, warnings=warnings)
+        result = _drift_result(
+            engine, by_axis, snap, store, warnings=warnings, transform=current_transform
+        )
         result.declaration_drift = declaration_status
         result.pending_offer = offer
         return result
-    result = _drift_result(by_axis, snap, store, warnings=warnings)
+    result = _drift_result(
+        engine, by_axis, snap, store, warnings=warnings, transform=current_transform
+    )
     result.declaration_drift = declaration_status
     return command_args.stamp_spend(result, adapter)
 
@@ -2854,7 +2869,14 @@ def check(
             {a: (f, scope_names) for a, f in by_axis.items()},
             left=left,
         )
-        result = _drift_result(axis_results, checked, store, warnings=warnings)
+        result = _drift_result(
+            engine,
+            axis_results,
+            checked,
+            store,
+            warnings=warnings,
+            transform=current_transform,
+        )
         result.declaration_drift = declaration_status
         result.pending_offer = offer
         return _left_out(result, left, "maintain check")
@@ -2896,7 +2918,14 @@ def check(
         {a: (f, scope_names) for a, f in by_axis.items()},
         left=left,
     )
-    result = _drift_result(axis_results, checked, store, warnings=warnings)
+    result = _drift_result(
+        engine,
+        axis_results,
+        checked,
+        store,
+        warnings=warnings,
+        transform=current_transform,
+    )
     result.declaration_drift = declaration_status
     return command_args.stamp_spend(_left_out(result, left, "maintain check"), adapter)
 
@@ -4116,6 +4145,7 @@ def _detect_free_axis(
         store, snap, connector, {axis: (ranked, scope_names)}, left=left
     )
     result = _drift_result(
+        engine,
         by_axis,
         checked,
         store,
@@ -4222,12 +4252,17 @@ def _record_axes(
 
 
 def _drift_result(
+    engine: DexEngine,
     by_axis: dict[str, drift_mod.AxisResult],
     snap: snapshot_mod.Snapshot,
     store: MaintainStore,
     *,
     warnings: list[str],
+    transform: TransformLayer | None = None,
 ) -> DriftResult:
+    configuration = provenance_mod.compare_configuration(
+        snap.configuration, provenance_mod.configuration_stamp(engine)
+    )
     return DriftResult(
         findings=drift_mod.rank_findings(
             [finding for result in by_axis.values() for finding in result.findings]
@@ -4236,7 +4271,11 @@ def _drift_result(
         snapshot_created_at=snap.created_at,
         warehouse_from=snap.warehouse_from,
         drift_path=store.locator(Document.DRIFT),
-        warnings=warnings,
+        revision=provenance_mod.compare_revision(
+            snap.revision, provenance_mod.read_revision(engine, transform)
+        ),
+        configuration=configuration,
+        warnings=warnings + provenance_mod.configuration_warnings(configuration),
     )
 
 

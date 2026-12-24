@@ -52,6 +52,7 @@ from ..dbt_project import (
 from ..guards.pii_meta import entry_meta
 from ..model_versions import entry_variants, version_map
 from ..values_free import COLUMN_VALUE_FIELDS, withheld_type
+from .provenance import ConfigurationStamp, Revision
 
 #: The ``config.meta`` namespace a declaration lives under. The same string as
 #: ``transform.declarations.DEX_META_KEY``, restated rather than imported so
@@ -553,6 +554,10 @@ class Snapshot(BaseModel):
     semantic_layer: SemanticLayerSnapshot | None = None
     #: ``None`` where orchestration is off, or the baseline predates #1736.
     orchestration_layer: OrchestrationLayer | None = None
+    #: The commit and the configuration this was taken at (#2050). ``None`` on a
+    #: baseline that predates them, which reads as not recorded, never as matching.
+    revision: Revision | None = None
+    configuration: ConfigurationStamp | None = None
 
     def without_values(self) -> Snapshot:
         """This baseline as values-free mode stores and reads it (#2047).
