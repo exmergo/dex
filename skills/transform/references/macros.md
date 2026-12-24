@@ -145,6 +145,22 @@ kind)` and `<adapter>__dex_freshness_now()`, the expressions `maintain verify`
 sends; a project overrides one warehouse with its own
 `<adapter>__dex_freshness(model, column_name, max_lag_seconds)` or either piece.
 
+## `dex_not_future`
+
+The generic test a time column's declared `not_future` renders
+([declarations](declarations.md#dex_not_future-a-time-column-not-in-the-future)),
+where `declarations.render_tests` turns it on. A declaration plan adds it for
+you; this command scaffolds or diffs it on its own. It takes an optional
+`timezone` and `tolerance_seconds`, and fails with the count of rows later than
+the warehouse's clock plus the tolerance, never a value. A date column with no
+`timezone`, a column that is no date or timestamp, or one whose type cannot be
+read (an ephemeral model) is a compile error. Two
+pieces are dispatched on their own, the expressions `maintain verify` sends:
+`<adapter>__dex_not_future_clock()` and `<adapter>__dex_not_future_limit(clock,
+kind, timezone, tolerance)`. A project overrides one warehouse with either, or
+with `<adapter>__dex_not_future(model, column_name, timezone,
+tolerance_seconds)`.
+
 ## `dex_continuity`
 
 The generic test a time column's declared `continuity` renders
