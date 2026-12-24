@@ -14,6 +14,7 @@ the file it writes and the SQL it compiles to.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -202,6 +203,20 @@ def test_the_shipped_macro_passes_the_macro_file_check():
             new_content=_asset(),
         )
     )
+
+
+def test_the_macro_rejects_the_range_spellings_the_helper_rejects():
+    """The macro reads a column's type from the relation's metadata and
+    `explore/profile.py::is_numeric_type` reads the same spelling in Python,
+    so the range spellings the two reject have to be the same ones: a
+    Postgres range is a container and a domain over a number is not, and the
+    generated test and `maintain verify`'s check have to answer the same
+    question about the same column."""
+
+    from exmergo_dex_core.semantic_types import RANGE_TYPES
+
+    listed = set(re.findall(r"'([A-Z0-9]*RANGE)'", _asset()))
+    assert listed == set(RANGE_TYPES)
 
 
 def _repo(tmp_path: Path, render_tests: str) -> Path:

@@ -231,6 +231,23 @@ def test_scalar_numeric_spellings_still_read_as_numeric(data_type):
 
 @pytest.mark.parametrize(
     "data_type",
+    ["int_price_range", "numeric_range", "decimal_price_range"],
+)
+def test_a_numeric_domain_named_after_a_range_still_reads_as_numeric(data_type):
+    """A Postgres domain over a numeric type carries a name the user chose
+    (``CREATE DOMAIN int_price_range AS integer``), and the adapter reads
+    that name (``format_type``), so the ``RANGE`` suffix alone must not make
+    the spelling a container: the number reads behind ``maintain verify``'s
+    unit checks, ``explore profile``'s min/max and the clustering verdict
+    need the column to still read as a number."""
+
+    from exmergo_dex_core.explore.profile import is_numeric_type
+
+    assert is_numeric_type(data_type) is True
+
+
+@pytest.mark.parametrize(
+    "data_type",
     ["ARRAY<INT64>", "STRUCT<x INT64>", "DECIMAL(10,2)[]", "INTEGER[3]"],
 )
 def test_composite_types_are_not_min_max_safe(data_type):

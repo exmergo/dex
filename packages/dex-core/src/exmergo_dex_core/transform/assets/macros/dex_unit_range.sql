@@ -67,7 +67,16 @@
         {%- endfor -%}
         {%- set dtype = inner.value -%}
         {%- set composite = namespace(on=false) -%}
-        {%- if '[' in dtype or dtype.endswith('RANGE') -%}
+        {%- if '[' in dtype -%}
+            {%- set composite.on = true -%}
+        {%- endif -%}
+        {#- Postgres's range types, the spellings that end in RANGE and are
+            containers. A domain over a numeric type carries a name the user
+            chose (`int_price_range`), so the suffix alone is not a range. -#}
+        {%- if dtype in ['INT4RANGE', 'INT8RANGE', 'NUMRANGE', 'TSRANGE',
+            'TSTZRANGE', 'DATERANGE', 'INT4MULTIRANGE', 'INT8MULTIRANGE',
+            'NUMMULTIRANGE', 'TSMULTIRANGE', 'TSTZMULTIRANGE',
+            'DATEMULTIRANGE'] -%}
             {%- set composite.on = true -%}
         {%- endif -%}
         {%- for hint in ['STRUCT', 'ARRAY', 'MAP', 'LIST', 'UNION', 'JSON',

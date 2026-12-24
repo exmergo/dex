@@ -40,7 +40,7 @@ from ..config import PIIOverrideMatcher
 from ..errors import WarehouseQueryError
 from ..guards import elementary_values
 from ..progress import ProgressReporter
-from ..semantic_types import UNPLACEABLE, list_element, spelled, unwrapped
+from ..semantic_types import RANGE_TYPES, UNPLACEABLE, list_element, spelled, unwrapped
 
 # approx_count_distinct error observed in practice reaches ~14% in both
 # directions at tens of thousands of rows (27,044 approx on 26,599 unique;
@@ -378,10 +378,12 @@ def _is_composite_type(data_type: str) -> bool:
     ``T[]`` and ``T[N]`` spelling first: ``spelled`` strips parameters, so a
     parameterized array (``DECIMAL(10,2)[]``) or a fixed-size one
     (``INTEGER[3]``) never ends with ``[]`` after it, and no separate suffix
-    check is needed. A Postgres range spells its name with a ``RANGE``
-    suffix (``int4range``, ``numrange``, ``daterange``, the multiranges too),
-    so the suffix catches the whole family; ``row`` and ``tuple`` spell the
-    container name up front.
+    check is needed. A Postgres range is one of ``semantic_types.RANGE_TYPES``
+    (``int4range``, ``numrange``, ``daterange``, the multiranges too), which
+    is a list of names rather than a ``RANGE`` suffix: a domain over a
+    numeric type carries a name the user chose (``int_price_range``), and
+    the adapter reads that name, so the suffix alone would reject a number.
+    ``row`` and ``tuple`` spell the container name up front.
     """
 
     text = unwrapped(data_type)
@@ -389,9 +391,7 @@ def _is_composite_type(data_type: str) -> bool:
         return True
     name = spelled(text)
     return (
-        name.startswith(UNPLACEABLE)
-        or name.endswith("RANGE")
-        or name in ("ROW", "TUPLE")
+        name.startswith(UNPLACEABLE) or name in RANGE_TYPES or name in ("ROW", "TUPLE")
     )
 
 

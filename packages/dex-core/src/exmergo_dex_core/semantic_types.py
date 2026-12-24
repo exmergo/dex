@@ -19,6 +19,7 @@ from typing import Literal
 
 __all__ = [
     "NUMERIC",
+    "RANGE_TYPES",
     "TEXT",
     "UNPLACEABLE",
     "Bucket",
@@ -52,6 +53,25 @@ UNPLACEABLE = (
     "VARBINARY",
     "BYTES",
     "RECORD",
+)
+# Postgres's range types: the spellings that end in "RANGE" and are
+# containers, the six element types and their multirange counterparts. A
+# domain over a numeric type carries a name the user chose
+# ("CREATE DOMAIN int_price_range AS integer"), and the adapter reads that
+# name, so the suffix alone does not make a spelling a range.
+RANGE_TYPES = (
+    "INT4RANGE",
+    "INT8RANGE",
+    "NUMRANGE",
+    "TSRANGE",
+    "TSTZRANGE",
+    "DATERANGE",
+    "INT4MULTIRANGE",
+    "INT8MULTIRANGE",
+    "NUMMULTIRANGE",
+    "TSMULTIRANGE",
+    "TSTZMULTIRANGE",
+    "DATEMULTIRANGE",
 )
 NUMERIC = (
     "DECIMAL",
