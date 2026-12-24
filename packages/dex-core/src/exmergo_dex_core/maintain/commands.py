@@ -3257,8 +3257,9 @@ def _overlap(
     that already answers it where one does. Plans nothing."""
 
     from ..adapters.project import EditableProject, PlacingProject
+    from ..storage.base import CacheUnreadableError
     from . import reconcile as reconcile_mod
-    from .declare import DeclarationEdits
+    from .declare import DeclarationEdits, Placed
 
     would_edit: dict[str, set[str]] = {}
     also: dict[str, str] = {}
@@ -3289,8 +3290,24 @@ def _overlap(
                     "outside the selection need the same files was not checked"
                 )
         if view is not None:
-            cache = readable_cache(store)
+            try:
+                cache = readable_cache(store)
+            except CacheUnreadableError as exc:
+                # The plan is stored by now, so the result has to reach the caller.
+                cache = None
+                result.warnings.append(
+                    "what the selection leaves was worked out without the "
+                    f"exploration cache, which does not read: {exc}"
+                )
             definitions = _composed_definitions(engine, project)
+            declarations = DeclarationEdits(cast(Any, view), project)
+            held = selection_mod.edited_paths(result.proposals, edits)
+
+            def model_of(finding: drift_mod.DriftFinding) -> str:
+                table = (finding.identifier or "").rsplit(".", 1)[-1]
+                placed = declarations.resolve(table)
+                return placed.model if isinstance(placed, Placed) else table.lower()
+
             before, answered = selection_mod.project_overlap(
                 lambda findings, at: reconcile_mod.build(
                     findings,
@@ -3303,12 +3320,12 @@ def _overlap(
                 )[:2],
                 view,
                 edits if result.plan_id is not None else [],
-                chosen,
+                [f for f in chosen if f.finding_id in held],
                 in_project,
+                model_of,
             )
             would_edit.update(before)
             also.update({i: str(result.plan_id) for i in answered})
-            declarations = DeclarationEdits(cast(Any, view), project)
             for finding in leads:
                 would_edit[finding.finding_id].update(
                     declarations._declaring(str(finding.identifier))

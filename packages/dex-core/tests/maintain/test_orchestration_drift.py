@@ -179,8 +179,13 @@ def test_one_stale_entry_selected_names_the_others_its_plan_re_derives(
     ids = {f["identifier"]: f["finding_id"] for f in _check(root)}
     assert set(ids) == {"stg_a", "stg_b"}
 
+    # The plan is stored before what it leaves is worked out, so a cache that does
+    # not read is a warning by then.
+    (root / ".dex" / "cache.json").write_text("{not json", encoding="utf-8")
     with DexEngine.from_repo(str(root)) as engine:
-        data = engine.reconcile(findings=[ids["stg_a"]]).data()
+        result = engine.reconcile(findings=[ids["stg_a"]])
+    data = result.data()
+    assert any("exploration cache, which does not read" in w for w in result.warnings)
 
     assert data["selection"]["also_answered"] == [ids["stg_b"]]
     assert data["answers"] == [

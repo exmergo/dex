@@ -28,11 +28,6 @@ if TYPE_CHECKING:
 #: How many relations a refusal lists before counting the rest.
 _MAX_NAMED = 10
 
-#: The findings the project's route can write an edit for.
-_EDITED = frozenset(
-    {"column_added", "column_dropped", "nullability_changed", "key_lost_uniqueness"}
-)
-
 
 class PlanAnswer(BaseModel):
     """One stored plan and the findings whose edits it holds."""
@@ -197,25 +192,33 @@ def project_overlap(
     edits: Sequence[PlanEdit],
     selected: Iterable[DriftFinding],
     others: list[DriftFinding],
+    model_of: Callable[[DriftFinding], str],
 ) -> tuple[dict[str, set[str]], set[str]]:
     """Per finding outside the selection, the files it would edit, and which of
     those findings ``edits`` answer.
 
-    ``build`` maps findings to proposals and edits for a view. One is answered
-    when it asks what a selected finding asks (the same change to the same column)
-    and has no edit left over the project as ``edits`` leave it. The second alone
-    is not enough: a plan that drops a column leaves a test on it nowhere to go,
-    which answers nothing. A format whose view
-    is its own type is not asked again, so there every such finding only shares it.
+    ``build`` maps findings to proposals and edits for a view. One is answered when
+    it asks what a finding in ``selected``, the ones ``edits`` hold an edit for,
+    asks (the same change to the same column of the same model) and has no edit
+    left over the project as ``edits`` leave it. The second alone is not enough: a
+    plan that drops a column leaves a test on it nowhere to go, which answers
+    nothing. A format whose view is its own type is not asked again, so there every
+    such finding only shares the file.
     """
 
+    dropped = {_asks(f)[1] for f in others if f.code == "column_dropped"}
+
     def alone_too(at: Any) -> dict[str, set[str]]:
-        """The edits of ``others``, planned together and then, for one that got
-        none, by itself: a column one of them drops takes another's test with it."""
+        """The edits of ``others`` planned together, and those of a lost key by
+        itself where another of them drops its column and its test with it."""
 
         found = edited_paths(*build(others, at))
         for finding in others:
-            if finding.code in _EDITED and finding.finding_id not in found:
+            if (
+                finding.code == "key_lost_uniqueness"
+                and finding.finding_id not in found
+                and _asks(finding)[1] in dropped
+            ):
                 found.update(edited_paths(*build([finding], at)))
         return found
 
@@ -226,13 +229,13 @@ def project_overlap(
     ):
         return before, set()
     after = alone_too(with_edits(view, edits))
-    asked = {_asks(finding) for finding in selected}
+    asked = {(model_of(finding), *_asks(finding)) for finding in selected}
     return before, {
         finding.finding_id
         for finding in others
         if before.get(finding.finding_id, set()) & written
         and finding.finding_id not in after
-        and _asks(finding) in asked
+        and (model_of(finding), *_asks(finding)) in asked
     }
 
 

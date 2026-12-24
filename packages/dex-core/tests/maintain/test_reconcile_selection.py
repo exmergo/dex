@@ -299,6 +299,46 @@ def test_a_dropped_column_does_not_answer_the_lost_key_on_it(maintain_repo):
     ) == [lost]
 
 
+def test_a_lost_key_on_another_table_does_not_answer_this_one(two_tables):
+    """Same code, same column name, another model: the orders plan only drops the
+    column, so the orders key is still open."""
+
+    two_tables.edit(
+        _ORDERS_YML,
+        _read(two_tables, _ORDERS_YML)
+        .replace("unique, ", "")
+        .replace("order_id", "id"),
+    )
+    two_tables.edit(
+        _ORDERS_SQL, _read(two_tables, _ORDERS_SQL).replace("order_id", "id")
+    )
+    two_tables.sql(
+        "ALTER TABLE orders RENAME COLUMN order_id TO id",
+        "ALTER TABLE stg_orders RENAME COLUMN order_id TO id",
+    )
+    two_tables.dex("explore", "map")
+    two_tables.snapshot()
+    ids = _drift(
+        two_tables,
+        "ALTER TABLE orders DROP COLUMN id",
+        "INSERT INTO stg_orders SELECT * FROM stg_orders WHERE id <= 10",
+        "INSERT INTO customers SELECT * FROM customers WHERE id <= 5",
+    )
+    lost = ids["key_lost_uniqueness", "stg_orders", "id"]
+
+    data = _reconcile(
+        two_tables,
+        "--finding",
+        ids["column_dropped", "orders", "id"],
+        "--finding",
+        ids["key_lost_uniqueness", "customers", "id"],
+    )["data"]
+
+    assert lost not in data["selection"]["also_answered"]
+    shared = {s["path"]: s["finding_ids"] for s in data["selection"]["shared_files"]}
+    assert lost in shared[_ORDERS_YML]
+
+
 def test_a_left_out_drop_does_not_hide_the_lost_key_beside_it(maintain_repo):
     maintain_repo.edit(
         _ORDERS_YML, _read(maintain_repo, _ORDERS_YML).replace("unique, ", "")
