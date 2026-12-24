@@ -45,6 +45,7 @@ from .project_definitions import (
     ModelDeclaration,
     read_population,
 )
+from .ranges import Bounds
 
 # --- the declaration model (#491) ----------------------------------------------------
 
@@ -581,6 +582,7 @@ class Partitions(_Strict):
 
 
 class ColumnDeclaration(_Strict):
+    range: Bounds | None = None
     role: Role | None = None
     description: str | None = None
     references: str | None = None
@@ -751,6 +753,7 @@ COLUMN_FIELDS = (
     "date_format",
     "freshness",
     "continuity",
+    "range",
 )
 
 

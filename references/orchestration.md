@@ -2386,3 +2386,12 @@ deployment builds it with
 `dagster-dbt project prepare-and-package --file <module>`, or with
 `dbt parse --target <target>` in the dbt project. `dg dev` prepares it on its
 own.
+
+### Verify schema compatibility
+
+Consumers of `dex.dagster.verify` v2 should ignore unfamiliar fields and
+handle unfamiliar claim kinds as unknown checks. Adding either is compatible
+within v2. Removing a required field or changing its meaning requires a new
+version. Dex validates its own output strictly before publishing metadata,
+including the allowed counts and ratios. Use the published JSON schema for
+forward-compatible reading.

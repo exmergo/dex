@@ -50,6 +50,7 @@ from ..date_formats import accepts as holds_text
 from ..date_formats import parse_format, read_format
 from ..dbt_project import DbtProjectView
 from ..guards.pii_meta import entry_meta
+from ..ranges import read_bounds
 
 # The declaration model and its parser live in a leaf (#927), so a semantic
 # layer's own authoring route can read a declaration without importing the dbt
@@ -882,6 +883,7 @@ def _check(
                     "model"
                 )
 
+    warnings.extend(_check_ranges(declaration, files, sql_path, cache))
     for name, column in declaration.columns.items():
         if column.references is not None:
             warnings.extend(
@@ -951,23 +953,6 @@ def _check(
     return warnings
 
 
-def _reaches(files: Mapping[str, str], model: str, label: str, column: str) -> bool:
-    """Whether what ``model``'s entry says of ``column`` holds for ``label``: a
-    shared entry's column does not reach a version that excludes it or lists a
-    column of that name itself, which replaces the shared one whole."""
-
-    if label == model:
-        return True
-    base, version = mv.split_label(label)
-    versioned = mv.lookup(mv.cached_version_map(files), base)
-    found = versioned.version(version) if versioned and version else None
-    if found is None:
-        return True
-    include, exclude, _ = mv.include_exclude(found.item)
-    own = {str(c["name"]).lower() for c in mv.own_columns(found.item)}
-    return column.lower() not in own and mv.includes(include, exclude, column)
-
-
 def states_date_format(declaration: Declaration, files: Mapping[str, str]) -> bool:
     """Whether the declaration, or the YAML it is merged into, gives a column a
     ``date_format`` (#2052), whose type check reads the exploration cache."""
@@ -999,6 +984,7 @@ def _check_date_formats(
 
     warnings: list[str] = []
     model = declaration.model
+    shared = mv.lookup(mv.cached_version_map(files), model)
     for label, path in _partition_sql_paths(model, files, sql_path):
         stated: dict[str, tuple[str, Any]] = {
             name.lower(): (name, fields.get("date_format"))
@@ -1007,7 +993,10 @@ def _check_date_formats(
             ).items()
         }
         for name, column in declaration.columns.items():
-            if column.date_format is not None and _reaches(files, model, label, name):
+            if shared and label not in mv.column_versions(shared.entry, name):
+                # The version excludes this column or supplies its own entry.
+                continue
+            if column.date_format is not None:
                 stated[name.lower()] = (name, column.date_format)
         for name, value in stated.values():
             if value is None:
@@ -1040,6 +1029,67 @@ def _check_date_formats(
                 f"the type {data_type}; a date_format states how text is written, so "
                 "declare it on the text column, before the cast, or leave it out"
             )
+    return warnings
+
+
+def _check_ranges(
+    declaration: Declaration, files: Mapping[str, str], sql_path: str, cache: Any
+) -> list[str]:
+    """Check each effective range, including inherited rules on versioned SQL."""
+    from sqlglot import exp
+
+    from .drafting import read_declared
+    from .partition_window import _projection, time_column_type
+
+    warnings = []
+    model = declaration.model
+    shared = mv.lookup(mv.cached_version_map(files), model)
+    for label, path in _partition_sql_paths(model, files, sql_path):
+        prior = read_declared(files, label).get("columns", {})
+        columns = {name.lower(): (name, dict(fields)) for name, fields in prior.items()}
+        for name, column in declaration.columns.items():
+            if shared and label not in mv.column_versions(shared.entry, name):
+                # The version excludes this column or supplies its own entry.
+                continue
+            _, fields = columns.setdefault(name.lower(), (name, {}))
+            if column.range is not None:
+                fields["range"] = column.range.arguments()
+            if column.unit is not None:
+                fields["unit"] = column.unit
+        for name, fields in columns.values():
+            if "range" not in fields:
+                continue
+            bounds = read_bounds(fields["range"])
+            if bounds is None:
+                raise DeclarationError(f"{label}.{name}: invalid declared range")
+            if (
+                str(fields.get("unit")).strip().lower() == "fraction"
+                and not bounds.fits_fraction()
+            ):
+                raise DeclarationError(
+                    f"{label}.{name}: fraction range must lie within 0 to 1"
+                )
+            dtype, source = time_column_type(files, label, path, name, cache)
+            expr = _projection(files.get(path, ""), name)
+            if isinstance(expr, exp.Alias):
+                expr = expr.this
+            if isinstance(expr, exp.Literal):
+                dtype = "VARCHAR" if expr.is_string else "NUMERIC"
+            elif isinstance(expr, exp.Boolean):
+                dtype = "BOOLEAN"
+            elif isinstance(expr, (exp.Cast, exp.TryCast)):
+                dtype = expr.to.sql(dialect="duckdb")
+            elif source == "the exploration cache's profile of the model":
+                # A previous build says nothing about an edited expression.
+                dtype = None
+            if dtype and not bounds.accepts(dtype):
+                raise DeclarationError(
+                    f"{label}.{name}: incompatible range for {dtype}"
+                )
+            if not dtype:
+                warnings.append(
+                    f"{label}.{name}: unknown range column type, checked at runtime"
+                )
     return warnings
 
 
@@ -1947,7 +1997,7 @@ def render(
         for name, column in declaration.columns.items()
         if column.freshness is not None and column.freshness.max_lag is None
     )
-    for test in (gt.FRESHNESS, gt.CONTINUITY, gt.DATE_FORMAT):
+    for test in (gt.FRESHNESS, gt.CONTINUITY, gt.RANGE, gt.DATE_FORMAT):
         # Read from the rendered text, not the file as it was: a version that
         # overrides an inherited column carries the shared entry's tests into
         # its own entry (#1551), and the test it carried is stale there.
@@ -2283,6 +2333,11 @@ _KEPT_NOTES: Mapping[str, str] = {
 
 
 def _stale_note(row: Mapping[str, Any]) -> str:
+    if row["test"] == gt.RANGE:
+        return (
+            f"{row['model']}.{row['column']}: superseded dex_range "
+            f"{row['claim']} is {row['status']} {row.get('kept') or ''}"
+        ).strip()
     if row.get("status") == "retired":
         what = {
             gt.FRESHNESS: "lag",
@@ -2495,6 +2550,7 @@ def _listed_entry(content: str | None, model: str) -> Mapping[str, Any] | None:
 
 #: The reason a listed column test is stale, and its cadence, per kind.
 _STALE_REASONS: Mapping[str, tuple[str, str]] = {
+    gt.RANGE: ("range_changed", gt.EVERY_RUN),
     gt.FRESHNESS: ("freshness_changed", gt.EVERY_RUN),
     gt.CONTINUITY: ("continuity_changed", gt.SCHEDULED),
     gt.DATE_FORMAT: ("date_format_changed", gt.EVERY_RUN),
@@ -2695,7 +2751,7 @@ def _is_exact_render(
     if claim is None or not isinstance(test, Mapping) or len(test) != 1:
         return False
     body = test.get(name)
-    named = f"{name}_{claim}" if name == gt.DATE_FORMAT else None
+    named = f"{name}_{claim}" if name in (gt.RANGE, gt.DATE_FORMAT) else None
     allowed = {"arguments", "config"} | ({"name"} if named else set())
     if not isinstance(body, Mapping) or set(body) - allowed:
         return False
@@ -2724,6 +2780,13 @@ def _claims_for_arguments(
 
     labels = {model, mv.split_label(model)[0]}
     out: set[str] = set()
+    if name == gt.RANGE:
+        bounds = read_bounds(arguments)
+        if bounds and bounds.arguments() == arguments:
+            return {
+                claim_id(label, "range", [column], {"check": name, **arguments})
+                for label in labels
+            }
     if name == gt.FRESHNESS:
         seconds = arguments.get("max_lag_seconds")
         if set(arguments) != {"max_lag_seconds"} or type(seconds) is not int:
@@ -3247,6 +3310,8 @@ def _rendered_columns(
             )
             if value is not None
         }
+        if column.range is not None:
+            entry["dex"]["range"] = column.range.arguments()
         if column.freshness is not None:
             entry["dex"]["freshness"] = column.freshness.model_dump(
                 mode="json", exclude_none=True

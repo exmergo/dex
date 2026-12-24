@@ -376,3 +376,121 @@ def test_a_uuid_column_is_not_compared(tmp_path: Path):
     status, failures, sql = _failures(tmp_path, _shares("uuid()"))
     assert (status, failures) == ("pass", 0)
     assert "1 = 0" in sql
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        {},
+        {"min": True},
+        {"min": "2024-02-30"},
+        {"max": float("inf")},
+        {"min": 0, "max": "2020-01-01"},
+        {"max": 1, "min_inclusive": True},
+        {"min": 2, "max": 1},
+        {"min": 1, "max": 1, "min_inclusive": False},
+    ],
+)
+def test_invalid_range(bounds):
+    from exmergo_dex_core.ranges import Bounds
+
+    with pytest.raises(ValueError):
+        Bounds.model_validate(bounds)
+
+
+@pytest.mark.parametrize(
+    ("expr", "bounds", "unit", "ok"),
+    [
+        ("1", {"max": 1}, None, True),
+        ("1", {"min": "2024-01-01"}, None, False),
+        ("cast('2024-01-01' as date)", {"min": 1}, None, False),
+        ("'text'", {"max": 1}, None, False),
+        ("1", {"max": 2}, "fraction", False),
+        ("1", {"min": 1, "min_inclusive": False}, "fraction", False),
+        ("1", {"min": 0.1}, "fraction", True),
+        ("abs(1)", {"max": 1}, None, True),
+    ],
+)
+def test_range_plan(dbt_project_dir, tmp_path, capsys, expr, bounds, unit, ok):
+    column = {"range": bounds, "unit": unit}
+    plan = _plan(
+        _repo(tmp_path, "true"),
+        capsys,
+        f"select {expr} as rate\n",
+        {"model": "fct_orders", "columns": {"rate": column}},
+    )
+    assert (plan["status"] == "ok") == ok, plan["errors"]
+    if ok:
+        assert "macros/dex_range.sql" in plan["data"]["paths"]
+    if expr == "abs(1)":
+        assert "unknown range column type" in str(plan["warnings"])
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_changed_range_preserves_custom_checks(custom):
+    def payload(bounds):
+        return {"model": "fct_orders", "columns": {"amount": {"range": bounds}}}
+
+    original = payload({"min": 0, "max": 100})
+    once = _render(original, True)
+    assert _render(original, True, content=once) == once
+    if custom:
+        once = once.replace("tags:", "severity: warn\n                tags:")
+    rows = []
+    rendered = _render(payload({"max": 99}), True, content=once, generated=rows)
+    column = yaml.safe_load(rendered)["models"][0]["columns"][0]
+    assert column["config"]["meta"]["dex"]["range"] == {
+        "max": 99,
+        "max_inclusive": True,
+    }
+    assert len(column["data_tests"]) == (2 if custom else 1)
+    assert ("stale" if custom else "retired") in {row["status"] for row in rows}
+
+
+def test_range_on_adjacent_exclusive_days_is_empty():
+    from exmergo_dex_core.ranges import Bounds
+
+    with pytest.raises(ValueError, match="calendar day"):
+        Bounds(
+            min="2024-02-29", max="2024-03-01", min_inclusive=False, max_inclusive=False
+        )
+
+
+def test_nested_connector_types_and_native_accounting():
+    from exmergo_dex_core.ranges import Bounds
+    from exmergo_dex_core.semantic_declarations import account
+
+    assert Bounds(min=0).accepts("LowCardinality(Nullable(Decimal(8, 2)))")
+    assert Bounds(max="2026-03-01").accepts("LowCardinality(Nullable(Date))")
+    _, missing = account(
+        {"columns": {"x": {"range": {"max": 1}}}}, [], {}, default="unsupported"
+    )
+    assert missing == {"columns.x.range": "unsupported"}
+
+
+@pytest.mark.parametrize(
+    "override", ["      - name: x", "      - include: '*'\n        exclude: [x]"]
+)
+def test_shared_range_skips_versions_without_the_shared_column(override):
+    from exmergo_dex_core.transform.declarations import _check_ranges
+
+    files = {
+        "models/m.yml": f"""version: 2
+models:
+- name: m
+  latest_version: 2
+  columns:
+    - name: x
+  versions:
+  - v: 1
+    columns:
+{override}
+  - v: 2
+""",
+        "models/m_v1.sql": "select 'abc' as x",
+        "models/m_v2.sql": "select 1 as x",
+    }
+    [decl] = parse_declarations(
+        [{"model": "m", "columns": {"x": {"range": {"min": 1}}}}]
+    )
+    assert _check_ranges(decl, files, "models/m.yml", None) == []

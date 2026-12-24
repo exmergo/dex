@@ -295,8 +295,8 @@ _WRITTEN = (
 )
 
 
-def _written(tmp_path: Path, column: str):
-    model = _model("written", columns={column: {"date_format": "YYYY-MM-DD"}})
+def _written(tmp_path: Path, column: str, fmt: str = "YYYY-MM-DD"):
+    model = _model("written", columns={column: {"date_format": fmt}})
     return _run(tmp_path, {"model.p.written": model}, _WRITTEN)
 
 
@@ -333,6 +333,13 @@ def test_a_date_format_nothing_measured_is_never_clean(tmp_path: Path, column, w
     assert result.measured == set()
     assert "date_format" in result.suppressed
     assert any(why in note and "date_format" in note for note in result.notes)
+
+
+def test_a_format_edited_into_the_yaml_that_dex_cannot_read_is_said(tmp_path: Path):
+    result = _written(tmp_path, "day", "DD-MON-YYYY")
+    assert result.findings == []
+    assert "date_format" in result.suppressed
+    assert any("not a format dex supports" in note for note in result.notes)
 
 
 # --- unit ---------------------------------------------------------------------------
@@ -1167,3 +1174,22 @@ def test_unchecked_parents_preserves_parent_unwritten_over_scan_offer():
     assert by_model["rpt_orders"]["reason"] == "orders was not built"
     assert by_model["rpt_users"]["reason_code"] == "scan_offered"
     assert by_model["rpt_users"]["reason"] == "a scan is required"
+
+
+def test_malformed_range_is_reported_beside_measured_sibling(tmp_path):
+    result = _run(
+        tmp_path,
+        {
+            "model.shop.bounds": _model(
+                "bounds",
+                columns={
+                    "x": {"range": {"min": 2, "max": 1}},
+                    "y": {"range": {"min": 0}},
+                },
+            )
+        },
+        "create table bounds as select 1 as x, 2 as y",
+    )
+    assert ("bounds", "range", "y") in result.measured
+    assert ("bounds", "range", "x") not in result.measured
+    assert any("bounds.x: invalid declared range" in note for note in result.notes)

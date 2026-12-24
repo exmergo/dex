@@ -156,6 +156,7 @@ def test_verify_runs_portable_checks_through_the_project_format(
         "unit",
         "additivity",
         "date_format",
+        "range",
         "population",
         "parent_population",
         "temporal",

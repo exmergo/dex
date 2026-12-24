@@ -1045,3 +1045,11 @@ that no metric downstream reads the column.
 
 On DuckDB there is no gate, so `verify` measures every count and its findings
 come back `exact`.
+
+### Declared column ranges
+
+`maintain verify` reports `range_out_of_bounds` with `out_of_range_rows`
+and `non_null_count` for each violated numeric or DATE range. Empty and
+all-NULL inputs provide no evidence. Check notes for incompatible types.
+`maintain coverage` credits `dex_range` only for matching endpoints and
+inclusivity. A fraction check remains a separate fact.

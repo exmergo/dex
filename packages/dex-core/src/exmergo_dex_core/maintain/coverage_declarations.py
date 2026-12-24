@@ -111,6 +111,7 @@ KINDS = (
     "population_filter",
     "population_parent",
     "population_rule",
+    "range",
     "unit",
     "date_format",
     "additivity",
@@ -1141,6 +1142,30 @@ def _model_facts(
                 add("null_rule", name, found, [], how, what="never")
             else:
                 prose("null_rule", name)
+        from ..ranges import read_bounds
+
+        bounds = read_bounds(dex.get("range"))
+        if bounds:
+            matches = any(
+                _base(test) == "dex_range"
+                and col == _bare(name)
+                and read_bounds(
+                    {
+                        k: v
+                        for k, v in kwargs.items()
+                        if k not in ("model", "column_name")
+                    }
+                )
+                == bounds
+                for test, col, kwargs, _, _ in tests.by_model.get(uid, [])
+            )
+            add(
+                "range",
+                name,
+                ["dex_range"] if matches else [],
+                ["range_out_of_bounds"],
+                what=tuple(bounds.arguments().items()),
+            )
         unit = dex.get("unit")
         if isinstance(unit, str) and unit.strip():
             checked = unit.strip().lower() in _CHECKED_UNITS

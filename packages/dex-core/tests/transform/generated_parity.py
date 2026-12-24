@@ -445,6 +445,23 @@ def _shares(null_int: str, *values: str | None) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _range_measured(verify: Mapping[str, Any], model: str) -> bool:
+    """``maintain verify`` measured ``model``'s declared range: the class is not
+    suppressed and nothing it says names this model's range, or its whole
+    declared-facts statement, as unchecked (an all-NULL or text column, a
+    column the relation lacks, a refused statement)."""
+
+    if "range" in (verify.get("suppressed") or {}):
+        return False
+    unmeasured = (
+        f"declared range of {model}.",
+        f"declared range on {model} ",
+        f"declared facts on {model} could not be measured",
+    )
+    said = [*(verify.get("_warnings") or []), *(verify.get("notes") or [])]
+    return not any(marker in str(line) for line in said for marker in unmeasured)
+
+
 def _unit_measured(verify: Mapping[str, Any], model: str) -> bool:
     """``maintain verify`` measured ``model``'s declared unit: the class is not
     suppressed and nothing it says names this model's unit, or its whole
@@ -1260,6 +1277,32 @@ DATE_FORMAT_TIME = _date_format_row(
 )
 
 
+RANGE_NUMERIC = ParityRow(
+    test=gt.RANGE,
+    name="dex_range_numeric",
+    codes=frozenset({"range_out_of_bounds"}),
+    declaration={
+        "columns": {"share": {"range": {"min": 0, "max": 1, "max_inclusive": False}}}
+    },
+    violating=lambda null: _shares(null, "0.0", "-0.1", "1.0", None),
+    clean=lambda null: _shares(null, "0.0", "0.9", None),
+    count=lambda f: int(f["data"]["out_of_range_rows"]),
+    measured=_range_measured,
+)
+RANGE_DATE = ParityRow(
+    test=gt.RANGE,
+    name="dex_range_date",
+    codes=frozenset({"range_out_of_bounds"}),
+    declaration={"columns": {"share": {"range": {"min": "2024-02-29"}}}},
+    violating=lambda null: _shares(
+        "cast(null as date)", _date("2024-02-28"), _date("2024-02-29"), None
+    ),
+    clean=lambda null: _shares("cast(null as date)", _date("2024-02-29"), None),
+    count=lambda f: int(f["data"]["out_of_range_rows"]),
+    measured=_range_measured,
+)
+
+
 #: Every row the harness runs, in the order the generated tests shipped.
 ROWS: tuple[ParityRow, ...] = (
     UNIQUE_COMBINATION,
@@ -1271,6 +1314,8 @@ ROWS: tuple[ParityRow, ...] = (
     PARENT_UNEXPECTED,
     PARENT_MISSING_FILTERED,
     PARENT_MISSING_UNAPPLIED,
+    RANGE_NUMERIC,
+    RANGE_DATE,
     UNIT_FRACTION,
     UNIT_PERCENT,
     DATE_FORMAT_DAY,

@@ -212,14 +212,15 @@ test keeps failing, and the last run in which a claim was checked and passed.
 
 The three tests above are the **built-ins**. They always render. A **generated
 test** is one Dex writes for a declared fact the built-ins cannot check: a
-composite grain, a population filter, a parent's population, a fraction's
-range, a text column's date format, an INNER join's coverage, a referenced key's
-uniqueness, a history's measures, a time column's freshness and its continuity.
-This release renders ten,
+composite grain, a population filter, a parent's population, a fraction's range,
+a declared range, a text column's date format, an INNER join's coverage, a
+referenced key's uniqueness, a history's measures, a time column's freshness and
+its continuity. This release renders eleven,
 [`dex_unique_combination`](#dex_unique_combination-a-composite-grain),
 [`dex_population_filter`](#dex_population_filter-a-population-filter),
 [`dex_parent_population`](#dex_parent_population-a-parents-population),
 [`dex_unit_range`](#dex_unit_range-a-fraction),
+[`dex_range`](#declaring-numeric-and-date-ranges),
 [`dex_date_format`](#dex_date_format-a-text-columns-date-format),
 [`dex_join_coverage`](#dex_join_coverage-a-join-a-references-requires),
 [`dex_referenced_key`](#dex_referenced_key-a-key-a-references-names),
@@ -2518,3 +2519,24 @@ elementary.freshness_anomalies`), `chosen` (`timestamp_column: ordered_at`),
 came from. It carries no `column`, because it records where a monitor came
 from, not an assumption, so it settles no population change in
 `data.change_scope`. A monitor written by hand is no entry.
+
+### Declaring numeric and date ranges
+
+State one or both bounds under a column's `range`. For example, this rule
+accepts zero and excludes 100.
+
+```json
+{"model":"scores","columns":{"score":{"range":{"min":0,"max":100,"max_inclusive":false}},"day":{"range":{"min":"2024-02-29"}}}}
+```
+
+Each endpoint is inclusive unless its `min_inclusive` or `max_inclusive`
+flag is false. Use finite numbers on numeric columns and quoted YYYY-MM-DD
+calendar dates on DATE columns. Project timestamps to the intended date first.
+NULLs never violate a range. Use `null_rule: never` separately. A fraction
+retains its own 0 through 1 check and explicit bounds must stay inside it.
+
+Planning rejects reversed, empty, mixed or incompatible bounds. Unknown
+output types warn and are checked at runtime. State the complete range when
+changing it. The opt-in `dex_range` test runs at `dex_every_run` cadence.
+For example, set `declarations.render_tests` to `[dex_range, dex_unit_range]`.
+Verification also checks ranges when test rendering is off.

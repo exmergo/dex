@@ -971,3 +971,49 @@ def test_a_scheduled_date_format_reports_counts_only(tmp_path: Path):
     dex["date_format"] = "DD/MM/YYYY"
     changed = _claim(verify_claims(manifest), ClaimKind.DATE_FORMAT, "carrier")
     assert changed.claim != entry.claim
+
+
+@pytest.mark.parametrize("kind", ["range", "date_format", "future_claim"])
+def test_open_reader_strict_writer(kind):
+    jsonschema = pytest.importorskip("jsonschema")
+    entry = {
+        "relation": None,
+        "model": "orders",
+        "claim": "0123456789abcdef",
+        "kind": kind,
+        "cadence": "scheduled",
+        "status": "failed",
+        "future_count": 2,
+        "findings": [{"code": "future_code", "severity": "medium", "extra_count": 1}],
+    }
+    jsonschema.validate(entry, vc.schema())
+    with pytest.raises(ValueError):
+        vc.VerifyCheckCodes.model_validate(entry)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(dict(entry, kind="free text"), vc.schema())
+
+
+def test_scheduled_range_is_separate_from_fraction(tmp_path):
+    manifest = _manifest()
+    model = next(iter(manifest["nodes"].values()))
+    dex = model["columns"]["share"]["config"]["meta"]["dex"]
+    dex["range"] = {"max": 0.5, "max_inclusive": False}
+    root, warehouse = _project(tmp_path, manifest)
+    found = _run(root, warehouse, manifest, Cadence.SCHEDULED)
+    result = found[("range", "share")]
+    assert result.status is vc.CheckStatus.FAILED
+    assert result.findings[0].counts == {"out_of_range_rows": 50, "non_null_count": 50}
+    assert found[("unit", "share")].findings[0].counts["out_of_range_rows"] == 1
+    dex["range"] = {"max": 0.5}
+    assert (
+        _claim(verify_claims(manifest), ClaimKind.RANGE, "share").claim != result.claim
+    )
+
+
+def test_incompatible_live_type_does_not_pass(tmp_path):
+    manifest = _manifest()
+    model = next(iter(manifest["nodes"].values()))
+    model["columns"]["share"]["config"]["meta"]["dex"]["range"] = {"min": "2024-01-01"}
+    root, warehouse = _project(tmp_path, manifest)
+    found = _run(root, warehouse, manifest, Cadence.SCHEDULED)
+    assert found[("range", "share")].status is vc.CheckStatus.UNCHECKED

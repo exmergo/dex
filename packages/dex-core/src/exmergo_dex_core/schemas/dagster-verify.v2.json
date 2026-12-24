@@ -23,26 +23,11 @@
       "type": "string"
     },
     "ClaimKind": {
-      "enum": [
-        "relation",
-        "columns",
-        "row_population",
-        "joins",
-        "grain",
-        "unit",
-        "date_format",
-        "additivity",
-        "population_filter",
-        "population_parent",
-        "history",
-        "freshness",
-        "deadline"
-      ],
       "title": "ClaimKind",
-      "type": "string"
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$"
     },
     "FindingCodes": {
-      "additionalProperties": false,
       "description": "One finding about the claim: its code, severity, the columns it names and\nits counts.",
       "properties": {
         "code": {
@@ -128,7 +113,6 @@
       "type": "string"
     }
   },
-  "additionalProperties": false,
   "description": "One Dex verify check on a dbt model's asset: the claim it checks, what maintain verify established about it, and the findings' codes and counts. Codes, counts and manifest identifiers only: no warehouse value, no free text.",
   "properties": {
     "schema": {

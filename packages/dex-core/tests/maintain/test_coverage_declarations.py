@@ -1424,3 +1424,20 @@ def test_a_date_format_is_checked_by_a_test_at_that_format_only(tested, expected
     fact = _fact(_run(_manifest([model], [test])), "date_format", "day")
     assert fact["checked_by"] == expected
     assert fact["verify"] == ["date_format_mismatch"]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ({"min": 0}, "both"),
+        ({"min": 1}, "dex_verify"),
+        ({"min": 0, "min_inclusive": False}, "dex_verify"),
+        ({"min": 0, "max": 5}, "dex_verify"),
+    ],
+)
+def test_range_requires_matching_arguments(args, expected):
+    model = _model("orders", columns={"x": {"range": {"min": 0}}})
+    test = _test("dex_range", "orders", "x", kwargs=args)
+    fact = _fact(_run(_manifest([model], [test])), "range", "x")
+    assert fact["checked_by"] == expected
+    assert fact["verify"] == ["range_out_of_bounds"]

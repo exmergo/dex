@@ -72,6 +72,7 @@ class ClaimKind(str, Enum):
     ROW_POPULATION = "row_population"
     JOINS = "joins"
     GRAIN = "grain"
+    RANGE = "range"
     UNIT = "unit"
     DATE_FORMAT = "date_format"
     ADDITIVITY = "additivity"
@@ -101,6 +102,7 @@ VERIFY_CLASS: Mapping[ClaimKind, str] = {
     ClaimKind.ROW_POPULATION: "row_population",
     ClaimKind.JOINS: "join_contract",
     ClaimKind.GRAIN: "grain",
+    ClaimKind.RANGE: "range",
     ClaimKind.UNIT: "unit",
     ClaimKind.DATE_FORMAT: "date_format",
     ClaimKind.ADDITIVITY: "additivity",
@@ -258,6 +260,16 @@ def _model_claims(
         add(ClaimKind.HISTORY, [], {"history": dict(history)})
 
     for name, dex in _column_declarations(node):
+        from .ranges import read_bounds
+
+        bounds = read_bounds(dex.get("range"))
+        if bounds:
+            add(
+                ClaimKind.RANGE,
+                [name],
+                {"check": "dex_range", **bounds.arguments()},
+                column=name,
+            )
         unit = dex.get("unit")
         if isinstance(unit, str) and unit.strip().lower() in _CHECKED_UNITS:
             add(

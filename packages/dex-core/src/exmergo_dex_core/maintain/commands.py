@@ -1903,6 +1903,7 @@ _DECLINED = object()
 #: Each declared-fact class a :class:`~.declared_facts.DeclaredModel` carries,
 #: its attribute, and what leaves the class unselected (#1728).
 _FACT_FIELDS = (
+    ("range", "ranges", ()),
     ("unit", "units", ()),
     ("date_format", "date_formats", ()),
     ("additivity", "additive", ()),
