@@ -17,6 +17,7 @@ from ..explore.summary import ExcludedObjects
 from ..results import Result
 from .drift import AxisResult, DriftFinding
 from .reconcile import Proposal
+from .selection import PlanAnswer, Selection
 from .snapshot import Snapshot
 
 
@@ -437,6 +438,10 @@ class ReconcileResult(Result):
     orchestration_plan_id: str | None = None
     #: The plan giving at-risk deadlines their own lead (#1734).
     deadline_plan_id: str | None = None
+    #: Each stored plan and the findings whose edits it holds (#2048).
+    answers: list[PlanAnswer] = Field(default_factory=list)
+    #: What was selected and what it leaves, ``None`` where nothing was.
+    selection: Selection | None = None
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -461,4 +466,8 @@ class ReconcileResult(Result):
             payload["orchestration_plan_id"] = self.orchestration_plan_id
         if self.deadline_plan_id is not None:
             payload["deadline_plan_id"] = self.deadline_plan_id
+        if self.answers:
+            payload["answers"] = [a.model_dump(mode="json") for a in self.answers]
+        if self.selection is not None:
+            payload["selection"] = self.selection.model_dump(mode="json")
         return payload
