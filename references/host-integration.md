@@ -817,3 +817,11 @@ plan answers, so do not publish the same edit again for a finding another plan
 already names in it. For the findings `selection.shared_files` names, call it again
 once the earlier plan is applied: a plan made for them before that conflicts
 ([Reconciling selected findings](command-contract.md#reconciling-selected-findings)).
+
+### Range verification
+
+A declared column range gives one scheduled `range` claim per column.
+`DexEngine.verify_codes` reports `range_out_of_bounds` with counts only.
+Changing a bound changes the claim ID. Consumers of the
+[verification schema](orchestration.md#verify-schema-compatibility) should
+tolerate new claim kinds and fields within version 2.

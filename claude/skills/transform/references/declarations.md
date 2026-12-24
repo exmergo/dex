@@ -2453,3 +2453,24 @@ elementary.freshness_anomalies`), `chosen` (`timestamp_column: ordered_at`),
 came from. It carries no `column`, because it records where a monitor came
 from, not an assumption, so it settles no population change in
 `data.change_scope`. A monitor written by hand is no entry.
+
+### Declaring numeric and date ranges
+
+State one or both bounds under a column's `range`. For example, this rule
+accepts zero and excludes 100.
+
+```json
+{"model":"scores","columns":{"score":{"range":{"min":0,"max":100,"max_inclusive":false}},"day":{"range":{"min":"2024-02-29"}}}}
+```
+
+Each endpoint is inclusive unless its `min_inclusive` or `max_inclusive`
+flag is false. Use finite numbers on numeric columns and quoted YYYY-MM-DD
+calendar dates on DATE columns. Project timestamps to the intended date first.
+NULLs never violate a range. Use `null_rule: never` separately. A fraction
+retains its own 0 through 1 check and explicit bounds must stay inside it.
+
+Planning rejects reversed, empty, mixed or incompatible bounds. Unknown
+output types warn and are checked at runtime. State the complete range when
+changing it. The opt-in `dex_range` test runs at `dex_every_run` cadence.
+For example, set `declarations.render_tests` to `[dex_range, dex_unit_range]`.
+Verification also checks ranges when test rendering is off.

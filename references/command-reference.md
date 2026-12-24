@@ -777,3 +777,15 @@ Core via a token minted from `CUBEJS_API_SECRET`, and Cube Cloud via
 `CUBE_API_TOKEN`; never a pasted key or token), and result values appear only in
 `explore query`'s columnar payload after the query firewall has cleared
 them.
+
+### Column ranges
+
+`transform plan` accepts a column's [range declaration](../skills/transform/references/declarations.md#declaring-numeric-and-date-ranges).
+For example, `{"range":{"min":0,"max":10,"max_inclusive":false}}` means
+0 ≤ value < 10. The optional `dex_range` test and `maintain verify` count
+violating non-NULL rows. `maintain coverage` reports the `range` fact separately.
+
+When a build checks some ranges but cannot measure others,
+`data.verification.unchecked_ranges` names each unmeasured model and column.
+That earlier build cannot establish that a later violation on the column is new.
+A malformed hand-authored range gets a diagnostic during verification.

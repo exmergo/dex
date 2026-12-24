@@ -198,3 +198,11 @@ compile-time literal (the macro reads values with the subscript operator, which
 accepts a computed key), and `JSON_KEYS` recurses into nested objects unless
 depth-limited (the macro pins depth 1). When a planned model calls the macro and
 the project lacks it, the plan warns and names the scaffold command.
+
+### dex_range
+
+The dispatched column test takes optional `min` and `max` and their
+`min_inclusive` and `max_inclusive` flags. It uses typed calendar dates or
+numeric literals and returns only a violation count. Its dbt name carries
+the claim ID. Override the adapter implementation with
+`<adapter>__dex_range(model, column_name, min, max, min_inclusive, max_inclusive)`.
