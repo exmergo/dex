@@ -35,6 +35,7 @@ from pydantic import (
     ConfigDict,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -464,6 +465,86 @@ class Freshness(_Strict):
         return [full[day] for day in self.days]
 
 
+class NotFuture(_Strict):
+    """That no value of a declared time column is later than the warehouse's
+    clock (#2053).
+
+    ``timezone`` is the zone the column's values are written in: a date is held
+    to that zone's date and needs one, and a timestamp carrying no zone to its
+    wall clock, UTC where none is named. ``tolerance`` is how far ahead of the
+    clock a value may be, for clocks that disagree; none by default. Written
+    ``true`` where neither is stated."""
+
+    timezone: str | None = None
+    tolerance: str | None = None
+
+    @field_validator("timezone", mode="before")
+    @classmethod
+    def _timezone(cls, value: Any) -> str | None:
+        return None if value is None else valid_timezone(value)
+
+    @field_validator("tolerance", mode="before")
+    @classmethod
+    def _tolerance(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalized_lag(lag_seconds(value))
+        except ValueError as exc:
+            raise ValueError(
+                f"tolerance '{value}' is not a whole number above zero and a "
+                "unit, s, m, h, d or w, written as text (for example '5m'); "
+                "leave it out for none"
+            ) from exc
+
+    @property
+    def tolerance_seconds(self) -> int:
+        return lag_seconds(self.tolerance) if self.tolerance is not None else 0
+
+    @model_serializer
+    def _stated(self) -> bool | dict[str, str]:
+        stated = {
+            key: value
+            for key, value in (
+                ("timezone", self.timezone),
+                ("tolerance", self.tolerance),
+            )
+            if value is not None
+        }
+        return stated or True
+
+
+def _not_future(value: Any) -> NotFuture:
+    """``value`` as a :class:`NotFuture`: ``true``, or a mapping stating at
+    least one option. ``false`` and an empty mapping state nothing, so neither
+    is guessed into a rule."""
+
+    if isinstance(value, NotFuture):
+        return value
+    if value is True:
+        return NotFuture()
+    if not isinstance(value, Mapping) or not any(
+        option is not None for option in value.values()
+    ):
+        raise ValueError(
+            "not_future is true, or a mapping with a timezone, a tolerance or "
+            "both (for example {timezone: 'Europe/Rome', tolerance: '5m'}); to "
+            "drop the rule, remove it from the model's YAML"
+        )
+    return NotFuture.model_validate(value)
+
+
+def read_not_future(value: Any) -> NotFuture | None:
+    """The rule a column's committed ``dex.not_future`` states, or ``None``
+    where it states none or one the schema refuses: an unreadable rule is never
+    guessed into a check."""
+
+    try:
+        return _not_future(value)
+    except (ValidationError, ValueError, TypeError):
+        return None
+
+
 class ContinuityGrain(str, Enum):
     """The bucket a declared continuity searches for gaps in (#1461)."""
 
@@ -593,6 +674,13 @@ class ColumnDeclaration(_Strict):
     freshness: Freshness | None = None
     # That the column has no gap at a grain, per key (#1461), on `time` only.
     continuity: Continuity | None = None
+    # That no value is later than the warehouse's clock (#2053), on `time` only.
+    not_future: NotFuture | None = None
+
+    @field_validator("not_future", mode="before")
+    @classmethod
+    def _read_not_future(cls, value: Any) -> NotFuture | None:
+        return None if value is None else _not_future(value)
 
 
 class Assumption(_Strict):
@@ -740,6 +828,7 @@ COLUMN_FIELDS = (
     "unit",
     "freshness",
     "continuity",
+    "not_future",
 )
 
 

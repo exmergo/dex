@@ -35,7 +35,8 @@
         "population_parent",
         "history",
         "freshness",
-        "deadline"
+        "deadline",
+        "not_future"
       ],
       "title": "ClaimKind",
       "type": "string"

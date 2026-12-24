@@ -1041,6 +1041,72 @@ FRESHNESS_EMPTY = _freshness_row(
 )
 
 
+def _not_future_measured(verify: Mapping[str, Any], model: str) -> bool:
+    """``maintain verify`` judged ``model``'s declared ``not_future``."""
+
+    return any(
+        record.get("model") == model
+        and record.get("status") in {"satisfied", "contradicted"}
+        for record in verify.get("not_future") or []
+    )
+
+
+def _loads(*expressions: str):
+    """A model with one ``loaded_at`` row per expression, and one NULL, typed as
+    the first by ``nullif`` so no warehouse has to be told a nullable type."""
+
+    first = expressions[0]
+    lines = [f"select 1 as id, {first} as loaded_at"]
+    lines += [f"union all select {i}, {e}" for i, e in enumerate(expressions[1:], 2)]
+    lines.append(f"union all select 99, nullif({first}, {first})")
+    return lambda _null: "\n".join(lines) + "\n"
+
+
+def _not_future_row(name: str, rule, violating, clean) -> ParityRow:
+    return ParityRow(
+        test=gt.NOT_FUTURE,
+        name=name,
+        codes=frozenset({"future_values"}),
+        declaration={
+            "description": "Parity fixture: one row per load.",
+            "columns": {"loaded_at": {"role": "time", "not_future": rule}},
+        },
+        violating=violating,
+        clean=clean,
+        count=lambda finding: int(finding["data"]["future_rows"]),
+        measured=_not_future_measured,
+    )
+
+
+#: #2053: the boundary. Views over the warehouse's clock sit exactly at it
+#: (passes) and a minute past it (fails).
+NOT_FUTURE_CLOCK = _not_future_row(
+    "dex_not_future_clock",
+    True,
+    violating=_loaded_at(_ago(-60), view=True),
+    clean=_loaded_at(_NOW, view=True),
+)
+
+#: #2053: timestamps, read in the declared zone where the type carries none.
+#: Two rows are future, so a flag in place of a count disagrees.
+NOT_FUTURE_TIMESTAMP = _not_future_row(
+    "dex_not_future_timestamp",
+    {"timezone": "Europe/Rome", "tolerance": "5m"},
+    violating=_loads(
+        *(f"cast('{year}-01-01 00:00:00' as timestamp)" for year in (2000, 2036, 2037))
+    ),
+    clean=_loads("cast('2000-01-01 00:00:00' as timestamp)"),
+)
+
+#: #2053: a date column, held to the declared zone's day.
+NOT_FUTURE_DATE = _not_future_row(
+    "dex_not_future_date",
+    {"timezone": "Europe/Rome"},
+    violating=_loads(*(f"cast('{year}-01-01' as date)" for year in (2000, 2036, 2037))),
+    clean=_loads("cast('2000-01-01' as date)"),
+)
+
+
 def _values(column: str, *rows: tuple[str, str]) -> str:
     """A SELECT over ``rows`` as (region, ``column``), each value a SQL literal."""
 
@@ -1195,6 +1261,9 @@ ROWS: tuple[ParityRow, ...] = (
     FRESHNESS_STALE,
     FRESHNESS_AT_LIMIT,
     FRESHNESS_EMPTY,
+    NOT_FUTURE_CLOCK,
+    NOT_FUTURE_TIMESTAMP,
+    NOT_FUTURE_DATE,
     CONTINUITY_DAY,
     CONTINUITY_BY,
     CONTINUITY_WEEK,

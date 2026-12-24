@@ -539,9 +539,20 @@ Needs no baseline. The classes of finding:
     load of the previous day's events misses every day: the deadline belongs on
     the load time.
 
+  - `future_values` (medium), for a time column declaring `not_future`: rows later
+    than the warehouse's clock plus the declared `tolerance`, as `future_rows` of
+    `non_null_count`. A date, or a timestamp with no zone, is read in the
+    declared `timezone`. Each rule has a record under `data.not_future`;
+    `unchecked` with `timezone_missing` is a date column whose declaration names
+    no zone, and `not_applicable` is a column with no value to judge. Where the
+    finding carries `freshness_declared: true`, do not rely on that column's
+    freshness verdict, a `satisfied` one included: a single future row makes a
+    stale table look fresh. Look upstream for a time zone read wrongly, a swapped
+    day and month, or a placeholder date.
+
   `null_rule: never` is not checked here: it renders as a `not_null` test.
   `data.suppressed` names `unit`, `additivity`, `population`,
-  `parent_population`, `temporal` and `freshness` whenever one
+  `parent_population`, `temporal`, `freshness` and `not_future` whenever one
   did not run: nothing declares it, the relation is empty, the column is all
   NULL or aggregated away, too few observations to call, or the scan is
   offered.
@@ -762,7 +773,7 @@ one coverage number.
   on the selected models: `fact` (`grain`, `key`, `foreign_key`, `references`,
   `null_rule`, `population_filter`, `population_parent`, `population_rule`,
   `unit`, `additivity`, `history`, `freshness` (a lag and a deadline are two
-  records), `continuity`), `column`, and
+  records), `continuity`, `not_future`), `column`, and
   `checked_by`: `dbt_test` (the generic `tests` that assert it run on every `dbt build`), `dex_verify` (the
   `verify` finding codes that can judge it on `maintain verify` or
   `transform build --verify`; that verify *can* judge it, not that it ran), `both`, `none`,

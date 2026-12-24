@@ -999,6 +999,11 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      its timezone and on a day its days include, with no value from
                                      today in the column; counts only; not_applicable before the
                                      deadline or on an unscheduled day; #1486),
+                                     future_values (rows of a time column declared not_future later
+                                     than the warehouse's clock plus the tolerance, a date read in the
+                                     declared timezone; counts only, one data.not_future record per
+                                     column; medium, with freshness_declared where the column's
+                                     freshness verdict cannot be relied on; #2053),
                                      population_delta (a built model declaring no parent, against the
                                      parent dex drafts for it: orphan_keys, missing_parents, empty_rows,
                                      one data.population_delta record per model, needs_decision listed
@@ -1922,7 +1927,18 @@ default, or a filter or operator after it is refused. A key naming a location
   retired the same way, or kept `stale`, `reason: continuity_changed`, with
   `kept`. Each is read from the entry as the plan leaves it, so a version that
   overrides an inherited column retires the copy of the shared test it carried
-  into its own entry, and the other versions keep theirs.
+  into its own entry, and the other versions keep theirs. It renders
+  `dex_not_future` (#2053) under each column declaring `not_future` (the column
+  with role `time`; `true`, or `{timezone, tolerance}` with either or both),
+  tagged `dex_every_run`, on every connector, with `timezone` and
+  `tolerance_seconds` as its arguments where stated: it fails with the number of
+  rows later than the warehouse's clock plus the tolerance, equal to
+  `future_values`'s `future_rows`, and returns that count and never a value. A
+  date is held to the zone's date and a timestamp with no zone to its wall clock
+  (UTC where none is stated). A date column with no `timezone` is refused where
+  the plan reads the type and warned about where it cannot, and errors the test.
+  A listed one whose zone or tolerance changed is retired the same way, or kept
+  `stale`, `reason: not_future_changed`, with `kept`.
   The plan writes each
   kind's generic test macro as a `macro_sql` diff where the project defines none; a `macro_sql` file may hold
   `{% test %}` blocks beside its macros, as dbt reads them from macro paths.
@@ -2580,7 +2596,9 @@ default, or a filter or operator after it is refused. A key naming a location
   per contract under `data.verification.temporal_contracts`), and a time
   column's declared `freshness` to the warehouse's clock (`freshness_exceeded`,
   #1460, and a declared daily `deadline`, `deadline_missed`, #1486, one record
-  per declared check under `data.verification.freshness`). A
+  per declared check under `data.verification.freshness`), and a declared
+  `not_future` to the same clock (`future_values`, #2053, one record per column
+  under `data.verification.not_future`). A
   built model that
   declares no parent is measured against the parent dex drafts for it (#1228):
   orphan keys, missing parents and rows whose child columns are all NULL or zero
@@ -2589,7 +2607,8 @@ default, or a filter or operator after it is refused. A key naming a location
   `completion.obligations.needs_decision` where the counts ask which rows belong.
   Only the plan's models with `--for-plan`, at most 25 without. Every class that
   did not run is named in `suppressed` (`grain`, `unit`, `additivity`,
-  `population`, `parent_population`, `temporal`, `freshness`); `population_delta` never is,
+  `population`, `parent_population`, `temporal`, `freshness`, `not_future`);
+  `population_delta` never is,
   since each model it considered has its own record.
 
   **Join coverage.** Every equality join the built models write is measured as
@@ -3554,6 +3573,7 @@ a plan for one stale entry re-derives every stale entry.
 | Declared facts and history | `population_delta` | Comparison with an inferred parent found a population difference to resolve. | `identifier` |
 | Declared facts and history | `freshness_exceeded` | The latest observation exceeds the allowed lag. | `identifier`, `column` |
 | Declared facts and history | `deadline_missed` | The model missed its declared freshness deadline. | `identifier`, `column` |
+| Declared facts and history | `future_values` | Values are later than the warehouse's clock in a column declared `not_future`. | `identifier`, `column` |
 | Declared facts and history | `temporal_transition_count_mismatch` | A transition count disagrees with the declared history. | `identifier` |
 | Declared facts and history | `temporal_latest_transition_mismatch` | The latest target transition time disagrees with history. | `identifier` |
 | Declared facts and history | `temporal_first_attainment_mismatch` | The first target attainment time disagrees with history. | `identifier` |

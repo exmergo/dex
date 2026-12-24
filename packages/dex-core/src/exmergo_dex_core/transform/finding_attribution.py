@@ -80,6 +80,7 @@ _AXIS_CLASSES: dict[str, frozenset[str]] = {
             "parent_population",
             "temporal",
             "freshness",
+            "not_future",
         }
     ),
 }
@@ -98,6 +99,7 @@ _CODE_CLASSES: tuple[tuple[str, frozenset[str]], ...] = (
     ("policy_missing", frozenset({"temporal"})),
     ("freshness_exceeded", frozenset({"freshness"})),
     ("deadline_missed", frozenset({"freshness"})),
+    ("future_values", frozenset({"not_future"})),
 )
 
 
@@ -234,6 +236,7 @@ _RECORD_AXES = (
     ("parent_population", "declaration"),
     ("temporal_contracts", "declaration"),
     ("freshness", "declaration"),
+    ("not_future", "declaration"),
     ("population_delta", "declaration"),
 )
 
