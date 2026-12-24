@@ -951,6 +951,39 @@ def _check(
     return warnings
 
 
+def _reaches(files: Mapping[str, str], model: str, label: str, column: str) -> bool:
+    """Whether what ``model``'s entry says of ``column`` holds for ``label``: a
+    shared entry's column does not reach a version that excludes it or lists a
+    column of that name itself, which replaces the shared one whole."""
+
+    if label == model:
+        return True
+    base, version = mv.split_label(label)
+    versioned = mv.lookup(mv.cached_version_map(files), base)
+    found = versioned.version(version) if versioned and version else None
+    if found is None:
+        return True
+    include, exclude, _ = mv.include_exclude(found.item)
+    own = {str(c["name"]).lower() for c in mv.own_columns(found.item)}
+    return column.lower() not in own and mv.includes(include, exclude, column)
+
+
+def states_date_format(declaration: Declaration, files: Mapping[str, str]) -> bool:
+    """Whether the declaration, or the YAML it is merged into, gives a column a
+    ``date_format`` (#2052), whose type check reads the exploration cache."""
+
+    from .drafting import read_declared
+
+    if any(c.date_format is not None for c in declaration.columns.values()):
+        return True
+    labels = [label for label, _ in _partition_sql_paths(declaration.model, files, "")]
+    return any(
+        "date_format" in fields
+        for label in labels
+        for fields in (read_declared(files, label).get("columns") or {}).values()
+    )
+
+
 def _check_date_formats(
     declaration: Declaration, files: Mapping[str, str], sql_path: str, cache: Any
 ) -> list[str]:
@@ -974,7 +1007,7 @@ def _check_date_formats(
             ).items()
         }
         for name, column in declaration.columns.items():
-            if column.date_format is not None:
+            if column.date_format is not None and _reaches(files, model, label, name):
                 stated[name.lower()] = (name, column.date_format)
         for name, value in stated.values():
             if value is None:

@@ -227,10 +227,11 @@ def test_it_ships_as_an_every_run_test_on_every_connector():
 # --- planning -----------------------------------------------------------------------
 
 
-def _plan(repo: Path, capsys, sql: str, column: dict) -> dict:
+def _plan(repo: Path, capsys, sql: str, column: dict, also: list = ()) -> dict:
     payload = {
         "edits": [
-            {"path": "models/fct_orders.sql", "kind": "model_sql", "content": sql}
+            *also,
+            {"path": "models/fct_orders.sql", "kind": "model_sql", "content": sql},
         ],
         "declarations": [{"model": "fct_orders", "columns": {"day": column}}],
     }
@@ -317,3 +318,68 @@ def test_a_changed_format_replaces_the_test_dex_wrote(customized):
     else:
         assert formats == ["DD/MM/YYYY"]
         assert old["status"] == "retired"
+
+
+_VERSIONED = """\
+version: 2
+models:
+  - name: m
+    latest_version: 2
+    columns:
+      - name: day
+    versions:
+      - v: 1
+      - v: 2
+        columns:
+          - include: all
+            exclude: [day]
+{own}"""
+
+
+@pytest.mark.parametrize("own", ["", "          - name: day\n"])
+def test_a_shared_format_does_not_reach_a_version_that_replaces_the_column(own):
+    """v2 outputs a DATE of the same name: the shared entry's format is not its."""
+
+    from exmergo_dex_core.transform import declarations as d
+
+    files = {
+        "models/m.yml": _VERSIONED.format(own=own),
+        "models/m_v1.sql": "select cast('x' as varchar) as day",
+        "models/m_v2.sql": "select cast('2026-01-01' as date) as day",
+    }
+    column = {"day": {"date_format": "YYYY-MM-DD"}}
+    [shared] = parse_declarations([{"model": "m", "columns": column}])
+    assert d._check_date_formats(shared, files, "models/m_v2.sql", None) == []
+
+    inherited = {**files, "models/m.yml": files["models/m.yml"].split("        col")[0]}
+    with pytest.raises(DeclarationError, match=r"m\.v2\.day.*DATE"):
+        d._check_date_formats(shared, inherited, "models/m_v2.sql", None)
+    [own_version] = parse_declarations([{"model": "m.v2", "columns": column}])
+    with pytest.raises(DeclarationError, match=r"m\.v2\.day.*DATE"):
+        d._check_date_formats(own_version, files, "models/m_v2.sql", None)
+
+
+@pytest.mark.parametrize(
+    ("source_type", "status"), [("date", "error"), ("varchar", "ok")]
+)
+def test_a_passed_through_columns_type_is_read_from_the_cache(
+    dbt_project_dir: Path, tmp_path: Path, capsys, source_type, status
+):
+    from .test_unit_range import _repo
+
+    repo = _repo(tmp_path, "true")
+    con = duckdb.connect(str(tmp_path / "dev.duckdb"))
+    con.execute(f"create table raw_days (day {source_type})")
+    con.execute("insert into raw_days values ('2026-01-01')")
+    con.close()
+    main(["--repo-root", str(repo), "explore", "map"])
+    sources = {
+        "path": "models/_raw.yml",
+        "kind": "schema_yml",
+        "content": "version: 2\nsources:\n  - name: raw\n    schema: main\n"
+        "    tables:\n      - name: raw_days\n",
+    }
+    sql = "select day from {{ source('raw', 'raw_days') }}\n"
+    out = _plan(repo, capsys, sql, {"date_format": "YYYY-MM-DD"}, [sources])
+    assert out["status"] == status, out["errors"]
+    assert not any("could not be confirmed" in w for w in out["warnings"])
