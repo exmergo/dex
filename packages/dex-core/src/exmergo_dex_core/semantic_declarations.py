@@ -38,6 +38,7 @@ from pydantic import (
     model_validator,
 )
 
+from .date_formats import parse_format
 from .errors import DexError
 from .project_definitions import (
     DeclaredColumnMeaning,
@@ -589,10 +590,19 @@ class ColumnDeclaration(_Strict):
     additivity: Additivity | None = None
     # `currency:<ISO code>`, `fraction`, `percent`, `count`, or a plain unit.
     unit: str | None = None
+    # The one format a text column's dates are written in, `YYYY-MM-DD` (#2052).
+    date_format: str | None = None
     # How old the newest value may be, on a `time` column only (#1460).
     freshness: Freshness | None = None
     # That the column has no gap at a grain, per key (#1461), on `time` only.
     continuity: Continuity | None = None
+
+    @field_validator("date_format")
+    @classmethod
+    def _date_format_supported(cls, value: str | None) -> str | None:
+        """Refuse a format Dex cannot check the same way on every warehouse."""
+
+        return None if value is None else parse_format(value)
 
 
 class Assumption(_Strict):
@@ -738,6 +748,7 @@ COLUMN_FIELDS = (
     "aggregation",
     "additivity",
     "unit",
+    "date_format",
     "freshness",
     "continuity",
 )

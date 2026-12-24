@@ -105,6 +105,8 @@ COUNTS = frozenset(
         "null_rows",
         "non_null_count",
         "out_of_range_rows",
+        # date formats
+        "mismatched_rows",
         # freshness
         "rows",
         "lag_seconds",
@@ -146,6 +148,7 @@ CODE_KINDS: Mapping[str, ClaimKind] = {
     "join_field_newly_null": ClaimKind.JOINS,
     "grain_broken": ClaimKind.GRAIN,
     "unit_out_of_range": ClaimKind.UNIT,
+    "date_format_mismatch": ClaimKind.DATE_FORMAT,
     "additivity_contradicted": ClaimKind.ADDITIVITY,
     "population_contradicted": ClaimKind.POPULATION_FILTER,
     "parent_population_missing": ClaimKind.POPULATION_PARENT,
@@ -528,7 +531,12 @@ def _measured(
         return CheckStatus.UNCHECKED, _code(
             reasons[0] if reasons else None, "not_measured"
         )
-    if kind in (ClaimKind.UNIT, ClaimKind.ADDITIVITY, ClaimKind.POPULATION_FILTER):
+    if kind in (
+        ClaimKind.UNIT,
+        ClaimKind.DATE_FORMAT,
+        ClaimKind.ADDITIVITY,
+        ClaimKind.POPULATION_FILTER,
+    ):
         fact_class = VERIFY_CLASS[kind]
         measured = {
             (m.lower(), c, col) for m, c, col in evidence.get("facts_measured") or ()

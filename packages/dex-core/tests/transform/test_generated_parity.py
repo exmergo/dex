@@ -21,6 +21,8 @@ from transform.generated_parity import (
     CONTINUITY_HOUR,
     CONTINUITY_MONTH,
     CONTINUITY_WEEK,
+    DATE_FORMAT_DAY,
+    DATE_FORMAT_TIME,
     FRESHNESS_AT_LIMIT,
     FRESHNESS_EMPTY,
     FRESHNESS_STALE,
@@ -490,6 +492,52 @@ def test_a_macro_missing_the_lower_bound_fails_on_the_count(
     assert report.disagreements == [
         f"{UNIT_FRACTION.label} on {violating}: dbt counts 1 failure(s), "
         "maintain verify counts 2"
+    ]
+
+
+# --- dex_date_format (#2052) ---------------------------------------------------------
+
+DATE_FORMAT_ROWS = (DATE_FORMAT_DAY, DATE_FORMAT_TIME)
+#: Checks the shape alone: a February 30th passes.
+SHAPE_ONLY = (
+    "select count(*) as dex_violating_rows from {{ model }} "
+    "where not regexp_full_match({{ column_name }}, "
+    "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]') having count(*) > 0"
+)
+
+
+def test_the_date_format_rows_agree(repo: Path, dbt_project_dir: Path, capsys):
+    report = run_parity(
+        _runner(capsys),
+        repo,
+        dbt_project_dir,
+        connector="duckdb",
+        rows=DATE_FORMAT_ROWS,
+    )
+
+    assert report.disagreements == [], report.disagreements
+    assert report.agreed == [row.label for row in DATE_FORMAT_ROWS]
+    assert "macros/dex_date_format.sql" in report.envelopes["plan"]["data"]["paths"]
+
+
+def test_a_date_format_macro_reading_the_shape_alone_disagrees(
+    repo: Path, dbt_project_dir: Path, capsys
+):
+    report = run_parity(
+        _runner(capsys),
+        repo,
+        dbt_project_dir,
+        connector="duckdb",
+        rows=(DATE_FORMAT_DAY,),
+        extra_edits=[
+            _planted("duckdb", SHAPE_ONLY, gt.DATE_FORMAT, "model, column_name, format")
+        ],
+    )
+
+    violating = DATE_FORMAT_DAY.model("violating")
+    assert report.disagreements == [
+        f"{DATE_FORMAT_DAY.label} on {violating}: dbt counts 5 failure(s), "
+        "maintain verify counts 6"
     ]
 
 

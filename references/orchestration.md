@@ -2101,6 +2101,7 @@ non-blocking: a finding never fails a run and never stops a child.
 | `joins` | the scheduled job | model reading at least two relations |
 | `grain` | the scheduled job | declared `grain` |
 | `unit` | the scheduled job | column declared `unit: fraction` or `percent` |
+| `date_format` | the scheduled job | text column declaring a `date_format` |
 | `additivity` | the scheduled job | column declared `additivity: additive` |
 | `population_filter` | the scheduled job | `includes` or `excludes` list of a `population.filters` entry |
 | `population_parent` | the scheduled job | declared `population.parent` |

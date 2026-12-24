@@ -329,7 +329,9 @@ renders `dex_unique_combination` (#1452), each `population.filters` list
 renders `dex_population_filter` under its column (#1453), and a
 `population.parent` renders `dex_parent_population` twice, its `missing` and
 `unexpected` directions, tagged `dex_scheduled` (#1454), and a column declared
-`unit: fraction` renders `dex_unit_range` (#1455), and an INNER join a
+`unit: fraction` renders `dex_unit_range` (#1455), a text column declaring a
+`date_format` such as `YYYY-MM-DD` renders `dex_date_format` (#2052), and an
+INNER join a
 `references` requires renders `dex_join_coverage` on the model, tagged
 `dex_scheduled`, reading the join's two inputs and their filters as the plan
 reads them from the model's SQL (#1456), each agreeing with

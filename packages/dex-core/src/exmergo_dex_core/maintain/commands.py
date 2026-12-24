@@ -1903,6 +1903,7 @@ _DECLINED = object()
 #: its attribute, and what leaves the class unselected (#1728).
 _FACT_FIELDS = (
     ("unit", "units", ()),
+    ("date_format", "date_formats", ()),
     ("additivity", "additive", ()),
     ("population", "filters", ()),
     ("parent_population", "parent", None),

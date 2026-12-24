@@ -75,6 +75,7 @@ _AXIS_CLASSES: dict[str, frozenset[str]] = {
     "declaration": frozenset(
         {
             "unit",
+            "date_format",
             "additivity",
             "population",
             "parent_population",
@@ -89,6 +90,7 @@ _AXIS_CLASSES: dict[str, frozenset[str]] = {
 #: so a baseline that swept the model ran it.
 _CODE_CLASSES: tuple[tuple[str, frozenset[str]], ...] = (
     ("unit_out_of_range", frozenset({"unit"})),
+    ("date_format_mismatch", frozenset({"date_format"})),
     ("additivity_contradicted", frozenset({"additivity"})),
     ("population_contradicted", frozenset({"population"})),
     ("population_delta", frozenset()),

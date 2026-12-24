@@ -30,6 +30,7 @@
         "joins",
         "grain",
         "unit",
+        "date_format",
         "additivity",
         "population_filter",
         "population_parent",

@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from .date_formats import read_format
 from .guards.pii_meta import entry_meta
 from .transform.claims import claim_id
 
@@ -72,6 +73,7 @@ class ClaimKind(str, Enum):
     JOINS = "joins"
     GRAIN = "grain"
     UNIT = "unit"
+    DATE_FORMAT = "date_format"
     ADDITIVITY = "additivity"
     POPULATION_FILTER = "population_filter"
     POPULATION_PARENT = "population_parent"
@@ -100,6 +102,7 @@ VERIFY_CLASS: Mapping[ClaimKind, str] = {
     ClaimKind.JOINS: "join_contract",
     ClaimKind.GRAIN: "grain",
     ClaimKind.UNIT: "unit",
+    ClaimKind.DATE_FORMAT: "date_format",
     ClaimKind.ADDITIVITY: "additivity",
     ClaimKind.POPULATION_FILTER: "population",
     ClaimKind.POPULATION_PARENT: "parent_population",
@@ -261,6 +264,14 @@ def _model_claims(
                 ClaimKind.UNIT,
                 [name],
                 {"unit": unit.strip().lower()},
+                column=name,
+            )
+        date_format = read_format(dex.get("date_format"))
+        if date_format is not None:
+            add(
+                ClaimKind.DATE_FORMAT,
+                [name],
+                {"format": [date_format]},
                 column=name,
             )
         if dex.get("additivity") == "additive":
