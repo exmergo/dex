@@ -388,6 +388,16 @@ class ReferenceIndex:
         attributed, reached = self._attribute(hits, roots)
         return attributed, [*query_limits, *self.version_pin_limits(reached)]
 
+    def spelled(self, name: str, kind: str) -> set[str]:
+        """Every case the project writes ``name`` in, as ``kind``."""
+
+        wanted = name.casefold()
+        return {
+            written
+            for held, written in self._by_name
+            if held == kind and written.casefold() == wanted
+        }
+
     def _version_label_hits(
         self, name: str
     ) -> tuple[list[Reference], list[str]] | None:

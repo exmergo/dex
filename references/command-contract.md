@@ -3507,8 +3507,8 @@ change only in a subsequent major release. Retired codes are never reused.
 Keep and surface unknown codes for review. A newer engine or a third-party
 semantic provider may supply codes outside the host's vocabulary. This table
 covers built-in drift and verification findings, including those shared with
-build verification. Build-only checks, incident causes, proposal metadata and
-refusal reasons have separate vocabularies.
+build verification. Build-only checks, incident causes and refusal reasons have
+separate vocabularies, and so do [advisory proposals](#advisory-codes).
 
 ### Finding identity
 
@@ -3669,6 +3669,104 @@ Some edits cannot be made for one finding alone, and their other findings are in
 `also_answered`. A native semantic layer (SLayer, Cube, Databricks, Snowflake) has
 one removal computed for a whole model, and the schedule is derived as a whole, so
 a plan for one stale entry re-derives every stale entry.
+
+### Confirming a rename
+
+A column that was dropped while another of the same type was added is reported as
+`possible_rename`. Only a person knows whether it was one. Confirm it and reconcile
+plans the rename instead of the drop and the add:
+
+```bash
+dex maintain reconcile --rename raw.orders.state=status
+```
+
+The value is `<relation>.<old column>=<new column>`, repeatable or comma-separated,
+and `DexEngine.reconcile(renames=[...])` in Python with the same `data`. The new
+column is always named, so a finding with several `candidates` is settled by the one
+you name. `--rename` answers a finding and does not narrow the plan: the rest of the
+report is planned with it, in one edit per file. With `--finding` or `--relation`,
+the confirmed rename and its two halves join the selection.
+
+The confirmation is held to the stored drift report. It is refused with
+`reason: request`, and nothing is stored, when the report was measured against
+another baseline, holds no such `possible_rename`, or does not list the new column as
+a candidate. Reconcile opens no connection, so run `maintain check` first where the
+warehouse may have changed since.
+
+The plan renames the column in the source's YAML, in every model reading that source
+and in what reads those: models, YAML columns and tests, unit test rows, `meta.dex`
+declarations and dbt semantic models. A model that gives the column another name
+(`state as order_state`) keeps it, and nothing below that model changes. A semantic
+dimension, entity or measure named after the column keeps its name and gets an
+`expr`. Warnings name each final model whose output column changes name, and each
+incremental model or snapshot whose built table keeps the old column until it is
+rebuilt.
+
+A plan holds the whole rename or none of it. Where Dex cannot write all of it, the proposal is advisory
+with `reason_code: rename_not_placed` and the reason in `action`, and neither half is
+planned as a drop or an add. That happens where a model joins another input that has,
+or may have, a column of the old name, or uses it in `USING`, where the new name is
+already taken, where a source does not say which database and schema it is in, where a
+`config()`, a macro argument or a computed semantic expression names the column as
+text, where a Python model or an installed package's model reads it, and in a native
+semantic layer.
+
+### Advisory codes
+
+An `advisory` proposal says why it holds no edit: `reason_code` is the reason, and
+`needs` is what it waits for. Both are `null` on a `mechanical` proposal.
+
+- `decision`: a person has to settle something first. Dex has no edit until then.
+- `edit`: Dex could not place or write the edit. Someone else has to make it, or
+  remove what stopped Dex.
+- `nothing`: no edit is owed. The project already reflects the drift, or another plan
+  in the result holds the edit.
+
+A lost key can be backed by a `unique` test and still be advisory: the duplicates are
+the decision. Python hosts can iterate
+`exmergo_dex_core.maintain.advisory_codes.AdvisoryCode`. The codes follow the
+stability rule of the finding codes above: they grow by addition in minor releases,
+so route an unknown code by `needs`. `needs` has the three values here and keeps them.
+
+<!-- advisory-codes:begin -->
+
+| `needs` | `reason_code` | Meaning |
+|---|---|---|
+| `decision` | `rename_unconfirmed` | A dropped column may have been renamed. Confirm it with `--rename`, or treat it as a drop and an add. |
+| `decision` | `renamed_column_not_read` | The rename is confirmed, and the project names neither the old column nor the new one. Decide whether it should read it. |
+| `decision` | `relation_unmodeled` | A new relation appeared. Decide whether it enters the project. |
+| `decision` | `relation_gone` | A relation the project or its semantic layer reads is gone. Repoint or retire what reads it. |
+| `decision` | `orphan_unconfirmed` | Nothing declares the relation any more. Confirm nothing reads it before dropping it. |
+| `decision` | `volume_unexplained` | The row count moved. Decide whether the new volume is expected. |
+| `decision` | `cardinality_unexplained` | A dimension's distinct count moved. Decide whether its population changed. |
+| `decision` | `grain_undecided` | A key repeats. Deduplicate, or change the declared grain or key. |
+| `decision` | `join_undecided` | A join does not hold as declared or as measured. Decide which side is wrong. |
+| `decision` | `semantic_reference_undecided` | A semantic definition reads something that is gone. Decide what it should read. |
+| `decision` | `semantic_type_undecided` | A semantic declaration and the warehouse disagree on a type. Decide which is intended. |
+| `decision` | `declaration_unconfirmed` | A declared rule changed since the baseline. Confirm it or revert it. |
+| `decision` | `baseline_not_comparable` | The semantic layer cannot be compared with the baseline. Review the change before accepting a new baseline. |
+| `decision` | `column_read_by_logic` | The staging model's own logic depends on the column or the row grain. Decide what that logic becomes. |
+| `decision` | `schedule_undecided` | An orchestration definition was changed by a person. Keep it or hand it back to Dex. |
+| `decision` | `deadline_undecided` | Moving the trigger cannot meet the deadline. Revisit the deadline or the run. |
+| `decision` | `finding_unreviewed` | Dex has no specific repair for this finding. Review it. |
+| `edit` | `type_not_canonical` | A column changed type. The baseline holds the connector's spelling of a type, not a canonical one, so the finding does not determine the edit. |
+| `edit` | `project_not_editable` | There is no project here that Dex can edit. |
+| `edit` | `model_not_found` | Dex found no staging model it can edit for the relation. |
+| `edit` | `model_not_placed` | The project format keeps its staging model where Dex cannot author one. |
+| `edit` | `declaration_not_placed` | Dex could not place the change in the YAML that declares the model. |
+| `edit` | `rewrite_refused` | Dex could not rewrite the model's SQL or YAML without guessing. |
+| `edit` | `rename_not_placed` | The rename is confirmed, and Dex could not write every edit it needs, so it wrote none. |
+| `edit` | `semantic_edit_not_placed` | Dex could not write the change into the native semantic layer's file. |
+| `edit` | `semantic_plan_refused` | The native semantic layer's own validation refused the edit. |
+| `edit` | `schedule_not_derived` | The schedule change was not planned. The result's warnings say why. |
+| `edit` | `report_outdated` | The file changed after the drift report. Run the check again. |
+| `edit` | `finding_fields_withheld` | Values-free mode left out fields the edit is built from. |
+| `edit` | `measurement_missing` | The finding rests on a measurement that has not been made. |
+| `nothing` | `already_reflected` | The project already reflects the drift. Accept it into the baseline. |
+| `nothing` | `covered_by_plan` | Another plan in the same result holds the edit; `plan_id` names it. |
+| `decision` | `unspecified` | A third-party provider proposed this and gave no code. |
+
+<!-- advisory-codes:end -->
 
 ### The codes
 

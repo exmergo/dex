@@ -1653,17 +1653,24 @@ class DexEngine:
         *,
         findings: list[str] | None = None,
         relations: list[str] | None = None,
+        renames: list[str] | None = None,
     ) -> ReconcileResult:
         """The edits that reconcile detected drift, as stored plans.
 
         ``findings`` (``finding_id`` values) and ``relations`` select part of the
         drift report (#2048); a name that matches no finding is refused.
+        ``renames`` (``relation.old=new``) are possible renames a person confirmed
+        (#2054), planned as renames.
         """
 
         from .maintain import commands as maintain
 
         return maintain.reconcile(
-            self, drift_class, findings=findings, relations=relations
+            self,
+            drift_class,
+            findings=findings,
+            relations=relations,
+            renames=renames,
         )
 
     def verify(
