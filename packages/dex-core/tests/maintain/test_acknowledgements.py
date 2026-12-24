@@ -156,6 +156,7 @@ def test_only_a_code_with_a_share_is_accepted_and_the_rest_name_a_remedy():
         "definition_changed": "maintain snapshot",
         "grain_broken": "declaration",
         "unit_out_of_range": "declaration",
+        "future_values": "declaration",
         "temporal_population_missing": "declaration",
         "no_relation": "repair",
         "node_failed": "repair",

@@ -78,6 +78,7 @@ _CONTRADICTIONS = frozenset(
         DriftCode.PARENT_POPULATION_UNEXPECTED.value,
         DriftCode.FRESHNESS_EXCEEDED.value,
         DriftCode.DEADLINE_MISSED.value,
+        DriftCode.FUTURE_VALUES.value,
     }
 )
 

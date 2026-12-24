@@ -483,6 +483,7 @@ _FACT_KINDS = (
     "history",
     "freshness",
     "continuity",
+    "not_future",
 )
 _CHECKERS = ("dbt_test", "dex_verify", "both", "none", "prose")
 

@@ -1486,6 +1486,7 @@ def verify(
     parent_population: list[dict] | None = None
     temporal_contracts: list[dict] | None = None
     freshness: list[dict] | None = None
+    not_future: list[dict] | None = None
     grain_coverage: list[dict] | None = None
     foreign_key_coverage: list[dict] | None = None
     fk_offer: ConfirmationRequest | None = None
@@ -1819,6 +1820,7 @@ def verify(
                 parent_population = facts.parent_coverage
                 temporal_contracts = facts.temporal_contracts
                 freshness = facts.freshness
+                not_future = facts.not_future
                 grain_coverage.extend(facts.grain_coverage)
                 # Every grain is judged by now, so a fan-out on a model whose
                 # declared grain held is ranked as the expansion it is (#841).
@@ -1890,6 +1892,7 @@ def verify(
         parent_population=parent_population,
         temporal_contracts=temporal_contracts,
         freshness=freshness,
+        not_future=not_future,
         grain_coverage=grain_coverage,
         foreign_key_coverage=foreign_key_coverage,
         model_relations=found.get("resolved", {}),
@@ -1939,6 +1942,7 @@ _FACT_FIELDS = (
     ("parent_population", "parent", None),
     ("temporal", "history", None),
     ("freshness", "freshness", ()),
+    ("not_future", "not_future", ()),
 )
 
 

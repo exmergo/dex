@@ -872,6 +872,48 @@ register(
     )
 )
 
+NOT_FUTURE = "dex_not_future"
+
+
+def _declared_not_future(declaration: Any) -> list[Instance]:
+    """One column test per column declaring ``not_future`` (#2053): it fails with
+    the number of rows later than the warehouse's clock plus the tolerance, as
+    ``maintain verify``'s ``future_values`` counts them. The tolerance goes in as
+    seconds, so ``300s`` and ``5m`` are one fact, and an option the declaration
+    leaves out is left out of the arguments."""
+
+    out: list[Instance] = []
+    for name, column in (getattr(declaration, "columns", None) or {}).items():
+        rule = getattr(column, "not_future", None)
+        if rule is None:
+            continue
+        arguments: dict[str, Any] = {}
+        if rule.timezone is not None:
+            arguments["timezone"] = str(rule.timezone)
+        if rule.tolerance_seconds:
+            arguments["tolerance_seconds"] = int(rule.tolerance_seconds)
+        out.append(
+            Instance(
+                column=str(name),
+                field="not_future",
+                columns=(str(name),),
+                params={"check": NOT_FUTURE, **arguments},
+                arguments=arguments,
+            )
+        )
+    return out
+
+
+register(
+    GeneratedTestKind(
+        NOT_FUTURE,
+        EVERY_RUN,
+        _declared_not_future,
+        macro=NOT_FUTURE,
+        dialects=ALL_CONNECTORS,
+    )
+)
+
 CONTINUITY = "dex_continuity"
 
 

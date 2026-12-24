@@ -24,12 +24,14 @@ two groups, which ``tests/test_ci_groups.py`` holds.
 
 Every group runs on the oldest and the newest supported Python on each push to
 a pull request, and on every supported Python in the merge queue (``PYTHONS``,
-``PER_PUSH`` and ``pythons_for`` below). A job is held to five minutes
+``PER_PUSH`` and ``pythons_for`` below). The target for a job is five minutes
 including setup (about a minute of checkout and sync), so each group is cut to
-at most about three minutes of tests on the slowest interpreter. The figures
-beside the groups below are seconds of test time from the 2026-11-09 run, the
-slowest of the four Pythons. Real dbt subprocesses dominate; keep those
-acceptance tests intact and split them rather than trimming them.
+at most about three minutes of tests on the slowest interpreter. CI does not
+check the target: ``timeout-minutes`` in ci.yml is well over it, and is there to
+stop a job that hangs. The figures beside the groups below are seconds of test
+time from the 2026-11-09 run, the slowest of the four Pythons. Real dbt
+subprocesses dominate; keep those acceptance tests intact and split them rather
+than trimming them.
 """
 
 from __future__ import annotations
@@ -265,6 +267,16 @@ GROUPS: dict[str, tuple[str, ...]] = {
         f"{_T}test_freshness.py",
         # What each generated test costs per production run (#1462).
         f"{_T}test_generated_test_cost.py",
+    ),
+    # dex_not_future (#2053): its parity rows and its own file, whose last
+    # cases each run a dbt build.
+    "transform-parity-not-future": (
+        *_tests(
+            "test_generated_parity.py",
+            "test_the_not_future_rows_agree_and_the_plan_writes_their_macro",
+            "test_a_not_future_macro_that_disagrees_fails_the_harness",
+        ),
+        f"{_T}test_not_future.py",
     ),
     # dex_continuity (#1461): its parity rows, its planted macros, and its own
     # file, whose last cases each run a dbt build.

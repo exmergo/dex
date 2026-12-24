@@ -94,6 +94,7 @@ _RECORD_KINDS = (
     "parent_population",
     "temporal_contracts",
     "freshness",
+    "not_future",
     "population_delta",
     "retirement",
     "toggle",

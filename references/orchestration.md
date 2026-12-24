@@ -2107,6 +2107,7 @@ non-blocking: a finding never fails a run and never stops a child.
 | `history` | the scheduled job | declared `history` |
 | `freshness` | the scheduled job | column declaring `freshness.max_lag` |
 | `deadline` | the scheduled job | column declaring `freshness.deadline` |
+| `not_future` | the scheduled job | column declaring `not_future` |
 
 A package's models and an ephemeral model carry none. A grain the project
 states only through a `unique` test, a semantic primary entity or a naming

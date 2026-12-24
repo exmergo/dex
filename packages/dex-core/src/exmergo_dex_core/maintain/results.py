@@ -264,6 +264,8 @@ class VerifyResult(Result):
     temporal_contracts: list[dict] | None = None
     #: One record per declared ``freshness`` on a time column (#1460).
     freshness: list[dict] | None = None
+    #: One record per declared ``not_future`` on a time column (#2053).
+    not_future: list[dict] | None = None
     #: One record per declared grain key (#1223): ``proven``, ``broken``,
     #: ``not_applicable``, ``unchecked`` or ``not_planned``, each with a
     #: ``reason`` code where it was not judged. ``None`` when the grain class
@@ -308,6 +310,8 @@ class VerifyResult(Result):
             payload["temporal_contracts"] = self.temporal_contracts
         if self.freshness:
             payload["freshness"] = self.freshness
+        if self.not_future:
+            payload["not_future"] = self.not_future
         if self.target is not None:
             payload["target"] = self.target
         if self.judged_namespace is not None:

@@ -988,7 +988,9 @@ test over the smaller result.
   `additivity_contradicted`, `population_contradicted`, the declared parent
   (`parent_population_missing`, `parent_population_unexpected`), a declared
   `history` temporal contract (`temporal_*`, with one record per contract under
-  `data.verification.temporal_contracts`), and a declared grain no `unique` test
+  `data.verification.temporal_contracts`), a time column's `not_future`
+  (`future_values`, with one record per column under
+  `data.verification.not_future`), and a declared grain no `unique` test
   in the build covers (`grain_broken`, `source: declaration`). See
   declarations.md, "Checked against the built relation".
 - A built model that declares no parent is measured against the one dex drafts
