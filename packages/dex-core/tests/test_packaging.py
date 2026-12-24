@@ -662,6 +662,7 @@ def test_the_wheel_ships_the_host_conformance_vectors(wheel: str):
         "the package has the reader and none of the fixtures"
     )
     assert any(n.endswith("plan-valid.json") for n in vectors), sorted(vectors)[:10]
+    assert sum("/subset-" in n for n in vectors) >= 27
 
 
 def test_the_wheel_ships_the_agent_procedure(wheel: str):
