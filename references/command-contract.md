@@ -3604,7 +3604,7 @@ dimension, entity or measure named after the column keeps its name and gets an
 incremental model or snapshot whose built table keeps the old column until it is
 rebuilt.
 
-Dex writes the whole rename or none of it. Where it cannot, the proposal is advisory
+A plan holds the whole rename or none of it. Where Dex cannot write all of it, the proposal is advisory
 with `reason_code: rename_not_placed` and the reason in `action`, and neither half is
 planned as a drop or an add. That happens where a model joins another input that has,
 or may have, a column of the old name, or uses it in `USING`, where the new name is

@@ -4,6 +4,7 @@ column wherever it goes, and stores nothing where the finding does not hold."""
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -369,6 +370,77 @@ def test_the_new_name_in_another_source_is_a_collision(shop, column, written):
         assert "leave two" in _advisory(payload)["action"]
 
 
+def test_an_inner_cte_of_the_same_name_is_not_the_outer_one(shop):
+    """The outer `c.status` is not the renamed column, whatever the inner c reads."""
+
+    sql = (
+        "with c as (select * from {{ source('elsewhere', 'labels') }})\n"
+        "select c.status, (with c as (select * from {{ source('main', 'orders') }}) "
+        "select count(*) from c) as n\nfrom c\n"
+    )
+    shop.edit("models/marts/shadow.sql", sql)
+    _check(shop, RENAME)
+    assert "c.status" in _advisory(_reconcile(shop, *CONFIRM))["action"]
+
+
+def test_a_star_mixed_inside_a_cte_is_not_written(shop):
+    shop.edit(
+        "models/marts/joined.sql",
+        "with j as (\n  select * from {{ source('main', 'orders') }} o\n"
+        "  join {{ source('elsewhere', 'unknown') }} u on true\n)\nselect * from j\n",
+    )
+    _check(shop, RENAME)
+    assert "Name the columns" in _advisory(_reconcile(shop, *CONFIRM))["action"]
+
+
+@pytest.mark.parametrize(
+    ("derived", "written"),
+    [
+        ("(select 'x' as state) c", False),
+        ("(select id from {{ source('main', 'customers') }}) c", True),
+    ],
+)
+def test_the_new_name_in_a_derived_input_is_a_collision(shop, derived, written):
+    base = "select status from {{ source('main', 'orders') }} o join DERIVED on 1=1\n"
+    shop.edit("models/marts/joined.sql", base.replace("DERIVED", derived))
+    _check(shop, RENAME)
+    assert ("plan_id" in _reconcile(shop, *CONFIRM)["data"]) is written
+
+
+def test_two_renames_to_one_name_see_each_other(shop):
+    """Each source gains `state`, so an unqualified one would be ambiguous."""
+
+    shop.edit(
+        "models/marts/joined.sql",
+        "select o.status as order_status, email as contact\n" + JOINED,
+    )
+    _check(shop, RENAME, "ALTER TABLE customers RENAME COLUMN email TO state")
+    payload = _reconcile(shop, *CONFIRM, "--rename", "main.customers.email=state")
+    refused = [
+        p["identifier"].rsplit(".", 1)[-1]
+        for p in payload["data"]["proposals"]
+        if p["reason_code"] == "rename_not_placed"
+    ]
+    assert refused == ["customers"]
+
+
+def test_another_databases_columns_prove_nothing(shop):
+    from exmergo_dex_core.dbt_project import load
+    from exmergo_dex_core.maintain import renames
+
+    shop.edit(
+        "models/staging/elsewhere.yml",
+        "version: 2\nsources:\n  - name: far\n    database: other_db\n"
+        "    schema: main\n    tables:\n      - name: customers\n",
+    )
+
+    held = SimpleNamespace(columns=[SimpleNamespace(name="id")])
+    known = {"warehouse.main.customers": held}
+    columns = renames._columns_of(load(shop.root), known, {})
+    assert columns("main.customers") == {"id"}
+    assert columns("far.customers") is None
+
+
 @pytest.mark.parametrize(
     "sql",
     [
@@ -415,9 +487,13 @@ def test_a_source_dex_cannot_place_refuses(shop):
 
 
 def test_a_column_taken_out_and_not_replaced_is_a_decision(shop):
-    """No old name left does not mean the new one is there."""
+    """No old name left does not mean the new one is there, nor does its text."""
 
-    shop.edit(SQL, _read(shop, SQL).replace("        status,\n", ""))
+    shop.edit(
+        SQL,
+        _read(shop, SQL).replace("        status,\n", "        'state' as label,\n")
+        + "-- state\n",
+    )
     shop.edit(SOURCES, _read(shop, SOURCES).replace("          - name: status\n", ""))
     for path in (MART, MART_YML, SEMANTIC):
         (shop.root / path).unlink()

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..cache import match_identifier
-from ..dbt_project import DbtProjectView, backed_relation_names, jinja_calls
+from ..dbt_project import DbtProjectView, backed_relation_names
 from ..errors import DexError, RequestError
 from .advisory_codes import AdvisoryCode
 from .covered import source_relations
@@ -169,14 +169,20 @@ def _confirm_one(
 
 
 def plan_renames(
-    renames: Sequence[ConfirmedRename], view: Any | None, snap: Snapshot
+    renames: Sequence[ConfirmedRename],
+    view: Any | None,
+    snap: Snapshot,
+    reported: Iterable[DriftFinding] = (),
 ) -> RenamePlan:
     """The edits each rename needs, one after the other. Pure: writes nothing.
 
     A rename Dex cannot write whole is written not at all, and comes back as an
-    advisory with the reason.
+    advisory with the reason. ``reported`` is the drift report, whose added columns
+    are in the warehouse beside the baseline's.
     """
 
+    from ..references import ReferenceIndex
+    from ..transform.column_scope import selects_column
     from ..transform.propagate import NothingToRenameError, SourceColumn, propagate
     from .selection import with_edits
 
@@ -185,6 +191,7 @@ def plan_renames(
     absorbed: list[ConfirmedRename] = []
     held: dict[str, PlanEdit] = {}
     known = {d.identifier: d for d in snap.warehouse.datasets}
+    added = _added([*reported, *(half for r in renames for half in r.halves)])
 
     def refuse(rename: ConfirmedRename, code: AdvisoryCode, reason: str) -> None:
         proposals.append(
@@ -214,13 +221,14 @@ def plan_renames(
         try:
             _refuse_quoted(rename, snap.connector)
             names = _source_names(view, rename.identifier, known)
+            columns = _columns_of(view, known, added)
             changed = propagate(
                 view,
                 Path(view.root),
                 "column",
                 rename.old,
                 rename.new,
-                source=SourceColumn(names=names, columns=_columns_of(view, known)),
+                source=SourceColumn(names=names, columns=columns),
             )
         except NothingToRenameError:
             absorbed.append(rename)
@@ -248,7 +256,7 @@ def plan_renames(
             )
         )
         warnings.extend(changed.notes)
-        if not _reads(view, names, rename.new):
+        if not selects_column(view, ReferenceIndex(view), names, rename.new, columns):
             warnings.append(
                 f"the rename {rename.change} edits only declarations: no model reading "
                 f"this relation selects '{rename.new}'. Add it to the staging model if "
@@ -276,10 +284,13 @@ def without_edits(
     """A confirmed rename whose old name the project does not use. That alone does not
     say the new one is read: the old one may have been taken out and not replaced."""
 
-    names = _source_names(
-        view, rename.identifier, [d.identifier for d in snap.warehouse.datasets]
-    )
-    if not _reads(view, names, rename.new):
+    from ..references import ReferenceIndex
+    from ..transform.column_scope import selects_column
+
+    known = {d.identifier: d for d in snap.warehouse.datasets}
+    names = _source_names(view, rename.identifier, known)
+    columns = _columns_of(view, known, _added(rename.halves))
+    if not selects_column(view, ReferenceIndex(view), names, rename.new, columns):
         return Proposal.advisory(
             code=AdvisoryCode.RENAMED_COLUMN_NOT_READ,
             axis="schema",
@@ -307,30 +318,6 @@ def without_edits(
         ),
         finding_ids=rename.finding_ids,
     )
-
-
-def _reads(view: DbtProjectView, names: Iterable[str], column: str) -> bool:
-    """Whether a model reading one of the sources ``names`` selects ``column``, by
-    name or through a star it does not narrow."""
-
-    from ..transform.rewrite import RewriteError, output_columns
-
-    for path, source in view.files.items():
-        if not path.endswith(".sql") or not any(
-            call.callee == "source"
-            and None not in call.args[-2:]
-            and ".".join(str(a) for a in call.args[-2:]) in names
-            for call in jinja_calls(source.content)
-        ):
-            continue
-        if re.search(rf"\b{re.escape(column)}\b", source.content, re.IGNORECASE):
-            return True
-        try:
-            if output_columns(source.content, path, through_ctes=True) is None:
-                return True
-        except RewriteError:
-            continue
-    return False
 
 
 def held_in_layer(
@@ -445,10 +432,21 @@ def _source_names(
     return tuple(sorted(named))
 
 
+def _added(findings: Iterable[DriftFinding]) -> dict[str, set[str]]:
+    added: dict[str, set[str]] = {}
+    for finding in findings:
+        if finding.code == DriftCode.COLUMN_ADDED and finding.identifier:
+            added.setdefault(finding.identifier, set()).add(
+                (finding.column or "").casefold()
+            )
+    return added
+
+
 def _columns_of(
-    view: DbtProjectView, known: dict[str, Any]
+    view: DbtProjectView, known: dict[str, Any], added: dict[str, set[str]]
 ) -> Callable[[str], set[str] | None]:
-    """Another source's columns, from the baseline, where it holds them."""
+    """Another source's columns, where the baseline holds them: those it was pinned
+    with and those it has gained since, so neither name is taken for absent."""
 
     relations = {f"{s}.{t}": rel for (s, t), rel in source_relations(view).items()}
 
@@ -457,13 +455,14 @@ def _columns_of(
         if relation is None:
             return None
         matches = match_identifier(f"{relation.schema}.{relation.table}", list(known))
+        wanted = [p for p in relation if p]
         exact = [
-            m
-            for m in matches
-            if m.casefold().split(".")[-2:] == [relation.schema, relation.table]
+            m for m in matches if m.casefold().split(".")[-len(wanted) :] == wanted
         ]
         if len(exact) != 1 or not known[exact[0]].columns:
             return None
-        return {c.name.casefold() for c in known[exact[0]].columns}
+        return {c.name.casefold() for c in known[exact[0]].columns} | added.get(
+            exact[0], set()
+        )
 
     return columns

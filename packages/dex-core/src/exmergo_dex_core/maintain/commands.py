@@ -3152,7 +3152,7 @@ def reconcile(
     pending = [f for f in pending if f not in semantic_findings]
     # A confirmed rename comes first, and the rest of the drift is planned over the
     # project as it leaves it, so one file two of them edit is one edit (#2054).
-    renamed = renames_mod.plan_renames(confirmed, view, snap)
+    renamed = renames_mod.plan_renames(confirmed, view, snap, reported)
     warnings.extend(renamed.warnings)
     settled = {i for rename in confirmed for i in rename.finding_ids}
     in_layer = renames_mod.held_in_layer(semantic_findings, confirmed)

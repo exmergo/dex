@@ -42,8 +42,9 @@ from ..references import (
 from .rewrite import RewriteError, output_columns
 
 #: Where one use of the name comes from. ``ABSENT`` is an input shown not to have
-#: the column, ``OTHER`` one that has or may have its own.
-RENAMED, ABSENT, OTHER = "renamed", "absent", "other"
+#: the column, ``OTHER`` one that has or may have its own, ``MIXED`` a query whose star
+#: brings both.
+RENAMED, ABSENT, OTHER, MIXED = "renamed", "absent", "other", "mixed"
 
 
 @dataclass
@@ -124,16 +125,18 @@ class _Origins:
     """Traces uses of one name in one model to the relations they come from."""
 
     def __init__(
-        self, model: _Model, name: str, verdict: Callable[[str | None], str]
+        self,
+        model: _Model,
+        name: str,
+        verdict: Callable[[str | None], str],
+        *,
+        unknown: str = OTHER,
     ) -> None:
         self.model = model
         self.name = name.casefold()
         self.verdict = verdict
-        self.ctes = {
-            cte.alias.casefold(): cte.this
-            for tree in model.trees or []
-            for cte in tree.find_all(exp.CTE)
-        }
+        #: What an input that is no relation of the project is taken for.
+        self.unknown = unknown
         self._open: set[int] = set()
 
     def of_column(self, column: exp.Column) -> str:
@@ -156,13 +159,11 @@ class _Origins:
         if isinstance(item, exp.Subquery):
             return self.of_query(item.this)
         if not isinstance(item, exp.Table):
-            return OTHER
+            return self.unknown
         if item.name == JINJA_PLACEHOLDER:
             return self.verdict(self.model.relation_of(item))
-        cte = self.ctes.get(item.name.casefold())
-        if cte is None or item.args.get("db"):
-            return OTHER
-        return self.of_query(cte)
+        cte = None if item.args.get("db") else _visible_cte(item)
+        return self.unknown if cte is None else self.of_query(cte)
 
     def of_query(self, query: Any) -> str:
         """Where the column ``query`` outputs under the name comes from."""
@@ -171,7 +172,7 @@ class _Origins:
             return self.of_query(query.this)
         if isinstance(query, exp.SetOperation):
             found = {self.of_query(query.left), self.of_query(query.right)}
-            return found.pop() if len(found) == 1 else OTHER
+            return _together(found)
         if not isinstance(query, exp.Select) or id(query) in self._open:
             return OTHER
         self._open.add(id(query))
@@ -185,9 +186,7 @@ class _Origins:
                     ]
                     return RENAMED if set(read) == {RENAMED} else OTHER
             found = self.of_stars(query) - {ABSENT}
-            if not found:
-                return ABSENT
-            return RENAMED if found == {RENAMED} else OTHER
+            return _together(found) if found else ABSENT
         finally:
             self._open.discard(id(query))
 
@@ -213,6 +212,36 @@ class _Origins:
             if relation:
                 names.add(relation.rsplit(".", 1)[-1].casefold())
         return names
+
+
+def _together(found: set[str]) -> str:
+    if len(found) == 1:
+        return next(iter(found))
+    return MIXED if found & {RENAMED, MIXED} else OTHER
+
+
+def _visible_cte(table: exp.Table) -> Any:
+    """The query of the CTE ``table`` names, from the nearest ``WITH`` that declares
+    it before this point, or ``None`` where it names no CTE."""
+
+    name = table.name.casefold()
+    node: Any = table
+    while node is not None:
+        parent = node.parent
+        if isinstance(parent, exp.With):
+            # Inside a CTE, only the ones declared before it are visible, and the
+            # query that owns this WITH has nothing else to offer.
+            at = next(i for i, c in enumerate(parent.expressions) if c is node)
+            declared = parent.expressions[: at + 1 if parent.recursive else at]
+            node = parent.parent
+        else:
+            with_ = node.args.get("with_") or node.args.get("with")
+            declared = with_.expressions if with_ is not None else []
+        for cte in reversed(declared):
+            if cte.alias.casefold() == name:
+                return cte.this
+        node = node.parent if node is not None else None
+    return None
 
 
 def _inputs(select: exp.Select) -> list[exp.Expression]:
@@ -324,7 +353,7 @@ def column_scope(
                 return True
             if any(p.alias_or_name.casefold() == old.casefold() for p in tree.selects):
                 return True
-            if RENAMED not in origins.of_stars(tree):
+            if not origins.of_stars(tree) & {RENAMED, MIXED}:
                 return False
         return True
 
@@ -370,8 +399,49 @@ def column_scope(
             _refuse_other_input(model, old, _Origins(model, old, carries(old)))
             _refuse_unrewritten(model, old)
             _refuse_mixed_star(model, old, _Origins(model, old, carries(old)))
-        _refuse_collision(model, old, new, has_new)
+        taken = _Origins(
+            model,
+            new,
+            lambda relation: OTHER if has_new(relation) else ABSENT,
+            unknown=ABSENT,
+        )
+        _refuse_collision(model, old, new, taken)
     return scope
+
+
+def selects_column(
+    view: DbtProjectView,
+    index: ReferenceIndex,
+    sources: Iterable[str],
+    column: str,
+    source_columns: Callable[[str], set[str] | None],
+) -> bool:
+    """Whether a model reading one of ``sources`` reads ``column`` from it, by name or
+    through a star its output keeps."""
+
+    wanted = set(sources)
+
+    def verdict(relation: str | None) -> str:
+        if relation in wanted:
+            return RENAMED
+        columns = source_columns(relation) if relation and "." in relation else None
+        return ABSENT if columns and column.casefold() not in columns else OTHER
+
+    for path in {
+        hit.path
+        for name in wanted
+        for hit in index.references_to(name, "source")[0]
+        if hit.form == "source_call" and hit.package is None
+    }:
+        model = _Model(path, view.files[path].content, index)
+        origins = _Origins(model, column, verdict)
+        if any(origins.of_column(c) == RENAMED for c in model.columns(column)) or any(
+            origins.of_stars(tree) & {RENAMED, MIXED}
+            for tree in model.trees or []
+            if isinstance(tree, exp.Select)
+        ):
+            return True
+    return False
 
 
 def _package_may_read(
@@ -401,7 +471,10 @@ def _refuse_mixed_star(model: _Model, old: str, origins: _Origins) -> None:
     the same name leaves the readers below unable to tell which they read."""
 
     for tree in model.trees or []:
-        if isinstance(tree, exp.Select) and origins.of_stars(tree) >= {RENAMED, OTHER}:
+        if not isinstance(tree, exp.Select):
+            continue
+        found = origins.of_stars(tree)
+        if MIXED in found or found >= {RENAMED, OTHER}:
             raise RewriteError(
                 f"{model.path}: its `*` brings the renamed column and what is, or may "
                 f"be, another input's '{old}'. Name the columns it selects, then "
@@ -436,9 +509,7 @@ def _refuse_other_input(model: _Model, old: str, origins: _Origins) -> None:
                     )
 
 
-def _refuse_collision(
-    model: _Model, old: str, new: str, elsewhere: Callable[[str | None], bool]
-) -> None:
+def _refuse_collision(model: _Model, old: str, new: str, destination: _Origins) -> None:
     """Refuse where the new name would name two columns."""
 
     was, will = old.casefold(), new.casefold()
@@ -457,11 +528,7 @@ def _refuse_collision(
                         for column in select.find_all(exp.Column)
                         if column.find_ancestor(exp.Select) is select
                     )
-                    and any(
-                        elsewhere(model.relation_of(item))
-                        for item in inputs
-                        if isinstance(item, exp.Table)
-                    )
+                    and any(destination.of_input(item) != ABSENT for item in inputs)
                 )
             if clash:
                 raise RewriteError(
