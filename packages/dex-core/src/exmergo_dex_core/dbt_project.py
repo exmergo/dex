@@ -309,6 +309,36 @@ def find_project(repo_root: Path | str = ".") -> Path:
     )
 
 
+def family_paths(raw: dict[str, Any]) -> dict[str, list[str]]:
+    """Each authored path family's configured folders, from ``dbt_project.yml``.
+
+    dbt's own defaults when a key is absent, so a skeleton project's first
+    scaffolded macro, snapshot, or seed lands where dbt will look for it."""
+
+    return {
+        "model": list(raw.get("model-paths", ["models"])),
+        "macro": list(raw.get("macro-paths", ["macros"])),
+        "snapshot": list(raw.get("snapshot-paths", ["snapshots"])),
+        "seed": list(raw.get("seed-paths", ["seeds"])),
+        "test": list(raw.get("test-paths", ["tests"])),
+        "analysis": list(raw.get("analysis-paths", ["analyses"])),
+    }
+
+
+def scanned_paths(paths: dict[str, list[str]]) -> dict[str, set[str]]:
+    """The suffixes read in each folder of :func:`family_paths`.
+
+    Unioned per directory rather than per family, so a project that points two
+    families at one directory gets both sets scanned instead of whichever
+    happened to be visited last."""
+
+    scan: dict[str, set[str]] = {}
+    for family, folders in paths.items():
+        for configured in folders:
+            scan.setdefault(configured, set()).update(_FAMILY_SUFFIXES[family])
+    return scan
+
+
 def load(
     project_dir: Path | str = ".", *, read_manifest: bool = True
 ) -> DbtProjectView:
@@ -336,29 +366,8 @@ def load(
     project_name = raw.get("name")
     if not project_name:
         raise DbtProjectError(f"{project_file} has no 'name'")
-    model_paths = list(raw.get("model-paths", ["models"]))
-    # dbt's own defaults when a key is absent, so a skeleton project's first
-    # scaffolded macro, snapshot, or seed lands where dbt will look for it.
-    macro_paths = list(raw.get("macro-paths", ["macros"]))
-    snapshot_paths = list(raw.get("snapshot-paths", ["snapshots"]))
-    seed_paths = list(raw.get("seed-paths", ["seeds"]))
-    test_paths = list(raw.get("test-paths", ["tests"]))
-    analysis_paths = list(raw.get("analysis-paths", ["analyses"]))
-
-    # Suffixes unioned per directory rather than per family, so a project that
-    # points two families at one directory gets both sets scanned instead of
-    # whichever happened to be visited last.
-    scan: dict[str, set[str]] = {}
-    for family, paths in (
-        ("model", model_paths),
-        ("macro", macro_paths),
-        ("snapshot", snapshot_paths),
-        ("seed", seed_paths),
-        ("test", test_paths),
-        ("analysis", analysis_paths),
-    ):
-        for configured in paths:
-            scan.setdefault(configured, set()).update(_FAMILY_SUFFIXES[family])
+    paths = family_paths(raw)
+    scan = scanned_paths(paths)
 
     files: dict[str, SourceFile] = {}
     for configured, suffixes in scan.items():
@@ -410,12 +419,12 @@ def load(
         project_name=project_name,
         # dbt defaults the profile name to the project name when unset.
         profile_name=raw.get("profile", project_name),
-        model_paths=model_paths,
-        macro_paths=macro_paths,
-        snapshot_paths=snapshot_paths,
-        seed_paths=seed_paths,
-        test_paths=test_paths,
-        analysis_paths=analysis_paths,
+        model_paths=paths["model"],
+        macro_paths=paths["macro"],
+        snapshot_paths=paths["snapshot"],
+        seed_paths=paths["seed"],
+        test_paths=paths["test"],
+        analysis_paths=paths["analysis"],
         files=files,
         manifest=manifest,
         vars=_project_vars(raw, str(project_name)),

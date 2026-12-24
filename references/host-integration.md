@@ -742,6 +742,16 @@ what it depends on, what the provider will enforce, and what a build established
 Deciding what to do with that is the host's job, and run identity, freshness
 windows, and who is allowed to approve what are the host's to supply.
 
+## Keep a baseline outside the repository
+
+A host that stores baselines itself does not need to store a commit or a configuration
+digest beside them: the baseline records both. Before treating a drift finding as
+drift, read `data.baseline.configuration.status` on the result that carries it.
+`different` means the allowlist, the target or the project settings changed, and
+`differs` names the part. Treat `not_recorded` and `unchecked` as unknown, never as a
+match. `data.baseline.revision.commit` names the project revision to compare against.
+See [baseline provenance](command-contract.md#baseline-provenance).
+
 ## Check production from a host application
 
 Keep the artifact directory from one completed production dbt invocation immutable.
