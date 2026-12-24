@@ -2173,7 +2173,9 @@ asset, model, kind, column, claim, cadence and the jobs that run it.
 
 **Results.** Each result carries one metadata entry, `dex_verify`, and no
 description. A claim is `passed` only where verify measured it and found
-nothing; `failed` where a finding is about it; `not_applicable` where verify's
+nothing, or found only
+[acknowledged findings](command-contract.md#acknowledged-findings), which it says
+with the reason `acknowledged` and their codes and counts attached; `failed` where a finding is about it; `not_applicable` where verify's
 own record says there was nothing to judge (an empty input, a deadline not yet
 due, a model whose SQL writes no equality join); otherwise `unchecked` with its
 reason. Dagster records `passed` and `not_applicable` as a pass, everything

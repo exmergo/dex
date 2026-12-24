@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..adapters.base import Adapter
     from ..engine import DexEngine
+    from ..maintain.acknowledgements import Acknowledged, NotApplied
     from ..maintain.drift import DriftFinding
     from ..results import ConfirmationRequest
     from .downstream_impact import ImpactInput
@@ -121,9 +122,17 @@ class BuildVerification:
     #: What the named plan did to the models it rewrote and the unedited models
     #: below them (#1231); ``None`` when no plan was named.
     impact: dict[str, Any] | None = None
+    #: Findings ``maintain.acknowledged_findings`` accounts for, out of
+    #: ``findings``, and the entries that name one here and do not (#646).
+    acknowledged: list[Acknowledged] = field(default_factory=list)
+    acknowledgements_not_applied: list[NotApplied] = field(default_factory=list)
+    #: The acknowledged findings' fingerprints, kept apart in the history.
+    acknowledged_fingerprints: list[str] = field(default_factory=list)
 
     def payload(self) -> dict[str, Any]:
         """Serialize the measured build checks and their explicit suppressions."""
+
+        from ..maintain.results import acknowledgement_data
 
         if not self.ran:
             return {"ran": False, "reason": self.reason}
@@ -133,6 +142,9 @@ class BuildVerification:
             "scope_not_built": self.scope_not_built,
             "findings": self._findings(),
             "finding_count": len(self.findings),
+            **acknowledgement_data(
+                self.acknowledged, self.acknowledgements_not_applied
+            ),
             "suppressed": self.suppressed,
         }
         if self.attribution is not None:
@@ -368,6 +380,7 @@ def verify_build(
     they set.
     """
 
+    from ..maintain import acknowledgements as ack_mod
     from ..maintain import drift as drift_mod
     from ..maintain import verify as verify_mod
 
@@ -482,7 +495,16 @@ def verify_build(
     if impact is not None:
         _downstream_impact(engine, summary, impact, adapter_once, result)
 
-    result.findings = drift_mod.rank_findings(findings + result.findings)
+    # Before attribution and the cap (#646): what a person accepted is neither
+    # introduced nor worth one of the listed places.
+    applied = ack_mod.apply(
+        drift_mod.rank_findings(findings + result.findings), engine.config.maintain
+    )
+    ack_mod.mark_records(result.join_coverage, applied)
+    result.findings = applied.findings
+    result.acknowledged = applied.acknowledged
+    result.acknowledgements_not_applied = applied.not_applied
+    result.warnings.extend(applied.warnings())
     _attribute(project_dir, attribution, result)
     if len(result.findings) > MAX_FINDINGS:
         dropped = len(result.findings) - MAX_FINDINGS
@@ -661,6 +683,9 @@ def _attribute(
     from . import finding_attribution as attr
 
     result.fingerprints = [attr.fingerprint(f) for f in result.findings]
+    result.acknowledged_fingerprints = [
+        attr.fingerprint(a.finding) for a in result.acknowledged
+    ]
     if given is None:
         return
     reach: attr.Reach | None = None
@@ -673,7 +698,12 @@ def _attribute(
         reach = attr.plan_reach(given.edits, manifest)
     except (OSError, ValueError):
         reach = None
-    ordered, judged = attr.attribute(result.findings, given.baseline, reach)
+    moved = {
+        n.finding_id
+        for n in result.acknowledgements_not_applied
+        if n.reason_code == "moved"
+    }
+    ordered, judged = attr.attribute(result.findings, given.baseline, reach, moved)
     result.findings = ordered
     result.finding_attribution = judged
     result.introduced = attr.introduced_refs(ordered, judged)

@@ -1024,7 +1024,8 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      priced into the same single offer on a metered connector. Join
                                      contract: every equality join's coverage, rows and distinct keys
                                      apart, one data.join_coverage record per join (satisfied,
-                                     contradicted, not_applicable for an empty input, unchecked with a
+                                     contradicted, acknowledged where the config accepts its
+                                     finding (#646), not_applicable for an empty input, unchecked with a
                                      reason_code), a side read through a simple WHERE-only CTE measured
                                      over its filtered rows with effective_input on the record (#1085),
                                      and a side grouped by exactly the join's key columns measured over
@@ -3610,6 +3611,84 @@ breaking change under the rule above. A code outside the table is identified by
 the order they were detected (`-2`, `-3`), which keeps them apart in one report
 only: when the first is repaired, the next takes its number. A semantic provider
 whose findings have to be followed across runs sets `finding_id` on them itself.
+
+### Acknowledged findings
+
+Some findings are correct and intended: a join to an exception list that matches
+few rows, a column that is NULL on most rows by design. `maintain.acknowledged_findings`
+in `.dex/config.yml` records that a person accepts one, and why (#646):
+
+```yaml
+maintain:
+  acknowledged_tolerance: 0.05   # the default
+  acknowledged_findings:
+    - finding_id: 5a0c39d0c3b1a7de42f6b8e19c7d2a10
+      code: join_zero_overlap
+      identifier: int_release_candidates__enriched
+      reason: Exception seed; most releases have no exception.
+      measured: 0.92
+      tolerance: 0.02            # optional, for this entry only
+```
+
+| Key | What it is |
+|---|---|
+| `finding_id` | the finding, and the only key matched |
+| `code`, `identifier` | the finding's own, so the entry reads in a diff. Where they differ from the finding `finding_id` names, the entry is not applied |
+| `reason` | why the finding is intended, required |
+| `measured` | the finding's share when it was accepted, as a fraction, copied from its `data` |
+| `tolerance` | how far the share may move, either way, before the finding returns; `maintain.acknowledged_tolerance` where absent, five points by default |
+
+Only a finding with a share can be acknowledged, because the share is what brings it
+back:
+
+| Code | `measured` is its |
+|---|---|
+| `join_zero_overlap`, `join_orphans`, `declared_join_orphans` | `data.orphan_fraction` |
+| `mostly_null_column` | `data.null_fraction` |
+| `row_loss`, `row_fanout` | `data.change_fraction`, compared by size |
+
+An entry with any other code is refused as an invalid configuration, naming the
+remedy: `maintain snapshot` for a change since the baseline, the declaration for a
+finding that contradicts one, a repair for the rest.
+
+`dex config set maintain.acknowledged_findings '<list>'` sets the list whole, existing
+entries included. It answers with the diff and writes only on `--confirm`. That
+confirmation is a person's decision, never an agent's.
+
+`maintain check`, `schema`, `volume`, `grain`, `semantic`, `maintain verify` and
+`transform build --verify` all report it the same way:
+
+- **`data.acknowledged`** holds each acknowledged finding with an `acknowledgement`
+  (`reason`, `measured`, `tolerance`). It is no longer in `data.findings`, in
+  `data.axes.<axis>.findings` or in any count or severity. The list is always present.
+- **`data.acknowledgements_not_applied`**, present where it is not empty, holds each
+  entry that names a finding of this report and does not cover it. The finding stays in
+  `data.findings` and a warning says why. `reason_code` is `moved` (with `current`, the
+  share now), `label_mismatch`, `declared_required` (the model declares that every row
+  of the join matches, so the declaration is what to change) or `not_measured`.
+- A join's `data.join_coverage` record has the status `acknowledged`, with its counts,
+  and a record with a finding carries that finding's `finding_id`.
+- A full run that judged the entry's relation and no longer reports the finding says so
+  in `notes`, so the entry can be removed. A run on named objects, or one that offered
+  or suppressed the check, does not.
+
+On a build, an acknowledged finding is not `introduced` and does not make `outcome`
+read `built_unverified`. A finding that a plan moves past its tolerance is `introduced`
+again where the last `--verify` build held it as acknowledged.
+
+Three limits:
+
+- A finding whose code changes is another finding. A join that goes from few matches to
+  none (`join_no_match`) or a column that becomes NULL throughout (`fully_null_column`)
+  is always reported.
+- `mostly_null_column` begins at 95%, so five points never bring it back before it is
+  `fully_null_column`. Give that entry a smaller `tolerance`, such as `0.01`.
+- `maintain check` and `maintain verify` can both report one sparse join, under
+  different codes. Each finding has its own entry.
+
+`.dex/drift.json` keeps acknowledged findings, so removing an entry takes effect on the
+next command. `maintain reconcile` proposes nothing for them unless `--finding` names
+one. `explore profile` describes the data rather than judging it, and is not affected.
 
 ### Reconciling selected findings
 

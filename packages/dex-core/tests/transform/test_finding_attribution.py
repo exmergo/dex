@@ -674,3 +674,31 @@ def test_an_unchecked_not_future_covers_its_own_column_only():
     assert judged("future_values", "day") == "unattributed"
     assert judged("future_values", "at") == "introduced"
     assert judged("unit_out_of_range", "share") == "introduced"
+
+
+# --- acknowledged findings (#646) ------------------------------------------------
+
+
+def test_an_acknowledged_finding_the_plan_moved_is_introduced(tmp_path):
+    """The baseline held it as accepted. Back with its share moved, it is the
+    plan's doing; back because the entry was taken out, it was there all along."""
+
+    finding = _finding("fct_orders", code="join_zero_overlap", data={"join": "o j u"})
+    now = datetime(2026, 11, 1, tzinfo=UTC)
+    attr.record_sweep(
+        tmp_path,
+        "dev",
+        scope=["fct_orders"],
+        suppressed=[],
+        fingerprints=[],
+        acknowledged=[attr.fingerprint(finding)],
+        now=now,
+    )
+    baseline = attr.load_baseline(
+        tmp_path, "dev", before=(now + timedelta(hours=1)).isoformat()
+    )
+    assert baseline.acknowledged == {attr.fingerprint(finding)}
+    kept = attr.classify(finding, baseline, None)
+    assert (kept.attribution, kept.basis) == ("existing", "baseline")
+    moved = attr.classify(finding, baseline, None, {finding.finding_id})
+    assert (moved.attribution, moved.basis) == ("introduced", "baseline")

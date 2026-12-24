@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from exmergo_dex_core.config import MaintainConfig
 from exmergo_dex_core.envelope import Paradigm
 from exmergo_dex_core.errors import DexError
 from exmergo_dex_core.guards.cost_guard import OverCeilingError
@@ -69,10 +70,12 @@ class _Query:
 @dataclass
 class _Config:
     query: _Query = field(default_factory=_Query)
+    maintain: MaintainConfig = field(default_factory=MaintainConfig)
 
 
 class _Engine:
-    """Only what the sweep reads off the engine, which is one timeout."""
+    """Only what the sweep reads off the engine: one timeout, and the findings
+    the config acknowledges."""
 
     config = _Config()
 
@@ -936,14 +939,9 @@ def _declared_manifest(project: Path, *, relation: str = "wh.dbt_dev.fct_orders"
 
 
 @dataclass
-class _Maintain:
-    grain_min_rows: int = 100
-
-
-@dataclass
 class _FactsConfig:
     query: _Query = field(default_factory=_Query)
-    maintain: _Maintain = field(default_factory=_Maintain)
+    maintain: MaintainConfig = field(default_factory=MaintainConfig)
     pii_overrides: list = field(default_factory=list)
 
 

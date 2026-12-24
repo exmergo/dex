@@ -648,7 +648,9 @@ def test_every_setting_is_covered_or_left_out_on_purpose():
         "orchestration",
         "maintain",
     }
-    assert fields(config_mod.MaintainConfig) == {"grain_min_rows"}
+    # Which findings are accepted decides what is reported, never what is read.
+    acknowledged = {"acknowledged_findings", "acknowledged_tolerance"}
+    assert fields(config_mod.MaintainConfig) - acknowledged == {"grain_min_rows"}
     assert fields(config_mod.ProjectConfig) == {"format", "options"}
 
     for connector, covered in provenance.TARGET_SETTINGS.items():

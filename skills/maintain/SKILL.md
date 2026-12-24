@@ -173,9 +173,11 @@ the project edits, migrations and dev builds described below.
    column that came back all NULL, a parent that vanished, or rows that
    multiplied is a defect to fix, not a data issue to report. Each record in
    `join_coverage`, `parent_population` and `temporal_contracts` is `satisfied`,
-   `contradicted` (a finding to fix), `not_applicable` (nothing to judge, such as
-   an empty input, which is not full coverage) or `unchecked` (its `reason_code`
-   says why, and it is not clean). The same holds for
+   `contradicted` (a finding to fix), `acknowledged` (a join finding a person
+   accepted in `.dex/config.yml`; adding one is never your decision),
+   `not_applicable` (nothing to judge, such as an empty input, which is not full
+   coverage) or `unchecked` (its `reason_code` says why, and it is not clean). The
+   same holds for
    `data.completion.obligations`: a `comparison` entry that is not `satisfied`
    (a rewrite applied uncompared, or compared without an `as_expected` or
    `equivalent` verdict) and an `incremental_replay` entry that is not
@@ -670,6 +672,15 @@ is not described here.
   that declaration was not checked, not that it held. Row population is conservative by design, so a quiet answer
   is weaker evidence than a finding, and `warnings` names the models that could
   not be lined up.
+- **`data.acknowledged` holds findings a person accepted as intended.** Relay how
+  many there are and why, and do not treat them as open. An entry under
+  `data.acknowledgements_not_applied` no longer covers its finding: relay the
+  warning, since `moved` means the data changed.
+- Never acknowledge a finding on your own decision, to quiet a report or to make a
+  build read `validated`. Where a finding looks intended, say why, show the entry
+  (`finding_id`, `code`, `identifier`, `reason`, `measured`) and run
+  `dex config set maintain.acknowledged_findings '<list>'` without `--confirm`. The
+  person confirms the diff. The list is set whole, so include the entries it holds.
 - For a change you just made, use `transform build --verify` (same sweep, scoped
   to that build). Use `maintain verify` for the whole project, or when somebody
   else ran the build.
