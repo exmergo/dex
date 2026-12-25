@@ -197,6 +197,7 @@ class UncheckedTest(BaseModel):
     to the package's no-results query because its models are disabled for the
     target), ``compiled_to_no_results`` (the same query with the package
     enabled), ``before_deadline`` (a freshness SLA still in its grace period),
+    ``sla_timing_unavailable`` (the SLA execution time is inconclusive),
     ``history_unmeasured`` (an Elementary test that judges this
     run against history earlier runs stored, which dex does not measure), or
     ``elementary_release_untested`` and ``elementary_release_unknown`` (an

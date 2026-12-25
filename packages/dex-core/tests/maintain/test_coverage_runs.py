@@ -103,6 +103,7 @@ def test_last_run_distinguishes_a_pass_before_the_sla_deadline(project: Path):
     for row in document["results"]:
         node = manifest["nodes"][row["unique_id"]]
         node["depends_on"] = {"macros": ["macro.elementary.test_data_freshness_sla"]}
+        row["timing"] = [{"name": "execute", "completed_at": "2026-11-15T11:00:00Z"}]
         deadline = "10:00:00" if row["unique_id"] == UNIQUE else "12:00:00"
         row["compiled_code"] = (
             "with sla_deadline as (select timestamp('2026-11-15 12:00:00') "
@@ -156,6 +157,29 @@ def test_last_run_notes_when_a_fresh_parse_loses_the_sla_macro(
     assert "unavailable for 1" in notes[0]
     assert all(uid not in notes[0] for uid in found.statuses)
     assert "secret_value" not in notes[0]
+
+
+@pytest.mark.parametrize("timing", [[], [{"name": "execute", "completed_at": "bad"}]])
+def test_run_end_cannot_establish_a_late_sla_pass(project: Path, timing):
+    directory = _dex_dir(project)
+    _write_results(directory, {NOT_NULL: "pass", UNIQUE: "pass"})
+    path = directory / "run_results.json"
+    document = json.loads(path.read_text())
+    manifest = _manifest()
+    for row in document["results"]:
+        row["timing"] = timing
+        row["compiled_code"] = (
+            "with sla_deadline as (select timestamp('2026-11-15 10:00:00') "
+            "as deadline_utc) select * from sla_deadline"
+        )
+    manifest["nodes"][NOT_NULL]["depends_on"] = {
+        "macros": ["macro.elementary.test_data_freshness_sla"]
+    }
+    path.write_text(json.dumps(document))
+    found = coverage_runs.last_run(project, manifest)
+    assert found.statuses == {NOT_NULL: "pass", UNIQUE: "pass"}
+    assert any("execution time" in note and "1 pass" in note for note in found.notes)
+    assert not any("does not confirm" in note for note in found.notes)
 
 
 def test_reads_a_dex_build(project: Path) -> None:

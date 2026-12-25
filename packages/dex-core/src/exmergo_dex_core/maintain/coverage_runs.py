@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from ..transform.artifact_runtime import BuildingRun, building_runs, run_is_logged
-from ..transform.elementary import before_deadline
+from ..transform.elementary import sla_pass_reason
 from .coverage import RUN_STATUSES as STATUSES
 
 #: dbt's own statuses, normalized for the inventory. ``runtime error`` is the
@@ -168,6 +168,7 @@ def last_run(
     dropped = 0
     unrecognized = 0
     unconfirmed_sla = 0
+    missing_timing = 0
     for row in newest.document.get("results") or []:
         if not isinstance(row, dict) or not row.get("unique_id"):
             continue
@@ -182,10 +183,12 @@ def last_run(
             unrecognized += 1
             continue
         if status == "pass":
-            early = before_deadline(manifest, row, newest.generated_at)
-            if early is None:
+            reason = sla_pass_reason(manifest, row, newest.generated_at)
+            if reason == "unconfirmed_sla":
                 unconfirmed_sla += 1
-            elif early:
+            elif reason == "sla_timing_unavailable":
+                missing_timing += 1
+            elif reason == "before_deadline":
                 status = "before_deadline"
         result.statuses[unique_id] = status
 
@@ -197,6 +200,13 @@ def last_run(
         + (f", {age} second(s) before this read" if age is not None else "")
         + "; it describes that run only. A test it did not run is not_run"
     )
+    if missing_timing:
+        result.notes.append(
+            f"The execution time is unavailable for {missing_timing} pass(es) "
+            "of an Elementary freshness SLA. The run end cannot establish "
+            "whether they passed before the deadline, so they retain dbt's "
+            "pass status."
+        )
     if unconfirmed_sla:
         # dbt test IDs can contain argument values. Report only the count.
         result.notes.append(

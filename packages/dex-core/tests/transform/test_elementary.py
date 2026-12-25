@@ -1007,6 +1007,15 @@ def test_sla_uses_the_execution_time_of_this_build(tmp_path: Path, deadline: str
     assert [(t.test, t.reason_code) for t in early] == [("sla", "before_deadline")]
     timing["completed_at"] = "2026-11-15T10:00:01Z"
     assert read() is None
+    # A late run end does not prove that this test ran after the deadline.
+    timing.pop("completed_at")
+    for missing in (None, "bad timestamp"):
+        if missing:
+            timing["completed_at"] = missing
+        unknown = read()
+        assert [(t.test, t.reason_code) for t in unknown or []] == [
+            ("sla", "sla_timing_unavailable")
+        ]
     timing["completed_at"] = "2026-11-15T09:59:00Z"
     run["metadata"]["invocation_id"] = "other"
     assert read() is None
@@ -1018,19 +1027,27 @@ def test_sla_uses_the_execution_time_of_this_build(tmp_path: Path, deadline: str
 
 
 @pytest.mark.parametrize(
-    "run",
+    "run, has_sla_pass",
     [
-        ["not a document"],
-        {"metadata": "bad"},
-        {"metadata": {"invocation_id": "this"}, "results": 42},
-        {"metadata": {"invocation_id": "this"}, "results": [{"unique_id": []}]},
-        {
-            "metadata": {"invocation_id": "this"},
-            "results": [{"unique_id": "test.shop.sla", "status": "pass", "timing": 42}],
-        },
+        (["not a document"], False),
+        ({"metadata": "bad"}, False),
+        ({"metadata": {"invocation_id": "this"}, "results": 42}, False),
+        (
+            {"metadata": {"invocation_id": "this"}, "results": [{"unique_id": []}]},
+            False,
+        ),
+        (
+            {
+                "metadata": {"invocation_id": "this"},
+                "results": [
+                    {"unique_id": "test.shop.sla", "status": "pass", "timing": 42}
+                ],
+            },
+            True,
+        ),
     ],
 )
-def test_bad_sla_timing_preserves_manifest_exclusions(tmp_path, run):
+def test_bad_sla_timing_preserves_manifest_exclusions(tmp_path, run, has_sla_pass):
     from exmergo_dex_core.transform.commands import _completion_inputs, _unchecked_tests
 
     _write_sla_project(tmp_path)
@@ -1049,10 +1066,13 @@ def test_bad_sla_timing_preserves_manifest_exclusions(tmp_path, run):
     _write(tmp_path, "manifest.json", json.dumps(built))
     _write(tmp_path, "run_results.json", json.dumps(run))
     inputs = _completion_inputs(None, None, None, tmp_path, tmp_path)
-    assert _unchecked_tests({**inputs, "invocation_id": "this"}) == {
+    expected = {
         "test.shop.volume": "history_unmeasured",
         "test.shop.collect": "compiled_to_no_results",
     }
+    if has_sla_pass:
+        expected["test.shop.sla"] = "sla_timing_unavailable"
+    assert _unchecked_tests({**inputs, "invocation_id": "this"}) == expected
 
 
 def test_with_the_package_enabled_the_history_tests_are_unchecked():

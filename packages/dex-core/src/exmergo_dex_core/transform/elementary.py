@@ -1085,6 +1085,7 @@ UncheckedReason = Literal[
     "package_disabled",
     "compiled_to_no_results",
     "before_deadline",
+    "sla_timing_unavailable",
     "history_unmeasured",
     "elementary_release_untested",
     "elementary_release_unknown",
@@ -1095,6 +1096,10 @@ UNCHECKED_REASONS: Mapping[str, str] = {
         "the Elementary package's models are disabled for this target, and the "
         "test compiled to the package's no-results query, so it passed without "
         "reading the model"
+    ),
+    "sla_timing_unavailable": (
+        "the run did not establish when the freshness test finished relative "
+        "to its SLA deadline"
     ),
     "before_deadline": (
         "the Elementary freshness test ran before its SLA deadline, so it "
@@ -1163,40 +1168,39 @@ def _utc(value: Any) -> datetime | None:
     return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
 
 
-def before_deadline(
+def sla_pass_reason(
     manifest: Mapping[str, Any], row: Mapping[str, Any], generated_at: str | None
-) -> bool | None:
-    """Whether this run recorded a pass while Elementary still allowed late data.
-
-    Return None when the recorded SQL and timing indicate an early pass
-    but the supplied manifest cannot confirm the freshness SLA macro.
-    """
+) -> Literal["before_deadline", "sla_timing_unavailable", "unconfirmed_sla"] | None:
+    """Return the reason a pass needs qualification, if any."""
 
     sql = row.get("compiled_code")
     if str(row.get("status")).strip().lower() != "pass" or not isinstance(sql, str):
-        return False
+        return None
     match = _DEADLINE.search(sql)
-    if not match:
-        return False
-    # The build may finish after the deadline even if this test did not.
-    recorded = None
-    timings = row.get("timing", [])
-    if not isinstance(timings, list):
-        return False
-    for timing in timings:
-        if isinstance(timing, Mapping) and timing.get("name") == "execute":
-            recorded = _utc(timing.get("completed_at"))
-            break
-    recorded = recorded or _utc(generated_at)
-    deadline = _utc(match[1])
-    if recorded is None or deadline is None or recorded > deadline:
-        return False
+    deadline = _utc(match[1]) if match else None
+    if deadline is None:
+        return None
 
+    recorded = None
+    timings = row.get("timing")
+    if isinstance(timings, list):
+        for timing in timings:
+            if isinstance(timing, Mapping) and timing.get("name") == "execute":
+                recorded = _utc(timing.get("completed_at"))
+                if recorded is not None:
+                    break
+
+    # The run end is an upper bound. An early end proves an early pass,
+    # but a late end cannot prove that this test ran after the deadline.
+    if recorded is not None and recorded > deadline:
+        return None
+    bound = recorded or _utc(generated_at)
+    early = bound is not None and bound <= deadline
     node = (manifest.get("nodes") or {}).get(row.get("unique_id")) or {}
     deps = (node.get("depends_on") or {}).get("macros") or []
     if "macro.elementary.test_data_freshness_sla" not in _test_macros(manifest, deps):
-        return None
-    return True
+        return "unconfirmed_sla" if early else None
+    return "before_deadline" if early else "sla_timing_unavailable"
 
 
 def unchecked_tests(
@@ -1282,12 +1286,12 @@ def unchecked_tests(
                 found[str(uid)] = "package_disabled"
         elif reached & HISTORY_TESTS:
             found[str(uid)] = "history_unmeasured"
-        elif uid in rows and before_deadline(
-            manifest,
-            {**rows[uid], "compiled_code": compiled},
-            generated_at,
-        ):
-            found[str(uid)] = "before_deadline"
+        elif uid in rows:
+            reason = sla_pass_reason(
+                manifest, {**rows[uid], "compiled_code": compiled}, generated_at
+            )
+            if reason in ("before_deadline", "sla_timing_unavailable"):
+                found[str(uid)] = reason
     return found
 
 
