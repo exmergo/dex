@@ -310,6 +310,7 @@ def column_scope(
     def readers(parent: str) -> set[str]:
         below = index.below(index.node_id(parent), depth=1, kinds=BUILT_KINDS).nodes
         found = {index.stem_of(child) for child in below}
+        found |= index.files_reading({index.stem_of(parent)})
         if parent in scope.carriers and "." in parent:
             found |= {
                 node_name(hit.path)

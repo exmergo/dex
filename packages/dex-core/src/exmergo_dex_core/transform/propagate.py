@@ -739,6 +739,8 @@ class _Builder:
                 index.stem_of(node)
                 for node in index.below(root, kinds=BUILT_KINDS).nodes
             }
+        # A test, an analysis or a macro is no node, and is a file to edit.
+        self.lineage |= index.files_reading(self.lineage)
         #: A column rename goes only where the column does: the models whose SQL
         #: reads it, and the ones whose output, and so whose YAML, carries it.
         self.scope = ColumnScope(edited=self.lineage, carriers=self.lineage)
@@ -1129,6 +1131,7 @@ class _Builder:
             if not self.index.below(
                 self.index.node_id(node), depth=1, kinds=BUILT_KINDS
             ).nodes
+            and not self.index.files_reading({node})
         )
 
     def _owned(self, owner: str | None, *, defining: bool = False) -> bool:

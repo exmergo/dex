@@ -213,6 +213,9 @@ class ReferenceIndex:
         self._by_name: dict[tuple[str, str], list[Reference]] = defaultdict(list)
         self._indeterminate: list[Reference] = []
         self._model_refs: dict[str, set[str]] = defaultdict(set)
+        #: The same for a file that builds no node (a singular test, an analysis,
+        #: a macro). Never edges of the graph; :meth:`files_reading` answers them.
+        self._file_refs: dict[str, set[str]] = defaultdict(set)
         #: The graph's other edges (#1711), child -> parents: each ``source()``,
         #: each semantic model's ``model:``, each metric's inputs. Kept apart
         #: from ``_model_refs``, which every ``ref()`` question reads as is.
@@ -457,13 +460,13 @@ class ReferenceIndex:
         return out, set(reached)
 
     def _files_below(self, roots: set[str]) -> set[str]:
-        """``roots`` and every node below them, a version by the file stem that
-        builds it, as a column hit's owner names it."""
+        """``roots``, every node below them and the files that read one, a version
+        by the file stem that builds it, as a column hit's owner names it."""
 
         found = set(roots)
         for root in roots:
             found.update(self.stem_of(node) for node in self.below(root).nodes)
-        return found
+        return found | self.files_reading(found)
 
     def split_column(self, name: str) -> tuple[str, str]:
         """``model.column`` as ``(model, column)``, reading ``dim_teams.v2.x`` as
@@ -700,6 +703,24 @@ class ReferenceIndex:
         if model is not None and model.default_label is not None:
             return model.default_label
         return self.node_id(name)
+
+    def files_reading(self, stems: set[str]) -> set[str]:
+        """The files that ``ref()`` one of the nodes ``stems`` name and build no
+        node themselves: singular tests, analyses and macros, by file stem.
+
+        They are not in :meth:`below`, since nothing dbt builds reads through
+        them, but a change to a column they read breaks them all the same.
+        """
+
+        return {
+            reader
+            for reader, reads in self._file_refs.items()
+            for parent in reads
+            for target in self._edge_targets(
+                reader, parent, mv.lookup(self.versions, parent)
+            )
+            if self.stem_of(target) in stems
+        }
 
     def graph(self) -> ProjectGraph:
         """This project's graph (#1713), read from the scan and built once: the
@@ -1404,6 +1425,8 @@ class ReferenceIndex:
             # named after that file, as a source() is not (#2024).
             if target and path in self._node_paths:
                 self._add_edge(path, target, package=package)
+            elif target and not (package and self._project_defines(node_name(path))):
+                self._file_refs[node_name(path)].add(target)
             return
         if call.callee == "source":
             resolved = len(call.args) >= 2 and None not in call.args[-2:]
