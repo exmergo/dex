@@ -445,6 +445,23 @@ def _shares(null_int: str, *values: str | None) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _range_measured(verify: Mapping[str, Any], model: str) -> bool:
+    """``maintain verify`` measured ``model``'s declared range: the class is not
+    suppressed and nothing it says names this model's range, or its whole
+    declared-facts statement, as unchecked (an all-NULL or text column, a
+    column the relation lacks, a refused statement)."""
+
+    if "range" in (verify.get("suppressed") or {}):
+        return False
+    unmeasured = (
+        f"declared range of {model}.",
+        f"declared range on {model} ",
+        f"declared facts on {model} could not be measured",
+    )
+    said = [*(verify.get("_warnings") or []), *(verify.get("notes") or [])]
+    return not any(marker in str(line) for line in said for marker in unmeasured)
+
+
 def _unit_measured(verify: Mapping[str, Any], model: str) -> bool:
     """``maintain verify`` measured ``model``'s declared unit: the class is not
     suppressed and nothing it says names this model's unit, or its whole
@@ -1041,6 +1058,72 @@ FRESHNESS_EMPTY = _freshness_row(
 )
 
 
+def _not_future_measured(verify: Mapping[str, Any], model: str) -> bool:
+    """``maintain verify`` judged ``model``'s declared ``not_future``."""
+
+    return any(
+        record.get("model") == model
+        and record.get("status") in {"satisfied", "contradicted"}
+        for record in verify.get("not_future") or []
+    )
+
+
+def _loads(*expressions: str):
+    """A model with one ``loaded_at`` row per expression, and one NULL, typed as
+    the first by ``nullif`` so no warehouse has to be told a nullable type."""
+
+    first = expressions[0]
+    lines = [f"select 1 as id, {first} as loaded_at"]
+    lines += [f"union all select {i}, {e}" for i, e in enumerate(expressions[1:], 2)]
+    lines.append(f"union all select 99, nullif({first}, {first})")
+    return lambda _null: "\n".join(lines) + "\n"
+
+
+def _not_future_row(name: str, rule, violating, clean) -> ParityRow:
+    return ParityRow(
+        test=gt.NOT_FUTURE,
+        name=name,
+        codes=frozenset({"future_values"}),
+        declaration={
+            "description": "Parity fixture: one row per load.",
+            "columns": {"loaded_at": {"role": "time", "not_future": rule}},
+        },
+        violating=violating,
+        clean=clean,
+        count=lambda finding: int(finding["data"]["future_rows"]),
+        measured=_not_future_measured,
+    )
+
+
+#: #2053: the boundary. Views over the warehouse's clock sit exactly at it
+#: (passes) and a minute past it (fails).
+NOT_FUTURE_CLOCK = _not_future_row(
+    "dex_not_future_clock",
+    True,
+    violating=_loaded_at(_ago(-60), view=True),
+    clean=_loaded_at(_NOW, view=True),
+)
+
+#: #2053: timestamps, read in the declared zone where the type carries none.
+#: Two rows are future, so a flag in place of a count disagrees.
+NOT_FUTURE_TIMESTAMP = _not_future_row(
+    "dex_not_future_timestamp",
+    {"timezone": "Europe/Rome", "tolerance": "5m"},
+    violating=_loads(
+        *(f"cast('{year}-01-01 00:00:00' as timestamp)" for year in (2000, 2036, 2037))
+    ),
+    clean=_loads("cast('2000-01-01 00:00:00' as timestamp)"),
+)
+
+#: #2053: a date column, held to the declared zone's day.
+NOT_FUTURE_DATE = _not_future_row(
+    "dex_not_future_date",
+    {"timezone": "Europe/Rome"},
+    violating=_loads(*(f"cast('{year}-01-01' as date)" for year in (2000, 2036, 2037))),
+    clean=_loads("cast('2000-01-01' as date)"),
+)
+
+
 def _values(column: str, *rows: tuple[str, str]) -> str:
     """A SELECT over ``rows`` as (region, ``column``), each value a SQL literal."""
 
@@ -1171,6 +1254,121 @@ CONTINUITY_HOUR = _continuity_row(
 )
 
 
+def _date_format_measured(verify: Mapping[str, Any], model: str) -> bool:
+    """``maintain verify`` measured ``model``'s declared date format: the class
+    is not suppressed and nothing it says names this model's format, or its
+    whole declared-facts statement, as unchecked."""
+
+    if "date_format" in (verify.get("suppressed") or {}):
+        return False
+    unmeasured = (
+        f"declared date_format of {model}.",
+        f"declared date_format on {model} ",
+        f"declared facts on {model} could not be measured",
+    )
+    said = [*(verify.get("_warnings") or []), *(verify.get("notes") or [])]
+    return not any(marker in str(line) for line in said for marker in unmeasured)
+
+
+def _texts(*values: str | None) -> str:
+    """A SELECT over text ``values`` as (id, written_on), a ``None`` being the
+    text NULL :func:`_statuses` writes. The first value names the column."""
+
+    lines = []
+    for index, value in enumerate(values, start=1):
+        text = "nullif('x', 'x')" if value is None else f"'{value}'"
+        lines.append(
+            f"select {index} as id, {text} as written_on"
+            if index == 1
+            else f"union all select {index}, {text}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _date_format_row(
+    name: str,
+    fmt: str,
+    violating: tuple[str | None, ...],
+    clean: tuple[str | None, ...],
+) -> ParityRow:
+    return ParityRow(
+        test=gt.DATE_FORMAT,
+        name=name,
+        codes=frozenset({"date_format_mismatch"}),
+        declaration={
+            "description": "Parity fixture: one row per written date.",
+            "columns": {"written_on": {"date_format": fmt}},
+        },
+        violating=lambda _null: _texts(*violating),
+        clean=lambda _null: _texts(*clean),
+        count=lambda finding: int(finding["data"]["mismatched_rows"]),
+        measured=_date_format_measured,
+    )
+
+
+#: #2052: six values break the format, each a way warehouses' own parsers
+#: disagree: a February 30th, a one-digit month, another shape, a leading space,
+#: a time the format does not state, and an empty string. A NULL breaks nothing.
+DATE_FORMAT_DAY = _date_format_row(
+    "dex_date_format_day",
+    "YYYY-MM-DD",
+    (
+        "2026-02-28",
+        "2026-02-30",
+        "2026-2-3",
+        "28/02/2026",
+        " 2026-02-28",
+        "2026-02-28 10:00",
+        "",
+        None,
+    ),
+    ("2026-02-28", "2024-02-29", "2000-02-29", "0001-01-01", "9999-12-31", None),
+)
+
+#: #2052: a time of day after the date, with every separator that is special in
+#: a regular expression or a template. Four values break it: a leap day in a
+#: common year (1900), hour 24, a two-digit fraction, and no final Z.
+DATE_FORMAT_TIME = _date_format_row(
+    "dex_date_format_time",
+    "DD.MM.YYYYTHH:MI:SS.FF3Z",
+    (
+        "28.02.2026T23:59:59.999Z",
+        "29.02.1900T10:00:00.000Z",
+        "28.02.2026T24:00:00.000Z",
+        "28.02.2026T10:00:00.00Z",
+        "28.02.2026T10:00:00.000",
+        None,
+    ),
+    ("28.02.2026T23:59:59.999Z", "29.02.2024T00:00:00.000Z", None),
+)
+
+
+RANGE_NUMERIC = ParityRow(
+    test=gt.RANGE,
+    name="dex_range_numeric",
+    codes=frozenset({"range_out_of_bounds"}),
+    declaration={
+        "columns": {"share": {"range": {"min": 0, "max": 1, "max_inclusive": False}}}
+    },
+    violating=lambda null: _shares(null, "0.0", "-0.1", "1.0", None),
+    clean=lambda null: _shares(null, "0.0", "0.9", None),
+    count=lambda f: int(f["data"]["out_of_range_rows"]),
+    measured=_range_measured,
+)
+RANGE_DATE = ParityRow(
+    test=gt.RANGE,
+    name="dex_range_date",
+    codes=frozenset({"range_out_of_bounds"}),
+    declaration={"columns": {"share": {"range": {"min": "2024-02-29"}}}},
+    violating=lambda null: _shares(
+        "cast(null as date)", _date("2024-02-28"), _date("2024-02-29"), None
+    ),
+    clean=lambda null: _shares("cast(null as date)", _date("2024-02-29"), None),
+    count=lambda f: int(f["data"]["out_of_range_rows"]),
+    measured=_range_measured,
+)
+
+
 #: Every row the harness runs, in the order the generated tests shipped.
 ROWS: tuple[ParityRow, ...] = (
     UNIQUE_COMBINATION,
@@ -1182,8 +1380,12 @@ ROWS: tuple[ParityRow, ...] = (
     PARENT_UNEXPECTED,
     PARENT_MISSING_FILTERED,
     PARENT_MISSING_UNAPPLIED,
+    RANGE_NUMERIC,
+    RANGE_DATE,
     UNIT_FRACTION,
     UNIT_PERCENT,
+    DATE_FORMAT_DAY,
+    DATE_FORMAT_TIME,
     RELATIONSHIPS_LEFT_JOIN,
     JOIN_COVERAGE_INNER,
     JOIN_COVERAGE_NO_MATCH,
@@ -1195,6 +1397,9 @@ ROWS: tuple[ParityRow, ...] = (
     FRESHNESS_STALE,
     FRESHNESS_AT_LIMIT,
     FRESHNESS_EMPTY,
+    NOT_FUTURE_CLOCK,
+    NOT_FUTURE_TIMESTAMP,
+    NOT_FUTURE_DATE,
     CONTINUITY_DAY,
     CONTINUITY_BY,
     CONTINUITY_WEEK,

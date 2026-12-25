@@ -1336,7 +1336,9 @@ def _declare(
             and getattr(found.grain, "value", found.grain) == "hour"
             for d in parsed
         )
-        if filtered or hourly or monitor_gate is not None:
+        # A date_format holds on text only, so its column's type is read too (#2052).
+        formatted = any(declarations_mod.states_date_format(d, texts) for d in parsed)
+        if filtered or hourly or formatted or monitor_gate is not None:
             from ..storage import CacheUnreadableError
 
             # An unreadable cache narrows the filter check to column names, and
@@ -7109,6 +7111,14 @@ def _build_project(
         build as run_build,
     )
 
+    if getattr(engine.config.guards, "guarded_subset", False):
+        from ..guards.sql_guard import GuardedBuildError
+        from ..guards.subset import classification
+
+        connector = engine.connector or engine.config.connector
+        if not classification(connector, True)["covered"]:
+            raise GuardedBuildError("unsupported_connector", node=None)
+
     engine._last_spend = None
     store = engine.store
     config = engine.config
@@ -7169,6 +7179,11 @@ def _build_project(
         connection=engine.connection,
     )
 
+    binding = (
+        (lambda: _document_binding(engine, for_plan_document, checkout))
+        if for_plan_document is not None
+        else None
+    )
     # Free/local (DuckDB): nothing bills, so there is nothing to price and no
     # confirmation to ask for (issue #197); the engine runs the dev-target
     # check and gates the ceiling/ready-to-run checks that still apply.
@@ -7185,8 +7200,10 @@ def _build_project(
             connector=connector,
             run_cwd=project,
             seed_history_directory=seed_history_dir,
+            document_binding=binding,
             dev_target_check=dev_check,
             dependencies=dependencies,
+            guarded_subset=getattr(config.guards, "guarded_subset", False),
             approved_functions=frozenset(config.guards.approved_functions),
             relation_columns=dev_target.seed_relation_columns(
                 project, target, repo_root, effective, engine.connection
@@ -7198,6 +7215,7 @@ def _build_project(
             ),
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        bound_digest = summary.pop("bound_document_digest", None)
         _restore_selection(summary, select, run_select)
         # An interrupted run through Dagster stops here: no sweep, no priced
         # phase after it (#1726).
@@ -7221,6 +7239,7 @@ def _build_project(
                 ),
                 history=(seed_history_dir, target),
                 plan_id=for_plan,
+                document_digest=bound_digest,
                 impact=(
                     _impact_input(
                         engine,
@@ -7292,32 +7311,38 @@ def _build_project(
         if verify
         else None
     )
-    estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
-        engine,
-        checkout,
-        target,
-        run_select,
-        verify=verify,
-        artifact_directory=artifacts_dir,
-        full_refresh=full_refresh,
-        focus=(
-            plan_models(_plan_edits(engine, for_plan, for_plan_document))
-            if verify
-            else None
-        ),
-        impact=impact,
-    )
-    unpriced = None
-    # Every code the estimate leaves out (#1099): the nodes and the --verify
-    # phases pricing could not reach, then the Elementary package's work.
-    unpriced_codes: list[str] = list(gaps)
-    if estimate is not None:
-        # The estimate prices compiled nodes, and the Elementary package runs
-        # work no node shows (#1309); read off the pricing compile's artifacts,
-        # so it answers for the build's own target and selection.
-        from .build import unpriced_elementary_work
+    from .build import compile_directory
 
-        unpriced = unpriced_elementary_work(checkout, artifacts_dir)
+    with compile_directory(
+        artifacts_dir, getattr(config.guards, "guarded_subset", False)
+    ) as pricing_dir:
+        estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
+            engine,
+            checkout,
+            target,
+            run_select,
+            verify=verify,
+            artifact_directory=pricing_dir,
+            full_refresh=full_refresh,
+            focus=(
+                plan_models(_plan_edits(engine, for_plan, for_plan_document))
+                if verify
+                else None
+            ),
+            impact=impact,
+        )
+        unpriced = None
+        # Every code the estimate leaves out (#1099): the nodes and the --verify
+        # phases pricing could not reach, then the Elementary package's work.
+        unpriced_codes: list[str] = list(gaps)
+        if estimate is not None:
+            # The estimate prices compiled nodes, and the Elementary package runs
+            # work no node shows (#1309); read off the pricing compile's artifacts,
+            # so it answers for the build's own target and selection.
+            from .build import unpriced_elementary_work
+
+            unpriced = unpriced_elementary_work(checkout, pricing_dir)
+    if estimate is not None:
         price_notes = [*price_notes, *unpriced.warnings()]
         unpriced_codes = [*unpriced_codes, *unpriced.codes]
         command_args.billed_handshake(
@@ -7353,6 +7378,7 @@ def _build_project(
             connector=connector,
             run_cwd=project,
             seed_history_directory=seed_history_dir,
+            document_binding=binding,
             estimate=estimate,
             estimate_quality=estimate_quality_of(
                 adapter, estimate, paradigm=paradigm, unpriced=unpriced_codes
@@ -7361,6 +7387,7 @@ def _build_project(
             # engine from opening its own connection a second time.
             dev_target_check=None,
             dependencies=dependencies,
+            guarded_subset=getattr(config.guards, "guarded_subset", False),
             approved_functions=frozenset(config.guards.approved_functions),
             artifact_directory=artifacts_dir,
             full_refresh=full_refresh,
@@ -7371,6 +7398,7 @@ def _build_project(
             on_deadline=deadline_hook,
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        bound_digest = summary.pop("bound_document_digest", None)
         _restore_selection(summary, select, run_select)
         # What dbt ran stays counted against the budget, so a verification
         # phase after it sizes its statements from what is left (#1817).
@@ -7501,6 +7529,7 @@ def _build_project(
         ),
         history=(seed_history_dir, target),
         plan_id=for_plan,
+        document_digest=bound_digest,
         impact=impact,
     )
     decisions = _with_retirement(
@@ -7824,6 +7853,59 @@ def _plan_contract(
     return None
 
 
+def _document_binding(engine: DexEngine, raw: Any, checkout: Path) -> str | None:
+    """Identify a document whose final bytes match the checkout."""
+    from ..dbt_project import case_only_renames
+    from ..edits import EditOp, content_hash
+    from .portable import verify_plan_document
+
+    try:
+        document = verify_plan_document(raw)
+        project = engine.project_dir().resolve()
+        root = Path(engine.require_repo_root("checking the plan document"))
+        if (
+            (root / document.project_dir.replace("\\", "/")).resolve() != project
+            or document.edit_target != "project"
+            or not document.edits
+        ):
+            return None
+        pairs = case_only_renames([item.as_edit() for item in document.edits])
+        renames = {delete.path: create.path for delete, create in pairs.values()}
+        for edit in document.edits:
+            if edit.kind is EditKind.ORCHESTRATION_YML:
+                surface = _orchestration_surface(engine, root)
+                if surface is None:
+                    return None
+                path = surface.contained(edit.path)
+            else:
+                path = (checkout / edit.path.replace("\\", "/")).resolve()
+                if not path.is_relative_to(checkout.resolve()):
+                    return None
+            if edit.op is EditOp.DELETE:
+                if path.exists():
+                    # A case-insensitive filesystem resolves the old spelling
+                    # too. Require the exact new spelling in the directory.
+                    if edit.path not in renames:
+                        return None
+                    created = checkout / renames[edit.path].replace("\\", "/")
+                    if (
+                        not path.samefile(created)
+                        or created.name
+                        not in {p.name for p in created.parent.iterdir()}
+                        or PurePosixPath(edit.path).name
+                        in {p.name for p in path.parent.iterdir()}
+                    ):
+                        return None
+            elif (
+                content_hash(path.read_bytes().decode("utf-8")) != edit.new_content_hash
+            ):
+                return None
+        return document.digest
+    except Exception:
+        # Optional evidence must never prevent a build or change its result.
+        return None
+
+
 def _verify_build(
     engine: DexEngine,
     project,
@@ -7840,6 +7922,7 @@ def _verify_build(
     attribution: Any = None,
     history: tuple[Path, str] | None = None,
     plan_id: str | None = None,
+    document_digest: str | None = None,
     impact: Any = None,
 ) -> BuildVerification:
     """The sweep, or the statement that it did not run, recorded as the next
@@ -7904,8 +7987,10 @@ def _verify_build(
             suppressed=result.suppressed,
             fingerprints=result.fingerprints,
             unchecked=unchecked_keys(result.payload()),
+            acknowledged=result.acknowledged_fingerprints,
             invocation_id=invocation_id,
             plan_id=plan_id,
+            document_digest=document_digest,
         )
     return result
 
@@ -8698,11 +8783,14 @@ def _price_build(
             engine.budget if engine.budget is not None else engine.config.budget.ceiling
         )
         compile_env = _build_env(connector, adapter.paradigm, ceiling)
-        guard_options = (
+        guard_options: dict[str, Any] = (
             {"approved_functions": frozenset(engine.config.guards.approved_functions)}
             if engine.config.guards.approved_functions
             else {}
         )
+        strict = getattr(engine.config.guards, "guarded_subset", False)
+        if strict:
+            guard_options["guarded_subset"] = True
         # Quoted before anything is priced: it is one line of its own rather
         # than folded into whichever node is priced first, and the model reads
         # the warehouse as this build found it, before dbt wakes it.
@@ -8713,7 +8801,12 @@ def _price_build(
             target=target,
             select=select,
             env=compile_env,
-            overhead=uptime.quote() if uptime is not None else 0.0,
+            overhead=uptime.quote() if uptime is not None and not strict else 0.0,
+            **(
+                {"quote_overhead": uptime.quote}
+                if strict and uptime is not None
+                else {}
+            ),
             artifact_directory=artifact_directory,
             full_refresh=full_refresh,
             **guard_options,
@@ -8821,7 +8914,9 @@ def _price_build(
             estimate, per_node, notes, upper_bounds, adapter, tuple(unpriced)
         )
     except Exception as exc:
-        if engine.config.guards.approved_functions:
+        if engine.config.guards.approved_functions or getattr(
+            engine.config.guards, "guarded_subset", False
+        ):
             # An enabled execution check cannot degrade to an unchecked build.
             raise
         if cloud_capacity_required and not cloud_capacity_proved:

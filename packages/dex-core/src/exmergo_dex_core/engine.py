@@ -612,6 +612,13 @@ class DexEngine:
         return self.config
 
     @property
+    def mirror_of(self) -> str | None:
+        """The MotherDuck database whose local mirror serves this engine's reads, or
+        ``None`` where they are not served from one."""
+
+        return getattr(self, "_mirror_of", None)
+
+    @property
     def has_declared_config(self) -> bool:
         """Whether a configuration was actually resolved, injected or loaded.
 
@@ -1448,11 +1455,18 @@ class DexEngine:
 
         Free and connectionless: it reads the manifest on disk, the exploration
         cache (PII flags) and, with a plan, the plan store and the run artifacts.
+        Sources, seeds, snapshots and models list declared column names in
+        manifest order. Attached tests report their configured severity or
+        freshness policy, with None for unit tests. Data tests list applicable
+        non-default threshold names without expressions. ``full=True`` lifts the
+        limits of 12 names and 12 tests per node.
         ``select`` takes dbt selection syntax (a string or a list); ``upstream``
         and ``downstream`` add the selection's ancestors or descendants, all of
         them with ``True`` or within that many hops. ``for_plan`` (a stored plan
         id) or ``for_plan_document`` (an exported plan document) marks each node
-        edited, reached or outside, with its evidence. Returns the envelope the
+        edited, reached or outside, with its evidence. Document builds use
+        the digest and invocation recorded beside dbt's results. Comparisons
+        require the stored plan. Returns the envelope the
         CLI prints; its payload validates against
         :func:`~.explore.lineage.schema`.
         """
@@ -1551,10 +1565,32 @@ class DexEngine:
 
     # --- maintain -------------------------------------------------------------
 
-    def snapshot(self, *, project_only: bool = False) -> SnapshotResult:
+    def snapshot(
+        self,
+        *,
+        project_only: bool = False,
+        findings: list[str] | None = None,
+        relations: list[str] | None = None,
+        result_mode: ResultMode | str | None = None,
+    ) -> SnapshotResult:
+        """Pin the baseline drift is measured against.
+
+        ``findings`` (``finding_id`` values) and ``relations`` advance only the parts
+        of the baseline they name and carry the rest forward unchanged (#2049).
+        """
+
         from .maintain import commands as maintain
 
-        return maintain.snapshot(self, project_only=project_only)
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.snapshot,
+            self,
+            project_only=project_only,
+            findings=findings,
+            relations=relations,
+            result_mode=mode,
+        )
 
     def check(
         self,
@@ -1571,11 +1607,18 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.schema_drift(
-            self, objects, include_elementary=include_elementary
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.schema_drift,
+            self,
+            objects,
+            include_elementary=include_elementary,
+            result_mode=mode,
         )
 
     def volume_drift(
@@ -1583,11 +1626,18 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.volume_drift(
-            self, objects, include_elementary=include_elementary
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.volume_drift,
+            self,
+            objects,
+            include_elementary=include_elementary,
+            result_mode=mode,
         )
 
     def grain_drift(
@@ -1607,20 +1657,50 @@ class DexEngine:
 
         return maintain.semantic_drift(self, objects)
 
-    def reconcile(self, drift_class: str | None = None) -> ReconcileResult:
+    def reconcile(
+        self,
+        drift_class: str | None = None,
+        *,
+        findings: list[str] | None = None,
+        relations: list[str] | None = None,
+        renames: list[str] | None = None,
+    ) -> ReconcileResult:
+        """The edits that reconcile detected drift, as stored plans.
+
+        ``findings`` (``finding_id`` values) and ``relations`` select part of the
+        drift report (#2048); a name that matches no finding is refused.
+        ``renames`` (``relation.old=new``) are possible renames a person confirmed
+        (#2054), planned as renames.
+        """
+
         from .maintain import commands as maintain
 
-        return maintain.reconcile(self, drift_class)
+        return maintain.reconcile(
+            self,
+            drift_class,
+            findings=findings,
+            relations=relations,
+            renames=renames,
+        )
 
     def verify(
         self,
         objects: list[str] | None = None,
         *,
         target: str | None = None,
+        api: bool = False,
+        local: bool = False,
     ) -> VerifyResult:
+        """Is the project correct right now, with no baseline.
+
+        ``api`` and ``local`` choose who computes the metrics that declare a limit,
+        as they do on :meth:`semantic_query`: the vendor, which no cost ceiling can
+        bound, or Dex from the repository's own project. Neither changes any other
+        check, and neither is remembered."""
+
         from .maintain import commands as maintain
 
-        return maintain.verify(self, objects, target=target)
+        return maintain.verify(self, objects, target=target, api=api, local=local)
 
     def coverage(
         self,
@@ -1767,7 +1847,7 @@ class DexEngine:
     ) -> list[VerifyCheckCodes]:
         """:meth:`verify`, one entry of codes and counts per claim (#1728): the
         ``dex_verify`` entries the Dex Dagster component's asset checks write,
-        versioned as ``dex.dagster.verify`` 1.
+        versioned as ``dex.dagster.verify`` 2.
 
         Runs the classes ``cadence`` holds for ``claims``' models: the free
         ones read only metadata and free counts; the paid ones run on a billed
@@ -2433,6 +2513,9 @@ _VALUES_FREE_METHODS = frozenset(
         "query_across",
         "semantic_list",
         "coverage",
+        "snapshot",
+        "schema_drift",
+        "volume_drift",
         # Returns codes, counts and manifest identifiers by its type alone
         # (`maintain.diagnosis_codes`, #1730), running `maintain diagnose` inside
         # `values_free.reduced_scope`; the command itself stays refused.

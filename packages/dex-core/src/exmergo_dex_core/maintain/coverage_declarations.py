@@ -69,6 +69,8 @@ How each fact kind is judged (dbt test; maintain verify codes):
 - population.rule with no filter or parent: ``prose``.
 - unit ``fraction`` or ``percent``: ``unit_out_of_range``; any other unit:
   nothing.
+- date_format (#2052): ``date_format_mismatch``, and dbt's ``dex_date_format``
+  where the column carries one at the declared format.
 - additivity ``additive``: ``additivity_contradicted``; any other: nothing
   (``transform plan`` flags a SUM over a semi- or non-additive column, verify
   does not).
@@ -79,6 +81,8 @@ How each fact kind is judged (dbt test; maintain verify codes):
   model carries one at the declared time and zone.
 - continuity (#1461): dbt's ``dex_continuity`` where the column carries one at
   the declared grain and ``by``; nothing in verify.
+- not_future (#2053): ``future_values``, and dbt's ``dex_not_future`` where the
+  column carries one at the declared time zone and tolerance.
 """
 
 from __future__ import annotations
@@ -87,7 +91,9 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from .. import dbt_tests
+from ..date_formats import read_format
 from ..guards.pii_meta import entry_meta
+from ..semantic_declarations import read_not_future
 from ..transform.claims import claim_id, claim_in
 
 if TYPE_CHECKING:
@@ -108,11 +114,14 @@ KINDS = (
     "population_filter",
     "population_parent",
     "population_rule",
+    "range",
     "unit",
+    "date_format",
     "additivity",
     "history",
     "freshness",
     "continuity",
+    "not_future",
 )
 
 _CHECKED_UNITS = frozenset({"fraction", "percent"})
@@ -246,6 +255,20 @@ class _Tests:
                 continue
         return False
 
+    def not_future(self, model: str, column: str, declared: Any) -> bool:
+        """Whether a ``dex_not_future`` on ``column`` holds the declared rule
+        (#2053): a test in another zone or with another tolerance permits values
+        the declaration forbids, so it does not check it."""
+
+        key = _bare(column)
+        want = (declared.timezone, declared.tolerance_seconds)
+        return any(
+            _base(name) == "dex_not_future"
+            and col == key
+            and (kwargs.get("timezone"), kwargs.get("tolerance_seconds") or 0) == want
+            for name, col, kwargs, _reads, _claim in self.by_model.get(model, [])
+        )
+
     def deadline(self, model: str, column: str, declared: dict) -> bool:
         """Whether an ``elementary.data_freshness_sla`` on the model holds the
         declared deadline on ``column`` (#1486): the same ``timestamp_column``,
@@ -300,6 +323,18 @@ class _Tests:
             ):
                 return True
         return False
+
+    def date_format(self, model: str, column: str, declared: str) -> bool:
+        """Whether a ``dex_date_format`` on ``column`` checks the declared format
+        (#2052): one left at another format checks another fact."""
+
+        key = _bare(column)
+        return any(
+            _base(name) == "dex_date_format"
+            and col == key
+            and kwargs.get("format") == declared
+            for name, col, kwargs, _reads, _claim in self.by_model.get(model, [])
+        )
 
     def combination(self, model: str, columns: list[str]) -> str | None:
         wanted = {_bare(c) for c in columns}
@@ -1125,6 +1160,30 @@ def _model_facts(
                 add("null_rule", name, found, [], how, what="never")
             else:
                 prose("null_rule", name)
+        from ..ranges import read_bounds
+
+        bounds = read_bounds(dex.get("range"))
+        if bounds:
+            matches = any(
+                _base(test) == "dex_range"
+                and col == _bare(name)
+                and read_bounds(
+                    {
+                        k: v
+                        for k, v in kwargs.items()
+                        if k not in ("model", "column_name")
+                    }
+                )
+                == bounds
+                for test, col, kwargs, _, _ in tests.by_model.get(uid, [])
+            )
+            add(
+                "range",
+                name,
+                ["dex_range"] if matches else [],
+                ["range_out_of_bounds"],
+                what=tuple(bounds.arguments().items()),
+            )
         unit = dex.get("unit")
         if isinstance(unit, str) and unit.strip():
             checked = unit.strip().lower() in _CHECKED_UNITS
@@ -1135,6 +1194,12 @@ def _model_facts(
                 ["unit_out_of_range"] if checked else [],
                 what=_lower(unit),
             )
+        date_format = read_format(dex.get("date_format"))
+        if date_format is not None:
+            found = (
+                ["dex_date_format"] if tests.date_format(uid, name, date_format) else []
+            )
+            add("date_format", name, found, ["date_format_mismatch"], what=date_format)
         additivity = dex.get("additivity")
         if isinstance(additivity, str) and additivity.strip():
             add(
@@ -1172,6 +1237,18 @@ def _model_facts(
                     f"deadline {freshness.get('deadline')} "
                     f"{freshness.get('timezone')} {freshness.get('basis')}"
                     + (f" on {', '.join(map(str, days))}" if days else "")
+                ),
+            )
+        not_future = read_not_future(dex.get("not_future"))
+        if not_future is not None:
+            add(
+                "not_future",
+                name,
+                ["dex_not_future"] if tests.not_future(uid, name, not_future) else [],
+                ["future_values"],
+                what=(
+                    f"{not_future.timezone or 'UTC'} "
+                    f"tolerance {not_future.tolerance or 'none'}"
                 ),
             )
         continuity = dex.get("continuity")

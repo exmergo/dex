@@ -288,13 +288,43 @@ def test_a_disabled_node_is_not_drawn_and_a_reference_to_it_is_counted():
 def test_tests_are_attached_by_test_and_column_never_by_their_arguments():
     graph = read_graph(_manifest())
     items = graph.tests["model.shop.fct_orders"]
-    assert {"kind": "generic", "test": "unique", "column": "order_id"} in items
-    assert {"kind": "generic", "test": "accepted_values", "column": "status"} in items
-    assert {"kind": "singular", "test": "assert_no_negatives", "column": None} in items
-    assert {"kind": "unit", "test": "test_fct", "column": None} in items
+    assert {
+        "kind": "generic",
+        "test": "unique",
+        "column": "order_id",
+        "severity": "error",
+        "thresholds": [],
+    } in items
+    assert {
+        "kind": "generic",
+        "test": "accepted_values",
+        "column": "status",
+        "severity": "error",
+        "thresholds": [],
+    } in items
+    assert {
+        "kind": "singular",
+        "test": "assert_no_negatives",
+        "column": None,
+        "severity": "error",
+        "thresholds": [],
+    } in items
+    assert {
+        "kind": "unit",
+        "test": "test_fct",
+        "column": None,
+        "severity": None,
+        "thresholds": None,
+    } in items
     assert "SENTINEL" not in json.dumps(items)
     assert graph.tests["source.shop.raw.orders"] == [
-        {"kind": "freshness", "test": "freshness", "column": None}
+        {
+            "kind": "freshness",
+            "test": "freshness",
+            "column": None,
+            "severity": "error",
+            "thresholds": None,
+        }
     ]
 
 
@@ -652,7 +682,7 @@ def _lineage(root: Path, capsys, *argv: str) -> dict:
 
 def _validate(data: dict) -> None:
     jsonschema = pytest.importorskip("jsonschema")
-    jsonschema.Draft202012Validator(lineage_mod.schema()).validate(data)
+    jsonschema.Draft202012Validator(lineage_mod.strict_schema()).validate(data)
 
 
 def test_the_demo_metric_upstream_is_its_ancestors_with_typed_edges(demo, capsys):
@@ -802,6 +832,9 @@ def test_a_stale_manifest_warns(demo, capsys):
     os.utime(model, (later, later))
     payload = _lineage(demo, capsys)
     assert payload["data"]["manifest"]["stale"] is True
+    assert payload["data"]["warning_codes"] == [
+        {"code": "manifest_stale", "count": 1, "leaves_out": True}
+    ]
     assert any("dbt parse" in warning for warning in payload["warnings"])
 
 
@@ -892,7 +925,13 @@ def test_a_model_level_test_shows_no_column_from_its_arguments():
     test.pop("column_name")
     test["test_metadata"]["kwargs"]["column_name"] = "coalesce(order_id, 'SENTINEL')"
     items = read_graph(manifest).tests["model.shop.fct_orders"]
-    assert {"kind": "generic", "test": "unique", "column": None} in items
+    assert {
+        "kind": "generic",
+        "test": "unique",
+        "column": None,
+        "severity": "error",
+        "thresholds": [],
+    } in items
     assert "SENTINEL" not in json.dumps(items)
 
 
@@ -995,7 +1034,7 @@ def test_a_selector_refusal_in_values_free_mode_carries_a_stable_code(demo, caps
 
 def test_the_schema_holds_evidence_to_its_check_and_nodes_to_the_plan():
     jsonschema = pytest.importorskip("jsonschema")
-    validator = jsonschema.Draft202012Validator(lineage_mod.schema())
+    validator = jsonschema.Draft202012Validator(lineage_mod.strict_schema())
     node = {
         "id": "model.a.b",
         "label": "b",
@@ -1011,7 +1050,7 @@ def test_the_schema_holds_evidence_to_its_check_and_nodes_to_the_plan():
     }
     base = {
         "schema": "dex.explore.lineage",
-        "schema_version": 1,
+        "schema_version": 2,
         "manifest": {
             "project": None,
             "dbt_version": None,
@@ -1195,3 +1234,1101 @@ def test_a_blank_plan_file_in_values_free_mode_carries_a_stable_code(demo, capsy
     refused = _lineage(demo, capsys, "--for-plan-file", " ", "--values-free")
     assert refused["status"] == "error"
     assert refused["data"].get("code")
+
+
+# --- a metric's type and what it reads in which role (#1995) ---------------
+
+LITERAL = "zz_literal_9f3"
+
+
+def _sm(name: str, measures: list[str], model: str = "model.shop.fct_orders"):
+    uid = f"semantic_model.shop.{name}"
+    return uid, {
+        "unique_id": uid,
+        "resource_type": "semantic_model",
+        "name": name,
+        "package_name": "shop",
+        "description": LITERAL,
+        "measures": [
+            {"name": m, "agg": "sum", "expr": f"case when x = '{LITERAL}' then 1 end"}
+            for m in measures
+        ],
+        "depends_on": {"nodes": [model]},
+    }
+
+
+def _metric(name: str, kind: str, params: dict, parents: list[str], **extra):
+    uid = f"metric.shop.{name}"
+    node = {
+        "unique_id": uid,
+        "resource_type": "metric",
+        "name": name,
+        "package_name": "shop",
+        "label": LITERAL,
+        "description": LITERAL,
+        "type": kind,
+        "type_params": params,
+        "filter": {"where_sql_template": f"{{{{ Dimension('x') }}}} = '{LITERAL}'"},
+        "depends_on": {"nodes": parents},
+    }
+    node.update(extra)
+    return uid, node
+
+
+def _ref(name: str) -> dict:
+    """A metric input as dbt writes it, with a filter and alias carrying a literal."""
+
+    return {
+        "name": name,
+        "filter": {"where_filters": [{"where_sql_template": f"y = '{LITERAL}'"}]},
+        "alias": f"{name}_{LITERAL}",
+        "offset_window": None,
+    }
+
+
+def _metric_manifest(*metrics, semantic_models=None) -> dict:
+    sms = dict(
+        semantic_models
+        or [_sm("orders", ["revenue_amount", "order_count"]), _sm("visits", ["visits"])]
+    )
+    uid, fct = _model("fct_orders", [])
+    return {
+        "metadata": {"project_name": "shop"},
+        "nodes": {uid: fct},
+        "sources": {},
+        "semantic_models": sms,
+        "metrics": dict(metrics),
+    }
+
+
+def _compose_metrics(manifest: dict) -> dict:
+    from exmergo_dex_core.results import to_envelope
+
+    data = to_envelope(lineage_mod.compose(manifest, full=True)).model_dump(mode="json")
+    _validate(data["data"])
+    return data
+
+
+def _by_id(envelope: dict) -> dict:
+    return {node["id"]: node for node in envelope["data"]["nodes"]}
+
+
+def _base_metrics():
+    return [
+        _metric(
+            "revenue",
+            "simple",
+            {"measure": _ref("revenue_amount")},
+            ["semantic_model.shop.orders"],
+        ),
+        _metric(
+            "orders",
+            "simple",
+            {"measure": "order_count"},
+            ["semantic_model.shop.orders"],
+        ),
+    ]
+
+
+def test_a_ratio_tells_numerator_from_denominator_and_each_is_an_edge_source():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            *_base_metrics(),
+            _metric(
+                "aov",
+                "ratio",
+                {"numerator": _ref("revenue"), "denominator": _ref("orders")},
+                ["metric.shop.revenue", "metric.shop.orders"],
+            ),
+        )
+    )
+    metric = _by_id(envelope)["metric.shop.aov"]["metric"]
+    assert metric == {
+        "type": "ratio",
+        "inputs": [
+            {
+                "role": "numerator",
+                "kind": "metric",
+                "name": "revenue",
+                "node": "metric.shop.revenue",
+            },
+            {
+                "role": "denominator",
+                "kind": "metric",
+                "name": "orders",
+                "node": "metric.shop.orders",
+            },
+        ],
+    }
+    edges = {(e["from"], e["to"], e["kind"]) for e in envelope["data"]["edges"]}
+    for item in metric["inputs"]:
+        assert (item["node"], "metric.shop.aov", "metric_input") in edges
+
+
+def test_a_simple_metric_names_its_measure_with_the_semantic_model_holding_it():
+    envelope = _compose_metrics(_metric_manifest(*_base_metrics()))
+    nodes = _by_id(envelope)
+    assert nodes["metric.shop.revenue"]["metric"] == {
+        "type": "simple",
+        "inputs": [
+            {
+                "role": "measure",
+                "kind": "measure",
+                "name": "revenue_amount",
+                "node": "semantic_model.shop.orders",
+            }
+        ],
+    }
+    # A bare-string reference reads the same.
+    assert nodes["metric.shop.orders"]["metric"]["inputs"][0]["name"] == "order_count"
+    # Every other kind carries the field as null.
+    assert nodes["model.shop.fct_orders"]["metric"] is None
+    assert nodes["semantic_model.shop.orders"]["metric"] is None
+
+
+def test_a_measureless_simple_metric_aggregates_over_its_semantic_model():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            _metric(
+                "visit_count",
+                "simple",
+                {
+                    "measure": None,
+                    "expr": f"count(case when v = '{LITERAL}' then 1 end)",
+                    "metric_aggregation_params": {
+                        "semantic_model": "visits",
+                        "agg": "sum",
+                        "agg_time_dimension": "visited_at",
+                    },
+                },
+                ["semantic_model.shop.visits"],
+            )
+        )
+    )
+    assert _by_id(envelope)["metric.shop.visit_count"]["metric"]["inputs"] == [
+        {
+            "role": "aggregation",
+            "kind": "semantic_model",
+            "name": "visits",
+            "node": "semantic_model.shop.visits",
+        }
+    ]
+
+
+def test_cumulative_conversion_and_derived_inputs_keep_their_roles_and_order():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            *_base_metrics(),
+            _metric(
+                "revenue_mtd",
+                "cumulative",
+                {"measure": _ref("revenue_amount"), "cumulative_type_params": {}},
+                ["semantic_model.shop.orders"],
+            ),
+            _metric(
+                "revenue_running",
+                "cumulative",
+                {
+                    "measure": None,
+                    "cumulative_type_params": {"metric": _ref("revenue")},
+                },
+                ["metric.shop.revenue"],
+            ),
+            _metric(
+                "visit_to_order",
+                "conversion",
+                {
+                    "conversion_type_params": {
+                        "entity": "customer",
+                        "base_measure": _ref("visits"),
+                        "conversion_measure": _ref("order_count"),
+                    }
+                },
+                ["semantic_model.shop.visits", "semantic_model.shop.orders"],
+            ),
+            _metric(
+                "visit_to_order_m",
+                "conversion",
+                {
+                    "conversion_type_params": {
+                        "entity": "customer",
+                        "base_metric": _ref("orders"),
+                        "conversion_metric": _ref("revenue"),
+                    }
+                },
+                ["metric.shop.orders", "metric.shop.revenue"],
+            ),
+            _metric(
+                "revenue_growth",
+                "derived",
+                {
+                    "expr": f"revenue - revenue_lag + '{LITERAL}'",
+                    "metrics": [
+                        _ref("revenue"),
+                        _ref("revenue")
+                        | {"offset_window": {"count": 1, "granularity": "month"}},
+                    ],
+                },
+                ["metric.shop.revenue"],
+            ),
+        )
+    )
+    nodes = _by_id(envelope)
+
+    def roles(uid: str) -> list[tuple]:
+        return [
+            (i["role"], i["kind"], i["name"], i["node"])
+            for i in nodes[uid]["metric"]["inputs"]
+        ]
+
+    assert roles("metric.shop.revenue_mtd") == [
+        ("measure", "measure", "revenue_amount", "semantic_model.shop.orders")
+    ]
+    assert roles("metric.shop.revenue_running") == [
+        ("input", "metric", "revenue", "metric.shop.revenue")
+    ]
+    assert roles("metric.shop.visit_to_order") == [
+        ("base", "measure", "visits", "semantic_model.shop.visits"),
+        ("conversion", "measure", "order_count", "semantic_model.shop.orders"),
+    ]
+    assert roles("metric.shop.visit_to_order_m") == [
+        ("base", "metric", "orders", "metric.shop.orders"),
+        ("conversion", "metric", "revenue", "metric.shop.revenue"),
+    ]
+    # Both authored inputs stay, in order, though they name one metric.
+    assert roles("metric.shop.revenue_growth") == [
+        ("input", "metric", "revenue", "metric.shop.revenue"),
+        ("input", "metric", "revenue", "metric.shop.revenue"),
+    ]
+
+
+def test_no_expression_filter_alias_label_or_description_reaches_the_envelope():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            *_base_metrics(),
+            _metric(
+                "growth",
+                "derived",
+                {"expr": f"revenue * '{LITERAL}'", "metrics": [_ref("revenue")]},
+                ["metric.shop.revenue"],
+            ),
+        )
+    )
+    assert LITERAL not in json.dumps(envelope)
+
+
+def test_an_unresolved_input_is_listed_with_its_reason_never_dropped():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            *_base_metrics(),
+            _metric(
+                "broken",
+                "ratio",
+                # `ghost` is in no node; `orders` is a metric, but `broken`
+                # does not depend on it.
+                {"numerator": _ref("ghost"), "denominator": _ref("orders")},
+                [],
+            ),
+            _metric("nameless", "derived", {"metrics": [{"alias": "x"}]}, []),
+            _metric(
+                "stray", "simple", {"measure": "visits"}, ["semantic_model.shop.orders"]
+            ),
+        )
+    )
+    nodes = _by_id(envelope)
+    assert nodes["metric.shop.broken"]["metric"]["inputs"] == [
+        {
+            "role": "numerator",
+            "kind": "metric",
+            "name": "ghost",
+            "node": None,
+            "reason_code": "not_in_manifest",
+        },
+        {
+            "role": "denominator",
+            "kind": "metric",
+            "name": "orders",
+            "node": None,
+            "reason_code": "not_a_parent",
+        },
+    ]
+    assert nodes["metric.shop.nameless"]["metric"]["inputs"] == [
+        {
+            "role": "input",
+            "kind": "metric",
+            "name": None,
+            "node": None,
+            "reason_code": "unreadable",
+        }
+    ]
+    # The measure exists, on a semantic model the metric does not read.
+    assert nodes["metric.shop.stray"]["metric"]["inputs"][0]["reason_code"] == (
+        "not_a_parent"
+    )
+    assert {
+        "code": "metric_inputs_unplaced",
+        "count": 4,
+        "leaves_out": False,
+    } in envelope["data"]["warning_codes"]
+    assert any(
+        w.startswith("4 metric input(s) name no node") for w in envelope["warnings"]
+    )
+
+
+def test_two_parents_holding_one_measure_name_are_ambiguous_not_picked():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            _metric(
+                "amount",
+                "simple",
+                {"measure": "amount"},
+                ["semantic_model.shop.a", "semantic_model.shop.b"],
+            ),
+            semantic_models=[_sm("a", ["amount"]), _sm("b", ["amount"])],
+        )
+    )
+    entry = _by_id(envelope)["metric.shop.amount"]["metric"]["inputs"][0]
+    assert entry["node"] is None and entry["reason_code"] == "ambiguous"
+
+
+def test_a_type_lineage_does_not_read_keeps_its_code_with_no_inputs():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            _metric("future", "percentile", {"measure": "x"}, []),
+            _metric("untyped", "", {}, []),
+        )
+    )
+    nodes = _by_id(envelope)
+    assert nodes["metric.shop.future"]["metric"] == {
+        "type": "percentile",
+        "inputs": [],
+    }
+    assert nodes["metric.shop.untyped"]["metric"] == {"type": None, "inputs": []}
+    assert any("`percentile`" in note for note in envelope["data"]["notes"])
+
+
+def test_the_schema_holds_metric_to_its_kind_and_reason_to_an_unresolved_input():
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = lineage_mod.strict_schema()
+    node_schema = {"$defs": schema["$defs"], "$ref": "#/$defs/node"}
+    validator = jsonschema.Draft202012Validator(node_schema)
+    model = {
+        "id": "model.a.b",
+        "label": "b",
+        "kind": "model",
+        "package": "a",
+        "path": None,
+        "materialization": None,
+        "selected": False,
+        "grain": None,
+        "population": None,
+        "pii": [],
+        "tests": {"count": 0, "items": []},
+    }
+    resolved = {"role": "numerator", "kind": "metric", "name": "x", "node": "m.x"}
+    metric = {"type": "ratio", "inputs": [resolved]}
+    as_metric = model | {"id": "metric.a.b", "kind": "metric"}
+    # The field is optional: a node without it still validates.
+    assert validator.is_valid(model)
+    assert validator.is_valid(model | {"metric": None})
+    assert validator.is_valid(as_metric | {"metric": metric})
+    assert not validator.is_valid(model | {"metric": metric})
+    assert not validator.is_valid(as_metric | {"metric": None})
+    # A resolved input carries no reason; an unresolved one must.
+    reasoned = resolved | {"reason_code": "not_in_manifest"}
+    assert not validator.is_valid(
+        as_metric | {"metric": {**metric, "inputs": [reasoned]}}
+    )
+    bare = resolved | {"node": None}
+    assert not validator.is_valid(as_metric | {"metric": {**metric, "inputs": [bare]}})
+    assert validator.is_valid(
+        as_metric | {"metric": {**metric, "inputs": [reasoned | {"node": None}]}}
+    )
+
+
+def test_the_demo_ratio_states_its_numerator_and_denominator(demo, capsys):
+    payload = _lineage(
+        demo, capsys, "--select", "metric:average_order_value", "--upstream"
+    )
+    nodes = {node["id"]: node for node in payload["data"]["nodes"]}
+    metric = nodes["metric.analytics.average_order_value"]["metric"]
+    assert metric["type"] == "ratio"
+    assert [(i["role"], i["node"]) for i in metric["inputs"]] == [
+        ("numerator", "metric.analytics.revenue"),
+        ("denominator", "metric.analytics.orders"),
+    ]
+    revenue = nodes["metric.analytics.revenue"]["metric"]["inputs"]
+    assert [(i["role"], i["kind"], i["node"]) for i in revenue] == [
+        ("measure", "measure", "semantic_model.analytics.orders")
+    ]
+    _validate(payload["data"])
+
+
+@pytest.mark.parametrize(
+    "collection", [42, "revenue", {"name": "revenue"}, 0, False, "", {}]
+)
+def test_a_derived_collection_that_is_not_a_list_is_one_unreadable_input(collection):
+    envelope = _compose_metrics(
+        _metric_manifest(
+            *_base_metrics(),
+            _metric("odd", "derived", {"metrics": collection}, ["metric.shop.revenue"]),
+        )
+    )
+    assert _by_id(envelope)["metric.shop.odd"]["metric"]["inputs"] == [
+        {
+            "role": "input",
+            "kind": "metric",
+            "name": None,
+            "node": None,
+            "reason_code": "unreadable",
+        }
+    ]
+
+
+def test_a_selected_metric_names_parents_the_selection_leaves_out():
+    """`node` names the manifest parent; the edge is drawn only when kept."""
+
+    from exmergo_dex_core.results import to_envelope
+
+    manifest = _metric_manifest(
+        *_base_metrics(),
+        _metric(
+            "aov",
+            "ratio",
+            {"numerator": "revenue", "denominator": "orders"},
+            ["metric.shop.revenue", "metric.shop.orders"],
+        ),
+    )
+    data = to_envelope(lineage_mod.compose(manifest, select=["metric:aov"])).data
+    _validate(data)
+    (node,) = data["nodes"]
+    assert [i["node"] for i in node["metric"]["inputs"]] == [
+        "metric.shop.revenue",
+        "metric.shop.orders",
+    ]
+    assert data["edges"] == []
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        ("success", None),
+        ("skipped", "skipped"),
+        ("error", "build_failed"),
+        ("success_untimed", "execution_time_unknown"),
+    ],
+)
+def test_document_build_requires_bound_attempt(tmp_path, status, reason):
+    from exmergo_dex_core.transform.node_record import record_node_runs
+
+    manifest = _manifest()
+    graph = read_graph(manifest)
+    uid = "model.shop.stg_orders"
+    directory = tmp_path / "target"
+    directory.mkdir()
+    row = {"unique_id": uid, "status": status.split("_")[0]}
+    if status == "success":
+        row["timing"] = [{"name": "execute", "completed_at": "2026-01-02T00:00:00Z"}]
+    results = {
+        "metadata": {"invocation_id": "inv", "generated_at": "2026-01-03T00:00:00Z"},
+        "args": {"which": "build"},
+        "results": [row],
+    }
+    path = directory / "run_results.json"
+    path.write_text(json.dumps(results))
+
+    def check(digest):
+        overlay = plan_overlay(
+            graph,
+            manifest,
+            plan_id="p",
+            edits=[_edit("models/staging/stg_orders.sql")],
+            stored=None,
+            project_dir=tmp_path,
+            document_digest=digest,
+        )
+        comparison, build = overlay.evidence[uid]
+        assert comparison["reason_code"] == "evidence_not_in_document"
+        return build
+
+    binding = ("digest", "2026-01-01T00:00:00Z")
+    record_node_runs(directory, binding=binding, logged_id="other")
+    assert check("digest")["reason_code"] == "build_not_bound"
+    record_node_runs(directory, binding=binding, logged_id="inv")
+    assert check("other")["reason_code"] == "build_not_bound"
+    entry = check("digest")
+    assert entry.get("reason_code") == reason
+    assert entry["state"] == ("unchecked" if reason else "built")
+    path.unlink()
+    assert check("digest") == entry
+
+
+def test_document_build_without_plan_store(demo, capsys):
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.results import to_envelope
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit, TransformPlan
+    from exmergo_dex_core.transform.portable import plan_document
+
+    plan = TransformPlan(
+        plan_id="pportable",
+        created_at=datetime.now(UTC).isoformat(),
+        intent="build a portable model",
+        project_dir="demo_project/dbt",
+        edits=[
+            PlanEdit(
+                path="models/portable.sql",
+                kind=EditKind.MODEL_SQL,
+                new_content="select 1 as id",
+            )
+        ],
+    )
+    document = plan_document(plan, read_existing=lambda path: None)
+    path = demo / "portable.json"
+    path.write_text(document.model_dump_json(), encoding="utf-8")
+    with DexEngine.from_repo(demo) as engine:
+        engine.apply_plan_document(document)
+        engine.build(
+            target="dev", select="portable", for_plan_document=document, verify=True
+        )
+        data = to_envelope(engine.lineage(for_plan_document=document)).data
+    cli = _lineage(demo, capsys, "--for-plan-file", str(path))["data"]
+    assert cli == data
+    _validate(cli)
+    node = next(n for n in cli["nodes"] if n["label"] == "portable")
+    comparison, build = node["plan"]["evidence"]
+    assert comparison["reason_code"] == "evidence_not_in_document"
+    assert build["state"] == "built"
+    assert build["verified_for_plan"]
+    assert cli["plan"]["source"] == "document"
+    assert not cli["plan"]["applied"]
+
+
+def test_binding_checks_exact_bytes_and_case_rename(demo):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.transform.commands import _document_binding
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit, TransformPlan
+    from exmergo_dex_core.transform.portable import plan_document
+
+    plan = TransformPlan(
+        plan_id="prename",
+        created_at=datetime.now(UTC).isoformat(),
+        intent="rename",
+        project_dir="demo_project/dbt",
+        edits=[
+            PlanEdit(
+                path="models/example.sql",
+                kind=EditKind.MODEL_SQL,
+                op=EditOp.DELETE,
+                old_content_hash="0" * 64,
+            ),
+            PlanEdit(
+                path="models/Example.sql",
+                kind=EditKind.MODEL_SQL,
+                new_content="select 1 as id\r\n",
+            ),
+        ],
+    )
+    document = plan_document(plan, read_existing=lambda path: None)
+    with DexEngine.from_repo(demo) as engine:
+        project = engine.project_dir()
+        path = project / "models/Example.sql"
+        path.write_bytes(b"select 1 as id\r\n")
+        assert _document_binding(engine, document, project) == document.digest
+        path.write_bytes(b"select 1 as id\n")
+        assert _document_binding(engine, document, project) is None
+
+
+def test_a_derived_metric_with_no_or_an_empty_collection_reads_no_input():
+    envelope = _compose_metrics(
+        _metric_manifest(
+            _metric("absent", "derived", {"metrics": None}, []),
+            _metric("empty", "derived", {"metrics": []}, []),
+        )
+    )
+    nodes = _by_id(envelope)
+    assert nodes["metric.shop.absent"]["metric"]["inputs"] == []
+    assert nodes["metric.shop.empty"]["metric"]["inputs"] == []
+    assert not any("metric input" in w for w in envelope["warnings"])
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [{"x": LITERAL}, [LITERAL], f"status = '{LITERAL}'", LITERAL.upper() + " x"],
+)
+def test_a_type_that_is_no_code_is_never_echoed(malformed):
+    manifest = _metric_manifest(_metric("odd", "simple", {}, []))
+    manifest["metrics"]["metric.shop.odd"]["type"] = malformed
+    envelope = _compose_metrics(manifest)
+    assert _by_id(envelope)["metric.shop.odd"]["metric"] == {"type": None, "inputs": []}
+    assert LITERAL not in json.dumps(envelope)
+    assert LITERAL.upper() not in json.dumps(envelope)
+
+
+def test_semantic_members_are_names_and_codes_only(demo, capsys):
+    data = _lineage(demo, capsys, "--full")["data"]
+    nodes = {n["id"]: n for n in data["nodes"]}
+    orders = nodes["semantic_model.analytics.orders"]
+    assert orders["entities"] == [
+        {"name": "order", "type": "primary"},
+        {"name": "customer", "type": "foreign"},
+    ]
+    assert orders["dimensions"] == [
+        {"name": "status", "type": "categorical"},
+        {"name": "ordered_at", "type": "time"},
+    ]
+    assert orders["measures"] == [
+        {"name": "order_count", "agg": "count_distinct"},
+        {"name": "order_revenue", "agg": "sum"},
+    ]
+    items = nodes["semantic_model.analytics.order_items"]
+    assert items["dimensions"] == items["measures"] == []
+    for node in nodes.values():
+        if node["kind"] != "semantic_model":
+            assert node["entities"] is node["dimensions"] is node["measures"] is None
+    validator = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.strict_schema()
+    )
+    assert validator.is_valid(data)
+    for bad in (
+        {"entities": None},
+        {"measures": [{"name": "x", "type": "sum"}]},
+        {"dimensions": [{"name": "x", "type": "time", "expr": "secret"}]},
+        {"kind": "model"},
+    ):
+        assert not validator.is_valid(data | {"nodes": [orders | bad]})
+    assert not validator.is_valid(data | {"elided_measure_count": -1})
+
+
+def test_semantic_members_cap_each_list_on_each_returned_model():
+    manifest = _manifest()
+    models = manifest["semantic_models"]
+    first = models["semantic_model.shop.orders"]
+    for field, code, size in (
+        ("entities", "type", 13),
+        ("dimensions", "type", 14),
+        ("measures", "agg", 15),
+    ):
+        first[field] = [
+            {"name": f"member_{i}", code: "custom", "expr": "SECRET"}
+            for i in range(size)
+        ]
+    uid = "semantic_model.shop.other"
+    models[uid] = first | {"unique_id": uid, "name": "other"}
+    for full in (False, True):
+        result = lineage_mod.compose(manifest, full=full)
+        data = result.data()
+        assert "SECRET" not in json.dumps(data)
+        assert [
+            data[f"elided_{k}_count"] for k in ("entity", "dimension", "measure")
+        ] == ([0, 0, 0] if full else [2, 4, 6])
+        assert sum("--full" in note for note in result.notes) == (0 if full else 3)
+        for node in data["nodes"]:
+            if node["kind"] == "semantic_model":
+                for field in ("entities", "dimensions", "measures"):
+                    assert node[field] == [
+                        {k: v for k, v in item.items() if k != "expr"}
+                        for item in first[field][: None if full else 12]
+                    ]
+
+
+def test_bad_semantic_members_are_counted_separately():
+    manifest = _manifest()
+    node = manifest["semantic_models"]["semantic_model.shop.orders"]
+    node.update(
+        entities=False,
+        dimensions=[
+            None,
+            {"name": "x", "type": {"expr": "SECRET"}},
+            {"name": "", "type": "time"},
+            {"name": "day", "type": "time"},
+        ],
+    )
+    result = lineage_mod.compose(manifest)
+    item = next(n for n in result.nodes if n["kind"] == "semantic_model")
+    assert item["entities"] == item["measures"] == []
+    assert item["dimensions"] == [{"name": "day", "type": "time"}]
+    assert any("4 unreadable" in w for w in result.warnings)
+    assert result.elided_dimension_count == 0
+    assert "SECRET" not in result.model_dump_json()
+
+
+def test_two_selected_metrics_share_one_set_of_declarations():
+    manifest = _manifest()
+    orders = manifest["semantic_models"]["semantic_model.shop.orders"]
+    orders["measures"] = [{"name": "total", "agg": "sum", "expr": "'SECRET'"}]
+    metrics = manifest["metrics"]
+    uid = "metric.shop.sales"
+    metrics[uid] = metrics["metric.shop.revenue"] | {
+        "name": "sales",
+        "unique_id": uid,
+        "fqn": ["shop", "semantic", "sales"],
+    }
+    result = lineage_mod.compose(
+        manifest, select=["metric:revenue", "metric:sales"], upstream=True
+    )
+    assert {n["id"] for n in result.nodes if n["selected"]} == {
+        "metric.shop.revenue",
+        uid,
+    }
+    assert [n["measures"] for n in result.nodes if n["kind"] == "semantic_model"] == [
+        [{"name": "total", "agg": "sum"}]
+    ]
+    assert "SECRET" not in result.model_dump_json()
+
+
+# --- the contract: v2 grows by addition, v1 stays as released ---------------
+
+
+def _open_validator():
+    return pytest.importorskip("jsonschema").Draft202012Validator(lineage_mod.schema())
+
+
+def test_the_published_schema_accepts_an_added_key_at_every_level_and_a_new_code(
+    demo, capsys
+):
+    """A consumer holding this schema keeps validating what later releases add."""
+
+    data = _lineage(demo, capsys, "--full")["data"]
+    assert data["schema_version"] == lineage_mod.SCHEMA_VERSION == 2
+    validator = _open_validator()
+    strict = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.strict_schema()
+    )
+    assert validator.is_valid(data) and strict.is_valid(data)
+    metric = next(n for n in data["nodes"] if n["metric"] and n["metric"]["inputs"])
+    semantic = next(n for n in data["nodes"] if n["kind"] == "semantic_model")
+    added = [
+        data | {"later": 1},
+        data | {"manifest": data["manifest"] | {"later": 1}},
+        data | {"nodes": [semantic | {"later": 1}]},
+        data | {"nodes": [semantic | {"tests": semantic["tests"] | {"later": 1}}]},
+        data
+        | {
+            "nodes": [
+                metric
+                | {
+                    "metric": {
+                        "type": "percentile",
+                        "inputs": [
+                            metric["metric"]["inputs"][0]
+                            | {"role": "weight", "kind": "dimension", "later": 1}
+                        ],
+                    }
+                }
+            ]
+        },
+        data | {"edges": [data["edges"][0] | {"kind": "exposure", "later": 1}]},
+        # A new node kind: what the other kinds carry as null, it does too.
+        data
+        | {
+            "nodes": [
+                semantic
+                | {
+                    "kind": "exposure",
+                    "entities": None,
+                    "dimensions": None,
+                    "measures": None,
+                }
+            ]
+        },
+    ]
+    for payload in added:
+        assert validator.is_valid(payload), payload
+        assert not strict.is_valid(payload)
+    # What a field means still binds: a removed required field, a wrong type.
+    assert not validator.is_valid({k: v for k, v in data.items() if k != "nodes"})
+    assert not validator.is_valid(data | {"node_count": "many"})
+    assert not validator.is_valid(data | {"schema_version": 1})
+
+
+def test_version_one_ships_as_released_and_closed():
+    v1 = lineage_mod.schema(1)
+    assert v1["properties"]["schema_version"] == {"const": 1}
+    assert v1["$defs"]["node"]["additionalProperties"] is False
+    assert "metric" not in v1["$defs"]["node"]["properties"]
+    assert "entities" not in v1["$defs"]["node"]["properties"]
+    with pytest.raises(ValueError):
+        lineage_mod.schema(3)
+
+
+def test_declared_columns_follow_manifest_order_and_kind():
+    manifest = _manifest()
+    for kind in ("seed", "snapshot"):
+        manifest["nodes"][f"{kind}.shop.example"] = {"resource_type": kind}
+    for section in ("nodes", "sources"):
+        for node in manifest[section].values():
+            node["columns"] = {
+                "z": {"description": "SECRET"},
+                "other": {"name": "Order ID", "data_type": "SECRET"},
+                "Z": {},
+                "again": {"name": "z"},
+            }
+    result = lineage_mod.compose(manifest)
+    assert "SECRET" not in json.dumps(result.data())
+    assert any("manifest" in note and "columns" in note for note in result.notes)
+    assert {node["kind"] for node in result.nodes} == set(lineage_mod.KINDS)
+    for node in result.nodes:
+        if node["kind"] in {"semantic_model", "metric"}:
+            assert node["columns"] is None
+        else:
+            assert node["columns"] == {"count": 3, "items": ["z", "Order ID", "Z"]}
+
+
+def test_only_readable_declarations_count_even_when_tests_name_columns():
+    manifest = _manifest()
+    manifest["nodes"]["model.shop.stg_customers"]["columns"] = {
+        "bad": {
+            "name": {"nested": "SECRET"},
+            "config": {"meta": {"contains_pii": True}},
+        },
+        "other": None,
+        "empty": {"name": " "},
+        "valid": {},
+    }
+    manifest["nodes"]["model.shop.dim_customers.v1"]["columns"] = ["SECRET"]
+    manifest["nodes"]["model.shop.dim_customers.v2"]["columns"] = {"v2": {}}
+    result = lineage_mod.compose(manifest)
+    assert "SECRET" not in json.dumps(result.data())
+    customer = next(n for n in result.nodes if n["id"] == "model.shop.stg_customers")
+    assert [flag["column"] for flag in customer["pii"]] == ["bad"]
+    assert any("4 unreadable column" in w for w in result.warnings)
+    assert result.elided_column_count == 0
+    cols = {n["id"]: n["columns"] for n in result.nodes}
+    assert cols["model.shop.stg_customers"] == {"count": 1, "items": ["valid"]}
+    assert cols["model.shop.dim_customers.v1"] == {"count": 0, "items": []}
+    assert cols["model.shop.dim_customers.v2"]["items"] == ["v2"]
+    assert cols["model.shop.stg_orders"] == {"count": 0, "items": []}
+
+
+@pytest.mark.parametrize("size", [11, 12, 13])
+def test_column_cap_counts_only_returned_nodes(size, monkeypatch):
+    columns = {f"col_{i}": {} for i in range(size)}
+    manifest = {"nodes": dict(_model(name, [], columns=columns) for name in ("a", "b"))}
+    cut = max(size - 12, 0)
+    result = lineage_mod.compose(manifest)
+    assert result.data()["elided_column_count"] == 2 * cut
+    assert any("--full" in note for note in result.notes) == bool(cut)
+    for node in result.nodes:
+        assert node["columns"] == {"count": size, "items": list(columns)[:12]}
+    assert lineage_mod.compose(manifest, select=["a"]).elided_column_count == cut
+    monkeypatch.setattr(lineage_mod, "NODE_CAP", 1)
+    assert lineage_mod.compose(manifest).elided_column_count == cut
+    full = lineage_mod.compose(manifest, full=True)
+    assert full.elided_column_count == 0
+    assert len(full.nodes) == 2
+    assert all(n["columns"]["items"] == list(columns) for n in full.nodes)
+
+
+def test_column_schema_extends_open_v2(demo, capsys):
+    data = _lineage(demo, capsys)["data"]
+    validator = _open_validator()
+    strict = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.strict_schema()
+    )
+    model = next(n for n in data["nodes"] if n["kind"] == "model")
+    metric = next(n for n in data["nodes"] if n["kind"] == "metric")
+    assert not validator.is_valid(data | {"elided_column_count": -1})
+    for invalid in (
+        None,
+        {},
+        {"count": -1, "items": []},
+        {"count": 1, "items": [1]},
+        {"count": 2, "items": ["x", "x"]},
+    ):
+        assert not validator.is_valid(data | {"nodes": [model | {"columns": invalid}]})
+    assert not validator.is_valid(
+        data | {"nodes": [metric | {"columns": model["columns"]}]}
+    )
+    model["columns"]["future"] = True
+    assert validator.is_valid(data) and not strict.is_valid(data)
+    for node in data["nodes"]:
+        del node["columns"]
+    del data["elided_column_count"]
+    assert validator.is_valid(data)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (" WaRn ", "warn"),
+        ("ERROR", "error"),
+        ("SECRET", "error"),
+        ({"x": "SECRET"}, "error"),
+        (None, "error"),
+    ],
+)
+def test_configured_severity_is_a_code_on_every_attachment(raw, expected):
+    manifest = _manifest()
+    nodes = manifest["nodes"]
+    singular = nodes["test.shop.assert_no_negatives"]
+    singular["depends_on"]["nodes"] = ["model.shop.fct_orders", "model.shop.stg_orders"]
+    for test in (singular, nodes["test.shop.unique_order_id.abc123"]):
+        test["config"] = {"severity": raw, "warn_if": "SECRET", "error_if": "SECRET"}
+    nodes["test.shop.accepted_values_status.abc123"]["config"]["enabled"] = False
+    tests = read_graph(manifest).tests
+    assert "SECRET" not in json.dumps(tests)
+    for uid, name in [
+        ("model.shop.fct_orders", "unique"),
+        ("model.shop.fct_orders", "assert_no_negatives"),
+        ("model.shop.stg_orders", "assert_no_negatives"),
+    ]:
+        [item] = [t for t in tests[uid] if t["test"] == name]
+        assert item["severity"] == expected
+        assert item["thresholds"] == (
+            ["warn_if"] if expected == "warn" else ["warn_if", "error_if"]
+        )
+    assert all(t["test"] != "accepted_values" for t in tests["model.shop.fct_orders"])
+
+
+@pytest.mark.parametrize("both", [True, False])
+def test_source_severity_uses_freshness_policy(both):
+    manifest = _manifest()
+    uid = "source.shop.raw.orders"
+    source = manifest["sources"][uid]
+    policy = source.pop("freshness") if both else {}
+    source.pop("freshness", None)
+    policy["warn_after"] = {"count": 1, "period": "hour"}
+    source["config"] = {"freshness": policy}
+    assert read_graph(manifest).tests[uid][0]["severity"] == (
+        "error" if both else "warn"
+    )
+
+
+def test_test_severity_survives_caps_and_extends_open_v2(demo, capsys):
+    uid, model = _model("wide", [])
+    nodes = {uid: model}
+    for i in range(14):
+        key, test = _generic_test("unique", uid, f"c{i}")
+        test["config"].update(severity="warn", error_if=">4")
+        nodes[key] = test
+    for full in (False, True):
+        result = lineage_mod.compose({"nodes": nodes}, full=full)
+        tests = result.nodes[0]["tests"]
+        assert tests["count"] == 14
+        assert [t["severity"] for t in tests["items"]] == ["warn"] * (
+            14 if full else 12
+        )
+        assert all(t["thresholds"] == [] for t in tests["items"])
+        assert result.elided_test_count == (0 if full else 2)
+    data = _lineage(demo, capsys)["data"]
+    item = next(
+        t for n in data["nodes"] for t in n["tests"]["items"] if t["kind"] == "generic"
+    )
+    validator = _open_validator()
+    strict = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.strict_schema()
+    )
+    for bad in (None, 1, {}):
+        item["severity"] = bad
+        assert not validator.is_valid(data)
+    item["severity"] = "future"
+    assert validator.is_valid(data) and not strict.is_valid(data)
+    del item["severity"]
+    for bad in (None, "warn_if", [1], ["warn_if", "warn_if"]):
+        item["thresholds"] = bad
+        assert not validator.is_valid(data)
+    item["thresholds"] = ["future"]
+    assert validator.is_valid(data) and not strict.is_valid(data)
+    del item["thresholds"]
+    assert validator.is_valid(data)
+    item["future"] = 1
+    assert validator.is_valid(data) and not strict.is_valid(data)
+
+
+def test_threshold_codes_only_in_both_lineage_modes(demo, capsys):
+    path = demo / "demo_project/dbt/target/manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    tests = [n for n in manifest["nodes"].values() if n["resource_type"] == "test"]
+    for test in tests:
+        test["config"].update(warn_if=" != 0 ", error_if="!=0")
+    tests[0]["config"].update(severity="error", error_if="> 87654321")
+    tests[1]["config"].update(
+        severity="warn", warn_if="> 76543210", error_if="> 98765432"
+    )
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    for args in ((), ("--values-free",)):
+        envelope = _lineage(demo, capsys, "--full", *args)
+        _validate(envelope["data"])
+        for literal in ("87654321", "76543210", "98765432", "!=0", "!= 0"):
+            assert literal not in json.dumps(envelope)
+        codes = [
+            t["thresholds"]
+            for node in envelope["data"]["nodes"]
+            for t in node["tests"]["items"]
+            if t["kind"] in ("generic", "singular")
+        ]
+        assert codes.count(["error_if"]) == codes.count(["warn_if"]) == 1
+        assert codes.count([]) == len(tests) - 2
+
+
+def test_warning_codes_follow_lineage_sentences_after_cli_notices(
+    demo, capsys, monkeypatch
+):
+    from exmergo_dex_core import engine_version
+
+    monkeypatch.setattr(engine_version, "pin_warning", lambda path: "version notice")
+    assert _lineage(demo, capsys)["data"]["warning_codes"] == []
+    result = _lineage(demo, capsys, "--select", "absent other_absent")
+    assert result["warnings"] == [
+        "version notice",
+        "the selector `absent` matched no node in the manifest",
+        "the selector `other_absent` matched no node in the manifest",
+    ]
+    assert (
+        result["data"]["warning_codes"]
+        == [
+            {"code": "selector_unmatched", "leaves_out": False},
+        ]
+        * 2
+    )
+    _validate(result["data"])
+
+
+def test_multiple_warning_codes_follow_sentences_and_ignore_caps():
+    manifest = _manifest()
+    manifest["nodes"]["model.shop.stg_customers"]["columns"] = [None]
+    manifest["semantic_models"]["semantic_model.shop.orders"]["dimensions"] = [
+        None,
+        None,
+    ]
+    plan = lineage_mod.PlanInput("p1", [_edit("models/marts/new.sql", old=None)])
+    for full in (False, True):
+        result = lineage_mod.compose(manifest, plan=plan, newer_files=3, full=full)
+        assert result.warning_codes[:4] == [
+            {"code": "plan_files_unplaced", "count": 1, "leaves_out": True},
+            {"code": "manifest_stale", "count": 3, "leaves_out": True},
+            {"code": "column_entries_unreadable", "count": 1, "leaves_out": True},
+            {
+                "code": "semantic_model_entries_unreadable",
+                "count": 2,
+                "leaves_out": True,
+            },
+        ]
+        assert len(result.warnings) == len(result.warning_codes)
+        assert result.warnings[2:4] == [
+            "Skipped 1 unreadable column entries or collections",
+            "Skipped 2 unreadable semantic model entries or collections",
+        ]
+
+
+def test_warning_schema_is_open_for_readers_and_closed_for_the_producer(demo, capsys):
+    data = _lineage(demo, capsys)["data"]
+    data.pop("warning_codes")
+    reader = _open_validator()
+    reader.validate(data)
+    producer = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.strict_schema()
+    )
+    entry = {"code": "manifest_stale", "leaves_out": True, "count": 1}
+    for change in ({"code": "future"}, {"extra": True}):
+        future = data | {"warning_codes": [entry | change]}
+        reader.validate(future)
+        assert not producer.is_valid(future)
+    for bad in (
+        {"code": "future"},
+        {"leaves_out": True},
+        entry | {"count": 0},
+        entry | {"count": "1"},
+    ):
+        assert not reader.is_valid(data | {"warning_codes": [bad]})

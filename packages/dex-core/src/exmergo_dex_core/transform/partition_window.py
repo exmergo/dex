@@ -53,7 +53,7 @@ from typing import Any
 
 import yaml
 
-from ..dbt_project import jinja_regions
+from ..dbt_project import _project_vars, jinja_regions
 from ..semantic_declarations import DeclarationError
 from .plans import EditKind, EditOp, PlanEdit
 
@@ -1926,14 +1926,36 @@ def time_column_type(
         if projection is not None:
             from sqlglot import exp
 
-            from .test_scaffold import _find_inputs
+            from .test_scaffold import (
+                _cached_relation,
+                _declared_source_relations,
+                _find_inputs,
+                _source_key,
+            )
 
             inner = projection.this if isinstance(projection, exp.Alias) else projection
             inputs = _find_inputs(sql)
             if isinstance(inner, exp.Column) and len(inputs) == 1:
-                found = _cached_type(cache, inputs[0].name, inner.name)
+                # A source() is profiled under the relation its YAML
+                # declares (schema, identifier), which can differ from the
+                # table name the model writes (#1908). Resolve it the way
+                # the unit test scaffold does, keeping the bare-name lookup
+                # where the declared relation was never cached.
+                relation = inputs[0].name
+                if inputs[0].literal.startswith("source("):
+                    declared = _declared_source_relations(files)
+                    known = [
+                        d.identifier for d in getattr(cache, "datasets", None) or []
+                    ]
+                    relation = (
+                        _cached_relation(
+                            declared.get(_source_key(inputs[0]), ""), known
+                        )
+                        or relation
+                    )
+                found = _cached_type(cache, relation, inner.name)
                 if found:
-                    return found, f"the exploration cache's profile of {inputs[0].name}"
+                    return found, f"the exploration cache's profile of {relation}"
     return None, ""
 
 
@@ -2034,14 +2056,8 @@ def declared_project_vars(files: Mapping[str, str]) -> set[str]:
         project = yaml.safe_load(files.get("dbt_project.yml") or "") or {}
     except yaml.YAMLError:
         return set()
-    found: set[str] = set()
-    stack = [project.get("vars")] if isinstance(project, dict) else []
-    while stack:
-        block = stack.pop()
-        if isinstance(block, dict):
-            for key, value in block.items():
-                if key in WINDOW_VARS and value is not None:
-                    found.add(key)
-                elif isinstance(value, dict):
-                    stack.append(value)
-    return found
+    if not isinstance(project, dict):
+        return set()
+    name = project.get("name")
+    variables = _project_vars(project, name if isinstance(name, str) else "")
+    return {key for key in WINDOW_VARS if variables.get(key) is not None}

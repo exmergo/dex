@@ -673,6 +673,29 @@ def test_a_failing_overhead_still_releases_the_hold():
     assert ledger.kinds() == ["reservation", "release"]
 
 
+def test_a_failed_settlement_append_keeps_the_hold_and_leaves_billed_unchanged():
+    """A settlement row that never reached the ledger must not move the gate's
+    billed total, and settle() must keep the reservation standing instead of
+    releasing a hold whose spend the ledger never recorded."""
+
+    ledger = _Ledger()
+
+    def broken_ledger(entry: dict) -> None:
+        if entry["entry"] == "settlement":
+            raise OSError("ledger disk full")
+        ledger.append(entry)
+
+    gate = _ledger_gate(ledger, record=broken_ledger)
+    gate.preflight_command(300.0)
+    with pytest.raises(OSError, match="ledger disk full"):
+        gate.record_billed(100.0)
+    assert gate.billed == 0.0
+    gate.settle()
+    assert ledger.kinds() == ["reservation"]
+    assert ledger.total() == 300.0
+    assert gate.spend_summary()["reserved"] == 300.0
+
+
 def test_a_phase_extends_the_hold_rather_than_adding_a_second():
     ledger = _Ledger()
     gate = _ledger_gate(ledger)

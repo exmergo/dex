@@ -43,6 +43,8 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from ..references import BUILT_KINDS
+
 if TYPE_CHECKING:
     from ..cache import DexCache
     from ..project_definitions import ProjectDefinitions
@@ -246,6 +248,13 @@ def spine_names(files: Mapping[str, str]) -> set[str]:
     return found
 
 
+def _named(index: ReferenceIndex, nodes: Iterable[str]) -> set[str]:
+    """Every name the nodes a walk reached answer to, lowercased: a version by
+    its label, its file and, for the default version, its bare name."""
+
+    return {name.lower() for node in nodes for name in index.spellings(node)}
+
+
 def _base(name: str) -> str:
     """A version label's model name (``dim_teams.v2`` is ``dim_teams``)."""
 
@@ -294,7 +303,9 @@ def draft_parent(
 
     downstream: set[str] = set()
     if index is not None:
-        downstream = {n.lower() for n in index.descendants_of(model)}
+        downstream = _named(
+            index, index.below(model, kinds=BUILT_KINDS).nodes | {index.node_id(model)}
+        )
     downstream.add(model.lower())
 
     def known(name: str) -> str | None:
@@ -414,14 +425,16 @@ def draft_parent(
         )
 
     ancestors = (
-        {n.lower() for n in index.ancestors_of(model)} if index is not None else set()
+        _named(index, index.above(model, kinds=BUILT_KINDS).nodes)
+        if index is not None
+        else set()
     )
 
     def upstream_of(candidate: _Candidate) -> int:
         """How many other candidates descend from this one."""
         if index is None:
             return 0
-        below = {n.lower() for n in index.descendants_of(candidate.model)}
+        below = _named(index, index.below(candidate.model, kinds=BUILT_KINDS).nodes)
         return sum(
             1
             for other in candidates
@@ -446,7 +459,10 @@ def draft_parent(
         drives = winner.model.lower() in drivers or (
             index is not None
             and any(
-                winner.model.lower() in {n.lower() for n in index.ancestors_of(d)}
+                winner.model.lower()
+                in _named(
+                    index, index.above(index.edge_node(d), kinds=BUILT_KINDS).nodes
+                )
                 for d in reading.driving
             )
         )

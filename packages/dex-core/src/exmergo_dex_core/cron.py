@@ -5,7 +5,9 @@ An orchestration schedule (``orchestration.default_schedule.cron``,
 day of month, month and day of week, which is the form Dagster's
 ``cron_schedule`` takes and every cron dialect agrees on. What dialects do not
 agree on is refused rather than guessed at: a macro (``@daily``), a sixth field
-for seconds or years, and the extensions ``L``, ``W``, ``#`` and ``?``. A
+for seconds or years, the extensions ``L``, ``W``, ``#`` and ``?``, and a range
+whose two ends are equal (``5-5`` is one value to Unix cron and the whole field
+to the croniter Dagster vendors). A
 schedule Dex derives from (or derives into) has to mean one thing to every
 reader, and the five-field form is the one that does.
 
@@ -141,9 +143,23 @@ def _field_problem(
             numbers.append(number)
         if dash and numbers[0] > numbers[1]:
             return "has a range whose start is after its end"
+        if dash and numbers[0] == numbers[1]:
+            # `5-5` is the one value in Unix cron and the field's whole
+            # range in the croniter Dagster vendors (#1960): refuse it
+            # rather than guess which reading a schedule meant.
+            return (
+                "has a range whose two ends are equal; "
+                f"write the single value ('{start}')"
+            )
         if slash and not dash:
             # `5/15` reads as `5-<max>/15` in some dialects and is refused by
-            # others: write the range.
+            # others: write the range. At the field's maximum that range's
+            # ends are equal and refused above, so suggest the value itself.
+            if numbers[0] == high:
+                return (
+                    "steps from the field's maximum; "
+                    f"write the single value ('{start}')"
+                )
             return (
                 f"steps from a single value; write the range ('{start}-{high}/{step}')"
             )

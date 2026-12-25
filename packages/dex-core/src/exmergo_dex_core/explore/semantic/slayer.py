@@ -39,6 +39,7 @@ reached: the storage SLayer renders against refuses every write.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -54,8 +55,9 @@ from .backend import (
     SemanticQueryRefusedError,
 )
 from .catalog import SemanticCatalog
-from .governed import GovernedSql
+from .governed import GovernedSql, PreparedSql
 from .model import SemanticQuery
+from .period import PeriodRequest, slayer_period_query
 from .policy import (
     name_only_note,
     requested_dimension_refs,
@@ -196,6 +198,17 @@ class LocalSlayerLayer:
         return filter_refs(clauses, source_model, models=models)
 
     def query(self, q: SemanticQuery) -> SemanticQueryResult:
+        return self._query(q, self._governed_sql().run)
+
+    def prepare(self, q: SemanticQuery, adapter: Any) -> PreparedSql:
+        """:meth:`query` up to its price, on ``adapter`` and its cost gate: the same
+        gates in the same order, with the handshake left to the caller."""
+
+        governed = self._governed_sql()
+        governed.borrow(adapter)
+        return self._query(q, governed.prepare)
+
+    def _query(self, q: SemanticQuery, finish: Callable[..., Any]) -> Any:
         from ...slayer.render import slayer_type
         from ...slayer.translate import (
             element_note,
@@ -257,7 +270,7 @@ class LocalSlayerLayer:
         rendered = self._render(to_slayer_query(q, view), "the metric query")
         elements = element_tokens(q.group_by, view)
 
-        return governed.run(
+        return finish(
             rendered.sql,
             cache,
             backend=self,
@@ -270,6 +283,12 @@ class LocalSlayerLayer:
             ],
             column_names=rendered.result_keys,
         )
+
+    def period_query(self, metric: Any, request: PeriodRequest) -> SemanticQuery:
+        """SLayer reads a filter relative to the metric's own model, whose default
+        time dimension is the axis where the limit names none."""
+
+        return slayer_period_query(metric, request)
 
     def _value_refs(self, metrics: list[str], view: Any) -> list[str]:
         """The ``model.column`` tokens these metrics return values of.

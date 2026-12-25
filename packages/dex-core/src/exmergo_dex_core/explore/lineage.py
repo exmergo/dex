@@ -10,7 +10,11 @@ Each node carries what Dex knows about it, as identifiers, codes and counts:
 its declared grain and the shape of its declared population (never the rule's
 words or a filter's values), its PII flags (column, category, confidence), and
 the tests dbt attaches to it (the test and the column, never its arguments,
-which can carry values).
+which can carry values). A metric also carries its type code and what it reads
+in which role (a ratio's numerator and denominator, a simple metric's measure
+and the semantic model holding it), by name and node id only: never its
+expression, a filter, an alias, its label or its description, each of which can
+hold a literal.
 
 With a plan, each node is ``edited``, ``reached`` or ``outside``, and each
 edited and reached node carries one evidence entry per check that applies to
@@ -30,6 +34,7 @@ JSON schema shipped beside the package, :func:`schema`.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -49,11 +54,15 @@ if TYPE_CHECKING:
     from ..values_free import ResultMode
     from .results import LineageResult
 
-#: The envelope's name and version. A change to a field's meaning moves the
-#: version; an added optional field does not.
+#: The envelope's name and version. Version 2 grows only by addition: a new
+#: optional field at any level, or a new value of any code, so its schema
+#: accepts keys and codes it does not list and a consumer ignores them. A
+#: removal, a rename or a change of meaning moves the version. Version 1 was
+#: closed, so an added field broke a consumer holding its schema; its file stays
+#: shipped, as released, for payloads from before version 2.
 SCHEMA = "dex.explore.lineage"
-SCHEMA_VERSION = 1
-SCHEMA_RESOURCE = "explore-lineage.v1.json"
+SCHEMA_VERSION = 2
+SCHEMA_RESOURCE = "explore-lineage.v{version}.json"
 
 #: The node kinds lineage draws, in the order they are listed.
 KINDS = ("source", "seed", "snapshot", "model", "semantic_model", "metric")
@@ -64,7 +73,10 @@ BUILT_KINDS = frozenset({"seed", "snapshot", "model"})
 NODE_CAP = 200
 EDGE_CAP = 400
 TEST_CAP = 12
+COLUMN_CAP = 12
 PII_CAP = 12
+MEMBER_CAP = 12
+MEMBERS = (("entities", "type"), ("dimensions", "type"), ("measures", "agg"))
 
 #: dbt statuses that mean a node was built, and those that mean it was not run.
 BUILT_STATUSES = frozenset({"success", "pass", "warn"})
@@ -77,6 +89,7 @@ VERDICTS = frozenset({"equivalent", "as_expected", "different", "unexpected"})
 REASON_CODES = (
     "not_compared",
     "plan_unapplied",
+    "build_not_bound",
     "no_build_after_apply",
     "never_built",
     "execution_time_unknown",
@@ -123,11 +136,53 @@ class LineageGraph:
     dangling: int = 0
 
 
-def schema() -> dict[str, Any]:
-    """The published JSON schema of the ``explore lineage`` payload (``data``)."""
+def schema(version: int = SCHEMA_VERSION) -> dict[str, Any]:
+    """The published JSON schema of the ``explore lineage`` payload (``data``).
 
-    text = resources.files("exmergo_dex_core.schemas").joinpath(SCHEMA_RESOURCE)
+    ``version`` 1 is the closed schema releases before version 2 validated
+    against, kept as released.
+    """
+
+    if version not in (1, SCHEMA_VERSION):
+        raise ValueError(f"no explore lineage schema version {version!r}")
+    resource = SCHEMA_RESOURCE.format(version=version)
+    text = resources.files("exmergo_dex_core.schemas").joinpath(resource)
     return json.loads(text.read_text(encoding="utf-8"))
+
+
+def strict_schema() -> dict[str, Any]:
+    """The current schema closed at every level, for Dex's own tests.
+
+    The published schema accepts keys and codes it does not list, so it cannot
+    catch a misspelt field or an unlisted code in Dex's own output. This one
+    can: every object that lists its properties accepts no other, and every
+    code takes only its known values. Not published, and never a consumer's
+    contract.
+    """
+
+    def close(node: Any) -> Any:
+        if isinstance(node, list):
+            return [close(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        closed = {key: close(value) for key, value in node.items()}
+        kinds = closed.get("type")
+        is_object = kinds == "object" or (isinstance(kinds, list) and "object" in kinds)
+        if is_object and "properties" in closed:
+            closed.setdefault("additionalProperties", False)
+        known = closed.get("anyOf")
+        if (
+            isinstance(known, list)
+            and len(known) == 2
+            and isinstance(known[0], dict)
+            and set(known[0]) == {"enum"}
+            and known[1] == {"type": "string"}
+        ):
+            del closed["anyOf"]
+            closed["enum"] = known[0]["enum"]
+        return closed
+
+    return close(schema())
 
 
 def _kind(resource_type: Any) -> str | None:
@@ -221,10 +276,23 @@ def read_graph(manifest: Mapping[str, Any]) -> LineageGraph:
     return graph
 
 
+def _test_thresholds(test: Mapping[str, Any], severity: str) -> list[str]:
+    """Report only setting names. dbt skips error_if for warning tests."""
+    config = test.get("config") or {}
+    settings = ("warn_if",) if severity == "warn" else ("warn_if", "error_if")
+    thresholds = []
+    for setting in settings:
+        expression = config.get(setting)
+        # dbt manifests spell the default both "!= 0" and "!=0".
+        if isinstance(expression, str) and "".join(expression.split()) != "!=0":
+            thresholds.append(setting)
+    return thresholds
+
+
 def _attached_tests(
     manifest: Mapping[str, Any], graph: LineageGraph
 ) -> dict[str, list[dict[str, Any]]]:
-    """Each node's tests, as ``{kind, test, column}``, in one pass over the tests."""
+    """Attach tests with their names, columns and configured severities."""
 
     from ..dbt_tests import (
         data_test_kind,
@@ -233,6 +301,7 @@ def _attached_tests(
         generic_test_targets,
         test_enabled,
         test_reads,
+        test_severity,
     )
 
     attached: dict[str, list[dict[str, Any]]] = {}
@@ -261,6 +330,9 @@ def _attached_tests(
                 "test": str(test.get("name") or ""),
                 "column": None,
             }
+        severity = test_severity(dict(test))
+        item["severity"] = severity
+        item["thresholds"] = _test_thresholds(test, severity)
         for target in targets:
             if target in graph.nodes:
                 attached.setdefault(target, []).append(item)
@@ -273,15 +345,27 @@ def _attached_tests(
             if isinstance(unit.get("depends_on"), Mapping)
             else {}
         )
-        item = {"kind": "unit", "test": str(unit.get("name") or ""), "column": None}
+        item = {
+            "kind": "unit",
+            "test": str(unit.get("name") or ""),
+            "column": None,
+            "severity": None,
+            "thresholds": None,
+        }
         for target in depends.get("nodes") or ():
             if target in graph.nodes and graph.nodes[target].kind == "model":
                 attached.setdefault(str(target), []).append(item)
                 break
     for unique_id, node in graph.nodes.items():
-        if node.kind == "source" and freshness_policy(node.raw):
+        if node.kind == "source" and (policy := freshness_policy(node.raw)):
             attached.setdefault(unique_id, []).append(
-                {"kind": "freshness", "test": "freshness", "column": None}
+                {
+                    "kind": "freshness",
+                    "test": "freshness",
+                    "column": None,
+                    "severity": policy,
+                    "thresholds": None,
+                }
             )
     for items in attached.values():
         items.sort(key=lambda item: (item["kind"], item["test"], item["column"] or ""))
@@ -326,7 +410,12 @@ def _project_pii(node: LineageNode) -> dict[str, dict[str, Any]]:
         meta = entry_meta(dict(column))
         if not says_pii(meta):
             continue
-        name = str(column.get("name") or key)
+        name = column.get("name")
+        if not isinstance(name, str) or not name.strip():
+            # Keep the mark under the manifest key without echoing malformed metadata.
+            name = key
+        if not isinstance(name, str) or not name.strip():
+            continue
         category = meta.get(PII_CATEGORY)
         found[name.lower()] = {
             "column": name,
@@ -375,6 +464,205 @@ def _pii(node: LineageNode, cache: DexCache | None) -> list[dict[str, Any]]:
         else:
             merged[key] = flag
     return [merged[key] for key in sorted(merged)]
+
+
+# --- metric composition ----------------------------------------------------
+
+#: The metric types whose inputs lineage reads, as dbt spells them.
+METRIC_TYPES = ("simple", "ratio", "derived", "cumulative", "conversion")
+#: What an input is to its metric.
+METRIC_INPUT_ROLES = (
+    "measure",
+    "numerator",
+    "denominator",
+    "input",
+    "base",
+    "conversion",
+    "aggregation",
+)
+#: What an input names: a measure (held by a semantic model), a metric, or the
+#: semantic model a measure-less (dbt 1.12 YAML) simple metric aggregates over.
+METRIC_INPUT_KINDS = ("measure", "metric", "semantic_model")
+#: Why an input's ``node`` is ``null``.
+METRIC_INPUT_REASON_CODES = (
+    "not_in_manifest",
+    "not_a_parent",
+    "ambiguous",
+    "unreadable",
+)
+
+
+#: A type code as dbt writes one: anything else in the field is not echoed,
+#: since a malformed artifact could put any text there.
+_TYPE_CODE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
+
+def _type_code(value: Any) -> str | None:
+    """The metric's type code, or ``None`` when the field holds none."""
+
+    if not isinstance(value, str):
+        return None
+    code = value.strip().lower()
+    return code if _TYPE_CODE.fullmatch(code) else None
+
+
+def _named(value: Any) -> str | None:
+    """An input's name, from a bare string or a ``{name: ...}`` reference."""
+
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, Mapping) and isinstance(value.get("name"), str):
+        return value["name"] or None
+    return None
+
+
+def _metric_slots(
+    node: LineageNode,
+) -> tuple[str | None, list[tuple[str, str, Any]]] | None:
+    """The metric's type code and its ``(role, kind, reference)`` input slots.
+
+    Only the slot's name is ever read from a reference: its filter, alias and
+    offset can carry literals and stay out. ``None`` for a type lineage does
+    not read.
+    """
+
+    metric_type = _type_code(node.raw.get("type"))
+    params = node.raw.get("type_params")
+    params = params if isinstance(params, Mapping) else {}
+
+    def present(value: Any) -> bool:
+        return value is not None and value != ""
+
+    slots: list[tuple[str, str, Any]] = []
+    if metric_type in ("simple", "cumulative"):
+        aggregation = params.get("metric_aggregation_params")
+        cumulative = params.get("cumulative_type_params")
+        if present(params.get("measure")):
+            slots.append(("measure", "measure", params.get("measure")))
+        elif (
+            metric_type == "cumulative"
+            and isinstance(cumulative, Mapping)
+            and (present(cumulative.get("metric")))
+        ):
+            slots.append(("input", "metric", cumulative.get("metric")))
+        elif isinstance(aggregation, Mapping) and present(
+            aggregation.get("semantic_model")
+        ):
+            slots.append(
+                ("aggregation", "semantic_model", aggregation.get("semantic_model"))
+            )
+    elif metric_type == "ratio":
+        slots.extend(
+            (role, "metric", params.get(role))
+            for role in ("numerator", "denominator")
+            if present(params.get(role))
+        )
+    elif metric_type == "derived":
+        # A collection that is not a list is one unreadable input, never
+        # iterated: a string would read as one input per character.
+        items = params.get("metrics")
+        # Absent is no input; anything supplied that is not a list, falsy or
+        # not, is one unreadable input.
+        items = items if isinstance(items, list) else ([] if items is None else [None])
+        slots.extend(("input", "metric", item) for item in items)
+    elif metric_type == "conversion":
+        conversion = params.get("conversion_type_params")
+        conversion = conversion if isinstance(conversion, Mapping) else {}
+        for role in ("base", "conversion"):
+            if present(conversion.get(f"{role}_measure")):
+                slots.append((role, "measure", conversion.get(f"{role}_measure")))
+            elif present(conversion.get(f"{role}_metric")):
+                slots.append((role, "metric", conversion.get(f"{role}_metric")))
+    else:
+        return None
+    return metric_type, slots
+
+
+def _measure_names(node: LineageNode) -> set[str]:
+    measures = node.raw.get("measures")
+    if not isinstance(measures, list):
+        return set()
+    return {
+        str(measure["name"])
+        for measure in measures
+        if isinstance(measure, Mapping) and isinstance(measure.get("name"), str)
+    }
+
+
+@dataclass
+class MetricIndex:
+    """What resolving a metric's inputs reads, built once per graph."""
+
+    #: Names of the drawn nodes of each kind, and the measures each semantic
+    #: model holds, so an input absent from the parents can be told apart from
+    #: one absent from the manifest.
+    names: dict[str, set[str]]
+    measures: dict[str, set[str]]
+
+    @classmethod
+    def of(cls, graph: LineageGraph) -> MetricIndex:
+        names: dict[str, set[str]] = {"metric": set(), "semantic_model": set()}
+        measures: dict[str, set[str]] = {}
+        for uid, node in graph.nodes.items():
+            if node.kind in names:
+                names[node.kind].add(node.name)
+            if node.kind == "semantic_model":
+                measures[uid] = _measure_names(node)
+        return cls(names=names, measures=measures)
+
+    def anywhere(self, kind: str, name: str) -> bool:
+        if kind == "measure":
+            return any(name in held for held in self.measures.values())
+        return name in self.names.get(kind, set())
+
+
+def _metric(
+    node: LineageNode, graph: LineageGraph, index: MetricIndex
+) -> dict[str, Any] | None:
+    """A metric's type code and what it reads in which role; ``None`` elsewhere.
+
+    Each input resolves only among the metric's own manifest parents, so a
+    resolved ``node`` is always the source of a ``metric_input`` edge in the
+    manifest's graph. The payload draws that edge only when the selection and
+    the edge cap keep both ends: the id still names the parent when they do not.
+    One that does not resolve is listed with ``node: null`` and a reason code,
+    never left out and never matched by a guess.
+    """
+
+    if node.kind != "metric":
+        return None
+    read = _metric_slots(node)
+    if read is None:
+        return {"type": _type_code(node.raw.get("type")), "inputs": []}
+    metric_type, slots = read
+    parents = [graph.nodes[uid] for uid in graph.parents.get(node.id, ())]
+    inputs: list[dict[str, Any]] = []
+    for role, kind, reference in slots:
+        name = _named(reference)
+        entry: dict[str, Any] = {"role": role, "kind": kind, "name": name, "node": None}
+        if name is None:
+            entry["reason_code"] = "unreadable"
+            inputs.append(entry)
+            continue
+        if kind == "measure":
+            found = [
+                p.id
+                for p in parents
+                if p.kind == "semantic_model" and name in index.measures.get(p.id, ())
+            ]
+        else:
+            found = [p.id for p in parents if p.kind == kind and p.name == name]
+        if len(found) == 1:
+            entry["node"] = found[0]
+        elif found:
+            # Two parents answer to the name: neither is picked.
+            entry["reason_code"] = "ambiguous"
+        else:
+            entry["reason_code"] = (
+                "not_a_parent" if index.anywhere(kind, name) else "not_in_manifest"
+            )
+        inputs.append(entry)
+    return {"type": metric_type, "inputs": inputs}
 
 
 # --- the plan overlay ------------------------------------------------------
@@ -456,7 +744,9 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def _verified_invocations(runs: Iterable[Any], plan_id: str) -> dict[str, set[str]]:
+def _verified_invocations(
+    runs: Iterable[Any], plan_id: str, document_digest: str | None = None
+) -> dict[str, set[str]]:
     """Per invocation, the models a ``--verify --for-plan`` sweep of the plan judged."""
 
     from ..transform.finding_attribution import _read
@@ -466,8 +756,15 @@ def _verified_invocations(runs: Iterable[Any], plan_id: str) -> dict[str, set[st
     for directory in directories:
         if directory is None:
             continue
+        if document_digest and directory.name == "cold":
+            directory = directory.parent
         for sweep in _read(Path(directory)):
-            if sweep.get("plan_id") == plan_id and sweep.get("invocation_id"):
+            matches = (
+                sweep.get("document_digest") == document_digest
+                if document_digest
+                else sweep.get("plan_id") == plan_id
+            )
+            if matches and sweep.get("invocation_id"):
                 found.setdefault(str(sweep["invocation_id"]), set()).update(
                     str(model) for model in sweep.get("scope") or ()
                 )
@@ -482,6 +779,7 @@ def plan_overlay(
     edits: Sequence[Any],
     stored: Any | None,
     project_dir: Path | None,
+    document_digest: str | None = None,
 ) -> PlanOverlay:
     """Mark each node edited, reached or outside, with its evidence.
 
@@ -561,12 +859,20 @@ def plan_overlay(
     builds: dict[str, tuple[dict, Any]] = {}
     verified: dict[str, set[str]] = {}
     notes: list[str] = []
-    if stored is not None and applied_at is not None and project_dir is not None:
+    attempts: dict[Path, dict[str, dict[str, Any]]] = {}
+    if (document_digest or applied_at is not None) and project_dir is not None:
         from ..maintain.verify import node_results
 
         results = node_results(project_dir, manifest=dict(manifest))
         builds = results.nodes
-        verified = _verified_invocations(results.runs, plan_id)
+        verified = _verified_invocations(results.runs, plan_id, document_digest)
+        if document_digest:
+            from ..transform.node_record import document_attempts
+
+            attempts = {
+                directory: document_attempts(directory, document_digest)
+                for directory in {run.directory for run in results.runs}
+            }
 
     label_count: dict[str, int] = {}
     for node in graph.nodes.values():
@@ -610,15 +916,14 @@ def plan_overlay(
                 builds,
                 verified,
                 label_unique=node.label in unique_labels,
+                attempts=attempts if document_digest else None,
             )
         )
         evidence[uid] = entries
     if stored is None:
         notes.append(
-            "the plan was read from a document, which carries its edits and no "
-            "evidence: every comparison and build reads unchecked, "
-            "`evidence_not_in_document`; run the command with the plan id where "
-            "the plan store is"
+            "the document carries no apply timestamp or comparisons. "
+            "Build evidence requires a matching document digest and dbt invocation."
         )
     return PlanOverlay(
         plan_id=plan_id,
@@ -714,15 +1019,16 @@ def _build_entry(
     verified: Mapping[str, set[str]],
     *,
     label_unique: bool = True,
+    attempts: Mapping[Path, dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     base = {"check": "build"}
     if node.kind not in BUILT_KINDS:
         return {**base, "state": "unchecked", "reason_code": "not_built_by_dbt"}
     if node.materialization == "ephemeral":
         return {**base, "state": "unchecked", "reason_code": "ephemeral"}
-    if stored is None:
+    if stored is None and attempts is None:
         return {**base, "state": "unchecked", "reason_code": "evidence_not_in_document"}
-    if applied_at is None:
+    if applied_at is None and attempts is None:
         return {**base, "state": "unchecked", "reason_code": "plan_unapplied"}
     found = builds.get(node.id)
     if found is None:
@@ -731,15 +1037,39 @@ def _build_entry(
     # The node's own execution, not the run's artifact stamp, which dbt writes
     # when the whole invocation ends: a node run before the apply, in an
     # invocation that finished after it, built the prior state.
-    # With no node timing (Dex's own node record keeps none), nothing shows the
+    # With no node timing, nothing shows the
     # node ran after the apply, so it is not read as built.
     finished = _execution_end(row)
+    status = str(row.get("status") or "unknown").lower()
+    if attempts is not None:
+        record = attempts.get(run.directory, {}).get(node.id, {})
+        applied_at = _parse_time(record.get("checked_at"))
+        if (
+            not run.invocation_id
+            or record.get("invocation_id") != run.invocation_id
+            or record.get("generated_at") != (run.generated_at or None)
+            or record.get("status") != status
+            or applied_at is None
+        ):
+            return {**base, "state": "unchecked", "reason_code": "build_not_bound"}
+        if run.source == "dex_record":
+            finished = record.get("completed_at")
+        # A skipped child may never enter execute. Its invocation proves the
+        # skip, but cannot substitute for execution timing on a success.
+        if not finished and status not in BUILT_STATUSES:
+            return {
+                **base,
+                "state": "unchecked",
+                "reason_code": "skipped"
+                if status in SKIPPED_STATUSES
+                else "build_failed",
+                "result": status,
+            }
     ran_at = _parse_time(finished)
-    if ran_at is None:
+    if ran_at is None or applied_at is None:
         return {**base, "state": "unchecked", "reason_code": "execution_time_unknown"}
     if ran_at <= applied_at:
         return {**base, "state": "unchecked", "reason_code": "no_build_after_apply"}
-    status = str(row.get("status") or "unknown").lower()
     invocation = getattr(run, "invocation_id", None)
     if status in SKIPPED_STATUSES:
         return {
@@ -886,6 +1216,7 @@ class PlanInput:
     edits: list[Any]
     stored: Any | None = None
     project_dir: Path | None = None
+    document_digest: str | None = None
 
 
 def lineage(
@@ -928,7 +1259,9 @@ def lineage(
 
         document = verify_plan_document(for_plan_document)
         _same_project(engine, document.project_dir, project_dir, document.plan_id)
-        plan = PlanInput(document.plan_id, list(document.edits), None, project_dir)
+        plan = PlanInput(
+            document.plan_id, list(document.edits), None, project_dir, document.digest
+        )
     notes: list[str] = []
     cache = _readable_cache(engine, notes)
     result = compose(
@@ -1028,6 +1361,54 @@ def _request(
     return selectors, terms, up, down
 
 
+def _declared_columns(
+    node: LineageNode, full: bool
+) -> tuple[dict[str, Any] | None, int, int]:
+    """Return the manifest inventory, number omitted and number unreadable."""
+    if node.kind not in BUILT_KINDS and node.kind != "source":
+        return None, 0, 0
+    raw = node.raw.get("columns", {})
+    if not isinstance(raw, Mapping):
+        return {"count": 0, "items": []}, 0, 1
+    names: dict[str, None] = {}
+    unreadable = 0
+    for key, entry in raw.items():
+        name = entry.get("name", key) if isinstance(entry, Mapping) else None
+        if not isinstance(name, str) or not name.strip():
+            unreadable += 1
+            continue
+        names[name] = None
+    items = list(names)
+    if not full:
+        items = items[:COLUMN_CAP]
+    return {"count": len(names), "items": items}, len(names) - len(items), unreadable
+
+
+def _members(raw: Any, code: str, full: bool) -> tuple[list[dict[str, str]], int, int]:
+    """Project names and codes, counting capped and malformed entries separately."""
+    if not isinstance(raw, list):
+        return [], 0, 1
+    shown = []
+    elided = unreadable = 0
+    for item in raw:
+        if not isinstance(item, Mapping):
+            unreadable += 1
+            continue
+        name, value = item.get("name"), item.get(code)
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(value, str)
+            or not value.strip()
+        ):
+            unreadable += 1
+        elif full or len(shown) < MEMBER_CAP:
+            shown.append({"name": name, code: value})
+        else:
+            elided += 1
+    return shown, elided, unreadable
+
+
 def compose(
     manifest: Mapping[str, Any],
     *,
@@ -1056,6 +1437,17 @@ def compose(
     notes: list[str] = []
     warnings: list[str] = []
 
+    warning_codes: list[dict[str, Any]] = []
+
+    def warn(
+        code: str, message: str, *, leaves_out: bool, count: int | None = None
+    ) -> None:
+        entry: dict[str, Any] = {"code": code, "leaves_out": leaves_out}
+        if count is not None:
+            entry["count"] = count
+        warnings.append(message)
+        warning_codes.append(entry)
+
     if terms:
         selected, unmatched = select_mod.evaluate(
             terms, graph.nodes, graph.parents, graph.children
@@ -1065,10 +1457,12 @@ def compose(
             included |= select_mod.walk(selected, graph.parents, up)
         if down is not None:
             included |= select_mod.walk(selected, graph.children, down)
-        warnings.extend(
-            f"the selector `{part}` matched no node in the manifest"
-            for part in unmatched
-        )
+        for part in unmatched:
+            warn(
+                "selector_unmatched",
+                f"the selector `{part}` matched no node in the manifest",
+                leaves_out=False,
+            )
     else:
         selected, unmatched = set(), []
         included = set(graph.nodes)
@@ -1082,28 +1476,27 @@ def compose(
             edits=plan.edits,
             stored=plan.stored,
             project_dir=plan.project_dir,
+            document_digest=plan.document_digest,
         )
         notes.extend(overlay.notes)
         if overlay.unplaced:
-            warnings.append(
+            warn(
+                "plan_files_unplaced",
                 f"{len(overlay.unplaced)} file(s) the plan writes have no node in the "
                 "manifest yet (a model it creates, or a manifest older than the "
                 "plan): they are listed under plan.unplaced, not drawn; run `dbt "
-                "parse` after applying the plan to place them"
-            )
-        if any(
-            node.raw.get("version") not in (None, "") for node in graph.nodes.values()
-        ):
-            notes.append(
-                "reached nodes are read from the manifest's graph, which follows "
-                "model versions; `transform plan`'s change_scope.downstream does not "
-                "yet, so the two can differ on this project"
+                "parse` after applying the plan to place them",
+                leaves_out=True,
+                count=len(overlay.unplaced),
             )
 
     if newer_files:
-        warnings.append(
+        warn(
+            "manifest_stale",
             f"{newer_files} project file(s) changed after the manifest was written, "
-            "so the graph may be out of date: run `dbt parse` to refresh it"
+            "so the graph may be out of date: run `dbt parse` to refresh it",
+            leaves_out=True,
+            count=newer_files,
         )
     if graph.dangling:
         notes.append(
@@ -1127,14 +1520,24 @@ def compose(
 
     nodes_out: list[dict[str, Any]] = []
     elided_tests = elided_pii = 0
+    elided_columns = unreadable_columns = 0
+    metric_index = MetricIndex.of(graph)
+    unresolved_inputs = 0
+    unread_types: set[str] = set()
+    cuts = {collection: 0 for collection, _ in MEMBERS}
+    unreadable = 0
     for uid in kept:
         node = graph.nodes[uid]
+        columns, omitted, invalid = _declared_columns(node, full)
+        elided_columns += omitted
+        unreadable_columns += invalid
         tests = graph.tests.get(uid, [])
         pii = _pii(node, cache)
         shown_tests = tests if full else tests[:TEST_CAP]
         shown_pii = pii if full else pii[:PII_CAP]
         elided_tests += len(tests) - len(shown_tests)
         elided_pii += len(pii) - len(shown_pii)
+        metric = _metric(node, graph, metric_index)
         record: dict[str, Any] = {
             "id": uid,
             "label": node.label,
@@ -1146,15 +1549,54 @@ def compose(
             "grain": _grain(node),
             "population": _population(node),
             "pii": shown_pii,
+            "columns": columns,
             "tests": {"count": len(tests), "items": shown_tests},
+            "metric": metric,
         }
+        if metric is not None:
+            unresolved_inputs += sum(1 for i in metric["inputs"] if i["node"] is None)
+            if metric["type"] not in METRIC_TYPES:
+                unread_types.add(f"`{metric['type']}`" if metric["type"] else "none")
         if overlay is not None:
             role = overlay.roles.get(uid, "outside")
             plan_record: dict[str, Any] = {"role": role}
             if role != "outside":
                 plan_record["evidence"] = overlay.evidence.get(uid, [])
             record["plan"] = plan_record
+        for collection, code in MEMBERS:
+            record[collection] = None
+            if node.kind == "semantic_model":
+                record[collection], cut, bad = _members(
+                    node.raw.get(collection, []), code, full
+                )
+                cuts[collection] += cut
+                unreadable += bad
         nodes_out.append(record)
+
+    notes.append(
+        "Column lists cover only dbt manifest declarations. A relation may have "
+        "additional columns in the warehouse."
+    )
+    if unreadable_columns:
+        warn(
+            "column_entries_unreadable",
+            f"Skipped {unreadable_columns} unreadable column entries or collections",
+            leaves_out=True,
+            count=unreadable_columns,
+        )
+    for collection, count in cuts.items():
+        if count:
+            notes.append(
+                f"{count} {collection} past the cap of {MEMBER_CAP} per semantic model "
+                "were left out. --full lists them all"
+            )
+    if unreadable:
+        warn(
+            "semantic_model_entries_unreadable",
+            f"Skipped {unreadable} unreadable semantic model entries or collections",
+            leaves_out=True,
+            count=unreadable,
+        )
 
     edges = [
         {"from": parent, "to": child, "kind": kind}
@@ -1168,11 +1610,27 @@ def compose(
     for count, what in (
         (elided_nodes, f"node(s) past the cap of {NODE_CAP}"),
         (elided_edges, f"edge(s) past the cap of {EDGE_CAP}"),
+        (elided_columns, f"declared column(s) past the cap of {COLUMN_CAP} per node"),
         (elided_tests, f"test(s) past the cap of {TEST_CAP} per node"),
         (elided_pii, f"PII flag(s) past the cap of {PII_CAP} per node"),
     ):
         if count:
             notes.append(f"{count} {what} were left out; --full lists them all")
+    if unresolved_inputs:
+        warn(
+            "metric_inputs_unplaced",
+            f"{unresolved_inputs} metric input(s) name no node lineage could place "
+            "among the metric's parents: each is listed under metric.inputs with "
+            "node null and its reason_code",
+            leaves_out=False,
+            count=unresolved_inputs,
+        )
+    if unread_types:
+        notes.append(
+            "lineage does not read the inputs of a metric of type "
+            + ", ".join(sorted(unread_types))
+            + ", so its metric.inputs is empty; its edges are still drawn"
+        )
     notes.append(
         "tests, exposures, analyses and disabled nodes are not drawn; each test "
         "is listed on the node it tests"
@@ -1203,19 +1661,28 @@ def compose(
         edge_count=len(edges_shown),
         elided_node_count=elided_nodes,
         elided_edge_count=elided_edges,
+        elided_column_count=elided_columns,
         elided_test_count=elided_tests,
+        elided_entity_count=cuts["entities"],
+        elided_dimension_count=cuts["dimensions"],
+        elided_measure_count=cuts["measures"],
         elided_pii_count=elided_pii,
         schedule=dict(SCHEDULE_NOT_READ),
         plan=overlay.summary() if overlay is not None else None,
         full=full,
         notes=notes,
         warnings=warnings,
+        warning_codes=warning_codes,
         result_mode=mode,
     )
 
 
 __all__ = [
     "KINDS",
+    "METRIC_INPUT_KINDS",
+    "METRIC_INPUT_REASON_CODES",
+    "METRIC_INPUT_ROLES",
+    "METRIC_TYPES",
     "REASON_CODES",
     "SCHEMA",
     "SCHEMA_VERSION",
@@ -1229,4 +1696,5 @@ __all__ = [
     "plan_overlay",
     "read_graph",
     "schema",
+    "strict_schema",
 ]

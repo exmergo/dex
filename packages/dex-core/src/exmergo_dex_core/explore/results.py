@@ -464,6 +464,7 @@ class LineageResult(Result):
 
     always_reports_notes: ClassVar[bool] = True
 
+    warning_codes: list[dict[str, Any]] = Field(default_factory=list)
     schema_name: str = ""
     schema_version: int = 0
     manifest: dict[str, Any] = Field(default_factory=dict)
@@ -474,7 +475,11 @@ class LineageResult(Result):
     edge_count: int = 0
     elided_node_count: int = 0
     elided_edge_count: int = 0
+    elided_column_count: int = 0
     elided_test_count: int = 0
+    elided_entity_count: int = 0
+    elided_dimension_count: int = 0
+    elided_measure_count: int = 0
     elided_pii_count: int = 0
     schedule: dict[str, Any] = Field(default_factory=dict)
     #: The plan's summary; ``None`` (and absent from the payload) with no plan.
@@ -483,6 +488,7 @@ class LineageResult(Result):
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
+            "warning_codes": [dict(entry) for entry in self.warning_codes],
             "schema": self.schema_name,
             "schema_version": self.schema_version,
             "manifest": dict(self.manifest),
@@ -493,7 +499,11 @@ class LineageResult(Result):
             "edge_count": self.edge_count,
             "elided_node_count": self.elided_node_count,
             "elided_edge_count": self.elided_edge_count,
+            "elided_column_count": self.elided_column_count,
             "elided_test_count": self.elided_test_count,
+            "elided_entity_count": self.elided_entity_count,
+            "elided_dimension_count": self.elided_dimension_count,
+            "elided_measure_count": self.elided_measure_count,
             "elided_pii_count": self.elided_pii_count,
             "schedule": dict(self.schedule),
             "full": self.full,

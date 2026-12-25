@@ -177,7 +177,13 @@ def test_the_layer_is_an_edit_target(tmp_path):
     layered(tmp_path)
     layer = MetricViewSemanticLayer(tmp_path, [ORDERS_FILE, CUSTOMERS_FILE])
     assert isinstance(layer, SemanticEditTarget)
-    assert layer.semantic_editing_surface() == [ORDERS_FILE, CUSTOMERS_FILE]
+    # Each view, and the companion Dex annotates its metrics in.
+    assert layer.semantic_editing_surface() == [
+        ORDERS_FILE,
+        CUSTOMERS_FILE,
+        "views/orders.dex.yaml",
+        "views/customers.dex.yaml",
+    ]
 
 
 # --- define, update, plan --------------------------------------------------------
@@ -532,3 +538,101 @@ def test_apply_keeps_the_file_mode(tmp_path):
     )
     assert result.written == [ORDERS_FILE]
     assert target.stat().st_mode & 0o777 == 0o644
+
+
+# --- a metric's declared limit, in the companion file (#2055) ----------------------
+
+BESIDE = "views/orders.dex.yaml"
+LIMITED = """\
+version: 1
+metrics:
+  # the board's threshold
+  orders.revenue:
+    limit: {min: 1, period: {grain: month}, time: orders.status}
+"""
+
+
+def test_a_limit_is_planned_beside_its_view_and_listed(tmp_path, capsys, no_warehouse):
+    layered(tmp_path)
+    before = read(tmp_path, ORDERS_FILE)
+    rc, envelope = plan(capsys, tmp_path, "update", {BESIDE: LIMITED})
+    assert rc == 0, envelope["errors"]
+    assert envelope["data"]["updated"] == ["orders.revenue"]
+    rc, applied = run(
+        capsys, tmp_path, "transform", "apply", envelope["data"]["plan_id"]
+    )
+    assert rc == 0, applied["errors"]
+    # The bytes land as authored, and the view itself is untouched.
+    assert read(tmp_path, BESIDE) == LIMITED
+    assert read(tmp_path, ORDERS_FILE) == before
+
+    rc, listed = run(capsys, tmp_path, "explore", "semantic", "list")
+    metrics = {m["name"]: m for m in listed["data"]["metrics"]}
+    annotations = metrics["orders.revenue"]["annotations"]
+    assert annotations["source"] == {"kind": "companion_file", "path": BESIDE}
+    assert annotations["limit"]["min"] == 1
+    assert annotations["limit"]["time"] == "orders.status"
+
+
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        (LIMITED.replace("grain: month", "grain: moon"), "grain"),
+        (LIMITED.replace("orders.revenue:", "orders.revenue_gone:"), "is no metric of"),
+    ],
+)
+def test_a_plan_refuses_a_limit_it_could_not_check(tmp_path, capsys, text, said):
+    layered(tmp_path)
+    rc, envelope = plan(capsys, tmp_path, "plan", {BESIDE: text})
+    assert rc == 1
+    assert said in errors(envelope)
+    assert not (tmp_path / BESIDE).exists()
+
+
+def test_dropping_a_metric_that_carries_a_limit_is_refused(tmp_path, capsys):
+    layered(tmp_path)
+    put(tmp_path, BESIDE, LIMITED)
+    without = read(tmp_path, ORDERS_FILE).replace("name: revenue\n", "name: renamed\n")
+    rc, envelope = plan(capsys, tmp_path, "update", {ORDERS_FILE: without})
+    assert rc == 1
+    assert "'orders.revenue' is no metric of" in errors(envelope)
+    # Moving the limit with it is one plan.
+    moved = LIMITED.replace("orders.revenue:", "orders.renamed:")
+    rc, envelope = plan(
+        capsys, tmp_path, "update", {ORDERS_FILE: without, BESIDE: moved}
+    )
+    assert rc == 0, envelope["errors"]
+
+
+def test_a_changed_limit_changes_the_metrics_fingerprint(tmp_path):
+    layered(tmp_path)
+
+    def fingerprint():
+        layer = MetricViewSemanticLayer(tmp_path, [ORDERS_FILE, CUSTOMERS_FILE])
+        return {m.name: m for m in layer.semantic_layer().metrics}["orders.revenue"]
+
+    bare = fingerprint()
+    put(tmp_path, BESIDE, LIMITED)
+    limited = fingerprint()
+    put(tmp_path, BESIDE, LIMITED.replace("min: 1", "min: 2"))
+    assert bare.annotations is None
+    assert limited.annotations["limit"]["min"] == 1
+    assert len({bare.content_sha256, limited.content_sha256}) == 2
+    assert fingerprint().content_sha256 != limited.content_sha256
+    (tmp_path / BESIDE).unlink()
+    assert fingerprint() == bare
+
+
+def test_a_companion_is_never_configured_as_a_view(tmp_path, capsys):
+    layered(tmp_path, BESIDE)
+    rc, envelope = run(capsys, tmp_path, "explore", "semantic", "list")
+    assert rc == 1
+    assert "companion file" in errors(envelope)
+
+
+def test_emptying_a_view_does_not_strand_its_limits(tmp_path, capsys):
+    layered(tmp_path)
+    put(tmp_path, BESIDE, LIMITED)
+    rc, envelope = plan(capsys, tmp_path, "update", {ORDERS_FILE: ""})
+    assert rc == 1
+    assert "is no metric of" in errors(envelope)
