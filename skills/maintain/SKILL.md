@@ -540,8 +540,9 @@ Where the project has a `dex_schedule.yml`, a schedule step
 plan` command and its `edits` payload: hand both to the transform workflow,
 which pipes the payload to `--edits-file -`; `schedule_after_arrival` names
 the entry and leaves the new time to the person. For a confirmed seed-parent
-cause, relay the job order in `order_parent_before_child` and read the incident
-again. A seed has no schedule entry, so there is no edit.
+cause, relay the job order in `order_parent_before_child`. A seed has no
+schedule entry, so there is no edit. Wait for the seed load, the child rebuild
+and a new test result in that order before reading the incident again.
 `snapshots.series: none` means no baseline was committed, so a
 confirmed cause is present now and when it entered the break is unseen. Pass
 any `transform` plan in `next_steps` to the transform workflow. Diagnosis

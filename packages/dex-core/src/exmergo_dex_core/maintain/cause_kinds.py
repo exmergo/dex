@@ -262,6 +262,28 @@ def _macro_package(uid: str) -> str | None:
     return parts[1] if len(parts) >= 3 and parts[0] == "macro" else None
 
 
+def stored_pairs(
+    pairs: Iterable[tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    """Keep model checks first when space runs out, preserving encounter order."""
+    unique = tuple(dict.fromkeys(pairs))
+    if len(unique) <= MAX_PAIRS:
+        return unique
+
+    models = sum(parent.startswith("model.") for _, parent in unique)
+    seed_slots = MAX_PAIRS - models
+    kept = []
+    for pair in unique:
+        if pair[1].startswith("seed."):
+            if seed_slots <= 0:
+                continue
+            seed_slots -= 1
+        kept.append(pair)
+        if len(kept) == MAX_PAIRS:
+            break
+    return tuple(kept)
+
+
 def lineage(
     manifest: Mapping[str, Any],
     test: str,
@@ -434,7 +456,7 @@ def lineage(
         sources=tuple(found_sources),
         files={path: tuple(dict.fromkeys(uids)) for path, uids in files.items()},
         packages=tuple(dict.fromkeys(p for p in packages if p)),
-        pairs=tuple(dict.fromkeys(pairs))[:MAX_PAIRS],
+        pairs=stored_pairs(pairs),
         live_pairs=tuple(dict.fromkeys(live_pairs))[:MAX_PAIRS],
         live_children=live_children,
         code=tuple(code),
@@ -1577,6 +1599,7 @@ __all__ = [
     "schedule_candidate",
     "schedule_unread",
     "seed_candidates",
+    "stored_pairs",
     "unknown_range",
     "unproven",
 ]

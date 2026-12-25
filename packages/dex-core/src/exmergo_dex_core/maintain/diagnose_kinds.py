@@ -95,7 +95,7 @@ def merged_lineage(
         sources=tuple(dict.fromkeys(s for f in held for s in f.sources)),
         files=files,
         packages=tuple(dict.fromkeys(p for f in held for p in f.packages)),
-        pairs=tuple(dict.fromkeys(p for f in held for p in f.pairs))[: ck.MAX_PAIRS],
+        pairs=ck.stored_pairs(p for f in held for p in f.pairs),
         live_pairs=tuple(dict.fromkeys(p for f in held for p in f.live_pairs))[
             : ck.MAX_PAIRS
         ],

@@ -632,7 +632,10 @@ and takes each open incident to a cause, or to none.
     content a passing commit already held never counts; ruled out on
     `same_hash` or `no_seed_in_lineage`. Hashes only, never a row.
   - *The schedule built a parent after its child* (`built_before_parent`):
-    Dex pairs the tested model with each model or seed it reads directly.
+    Dex pairs the tested model with the models and seeds it reads directly.
+    Each test and the incident as a whole keep up to ten stored parent pairs
+    and ten live parent pairs. Stored models take priority over seeds. With
+    ten stored model pairs, no seed load is checked for that schedule.
     A `relationships` test's other side is a pair only where the tested model
     reads it. A view or ephemeral model stores no rows of its own. When the
     failing run only tested an existing table, the test's manifest can call

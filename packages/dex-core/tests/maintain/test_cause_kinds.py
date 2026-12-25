@@ -211,6 +211,67 @@ def test_a_test_on_one_model_pairs_it_with_each_parent_model():
     )
 
 
+@pytest.mark.parametrize(
+    ("parents", "expected"),
+    [
+        ("s0 m0 m1 m2 m3 m4 m5 m6 m7 m8", "s0 m0 m1 m2 m3 m4 m5 m6 m7 m8"),
+        ("s0 m0 m1 m2 m3 m4 m5 m6 m7 m8 m9", "m0 m1 m2 m3 m4 m5 m6 m7 m8 m9"),
+        ("s0 m0 m1 s1 m0 m2 s0 m3 m4 m5 m6 m7 m8", "s0 m0 m1 m2 m3 m4 m5 m6 m7 m8"),
+        ("s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10", "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9"),
+        ("m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10", "m0 m1 m2 m3 m4 m5 m6 m7 m8 m9"),
+    ],
+)
+def test_seed_loads_use_spare_model_pair_capacity(parents, expected):
+    def uid(label):
+        kind = "seed" if label.startswith("s") else "model"
+        return f"{kind}.shop.parent_{label[1:]}"
+
+    manifest = _manifest()
+    child = "model.shop.fct"
+    nodes = manifest["nodes"]
+    deps = [uid(label) for label in parents.split()]
+    for parent in deps:
+        nodes[parent] = {"resource_type": parent.split(".")[0]}
+    nodes[child]["depends_on"]["nodes"] = deps
+
+    found = ck.lineage(manifest, "test.shop.t")
+    assert found is not None
+    assert found.pairs == tuple((child, uid(label)) for label in expected.split())
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_model_pairs_survive_both_the_test_and_incident_limits(reverse):
+    from exmergo_dex_core.maintain.diagnose_kinds import merged_lineage
+    from exmergo_dex_core.maintain.incidents import Incident
+
+    manifest = _manifest()
+    nodes = manifest["nodes"]
+    fact, dim = "model.shop.fct", "model.shop.dim"
+    parents = [f"model.shop.p{i}" for i in range(ck.MAX_PAIRS - 1)]
+    for parent in parents:
+        nodes[parent] = {"resource_type": "model"}
+    nodes[fact]["depends_on"]["nodes"] = [
+        "seed.shop.codes",
+        "seed.shop.extra",
+        *parents,
+    ]
+    nodes["seed.shop.extra"] = {"resource_type": "seed"}
+    nodes[dim]["depends_on"]["nodes"] = [parents[0]]
+    nodes["test.shop.other"] = {
+        "resource_type": "test",
+        "attached_node": dim,
+        "depends_on": {"nodes": [dim]},
+    }
+    tests = ("test.shop.t", "test.shop.other")
+    incident = Incident.model_construct(tests=tests[::-1] if reverse else tests)
+    found = merged_lineage(manifest, incident, ())
+
+    assert found is not None
+    facts = tuple((fact, parent) for parent in parents)
+    other = ((dim, parents[0]),)
+    assert found.pairs == (other + facts if reverse else facts + other)
+
+
 @pytest.mark.parametrize("child", ["table", "view", "ephemeral"])
 def test_live_parents_do_not_displace_builds_from_the_incident(child):
     from exmergo_dex_core.maintain.diagnose_kinds import merged_lineage
