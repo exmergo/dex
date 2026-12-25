@@ -774,3 +774,28 @@ def test_without_a_coverage_hook_listed_objects_are_the_evidence():
 
     assert pinned == {"proj.unlisted.t"}
     assert check.dropped == 1
+
+
+def test_a_caller_without_a_listing_keeps_every_entry():
+    """No listing, no drop: a caller with no listing evidence keeps everything.
+
+    The listing is what tells a relation that is gone from one that cannot be
+    read this time (#1661). A caller with no listing at all has no such
+    evidence, so every entry stays pinned.
+    """
+
+    from exmergo_dex_core.cache import Dataset
+    from exmergo_dex_core.maintain import stale_profiles
+
+    check = stale_profiles.ProfileCheck()
+    pinned = stale_profiles.check_pinned(
+        [Dataset(identifier="proj.ds.customers")],
+        adapter=None,
+        builds=None,
+        connector="bigquery",
+        check=check,
+    )
+
+    assert {d.identifier for d in pinned} == {"proj.ds.customers"}
+    assert check.dropped == 0
+    assert check.stale == []

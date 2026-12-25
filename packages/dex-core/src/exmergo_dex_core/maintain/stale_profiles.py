@@ -503,7 +503,7 @@ def check_pinned(
     datasets: list[Dataset],
     *,
     adapter: Any | None,
-    listing: list[Any] | None,
+    listing: list[Any] | None = None,
     builds: dict[str, str] | None,
     connector: str | None,
     check: ProfileCheck,
@@ -514,6 +514,11 @@ def check_pinned(
     where the catalog could not be listed, ``builds`` None where no build
     record could be read; ``check`` already carries the reasons and receives
     what was found.
+
+    A caller that has no listing at all leaves ``listing`` None, which is the
+    same missing evidence as a catalog that could not be read: the listing is
+    what tells a relation that is gone from one that cannot be read this time,
+    so without it nothing is dropped (#1661).
     """
 
     held = None if listing is None else _held_forms(listing, connector)
