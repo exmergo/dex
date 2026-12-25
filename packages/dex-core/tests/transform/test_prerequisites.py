@@ -495,7 +495,7 @@ def test_a_column_error_that_mentions_the_parent_claims_no_missing_parent():
 
 def test_a_missing_source_is_not_a_parent_a_dev_build_makes():
     manifest = _manifest(
-        **{"source.proj.shop.orders": _node("source.proj.shop.orders")}
+        **{"source.proj.shop.orders": _node("source.proj.shop.orders", name="orders")}
     )
     manifest["nodes"][RPT] = _node(RPT, "source.proj.shop.orders")
     entry = _failed_with(
@@ -593,3 +593,51 @@ def test_the_parent_build_pointer_shell_quotes_the_target():
     assert (
         "dex transform build --target 'ci dev'" in _option(entry, "build_parent")["how"]
     )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        'Binder Error: Referenced table "stg" not found!',
+        "Name foo not found inside stg at [3:10]",
+    ],
+)
+def test_a_sql_defect_that_names_the_parent_claims_no_missing_parent(message):
+    entry = _failed_with(message)
+    assert "missing_parent" not in entry
+    assert entry["next"] == "repair: transform plan on rpt"
+
+
+def test_a_namesake_in_another_database_is_not_the_missing_parent():
+    manifest = _manifest()
+    manifest["nodes"][OWN] = _node(OWN, database="proj", schema="dev")
+    entry = _failed_with(
+        "Object 'RAW.DEV.STG' does not exist or not authorized.", manifest
+    )
+    assert "missing_parent" not in entry
+    entry = _failed_with(
+        "Object 'PROJ.DEV.STG' does not exist or not authorized.", manifest
+    )
+    assert entry["missing_parent"] == "stg"
+
+
+def test_an_aliased_parent_is_named_by_its_alias_not_its_model_name():
+    manifest = _manifest()
+    manifest["nodes"][OWN] = _node(OWN, alias="landed_stg", schema="dev")
+    entry = _failed_with('relation "dev.stg" does not exist', manifest)
+    assert "missing_parent" not in entry
+    entry = _failed_with('relation "dev.landed_stg" does not exist', manifest)
+    assert entry["missing_parent"] == "stg"
+
+
+def test_a_missing_phrase_far_from_the_parent_claims_no_missing_parent():
+    entry = _failed_with(
+        'relation "other" does not exist\n'
+        'LINE 9: select customer_id, shipped_at from "stg"'
+    )
+    assert "missing_parent" not in entry
+
+
+def test_a_longer_relation_name_that_ends_in_the_parents_claims_nothing():
+    entry = _failed_with("Table with name dim_stg does not exist!")
+    assert "missing_parent" not in entry

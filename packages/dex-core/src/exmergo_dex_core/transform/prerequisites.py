@@ -327,6 +327,23 @@ _COLUMN_NAME = re.compile(
     re.IGNORECASE,
 )
 
+#: A name after ``Referenced table`` or ``inside`` is a defect in the
+#: model's SQL, not a missing relation: DuckDB's ``Referenced table "stg"
+#: not found!`` is a query that aliased the table and used the old name, and
+#: BigQuery's ``Name foo not found inside stg`` is a column the parent does
+#: not have. Building the parent repairs neither (#1974).
+_SQL_DEFECT_NAME = re.compile(
+    r"\b(?:referenced\s+table|inside)\s+"
+    r"(?:[\"'`\[]?[A-Za-z0-9_-]+[\"'`\]]?\s*[.:]\s*)*[\"'`\[]?$",
+    re.IGNORECASE,
+)
+
+#: Every qualifier segment before the name, outermost first:
+#: ``RAW.DEV.stg``, ``proj:dev.stg`` and ``"raw"."stg"`` each carry theirs.
+_QUALIFIER_CHAIN = re.compile(
+    r"((?:[\"'`\[]?[A-Za-z0-9_-]+[\"'`\]]?\s*[.:]\s*)+)[\"'`\[]?$"
+)
+
 
 def _missing_parent(
     unique_id: str,
@@ -341,12 +358,13 @@ def _missing_parent(
     missing-relation error that is not a defect in the child's SQL (#1974).
     Only a model, seed or snapshot parent counts: a missing source is the
     loader's to land, not a dev build's to make. The missing phrase must sit
-    beside the parent's name or alias, so a column error that merely
-    mentions the parent does not claim it. The occurrence must name the
-    relation itself: ``stg.shipped_at`` names a column of it, a name inside
-    a ``Did you mean`` suggestion is not the missing relation, and a
-    qualified ``raw.stg`` is a namesake in another schema where the
-    manifest knows the parent's own.
+    beside the parent's relation name, its alias where it has one, so a
+    column error that merely mentions the parent does not claim it. The
+    occurrence must name the relation itself: ``stg.shipped_at`` names a
+    column of it, a name inside a ``Did you mean`` suggestion is not the
+    missing relation, a name after ``Referenced table`` or ``inside`` is a
+    defect in the model's SQL, and a qualified ``raw.dev.stg`` is a
+    namesake where the manifest knows the parent's own database and schema.
     """
 
     if not message:
@@ -359,41 +377,48 @@ def _missing_parent(
             continue
         parent = nodes.get(parent_id)
         parent = parent if isinstance(parent, Mapping) else {}
-        names = {
-            str(parent.get(key) or _name_of(parent_id)) for key in ("alias", "name")
-        }
-        qualifiers = {
-            str(parent[key]).lower()
-            for key in ("schema", "database")
-            if parent.get(key)
-        }
-        for name in names:
-            for match in re.finditer(
-                rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])",
-                message,
-                re.IGNORECASE,
-            ):
-                # ``stg.shipped_at`` is a column reference, not the
-                # relation: the name is a qualifier there, not the tail.
-                if re.match(r"\.[A-Za-z_\"'`\[]", message[match.end() :]):
-                    continue
-                # ``column "stg" does not exist`` is a column sharing the
-                # parent's name, not the missing relation.
-                if _COLUMN_NAME.search(message[: match.start()]):
-                    continue
-                qualified = re.search(
-                    r"([A-Za-z0-9_-]+)[\"'`\]]?\s*[.:]\s*[\"'`\[]?$",
-                    message[: match.start()],
-                )
-                if (
-                    qualified is not None
-                    and qualifiers
-                    and qualified.group(1).lower() not in qualifiers
+        # The relation is the alias where the parent has one; the model
+        # name then names something else, or nothing.
+        name = str(parent.get("alias") or parent.get("name") or _name_of(parent_id))
+        # Outermost first, as a qualified name spells them; either may be
+        # unknown, and an unknown segment cannot disprove a match.
+        qualifiers = [
+            str(parent[key]).lower() if parent.get(key) else None
+            for key in ("database", "schema")
+        ]
+        for match in re.finditer(
+            rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])",
+            message,
+            re.IGNORECASE,
+        ):
+            prefix = message[: match.start()]
+            # ``stg.shipped_at`` is a column reference, not the relation:
+            # the name is a qualifier there, not the tail.
+            if re.match(r"\.[A-Za-z_\"'`\[]", message[match.end() :]):
+                continue
+            # ``column "stg" does not exist`` is a column sharing the
+            # parent's name, and a name after ``Referenced table`` or
+            # ``inside`` is a defect in the model's SQL: neither is the
+            # missing relation.
+            if _COLUMN_NAME.search(prefix) or _SQL_DEFECT_NAME.search(prefix):
+                continue
+            # Compare every qualifier segment, not only the one beside
+            # the name: ``RAW.DEV.STG`` is not a parent in ``proj.dev``
+            # however well its schema segment matches.
+            chain = _QUALIFIER_CHAIN.search(prefix)
+            if chain is not None:
+                segments = re.findall(r"[A-Za-z0-9_-]+", chain.group(1))
+                if any(
+                    segment.lower() != qualifier
+                    for segment, qualifier in zip(
+                        reversed(segments), reversed(qualifiers), strict=False
+                    )
+                    if qualifier is not None
                 ):
                     continue
-                window = message[max(0, match.start() - 30) : match.end() + 50]
-                if _MISSING_RELATION.search(window):
-                    return _label(parent_id, parent)
+            window = message[max(0, match.start() - 30) : match.end() + 50]
+            if _MISSING_RELATION.search(window):
+                return _label(parent_id, parent)
     return None
 
 
