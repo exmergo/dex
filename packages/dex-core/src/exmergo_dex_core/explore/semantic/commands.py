@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
 _ResultT = TypeVar("_ResultT")
 
+_capture_lock = threading.Lock()
+
 
 class _LibraryLogHandler(logging.Handler):
     """Collect a library's warning records instead of letting them print."""
