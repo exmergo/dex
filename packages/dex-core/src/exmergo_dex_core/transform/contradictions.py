@@ -43,6 +43,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from ..dbt_project import jinja_regions
+from ..references import BUILT_KINDS
 from .declarations import model_sql_path
 from .drafting import (
     Usage,
@@ -68,9 +69,12 @@ _COLUMN_FIELDS = (
     "aggregation",
     "additivity",
     "unit",
+    "date_format",
     "references",
     "freshness",
     "continuity",
+    "range",
+    "not_future",
 )
 
 
@@ -408,8 +412,14 @@ def _parent_verdict(
     return _Verdict("contradicted", said=said, signature=signature)
 
 
-def _lowered(names: set[str]) -> set[str]:
-    return {name.lower() for name in names}
+def _lineage_names(graph: ReferenceIndex, name: str) -> set[str]:
+    """The node a ``ref()`` to ``name`` reaches and everything it reads, by
+    every name each answers to (a version by its label, its file and, for the
+    default version, its bare name), lowercased."""
+
+    node = graph.edge_node(name)
+    nodes = graph.above(node, kinds=BUILT_KINDS).nodes | {node}
+    return {s.lower() for n in nodes for s in graph.spellings(n)} | {name.lower()}
 
 
 def _in_lineage(
@@ -417,9 +427,9 @@ def _in_lineage(
 ) -> bool:
     """Whether any driver derives from the parent or feeds it."""
 
-    upstream = _lowered(graph.ancestors_of(parent))
+    upstream = _lineage_names(graph, parent)
     for driver in drivers:
-        if parent.lower() in _lowered(graph.ancestors_of(driver)):
+        if parent.lower() in _lineage_names(graph, driver):
             return True
         if driver.lower() in upstream:
             return True
@@ -528,30 +538,35 @@ def _unsettled(
         for call in region.calls
         if call.callee == "source" and call.args
     }
-    if graph.node_kind(parent) is None and graph.package_node_kind(parent) is None:
+    start = graph.edge_node(parent)
+    if graph.node_kind(start) is None and graph.package_node_kind(start) is None:
         return (
             f"the declared parent '{parent}' is not defined in this project or an "
             "installed package, so its lineage cannot be read"
         )
-    lineage = set(graph.ancestors_of(parent))
+    walks = [graph.above(start, kinds=BUILT_KINDS)]
+    lineage = {start} | walks[0].nodes
     for driver in drivers:
         if driver.lower() in sources:
             continue
-        if graph.node_kind(driver) is None and graph.package_node_kind(driver) is None:
+        node = graph.edge_node(driver)
+        if graph.node_kind(node) is None and graph.package_node_kind(node) is None:
             return (
                 f"'{driver}' is not a SQL model of this project or an installed "
-                "package (a Python model, a versioned model's base name, packages "
-                "not installed yet, or a name nothing defines), so its lineage "
-                "cannot be read"
+                "package (a Python model, packages not installed yet, or a name "
+                "nothing defines), so its lineage cannot be read"
             )
-        lineage |= graph.ancestors_of(driver)
-    stems = _lowered(lineage)
-    for reference in graph.indeterminate_for("model"):
-        if PurePosixPath(reference.path).stem.lower() in stems:
-            return (
-                f"{reference.path} carries a ref() dex could not resolve, so the "
-                "lineage may reach the parent"
-            )
+        walks.append(graph.above(node, kinds=BUILT_KINDS))
+        lineage |= {node} | walks[-1].nodes
+    for walk in walks:
+        for reference in walk.indeterminate:
+            if reference.kind == "model":
+                return (
+                    f"{reference.path} carries a ref() dex could not resolve, so "
+                    "the lineage may reach the parent"
+                )
+        if walk.limits:
+            return f"{walk.limits[0]}, so the lineage may reach the parent"
     for name in sorted(lineage):
         path = model_sql_path(side.files, model_paths, name)
         text = side.files[path] if path is not None else _package_sql(graph, name)

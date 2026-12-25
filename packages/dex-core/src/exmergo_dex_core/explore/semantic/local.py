@@ -44,9 +44,10 @@ from . import (
     validate_grain,
     values_reach_note,
 )
-from .governed import GovernedSql
+from .governed import GovernedSql, PreparedSql
 from .governed import unprofiled_note as _unprofiled_note  # noqa: F401  (re-export)
 from .local_runtime import metricflow_engine
+from .period import PeriodRequest, metricflow_period_query
 from .policy import name_only_note, sub_threshold_note
 
 # Said only when the join graph could not be resolved, which is an install that
@@ -274,6 +275,17 @@ class LocalMetricFlowBackend:
         return metricflow_dialect.filter_refs(clauses)
 
     def query(self, q: SemanticQuery) -> SemanticQueryResult:
+        return self._query(q, self._governed.run)
+
+    def prepare(self, q: SemanticQuery, adapter: Any) -> PreparedSql:
+        """:meth:`query` up to its price, on ``adapter`` and its cost gate: the same
+        gates in the same order, with the handshake left to the caller."""
+
+        governed = self._governed
+        governed.borrow(adapter)
+        return self._query(q, governed.prepare)
+
+    def _query(self, q: SemanticQuery, finish: Callable[..., Any]) -> Any:
         if not q.metrics:
             raise SemanticBackendError("a metric query needs at least one --metric")
 
@@ -313,7 +325,7 @@ class LocalMetricFlowBackend:
                 )
             ) from exc
 
-        return self._governed.run(
+        return finish(
             sql,
             cache,
             backend=self,
@@ -326,6 +338,9 @@ class LocalMetricFlowBackend:
                 *sub_threshold_note(refs, meta_lookup=lookup, aliases=aliases),
             ],
         )
+
+    def period_query(self, metric: Any, request: PeriodRequest) -> SemanticQuery:
+        return metricflow_period_query(metric, request)
 
     def time_axis_refs(self, metrics: list[str]) -> list[str] | None:
         """The dimension tokens ``metric_time`` resolves to for these metrics.

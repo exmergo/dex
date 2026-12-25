@@ -39,8 +39,8 @@ project". `dex demo` writes a runnable one ("The demo's orchestration project").
 A plan writes the project's files as `orchestration_yml` edits ("Orchestration
 edits"), and `dex transform orchestration eject` writes the component out as
 Python a team owns ("Ejecting the component"). With `orchestration.vendor` unset,
-none of it runs. Every connector extra installs Dagster (the `[dagster]` extra),
-so there is nothing more to install. What crosses between Dex and a Dagster worker is bounded in one
+none of it runs. Install Dagster alongside your connector with
+`uv tool install "exmergo-dex-core[duckdb,dagster]"`, replacing `duckdb` with your connector. What crosses between Dex and a Dagster worker is bounded in one
 place: "The runtime boundary", below. The procedure every Dex skill carries
 teaches the same loop to agents.
 
@@ -112,7 +112,7 @@ orchestration:
 
 | Key | Default | What it is |
 |---|---|---|
-| `vendor` | unset | The orchestrator. `dagster` is the one Dex drives, read case-insensitively. Unset is orchestration off. Every connector extra installs what it needs. |
+| `vendor` | unset | The orchestrator. `dagster` is the one Dex drives, read case-insensitively. Unset is orchestration off. Requires the `[dagster]` extra. |
 | `path` | `orchestration` | The orchestration project's folder, relative to the repository. |
 | `default_schedule` | `{cron: "0 5 * * *", tz: UTC}` | When a model runs that nothing declares a deadline or a lag for, and the zone a capture-lag trigger takes. |
 | `deadline_lead` | `2h` | How long before a declared freshness deadline its build is triggered, and the deadline policy's `lower_bound_delta`. |
@@ -127,10 +127,11 @@ What each refuses, and why:
 - **A cron is five fields:** minute, hour, day of month, month, day of week.
   Each field takes `*`, a number, a range, a list and a step over a range
   (`*/15`, `0-30/10`), and the month and weekday fields take their
-  three-letter names. A macro (`@daily`), a sixth field and the extensions
-  `L`, `W`, `#` and `?` are refused, because cron dialects disagree on them
-  and a schedule has to mean one thing to Dex and the orchestrator alike. A
-  refusal names the setting, the line and the field at fault.
+  three-letter names. A macro (`@daily`), a sixth field, the extensions
+  `L`, `W`, `#` and `?`, and a range whose two ends are equal (`5-5`) are
+  refused, because cron dialects disagree on them and a schedule has to mean
+  one thing to Dex and the orchestrator alike. A refusal names the setting,
+  the line and the field at fault.
 - **A time zone is an IANA name**, read the way a declaration's deadline
   `timezone` is read: `Europe/Rome` loads, and `CET+1` does not.
 - **A duration is the declarations' grammar**, a whole number and one of
@@ -1817,12 +1818,14 @@ refused with the component's own words where Dex's own code refused; a
 duplicate asset key Dagster itself refused (its `DagsterInvalidDefinitionError`,
 raised in Dagster's own package) names the key and each file defining it;
 anything a project file raises (one of Dex's own error types, or Dagster's,
-included, and words that read like a duplicate-key refusal too) names its type,
-the file and the line, its message withheld as the plan's load check withholds
-it. Never a traceback. What the code location writes to stdout while it loads
-(a `print` at the top of a defs module, or the warning dbt logs when the
-held-out tests' tag selects nothing, through the logger dbt bound to stdout)
-goes to stderr, so the CLI's stdout stays its one JSON envelope. The load is the first thing the run does, after the cost
+included, and words that read like a duplicate-key refusal too, also where
+Dagster quotes them in a refusal of its own) names its type, the file and the
+line, its message withheld as the plan's load check withholds it. Never a
+traceback. What the code location writes to stdout while it loads
+(a `print` at the top of a defs module, the output of a process it starts or of
+native code, or the warning dbt logs when the held-out tests' tag selects
+nothing, through the logger dbt bound to stdout) goes to stderr, so the CLI's
+stdout stays its one JSON envelope. The load is the first thing the run does, after the cost
 preflight, which refuses before Dagster is imported; a load refusal therefore
 comes after Dex's own dbt steps (deps, a stale seed's reload).
 
@@ -2098,12 +2101,14 @@ non-blocking: a finding never fails a run and never stops a child.
 | `joins` | the scheduled job | model reading at least two relations |
 | `grain` | the scheduled job | declared `grain` |
 | `unit` | the scheduled job | column declared `unit: fraction` or `percent` |
+| `date_format` | the scheduled job | text column declaring a `date_format` |
 | `additivity` | the scheduled job | column declared `additivity: additive` |
 | `population_filter` | the scheduled job | `includes` or `excludes` list of a `population.filters` entry |
 | `population_parent` | the scheduled job | declared `population.parent` |
 | `history` | the scheduled job | declared `history` |
 | `freshness` | the scheduled job | column declaring `freshness.max_lag` |
 | `deadline` | the scheduled job | column declaring `freshness.deadline` |
+| `not_future` | the scheduled job | column declaring `not_future` |
 
 A package's models and an ephemeral model carry none. A grain the project
 states only through a `unique` test, a semantic primary entity or a naming
@@ -2168,7 +2173,9 @@ asset, model, kind, column, claim, cadence and the jobs that run it.
 
 **Results.** Each result carries one metadata entry, `dex_verify`, and no
 description. A claim is `passed` only where verify measured it and found
-nothing; `failed` where a finding is about it; `not_applicable` where verify's
+nothing, or found only
+[acknowledged findings](command-contract.md#acknowledged-findings), which it says
+with the reason `acknowledged` and their codes and counts attached; `failed` where a finding is about it; `not_applicable` where verify's
 own record says there was nothing to judge (an empty input, a deadline not yet
 due, a model whose SQL writes no equality join); otherwise `unchecked` with its
 reason. Dagster records `passed` and `not_applicable` as a pass, everything
@@ -2180,10 +2187,10 @@ miss on a capture-time column (`high`) errors. The full report stays with
 Dex's own build through Dagster ("Building through Dagster on the dev target")
 defines none of these checks: `transform build --verify` verifies that build.
 
-### `dex_verify`, version 1
+### `dex_verify`, version 2
 
-`dex.dagster.verify` version 1, published as
-`exmergo_dex_core/schemas/dagster-verify.v1.json` and loaded with
+`dex.dagster.verify` version 2, published as
+`exmergo_dex_core/schemas/dagster-verify.v2.json` and loaded with
 `exmergo_dex_core.maintain.verify_codes.schema()`. Codes, counts and manifest
 identifiers; no free text. A finding's counts are copied only under the names
 the module lists (rows, keys, entities, seconds), so a minimum, a maximum or a
@@ -2191,12 +2198,17 @@ sampled value a finding holds never leaves.
 
 | Field | Holds |
 |---|---|
-| `schema`, `version` | `dex.dagster.verify`, `1` |
+| `schema`, `version` | `dex.dagster.verify`, `2` |
+| `relation` | Full live identifier of the judged model, or `null` for unchecked, inapplicable, unresolved or unsafe identifiers. Inspect `reason` for the cause. |
 | `model`, `column` | the model's label, and the column of a column-level claim |
 | `claim`, `kind`, `cadence` | the claim id, its kind, and `materialization` or `scheduled` |
 | `status`, `reason` | `passed`, `failed`, `not_applicable` or `unchecked`, and the code for the last two |
 | `findings` | per finding: its `code`, `severity`, the `columns` it names, a `reason` code where it states one (a missed deadline's `not_today`), `counts` and `ratios` |
 | `paradigm`, `lock_scope` | the connector's cost paradigm, and how far the store's spend lock reaches |
+
+The closed v1 schema remains available through `schema(1)`. Dispatch on
+`version` when reading historical results. Direct hosts can follow the
+[production verification guide](host-integration.md#check-production-from-a-host-application).
 
 ## Orchestration edits (`orchestration_yml`)
 
@@ -2377,3 +2389,12 @@ deployment builds it with
 `dagster-dbt project prepare-and-package --file <module>`, or with
 `dbt parse --target <target>` in the dbt project. `dg dev` prepares it on its
 own.
+
+### Verify schema compatibility
+
+Consumers of `dex.dagster.verify` v2 should ignore unfamiliar fields and
+handle unfamiliar claim kinds as unknown checks. Adding either is compatible
+within v2. Removing a required field or changing its meaning requires a new
+version. Dex validates its own output strictly before publishing metadata,
+including the allowed counts and ratios. Use the published JSON schema for
+forward-compatible reading.

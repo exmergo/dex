@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
+from ...metric_annotations import AnnotatedMetric
 from ...semantic_catalog import SemanticCatalogView
 from .backend import BackendDescriptor, descriptor_from_backend
 
@@ -35,6 +36,8 @@ def _element_data(element: Any) -> dict[str, Any]:
     """Serialize one sparse catalog element, omitting unset optional fields."""
 
     def prune(value: Any) -> Any:
+        if isinstance(value, AnnotatedMetric):
+            return value.data()
         if isinstance(value, dict):
             kept = {key: prune(item) for key, item in value.items() if item is not None}
             return {key: item for key, item in kept.items() if item != {}}

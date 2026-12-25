@@ -63,9 +63,12 @@ _COLUMN_FIELDS = (
     "aggregation",
     "additivity",
     "unit",
+    "date_format",
     "references",
     "freshness",
     "continuity",
+    "range",
+    "not_future",
 )
 
 _INTEGER_TYPES = ("int", "integer", "bigint", "smallint", "tinyint", "hugeint")

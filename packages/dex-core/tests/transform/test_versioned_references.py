@@ -588,6 +588,38 @@ class TestRemove:
         assert "fct_pinned" not in str(exc.value)
 
 
+class TestDeclarations:
+    """A `meta.dex` declaration follows the version it is written for (#2054)."""
+
+    GRAIN = "config: {meta: {dex: {grain: [team_label]}}}\n"
+
+    def test_a_versions_own_declaration_follows_only_that_version(self, project):
+        path = project / "models/schema.yml"
+        text = path.read_text(encoding="utf-8")
+        text = text.replace("      - v: 1\n", f"      - v: 1\n        {self.GRAIN}")
+        text = text.replace("      - v: 2\n", f"      - v: 2\n        {self.GRAIN}")
+        path.write_text(text, encoding="utf-8")
+        result = propagate(
+            load(project), project, "column", "dim_teams.v2.team_label", "team_name"
+        )
+        yml = next(e.new_content for e in result.edits if e.path.endswith(".yml"))
+        versions = {v["v"]: v for v in yaml.safe_load(yml)["models"][0]["versions"]}
+        assert versions[1]["config"]["meta"]["dex"]["grain"] == ["team_label"]
+        assert versions[2]["config"]["meta"]["dex"]["grain"] == ["team_name"]
+
+    def test_a_declaration_the_versions_share_refuses(self, project):
+        path = project / "models/schema.yml"
+        text = path.read_text(encoding="utf-8")
+        text = text.replace(
+            "    latest_version: 2\n", f"    latest_version: 2\n    {self.GRAIN}"
+        )
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(PropagationRefusedError, match="between versions"):
+            propagate(
+                load(project), project, "column", "dim_teams.v2.team_label", "team_name"
+            )
+
+
 class TestRefusals:
     """The issue's last criterion: the existing refusals still apply."""
 

@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from .demo_chain import STAGED, UNIQUE, Story, chain, entries, network_guard
+from .demo_chain import ROLES, STAGED, UNIQUE, Story, chain, entries, network_guard
 from .fixture import requires_orchestration
 
 pytestmark = requires_orchestration
@@ -35,7 +35,8 @@ def story(
 def test_no_process_the_chain_started_reached_past_loopback(story):
     told, attempts = story
     assert attempts == []
-    assert told.guard.children(told.control[1])
+    children = told.guard.children(told.control[1])
+    assert ROLES - {role for _, role in children} == set(), children
 
 
 def test_step_6_with_the_batch_clean_the_checks_pass_and_no_diagnosis_is_written(story):
@@ -61,6 +62,10 @@ def test_step_7_with_the_batch_clean_maintain_incidents_reads_dagster_and_no_inc
     told, _ = story
     assert told.incidents["incidents"] == []
     dagster = told.incidents["sources"]["dagster"]
+    assert dagster["status"] == "read"
+    assert dagster["runs"] > 0
+    # `diagnose` reads its incidents again: a refused read there reports none.
+    dagster = told.diagnosed["sources"]["dagster"]
     assert dagster["status"] == "read"
     assert dagster["runs"] > 0
     assert told.diagnosed["diagnoses"] == []

@@ -1,0 +1,16 @@
+{
+  "name": "subset-snowflake-not-a-query",
+  "contract": "guarded-subset",
+  "description": "snowflake guarded statement, expecting not_a_query.",
+  "payload": {
+    "dialect": "snowflake",
+    "node": "model.demo.orders",
+    "sql": "select from where",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "not_a_query"
+  }
+}

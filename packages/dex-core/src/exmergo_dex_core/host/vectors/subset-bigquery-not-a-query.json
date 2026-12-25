@@ -1,0 +1,16 @@
+{
+  "name": "subset-bigquery-not-a-query",
+  "contract": "guarded-subset",
+  "description": "bigquery guarded statement, expecting not_a_query.",
+  "payload": {
+    "dialect": "bigquery",
+    "node": "model.demo.orders",
+    "sql": "select from where",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "not_a_query"
+  }
+}

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import datetime
 import re
+from collections.abc import Mapping
 from typing import NamedTuple
 
 import sqlglot
@@ -145,7 +146,9 @@ def unit_test_scaffold(
             "to scaffold a fixture from"
         )
     cache = _pinned_to_sources(cache, view, sql)
-    declared = _declared_source_relations(view)
+    declared = _declared_source_relations(
+        {path: file.content for path, file in view.files.items()}
+    )
     known = [d.identifier for d in cache.datasets] if cache is not None else []
     inputs = [
         i._replace(lookup=_cached_relation(declared.get(_source_key(i), ""), known))
@@ -1011,7 +1014,9 @@ def _pinned_to_sources(
 
     if cache is None:
         return None
-    declared = _declared_source_relations(view)
+    declared = _declared_source_relations(
+        {path: file.content for path, file in view.files.items()}
+    )
     known = {d.identifier.lower() for d in cache.datasets}
     pinned: dict[str, str] = {}
     for match in SOURCE_PATTERN.finditer(sql):
@@ -1043,18 +1048,20 @@ def _source_key(model_input: ModelInput) -> tuple[str, str]:
     return (match.group(1), match.group(2)) if match else ("", model_input.name)
 
 
-def _declared_source_relations(view: DbtProjectView) -> dict[tuple[str, str], str]:
+def _declared_source_relations(
+    files: Mapping[str, str],
+) -> dict[tuple[str, str], str]:
     """``(source, table)`` -> the dotted relation it declares, for every source
     the project's YAML declares. dbt's own defaults apply: ``schema`` is the
     source's name when unset, and a table's ``identifier`` overrides its name.
     A file that does not parse declares nothing here."""
 
     relations: dict[tuple[str, str], str] = {}
-    for path, file in view.files.items():
-        if not path.endswith((".yml", ".yaml")) or "sources:" not in file.content:
+    for path, text in files.items():
+        if not path.endswith((".yml", ".yaml")) or "sources:" not in text:
             continue
         try:
-            doc = yaml.safe_load(file.content) or {}
+            doc = yaml.safe_load(text) or {}
         except yaml.YAMLError:
             continue
         for source in doc.get("sources") or [] if isinstance(doc, dict) else []:

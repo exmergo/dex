@@ -10,7 +10,8 @@ failing, and ``maintain verify`` reported that failure as current.
 After every building dbt run Dex starts, this keeps one entry per node in
 ``dex_node_runs.json`` beside the run results: the status, the relation the
 node wrote where dbt recorded one, and the run's ``invocation_id``,
-``generated_at`` and command. Nothing else: no dbt message, no compiled SQL, no
+``generated_at`` and command. Document builds also keep the verified digest,
+check time and execution completion time. No dbt message, compiled SQL or
 row, so the file holds no warehouse text and no value.
 Readers turn the entries back into dated runs (:func:`recorded_runs`), which
 :func:`~.artifact_runtime.building_runs` offers beside the run results on disk
@@ -46,7 +47,12 @@ def _load(path: Path) -> dict[str, dict[str, Any]]:
     }
 
 
-def record_node_runs(directory: Path | str) -> None:
+def record_node_runs(
+    directory: Path | str,
+    *,
+    binding: tuple[str, str] | None = None,
+    logged_id: str | None = None,
+) -> None:
     """Fold the run results in ``directory`` into its node record.
 
     Only a building command's results count (a compile's ``success`` says a node
@@ -87,6 +93,13 @@ def record_node_runs(directory: Path | str) -> None:
             "generated_at": stamp or None,
             "command": command,
         }
+        if binding and logged_id and logged_id == invocation and command == "build":
+            entry["document_digest"], entry["checked_at"] = binding
+            for timing in row.get("timing") or ():
+                if isinstance(timing, dict) and timing.get("name") == "execute":
+                    if isinstance(timing.get("completed_at"), str):
+                        entry["completed_at"] = timing["completed_at"]
+                    break
         relation = row.get("relation_name")
         if isinstance(relation, str) and relation:
             entry["relation_name"] = relation
@@ -133,6 +146,15 @@ def _successes(entry: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
         str(relation): dict(success)
         for relation, success in held.items()
         if isinstance(success, dict)
+    }
+
+
+def document_attempts(directory: Path, digest: str) -> dict[str, dict[str, Any]]:
+    """Only attempts bound by a document build, keyed by manifest unique id."""
+    return {
+        uid: entry
+        for uid, entry in _load(directory / RECORD).items()
+        if entry.get("document_digest") == digest and entry.get("command") == "build"
     }
 
 

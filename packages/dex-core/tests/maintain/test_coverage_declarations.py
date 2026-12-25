@@ -300,6 +300,30 @@ def test_a_freshness_is_checked_by_verify_and_by_its_generated_test() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "checked_by"),
+    [
+        ({"timezone": "Europe/Rome", "tolerance_seconds": 300}, "both"),
+        # Each permits a value the declaration forbids, or the reverse.
+        ({"timezone": "UTC", "tolerance_seconds": 300}, "dex_verify"),
+        ({"timezone": "Europe/Rome", "tolerance_seconds": 600}, "dex_verify"),
+        ({}, "dex_verify"),
+    ],
+)
+def test_a_not_future_is_credited_only_to_a_test_of_the_same_rule(
+    kwargs: dict, checked_by: str
+) -> None:
+    rule = {"timezone": "Europe/Rome", "tolerance": "5m"}
+    out = _run(
+        _manifest(
+            [_model("m", columns={"at": {"role": "time", "not_future": rule}})],
+            [_test("dex_not_future", "m", "at", kwargs=kwargs)],
+        )
+    )
+    fact = _fact(out, "not_future", "at")
+    assert (fact["checked_by"], fact["verify"]) == (checked_by, ["future_values"])
+
+
 def test_a_deadline_is_checked_by_verify_and_by_its_elementary_test() -> None:
     # A daily deadline (#1486) is its own fact: verify's deadline_missed, and
     # the data_freshness_sla monitors.vendor writes, at the same time and zone.
@@ -1411,3 +1435,33 @@ def test_a_grain_unique_with_a_stale_claim_still_checks_it_by_kind_and_column() 
     assert out["stale_claims"] == [
         {"model": "orders", "test": "unique", "column": "order_id", "claim": stale}
     ]
+
+
+@pytest.mark.parametrize(
+    ("tested", "expected"), [("YYYY-MM-DD", "both"), ("DD/MM/YYYY", "dex_verify")]
+)
+def test_a_date_format_is_checked_by_a_test_at_that_format_only(tested, expected):
+    """#2052: a test left at another format checks another fact."""
+
+    model = _model("orders", columns={"day": {"date_format": "YYYY-MM-DD"}})
+    test = _test("dex_date_format", "orders", "day", kwargs={"format": tested})
+    fact = _fact(_run(_manifest([model], [test])), "date_format", "day")
+    assert fact["checked_by"] == expected
+    assert fact["verify"] == ["date_format_mismatch"]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ({"min": 0}, "both"),
+        ({"min": 1}, "dex_verify"),
+        ({"min": 0, "min_inclusive": False}, "dex_verify"),
+        ({"min": 0, "max": 5}, "dex_verify"),
+    ],
+)
+def test_range_requires_matching_arguments(args, expected):
+    model = _model("orders", columns={"x": {"range": {"min": 0}}})
+    test = _test("dex_range", "orders", "x", kwargs=args)
+    fact = _fact(_run(_manifest([model], [test])), "range", "x")
+    assert fact["checked_by"] == expected
+    assert fact["verify"] == ["range_out_of_bounds"]

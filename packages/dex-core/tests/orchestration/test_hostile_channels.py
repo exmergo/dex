@@ -39,6 +39,7 @@ pytestmark = [
 ]
 
 MODEL = "modelcanaryzq"
+RELATION = f"dex_demo.main.{MODEL}"
 COLUMN = "columncanaryzq"
 ROW = "rowcanaryzq"
 YAML = "yamlcanaryzq"
@@ -63,6 +64,9 @@ def _check(value, path=()):
                     continue
             elif marker not in value.lower():
                 continue
+            if marker == MODEL and path == ("relation",):
+                assert value == RELATION, path
+                continue
             assert value == marker and path in {
                 MODEL: {("model",)},
                 COLUMN: {("column",), ("findings", "[]", "columns", "[]")},
@@ -71,7 +75,12 @@ def _check(value, path=()):
 
 def test_identifiers_are_scoped_to_their_fields():
     _check({"model": MODEL, "column": COLUMN, "findings": [{"columns": [COLUMN]}]})
+    _check({"relation": RELATION})
     for bad in [
+        {"relation": f"dex_demo.other.{MODEL}"},
+        {"relation": f"dex_demo.main.{ROW}"},
+        {"data": {"relation": RELATION}},
+        {"reason": RELATION},
         {"count": int(ROW_SENTINEL)},
         {"column": MODEL},
         {"model": COLUMN},

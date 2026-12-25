@@ -129,6 +129,18 @@ class DevBuildRun:
 # --- the load ------------------------------------------------------------------------
 
 
+def _flush_stdout() -> None:
+    """Write out what Python and the C library each still hold for stdout, as
+    far as each can: a failed flush loses held text, never the load's outcome."""
+
+    with contextlib.suppress(AttributeError, OSError, ValueError):
+        sys.__stdout__.flush()
+    with contextlib.suppress(ImportError, AttributeError, OSError):
+        import ctypes
+
+        ctypes.CDLL("ucrtbase" if os.name == "nt" else None).fflush(None)
+
+
 @contextlib.contextmanager
 def _stdout_to(stream: Any) -> Iterator[None]:
     """What the process writes to its stdout goes to ``stream`` meanwhile: the
@@ -138,7 +150,11 @@ def _stdout_to(stream: Any) -> Iterator[None]:
     to it: dbt's event logger holds the stdout it was set up with, so its
     warnings (a selector that matches nothing, read while the component builds
     its jobs) would pass a redirect of ``sys.stdout`` alone. Each handler gets
-    its stream back on the way out."""
+    its stream back on the way out.
+
+    Where ``stream`` has a file descriptor (stderr, for the load), stdout's
+    descriptor is pointed at it too, and restored after: a child process and
+    native code write there, past ``sys.stdout``."""
 
     stdout = sys.stdout
     moved: list[tuple[logging.StreamHandler, Any]] = []
@@ -157,7 +173,23 @@ def _stdout_to(stream: Any) -> Iterator[None]:
                 moved.append((handler, handler.stream))
                 handler.setStream(stream)
     try:
-        with contextlib.redirect_stdout(stream):
+        with contextlib.ExitStack() as restore:
+            try:
+                out, to = sys.__stdout__.fileno(), stream.fileno()
+            except (AttributeError, OSError, ValueError):
+                # A side with no descriptor (stdout closed, an in-memory
+                # sink): ``sys.stdout`` alone moves.
+                pass
+            else:
+                # Flushed on both sides: what was held before belongs on
+                # stdout, and what is still held at the end on ``stream``.
+                _flush_stdout()
+                saved = os.dup(out)
+                restore.callback(os.close, saved)
+                restore.callback(os.dup2, saved, out)
+                restore.callback(_flush_stdout)
+                os.dup2(to, out)
+            restore.enter_context(contextlib.redirect_stdout(stream))
             yield
     finally:
         for handler, previous in moved:
@@ -360,7 +392,9 @@ def load(orchestration_dir: Path, build: DevBuild) -> Any:
 def _dagster_duplicate_key(chain: Sequence[BaseException]) -> str | None:
     """The asset key Dagster's own duplicate-key refusal names, as Dagster
     wrote it: only a ``DagsterInvalidDefinitionError`` raised in Dagster's
-    code is read, so a project file raising the same words names nothing."""
+    code is read, so a project file raising the same words names nothing. The
+    words must be its whole message: Dagster also quotes a name it refuses, and
+    that name is the project's."""
 
     import re
 
@@ -371,7 +405,9 @@ def _dagster_duplicate_key(chain: Sequence[BaseException]) -> str | None:
             continue
         if not _raised_by_dagster(error):
             continue
-        found = re.search(r"Duplicate asset key: (AssetKey\(\[[^\]]*\]\))", str(error))
+        found = re.fullmatch(
+            r"Duplicate asset key: (AssetKey\(\[[^\]]*\]\))", str(error)
+        )
         if found:
             return found.group(1)
     return None

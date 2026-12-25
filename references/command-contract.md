@@ -246,16 +246,21 @@ dex explore lineage               -> the project graph from the dbt manifest on 
   [--select <selector>...]           models, seeds, snapshots, semantic models and metrics,
   [--upstream [N]]                   with typed edges (ref, source, semantic_model,
   [--downstream [N]]                 metric_input), each node's declared grain, population
-  [--for-plan <id> |                 shape, PII flags and attached tests; identifiers, codes
+  [--for-plan <id> |                 shape, PII flags and attached tests, plus semantic
+                                     model entities, dimensions and measures by name and
+                                     type or aggregation code; identifiers, codes
    --for-plan-file <f>]              and counts only, versioned (schema dex.explore.lineage,
-  [--full]                           schema_version 1) against a shipped JSON schema; free
+  [--full]                           schema_version 2) against a shipped JSON schema; free
                                      and connectionless (no parse, no warehouse); --select
                                      is dbt syntax evaluated in-process, and a method only
                                      dbt evaluates is refused by name; --for-plan marks each
                                      node edited, reached or outside, with comparison and
                                      build evidence per node, unchecked with a reason code
                                      where nothing checked it; budgeted (200 nodes, 400
-                                     edges), every cut counted; --full lifts the caps
+                                     edges), every cut counted; --full lifts the caps.
+                                     data.warning_codes lists lineage warnings in order
+                                     (code, leaves_out and count when stated). Shared CLI
+                                     notices may precede them in warnings
 dex explore query "<SELECT ...>"  -> firewall-approved SELECTs, capped and row-major
   [more...] | --sql-file <path>      (variadic: one call answers several questions; a file takes
   [--across <ds,ds>]                 one statement per line or semicolon-separated statements;
@@ -496,7 +501,10 @@ dex transform references <name>   -> where each name is used: model SQL, schema.
                                      data.limits names the rest. Capped, with every elision in notes;
                                      --full lifts the caps. --usage adds, for each model.column, how
                                      other models filter, branch on or aggregate it, grouped and
-                                     counted (a bare column name is refused)
+                                     counted (a bare column name is refused). --kind takes
+                                     semantic_model too: the index holds sources, seeds, snapshots,
+                                     semantic models and metrics as nodes with their kinds, and each
+                                     source(), semantic model model: and metric input as an edge (#1711)
 dex transform graph-check         -> the reference index compared with the graph that runs (#1714): the
   [--graph-file <f>] [--full]        manifest on disk (depends_on), or a dex.project_graph file an
                                      orchestrator wrote. Each edge on one side only under
@@ -504,8 +512,12 @@ dex transform graph-check         -> the reference index compared with the graph
                                      where known), each built node one side lacks under data.nodes,
                                      and each endpoint naming no node under data.unresolved
                                      (bare_name, unknown_version, not_a_node, unread_version_pin,
-                                     indeterminate_ref, source_id_form). data.status is agree only when
-                                     all three are empty. Against a graph file, ephemeral models it
+                                     indeterminate_ref, source_id_form, undeclared_input,
+                                     unread_metric_type). data.status is agree only when all three are
+                                     empty. Against the manifest, semantic models (semantic_model:<n>)
+                                     and metrics (metric:<n>) are nodes and their edges are compared
+                                     (#1711); a graph file holds none, so against one those edges count
+                                     as out of scope. Against a graph file, ephemeral models it
                                      does not list are contracted (data.contracted). Identifiers, codes
                                      and counts only; capped at 100 per list, --full lifts. No manifest
                                      is a refusal naming dbt parse. Repo-only and free on every
@@ -709,9 +721,11 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      (incremental_test_failed) when it failed, else unchecked
                                      (full_refresh_only, no_incremental_test) (#1130). A model
                                      declaring partitions is satisfied only where a window test
-                                     (overrides.vars sets min_date and max_date) and a watermark
-                                     test (neither) both passed, else unchecked (no_window_test,
-                                     no_watermark_test) (#1739).
+                                     (both min_date and max_date set) and a watermark test
+                                     (neither set) both passed, else unchecked (no_window_test,
+                                     no_watermark_test) (#1739). A test inherits vars it does not
+                                     override from the root project's own block and global vars
+                                     in dbt_project.yml, not from a dependency's block (#1909).
                                      obligations.comparison (--for-plan only) holds each required
                                      rewrite to its recorded compare verdict: equivalent or
                                      as_expected satisfied, different or unexpected contradicted,
@@ -866,7 +880,7 @@ dex semantic snowflake define|update|plan
                                      write), each logical table and derived metric classified defined,
                                      updated or unchanged, applied atomically with transform apply,
                                      never deployed
-dex maintain snapshot [--project-only]
+dex maintain snapshot [--project-only] [--finding <id>...] [--relation <name>...]
                                   -> capture/refresh the known-good baseline in .dex/snapshot.json;
                                      --project-only re-fingerprints only project layers and carries the
                                      existing warehouse baseline and its timestamps forward without opening
@@ -878,7 +892,15 @@ dex maintain snapshot [--project-only]
                                      data.baseline.profile_check;
                                      each model's declaration (descriptions and config.meta.dex, per model
                                      and per column) is fingerprinted as one hash per field, counted in
-                                     transform_layer.declared_model_count
+                                     transform_layer.declared_model_count;
+                                     allowed in values-free mode, where the baseline is stored with
+                                     no value read from a table (data.baseline.values: none);
+                                     records the commit checked out, the project files it does not
+                                     hold, and a digest of the configuration that decides what a
+                                     check reads (data.baseline.revision|configuration), which every
+                                     drift command compares with now;
+                                     --finding and --relation advance only what they name, carry the
+                                     rest forward and report both under data.advance
 dex maintain check                -> sweep every drift axis vs the snapshot; ranked report (read-only;
                                      two-phase on billed connectors: free axes now, one estimate for scans)
   [<objects>]                        narrows every axis; a relation named here is checked whatever it is
@@ -892,8 +914,12 @@ dex maintain schema [<objects>]   -> structural drift: columns/tables added, dro
                                      by SLayer's own validate-models rules on dex's metadata; under
                                      semantic.vendor: cube, the cubes and views held to it by dex's
                                      own rules (declared_column_missing|type_conflict|
-                                     relation_missing|dependency_dropped)
-dex maintain volume [<objects>]   -> freshness drift: row counts that collapsed, emptied, or spiked (free)
+                                     relation_missing|dependency_dropped); allowed in values-free
+                                     mode: data.baseline.values says whether the stored baseline
+                                     holds values (none|withheld), and a finding names what it left
+                                     out in data.withheld_fields
+dex maintain volume [<objects>]   -> freshness drift: row counts that collapsed, emptied, or spiked (free);
+                                     allowed in values-free mode, as maintain schema is
 dex maintain grain [<objects>]    -> cardinality/identity drift: lost key uniqueness, changed grain, join
                                      fanout, the grains the project declares re-verified, and declared
                                      join arity (SLayer cardinality, Cube relationship) measured
@@ -913,8 +939,14 @@ dex maintain semantic [<objects>] -> definition drift and dangling refs (free) +
                                      definition is compared by content alone (compiled_only_changed)
 dex maintain reconcile [<class>]  -> propose the edits that reconcile detected drift, as a stored plan
                                      of diffs tagged mechanical/advisory (applied with transform apply);
+                                     --finding <id> and --relation <name> plan only the findings they
+                                     name; data.answers lists the findings each plan holds edits for;
                                      a SLayer or Cube layer's own removals as a second plan,
                                      semantic_plan_id;
+                                     schema drift the project already reflects gets no edit: its
+                                     advisory carries covered {model, findings: [{finding_code,
+                                     column, path, plan_id, applied_at}]}, plan_id null where no
+                                     applied plan is shown to have made the change (#729);
                                      cardinality advisories distinguish expansion from contraction
                                      using available counts, and flag approximate counts as uncertain
 dex maintain verify [<models>]    -> is the project correct right now, no .dex/snapshot.json baseline
@@ -960,6 +992,8 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      a higher-ranked source displaced; #1223). Declared facts, checked with
                                      aggregate-only statements: unit_out_of_range (a fraction outside
                                      0..1, a percent wholly inside it, with the observed min and max),
+                                     date_format_mismatch (text that is not a date in its declared
+                                     format, as a count; #2052),
                                      additivity_contradicted (an additive column the cumulative
                                      detector reads as a running total), population_contradicted (an
                                      excluded value still present, as a count), parent_population_missing
@@ -978,6 +1012,15 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      its timezone and on a day its days include, with no value from
                                      today in the column; counts only; not_applicable before the
                                      deadline or on an unscheduled day; #1486),
+                                     future_values (rows of a time column declared not_future later
+                                     than the warehouse's clock plus the tolerance, a date read in the
+                                     declared timezone; counts only, one data.not_future record per
+                                     column; medium, with freshness_declared where the column's
+                                     freshness verdict cannot be relied on; #2053),
+                                     metric_out_of_bounds (a metric's value over its declared period is
+                                     outside its declared limit; one data.metric_limits record per
+                                     limit, satisfied, contradicted or unchecked with a reason_code;
+                                     high; #2055),
                                      population_delta (a built model declaring no parent, against the
                                      parent dex drafts for it: orphan_keys, missing_parents, empty_rows,
                                      one data.population_delta record per model, needs_decision listed
@@ -986,7 +1029,8 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      priced into the same single offer on a metered connector. Join
                                      contract: every equality join's coverage, rows and distinct keys
                                      apart, one data.join_coverage record per join (satisfied,
-                                     contradicted, not_applicable for an empty input, unchecked with a
+                                     contradicted, acknowledged where the config accepts its
+                                     finding (#646), not_applicable for an empty input, unchecked with a
                                      reason_code), a side read through a simple WHERE-only CTE measured
                                      over its filtered rows with effective_input on the record (#1085),
                                      and a side grouped by exactly the join's key columns measured over
@@ -1805,7 +1849,17 @@ default, or a filter or operator after it is refused. A key naming a location
   a boolean, a date or time) is checked by neither. A column declared
   `unit: percent` renders nothing, `not_rendered` with `reason: heuristic_only`,
   because `maintain verify`'s percent rule (every value within 0 to 1) is a
-  question correct small percentages also raise. It renders
+  question correct small percentages also raise. It renders `dex_date_format`
+  (#2052) under each text column declaring `date_format`, tagged `dex_every_run`
+  and named by its claim, on every connector, with `format` as its argument: it
+  fails with the count of non-NULL values that are not a date written that way,
+  which equals `date_format_mismatch`'s `mismatched_rows`. Neither side calls a
+  warehouse's date parser, so an impossible date, a one-digit month and
+  surrounding space fail alike everywhere. An unsupported format, or a column
+  known not to hold text, is refused; a type the plan cannot read is a warning.
+  A listed `dex_date_format` whose claim the declared format no longer gives is
+  `retired`, or kept `stale`, `reason: date_format_changed`, with `kept`, as a
+  changed freshness is below. It renders
   `dex_join_coverage` (#1456) on the model entry for each INNER join a
   `references` requires (a key column declaring a `references` that names the
   joined model, read by `maintain verify`'s own `join_policy`), tagged
@@ -1901,7 +1955,18 @@ default, or a filter or operator after it is refused. A key naming a location
   retired the same way, or kept `stale`, `reason: continuity_changed`, with
   `kept`. Each is read from the entry as the plan leaves it, so a version that
   overrides an inherited column retires the copy of the shared test it carried
-  into its own entry, and the other versions keep theirs.
+  into its own entry, and the other versions keep theirs. It renders
+  `dex_not_future` (#2053) under each column declaring `not_future` (the column
+  with role `time`; `true`, or `{timezone, tolerance}` with either or both),
+  tagged `dex_every_run`, on every connector, with `timezone` and
+  `tolerance_seconds` as its arguments where stated: it fails with the number of
+  rows later than the warehouse's clock plus the tolerance, equal to
+  `future_values`'s `future_rows`, and returns that count and never a value. A
+  date is held to the zone's date and a timestamp with no zone to its wall clock
+  (UTC where none is stated). A date column with no `timezone` is refused where
+  the plan reads the type and warned about where it cannot, and errors the test.
+  A listed one whose zone or tolerance changed is retired the same way, or kept
+  `stale`, `reason: not_future_changed`, with `kept`.
   The plan writes each
   kind's generic test macro as a `macro_sql` diff where the project defines none; a `macro_sql` file may hold
   `{% test %}` blocks beside its macros, as dbt reads them from macro paths.
@@ -2547,7 +2612,8 @@ default, or a filter or operator after it is refused. A key naming a location
   key elsewhere still ranks on its counts.
 
   **Declared facts.** The sweep checks what each built model's declaration
-  says (#496): `unit_out_of_range`, `additivity_contradicted` and
+  says (#496): `unit_out_of_range`, `date_format_mismatch` (#2052),
+  `additivity_contradicted` and
   `population_contradicted`, exactly as `maintain verify` reports them, plus a
   declared grain no `unique` test in the build already checks (a composite
   grain always), reported as `grain_broken` with `source: declaration`. A
@@ -2559,7 +2625,9 @@ default, or a filter or operator after it is refused. A key naming a location
   per contract under `data.verification.temporal_contracts`), and a time
   column's declared `freshness` to the warehouse's clock (`freshness_exceeded`,
   #1460, and a declared daily `deadline`, `deadline_missed`, #1486, one record
-  per declared check under `data.verification.freshness`). A
+  per declared check under `data.verification.freshness`), and a declared
+  `not_future` to the same clock (`future_values`, #2053, one record per column
+  under `data.verification.not_future`). A
   built model that
   declares no parent is measured against the parent dex drafts for it (#1228):
   orphan keys, missing parents and rows whose child columns are all NULL or zero
@@ -2568,7 +2636,8 @@ default, or a filter or operator after it is refused. A key naming a location
   `completion.obligations.needs_decision` where the counts ask which rows belong.
   Only the plan's models with `--for-plan`, at most 25 without. Every class that
   did not run is named in `suppressed` (`grain`, `unit`, `additivity`,
-  `population`, `parent_population`, `temporal`, `freshness`); `population_delta` never is,
+  `population`, `parent_population`, `temporal`, `freshness`, `not_future`);
+  `population_delta` never is,
   since each model it considered has its own record.
 
   **Join coverage.** Every equality join the built models write is measured as
@@ -3363,6 +3432,501 @@ honored or named in an error, never dropped. `--project` and `--dataset` are
 BigQuery vocabulary and error on any other connector; DuckDB has no namespace to
 scope and refuses all three (its target is `--path`).
 
+## Baseline provenance
+
+A baseline records what it was taken at, so a difference that comes from another
+revision or another configuration can be told from drift (#2050). `maintain snapshot`
+returns the record under `data.baseline`. `maintain check`, `schema`, `volume`, `grain`
+and `semantic` return it held to the current state:
+
+```json
+{
+  "revision": {
+    "commit": "3f0137203f4c...", "uncommitted_changes": true,
+    "uncommitted_file_count": 1, "uncommitted_files": ["models/stg_orders.sql"],
+    "reason": null,
+    "status": "different", "status_reason": null,
+    "current": {"commit": "c3012b4d9a1e...", "uncommitted_changes": false,
+                "uncommitted_file_count": 0, "uncommitted_files": [], "reason": null}
+  },
+  "configuration": {
+    "digest": "sha256:9d1c...", "reason": null,
+    "status": "different", "status_reason": null, "differs": ["warehouse"],
+    "current": {"digest": "sha256:41aa...", "reason": null}
+  }
+}
+```
+
+| `status` | Meaning |
+|---|---|
+| `same` | Both sides are known and equal. For a revision, the same commit with no uncommitted project file on either side |
+| `different` | Both sides are known and differ. A different configuration also adds a warning; a different commit never does, since committing the baseline makes a new one |
+| `not_recorded` | The baseline was written before Dex recorded it. Never read it as a match |
+| `unchecked` | One side is not known, and `status_reason` says why: one of the reasons below, `uncommitted_changes`, or `other_digest_version` (the baseline's digest covers another list of settings) |
+
+**The revision** is the commit checked out where the project is.
+`uncommitted_changes` says whether that commit does not hold the project as the baseline
+fingerprinted it, and `uncommitted_files` names up to 25 of the files. Only files a
+baseline fingerprints count: `dbt_project.yml`, `packages.yml`, `dependencies.yml`, the
+SQL, YAML and CSV files in the dbt project's configured folders, the files a native
+semantic layer lists, `dex_schedule.yml` and each `defs.yaml`. One counts when it
+differs from the commit, staged or not, when it was deleted, and when `git` does not
+track it, ignored files included. `profiles.yml` never counts, because it is often kept
+out of `git` on purpose. The commit that stored `snapshot.json`, which
+`maintain diagnose` reads, is a different and later one.
+
+A field that cannot be read is `null` with a `reason`: `not_recorded`, `no_repo_root`,
+`not_a_repository`, `no_commit`, `git_unavailable`, `no_project`,
+`project_files_not_read` (a project format other than dbt, on a command that reads no
+project layer), `project_files_unreadable`, `several_repositories` (the dbt project and
+the other configured files are in different repositories, so one commit cannot stand for
+both), `commit_changed` (another commit was checked out while the snapshot read the
+project) or `partly_advanced` (`--finding` or `--relation` advanced part of the project,
+so `commit` is the carried part's and may not hold the rest).
+
+**The configuration** is a digest over two parts:
+
+- **`warehouse`**: the connector; the target's path, project, location, account, host,
+  port, database, workgroup, cluster, region and named connection, profile or service;
+  MotherDuck's `read_from` and `mirror`; the source allowlist, MotherDuck's too where a
+  local mirror serves the read; and
+  `maintain.grain_min_rows`. `--scope`, `--dataset`, `--project` and `--path` count as
+  what they put in force for the command.
+- **`project`**: `project.format` and its options, `dbt_project_dir`, `semantic.vendor`
+  and the settings that name its files, and, with orchestration on, the settings the
+  schedule is derived from and `instance.url`.
+
+The digest is over the settings as Dex reads them, so a comment, the order of keys or
+the order of an allowlist does not change it. A DuckDB path inside the repository is
+taken from its root, so two checkouts agree. Everything else is left out, including
+budgets, prices, compute, user names, the dev and prod namespaces, PII overrides and the
+profiling settings.
+
+`maintain snapshot --project-only` keeps the warehouse part, which describes the side it
+carries forward, and renews the project part and the revision. Over a baseline that
+recorded no configuration, the digest is `null` with `carried_part_not_recorded`.
+
+Two limits. Connection details found outside the configuration, such as `PGHOST`, are
+not in the digest. And the digest is of the configuration when the snapshot was taken:
+after changing the allowlist or the target, run `explore map` before `maintain snapshot`,
+or the baseline pins tables mapped under the earlier one.
+
+## Maintain finding codes
+
+Use `code` to route built-in findings in `data.findings` and
+`data.axes.<axis>.findings`. It identifies the kind of finding. Multiple
+findings can share a code, and severity, measurements and wording can change.
+Python hosts can iterate `exmergo_dex_core.maintain.drift_codes.DriftCode`
+for each string value, category and description.
+
+Dex adds codes only in minor releases and lists each addition in the
+changelog. A code keeps its meaning. Renaming or removing one is a breaking
+change. Dex announces the deprecation in the contract and changelog, keeps
+emitting the old spelling for at least two full minor releases, and makes the
+change only in a subsequent major release. Retired codes are never reused.
+
+Keep and surface unknown codes for review. A newer engine or a third-party
+semantic provider may supply codes outside the host's vocabulary. This table
+covers built-in drift and verification findings, including those shared with
+build verification. Build-only checks, incident causes and refusal reasons have
+separate vocabularies, and so do [advisory proposals](#advisory-codes).
+
+### Advancing part of a baseline
+
+`maintain snapshot --finding <finding_id>` and `--relation <name>`, or
+`DexEngine.snapshot(findings=[...], relations=[...])`, accept one repair without
+accepting the rest of what drifted. A baseline is made of parts, and a part advances
+whole:
+
+| Part | What it holds | Selected by |
+|---|---|---|
+| `relation` | a warehouse relation's columns, counts and keys, and the joins that start from it | `--relation`, or a finding on it |
+| `model` | a model's file and its declaration | a `model_*` or `declaration_*` finding |
+| `definition` | one semantic definition and its declaration | a `definition_*`, `compiled_only_changed` or native `declaration_*` finding |
+| `orchestration_definition` | one `defs.yaml` | an `orchestration_definition_changed` finding |
+
+- **Everything else is carried forward unchanged**, and its findings stay in
+  `.dex/drift.json`, measured against the new baseline. The accepted ones leave it.
+- **Nothing is accepted unnamed.** With `--finding`, a part that also holds a finding
+  you did not select is refused, naming each, and nothing is written. `--relation`
+  accepts everything on the relation and lists it in `accepted_findings`.
+- **`still_reported` lists the findings on an advanced part that the next check
+  reports again**, with a `reason`:
+  - `not_measured_against_baseline`: the finding compares the project or the data with
+    a declaration (`dangling_reference`, `declared_grain_not_unique`,
+    `fully_null_column`), so only a repair clears it.
+  - `evidence_not_refreshed`: the newest profile of the relation still shows the old
+    state. Keys and distinct counts come from a profile, and a snapshot scans nothing:
+    run `explore profile <relation> --refresh`, and `explore relationships --verify`
+    for a join, then advance again. Until then the baseline keeps the earlier key, so
+    `maintain grain` still checks it.
+  - `whole_layer`: the semantic layer changed vendor or format, so its definitions
+    advance together, with `--project-only`.
+
+  When no selected finding would clear, the command refuses and writes nothing.
+- **Each part has its own age.** `created_at` in the baseline is when the document was
+  written. `warehouse_pinned_at` is when the part carried forward was pinned, and
+  `advanced` maps each relation pinned since to when its columns and counts were read.
+  `maintain diagnose` places a relation by its own time. `cache_updated_at`,
+  `warehouse_from`, `tool_version` and the [`revision` and
+  `configuration`](#baseline-provenance) describe the part carried forward. Where a
+  project part advanced, `uncommitted_changes` is `null` with `partly_advanced`: no one
+  commit is known to hold the whole project fingerprint.
+- `--finding` needs a drift report measured against the current baseline. It cannot be
+  combined with `--project-only`, and a baseline pinned on another connector is refused.
+- It opens a connection to read table metadata, which is free except where reading the
+  catalog wakes a billed Redshift Serverless workgroup, as `maintain schema` does.
+- Two runs of `maintain snapshot` on one baseline are not serialized: a host that
+  advances several findings runs them one after another.
+
+### Finding identity
+
+Every finding in `data.findings` and `data.axes.<axis>.findings`, and every one
+`maintain verify` and `transform build --verify` report, carries a `finding_id`.
+Use it to recognise a finding already reported, to date when it was first seen,
+and to close its record when a run that checked the same scope and axes no longer
+returns it. On a billed connector an unconfirmed `maintain check` leaves the
+scanning axes out, so their findings are absent from it, not gone.
+
+- It stays the same while the divergence lasts, on the CLI and in Python, in and
+  out of values-free mode, whatever happens to the finding's size, severity or
+  wording. A column retyped twice, or a definition edited twice, against one
+  baseline is one finding: compare `data` to notice the second move.
+- No two findings in one report share one.
+- It is computed from the finding's `axis`, its `code` and the fields in the
+  table's Identity column, never from `detail`, `severity` or a measurement. A
+  finding whose code changes is therefore another finding: a column going from
+  `mostly_null_column` to `fully_null_column` closes one and opens the other.
+- It identifies a finding within one project, connector and target. A host that
+  watches several keeps them apart itself.
+
+In the Identity column, a list of names is compared without regard to order, and:
+
+| Field | What it reads |
+|---|---|
+| `key` | `data.columns`, or `column` for a key of one column |
+| `join` | both relations and every column pair of the join |
+| `join_input` | the filters and grouping in `data.effective_input` |
+| `element` | `data.element`, without a trailing list position |
+
+`finding_id` is an opaque string: compare it, do not parse it. What it is computed
+from is as stable as the codes are, and changing it for a published code is a
+breaking change under the rule above. A code outside the table is identified by
+`identifier` and `column`. Two such findings that agree on both are numbered in
+the order they were detected (`-2`, `-3`), which keeps them apart in one report
+only: when the first is repaired, the next takes its number. A semantic provider
+whose findings have to be followed across runs sets `finding_id` on them itself.
+
+### Acknowledged findings
+
+Some findings are correct and intended: a join to an exception list that matches
+few rows, a column that is NULL on most rows by design. `maintain.acknowledged_findings`
+in `.dex/config.yml` records that a person accepts one, and why (#646):
+
+```yaml
+maintain:
+  acknowledged_tolerance: 0.05   # the default
+  acknowledged_findings:
+    - finding_id: 5a0c39d0c3b1a7de42f6b8e19c7d2a10
+      code: join_zero_overlap
+      identifier: int_release_candidates__enriched
+      reason: Exception seed; most releases have no exception.
+      measured: 0.92
+      tolerance: 0.02            # optional, for this entry only
+```
+
+| Key | What it is |
+|---|---|
+| `finding_id` | the finding, and the only key matched |
+| `code`, `identifier` | the finding's own, so the entry reads in a diff. Where they differ from the finding `finding_id` names, the entry is not applied |
+| `reason` | why the finding is intended, required |
+| `measured` | the finding's share when it was accepted, as a fraction, copied from its `data` |
+| `tolerance` | how far the share may move, either way, before the finding returns; `maintain.acknowledged_tolerance` where absent, five points by default |
+
+Only a finding with a share can be acknowledged, because the share is what brings it
+back:
+
+| Code | `measured` is its |
+|---|---|
+| `join_zero_overlap`, `join_orphans`, `declared_join_orphans` | `data.orphan_fraction` |
+| `mostly_null_column` | `data.null_fraction` |
+| `row_loss`, `row_fanout` | `data.change_fraction`, compared by size |
+
+An entry with any other code is refused as an invalid configuration, naming the
+remedy: `maintain snapshot` for a change since the baseline, the declaration for a
+finding that contradicts one, a repair for the rest.
+
+`dex config set maintain.acknowledged_findings '<list>'` sets the list whole, existing
+entries included. It answers with the diff and writes only on `--confirm`. That
+confirmation is a person's decision, never an agent's.
+
+`maintain check`, `schema`, `volume`, `grain`, `semantic`, `maintain verify` and
+`transform build --verify` all report it the same way:
+
+- **`data.acknowledged`** holds each acknowledged finding with an `acknowledgement`
+  (`reason`, `measured`, `tolerance`). It is no longer in `data.findings`, in
+  `data.axes.<axis>.findings` or in any count or severity. The list is always present.
+- **`data.acknowledgements_not_applied`**, present where it is not empty, holds each
+  entry that names a finding of this report and does not cover it. The finding stays in
+  `data.findings` and a warning says why. `reason_code` is `moved` (with `current`, the
+  share now), `label_mismatch`, `declared_required` (the model declares that every row
+  of the join matches, so the declaration is what to change) or `not_measured`.
+- A join's `data.join_coverage` record has the status `acknowledged`, with its counts,
+  and a record with a finding carries that finding's `finding_id`.
+- A full run that judged the entry's relation and no longer reports the finding says so
+  in `notes`, so the entry can be removed. A run on named objects, or one that offered
+  or suppressed the check, does not.
+
+On a build, an acknowledged finding is not `introduced` and does not make `outcome`
+read `built_unverified`. A finding that a plan moves past its tolerance is `introduced`
+again where the last `--verify` build held it as acknowledged.
+
+Three limits:
+
+- A finding whose code changes is another finding. A join that goes from few matches to
+  none (`join_no_match`) or a column that becomes NULL throughout (`fully_null_column`)
+  is always reported.
+- `mostly_null_column` begins at 95%, so five points never bring it back before it is
+  `fully_null_column`. Give that entry a smaller `tolerance`, such as `0.01`.
+- `maintain check` and `maintain verify` can both report one sparse join, under
+  different codes. Each finding has its own entry.
+
+`.dex/drift.json` keeps acknowledged findings, so removing an entry takes effect on the
+next command. `maintain reconcile` proposes nothing for them unless `--finding` names
+one. `explore profile` describes the data rather than judging it, and is not affected.
+
+### Reconciling selected findings
+
+`maintain reconcile --finding <finding_id>` and `--relation <name>` plan part of
+the drift report, so one plan can be one reviewable change:
+
+```bash
+dex maintain reconcile --finding 5a0c39d0c3b1a7de42f6b8e19c7d2a10
+dex maintain reconcile schema --relation raw.orders --relation raw.customers
+```
+
+Both repeat or take a comma-separated list, a finding named by either is
+selected, and a drift class narrows both. In Python the same selection is
+`DexEngine.reconcile(drift_class, findings=[...], relations=[...])`, with the same
+`data`. Every name has to match: one that matches no finding, an empty selection,
+or a finding of another class than the one given is refused with
+`reason: request`, naming it, and nothing is planned. The drift report is read and
+never changed, so the findings left out are still there for the next call.
+
+`data.answers` is on every result that stored a plan, selected or not: one entry
+per plan, with its `plan_id`, `paths` and `finding_ids`. A finding is listed when
+the plan holds an edit it calls for. That includes the `unique` test proposed for
+a lost key, which makes the break visible and does not repair it: read `kind` on
+the proposal. A selected finding in no entry got an advisory proposal, or none.
+
+`data.selection` says what the plans mean for the findings that were not selected:
+
+| Field | What it holds |
+|---|---|
+| `finding_ids` | the selected findings |
+| `left_out` | how many findings of the report were not selected |
+| `also_answered` | findings outside the selection that a plan here answers too, because they need the same edit; `data.answers` lists them as well |
+| `shared_files` | each file a plan writes that findings outside the selection still need edited, with that `plan_id` and those `finding_ids` |
+
+Plans that write no file in common apply in any order. A plan is pinned to each
+file as it was, so where `shared_files` is not empty, apply this plan first and
+then reconcile the findings it names: a plan for them made earlier conflicts.
+Two drifted columns of one table share its model file, and two tables documented
+in one YAML file share that file.
+
+Some edits cannot be made for one finding alone, and their other findings are in
+`also_answered`. A native semantic layer (SLayer, Cube, Databricks, Snowflake) has
+one removal computed for a whole model, and the schedule is derived as a whole, so
+a plan for one stale entry re-derives every stale entry.
+
+### Confirming a rename
+
+A column that was dropped while another of the same type was added is reported as
+`possible_rename`. Only a person knows whether it was one. Confirm it and reconcile
+plans the rename instead of the drop and the add:
+
+```bash
+dex maintain reconcile --rename raw.orders.state=status
+```
+
+The value is `<relation>.<old column>=<new column>`, repeatable or comma-separated,
+and `DexEngine.reconcile(renames=[...])` in Python with the same `data`. The new
+column is always named, so a finding with several `candidates` is settled by the one
+you name. `--rename` answers a finding and does not narrow the plan: the rest of the
+report is planned with it, in one edit per file. With `--finding` or `--relation`,
+the confirmed rename and its two halves join the selection.
+
+The confirmation is held to the stored drift report. It is refused with
+`reason: request`, and nothing is stored, when the report was measured against
+another baseline, holds no such `possible_rename`, or does not list the new column as
+a candidate. Reconcile opens no connection, so run `maintain check` first where the
+warehouse may have changed since.
+
+The plan renames the column in the source's YAML, in every model reading that source
+and in what reads those: models, YAML columns and tests, unit test rows, `meta.dex`
+declarations and dbt semantic models. A model that gives the column another name
+(`state as order_state`) keeps it, and nothing below that model changes. A semantic
+dimension, entity or measure named after the column keeps its name and gets an
+`expr`. Warnings name each final model whose output column changes name, and each
+incremental model or snapshot whose built table keeps the old column until it is
+rebuilt.
+
+A plan holds the whole rename or none of it. Where Dex cannot write all of it, the proposal is advisory
+with `reason_code: rename_not_placed` and the reason in `action`, and neither half is
+planned as a drop or an add. That happens where a model joins another input that has,
+or may have, a column of the old name, or uses it in `USING`, where the new name is
+already taken, where a source does not say which database and schema it is in, where a
+`config()`, a macro argument or a computed semantic expression names the column as
+text, where a Python model or an installed package's model reads it, and in a native
+semantic layer.
+
+### Advisory codes
+
+An `advisory` proposal says why it holds no edit: `reason_code` is the reason, and
+`needs` is what it waits for. Both are `null` on a `mechanical` proposal.
+
+- `decision`: a person has to settle something first. Dex has no edit until then.
+- `edit`: Dex could not place or write the edit. Someone else has to make it, or
+  remove what stopped Dex.
+- `nothing`: no edit is owed. The project already reflects the drift, or another plan
+  in the result holds the edit.
+
+A lost key can be backed by a `unique` test and still be advisory: the duplicates are
+the decision. Python hosts can iterate
+`exmergo_dex_core.maintain.advisory_codes.AdvisoryCode`. The codes follow the
+stability rule of the finding codes above: they grow by addition in minor releases,
+so route an unknown code by `needs`. `needs` has the three values here and keeps them.
+
+<!-- advisory-codes:begin -->
+
+| `needs` | `reason_code` | Meaning |
+|---|---|---|
+| `decision` | `rename_unconfirmed` | A dropped column may have been renamed. Confirm it with `--rename`, or treat it as a drop and an add. |
+| `decision` | `renamed_column_not_read` | The rename is confirmed, and the project names neither the old column nor the new one. Decide whether it should read it. |
+| `decision` | `relation_unmodeled` | A new relation appeared. Decide whether it enters the project. |
+| `decision` | `relation_gone` | A relation the project or its semantic layer reads is gone. Repoint or retire what reads it. |
+| `decision` | `orphan_unconfirmed` | Nothing declares the relation any more. Confirm nothing reads it before dropping it. |
+| `decision` | `volume_unexplained` | The row count moved. Decide whether the new volume is expected. |
+| `decision` | `cardinality_unexplained` | A dimension's distinct count moved. Decide whether its population changed. |
+| `decision` | `grain_undecided` | A key repeats. Deduplicate, or change the declared grain or key. |
+| `decision` | `join_undecided` | A join does not hold as declared or as measured. Decide which side is wrong. |
+| `decision` | `semantic_reference_undecided` | A semantic definition reads something that is gone. Decide what it should read. |
+| `decision` | `semantic_type_undecided` | A semantic declaration and the warehouse disagree on a type. Decide which is intended. |
+| `decision` | `declaration_unconfirmed` | A declared rule changed since the baseline. Confirm it or revert it. |
+| `decision` | `baseline_not_comparable` | The semantic layer cannot be compared with the baseline. Review the change before accepting a new baseline. |
+| `decision` | `column_read_by_logic` | The staging model's own logic depends on the column or the row grain. Decide what that logic becomes. |
+| `decision` | `schedule_undecided` | An orchestration definition was changed by a person. Keep it or hand it back to Dex. |
+| `decision` | `deadline_undecided` | Moving the trigger cannot meet the deadline. Revisit the deadline or the run. |
+| `decision` | `finding_unreviewed` | Dex has no specific repair for this finding. Review it. |
+| `edit` | `type_not_canonical` | A column changed type. The baseline holds the connector's spelling of a type, not a canonical one, so the finding does not determine the edit. |
+| `edit` | `project_not_editable` | There is no project here that Dex can edit. |
+| `edit` | `model_not_found` | Dex found no staging model it can edit for the relation. |
+| `edit` | `model_not_placed` | The project format keeps its staging model where Dex cannot author one. |
+| `edit` | `declaration_not_placed` | Dex could not place the change in the YAML that declares the model. |
+| `edit` | `rewrite_refused` | Dex could not rewrite the model's SQL or YAML without guessing. |
+| `edit` | `rename_not_placed` | The rename is confirmed, and Dex could not write every edit it needs, so it wrote none. |
+| `edit` | `semantic_edit_not_placed` | Dex could not write the change into the native semantic layer's file. |
+| `edit` | `semantic_plan_refused` | The native semantic layer's own validation refused the edit. |
+| `edit` | `schedule_not_derived` | The schedule change was not planned. The result's warnings say why. |
+| `edit` | `report_outdated` | The file changed after the drift report. Run the check again. |
+| `edit` | `finding_fields_withheld` | Values-free mode left out fields the edit is built from. |
+| `edit` | `measurement_missing` | The finding rests on a measurement that has not been made. |
+| `nothing` | `already_reflected` | The project already reflects the drift. Accept it into the baseline. |
+| `nothing` | `covered_by_plan` | Another plan in the same result holds the edit; `plan_id` names it. |
+| `decision` | `unspecified` | A third-party provider proposed this and gave no code. |
+
+<!-- advisory-codes:end -->
+
+### The codes
+
+<!-- drift-codes:begin -->
+
+| Category | Code | Meaning | Identity |
+|---|---|---|---|
+| Schema and volume | `table_added` | A warehouse relation appeared. | `identifier` |
+| Schema and volume | `table_dropped` | A baseline relation disappeared. | `identifier` |
+| Schema and volume | `orphan_relation` | A previously built relation remains without a backing model or source. | `identifier` |
+| Schema and volume | `column_added` | A relation gained a column. | `identifier`, `column` |
+| Schema and volume | `column_dropped` | A relation lost a column. | `identifier`, `column` |
+| Schema and volume | `possible_rename` | A dropped column has a plausible replacement. | `identifier`, `data.renamed_from` |
+| Schema and volume | `column_retyped` | A column's reported type changed. | `identifier`, `column` |
+| Schema and volume | `nullability_changed` | A column's nullability changed. | `identifier`, `column` |
+| Schema and volume | `dangling_source` | A dbt source no longer resolves in the warehouse. | `identifier` |
+| Schema and volume | `model_added` | A dbt model appeared. | `identifier` |
+| Schema and volume | `model_removed` | A dbt model disappeared. | `identifier` |
+| Schema and volume | `model_changed` | A model's fingerprint changed. | `identifier` |
+| Schema and volume | `row_count_changed` | A relation's row count crossed a drift threshold. | `identifier` |
+| Schema and volume | `declared_column_missing` | A native semantic declaration names a missing column. | `data.semantic_model`, `data.declared_column`, `data.declared_member`, `element`, `data.key_columns` |
+| Schema and volume | `declared_dependency_dropped` | A dependency of a native declaration disappeared. | `data.semantic_model`, `identifier` |
+| Schema and volume | `declared_relation_missing` | A native semantic declaration names a missing relation. | `data.semantic_model`, `element` |
+| Schema and volume | `declared_type_conflict` | A native declaration and warehouse column have incompatible types. | `data.semantic_model`, `data.declared_column`, `data.declared_member`, `element` |
+| Grain and completeness | `key_lost_uniqueness` | A previously unique key now has duplicates. | `identifier`, `key` |
+| Grain and completeness | `declared_grain_not_unique` | Rows repeat at the declared grain. | `identifier`, `key` |
+| Grain and completeness | `join_cardinality_exceeded` | Join keys repeat on a side declared unique by the relationship cardinality. | `identifier`, `key`, `data.relationship`, `data.model`, `data.to_model`, `data.side_model` |
+| Grain and completeness | `join_orphans_increased` | The unmatched share of a join rose by any amount over its baseline. | `identifier`, `join` |
+| Grain and completeness | `declared_join_orphans` | A declared join has too many unmatched keys. | `identifier`, `join` |
+| Grain and completeness | `no_rows` | An empty relation prevents measuring null fractions. | `identifier` |
+| Grain and completeness | `fully_null_column` | Every row has a null in the column. | `identifier`, `column` |
+| Grain and completeness | `mostly_null_column` | The column's null fraction crosses the warning threshold. | `identifier`, `column` |
+| Semantic definitions and declarations | `definition_added` | A semantic definition appeared. | `data.kind`, `data.name` |
+| Semantic definitions and declarations | `definition_removed` | A baseline definition is absent from the current read. Check reader warnings before inferring deletion. | `data.kind`, `data.name` |
+| Semantic definitions and declarations | `definition_changed` | An existing semantic definition changed. | `data.kind`, `data.name` |
+| Semantic definitions and declarations | `compiled_only_changed` | A compiled definition changed and its structure cannot be compared. | `data.kind`, `data.name` |
+| Semantic definitions and declarations | `dangling_reference` | A semantic reference no longer resolves. | `data.semantic_model`, `data.role`, `data.name`, `data.columns`, `data.metric`, `data.missing_measure`, `data.missing_metric` |
+| Semantic definitions and declarations | `broken_relationship` | A semantic relationship names a missing model or column. | `data.relationship`, `data.semantic_model` |
+| Semantic definitions and declarations | `semantic_vendor_changed` | The semantic provider changed across snapshots. | one per report |
+| Semantic definitions and declarations | `semantic_format_changed` | The semantic representation changed and prevents direct comparison. | `data.path` |
+| Semantic definitions and declarations | `dimension_cardinality_changed` | A dimension's distinct count crossed a drift threshold. | `data.semantic_model`, `data.dimension` |
+| Semantic definitions and declarations | `declaration_added` | A model or column gained a declaration. | `data.layer`, `identifier`, `column` |
+| Semantic definitions and declarations | `declaration_removed` | A model or column lost a declaration. | `data.layer`, `identifier`, `column` |
+| Semantic definitions and declarations | `declaration_changed` | A declaration field was added, removed or changed. | `data.layer`, `identifier`, `column`, `data.field` |
+| Project verification | `project_does_not_compile` | dbt could not compile the project. | one per report |
+| Project verification | `node_failed` | A dbt node failed. | `identifier`, `data.unique_id` |
+| Project verification | `node_skipped` | A node was skipped during execution. | `identifier`, `data.unique_id` |
+| Project verification | `node_warned` | A dbt node finished with a warning. | `identifier`, `data.unique_id` |
+| Project verification | `no_relation` | A model has no corresponding warehouse relation. | `identifier` |
+| Project verification | `column_missing` | A documented column is absent from the built relation. | `identifier` |
+| Project verification | `column_undeclared` | A built column is absent from the column declaration. | `identifier` |
+| Project verification | `column_type_mismatch` | A built column's type disagrees with its declaration. | `identifier` |
+| Project verification | `grain_broken` | A model violates its expected grain. | `identifier`, `key`, `data.source` |
+| Project verification | `row_loss` | A model lost rows relative to its driving input. | `identifier` |
+| Project verification | `row_fanout` | A model multiplied rows relative to its driving input. | `identifier` |
+| Project verification | `foreign_key_orphans` | A foreign key has unmatched references. | `identifier`, `column`, `data.to_model`, `data.to_column` |
+| Project verification | `join_no_match` | No eligible row matched the join. | `identifier`, `join`, `data.side`, `join_input` |
+| Project verification | `join_zero_overlap` | The unmatched share reached the severe join threshold. | `identifier`, `join`, `data.side`, `join_input` |
+| Project verification | `join_orphans` | Unmatched rows violate the join policy or warning threshold. | `identifier`, `join`, `data.side`, `join_input` |
+| Project verification | `join_field_all_null` | A field supplied by a join is entirely null. | `identifier`, `column` |
+| Project verification | `join_field_newly_null` | A joined field is entirely null after a previous profile found values. | `identifier`, `column` |
+| Declared facts and history | `additivity_contradicted` | A declared additive measure behaves like a balance or running total. | `identifier`, `column` |
+| Declared facts and history | `range_out_of_bounds` | Non-null rows fall outside a declared range. | `identifier`, `column` |
+| Declared facts and history | `metric_out_of_bounds` | A metric's value over its declared period is outside its declared limit. | `identifier` |
+| Declared facts and history | `unit_out_of_range` | A fraction falls outside 0 to 1, or all observed percentages fall within 0 to 1 and may use the wrong scale. | `identifier`, `column` |
+| Declared facts and history | `date_format_mismatch` | Non-null text is not a date in the column's declared format. | `identifier`, `column` |
+| Declared facts and history | `population_contradicted` | Rows violate a declared population filter. | `identifier`, `column`, `data.includes`, `data.excludes` |
+| Declared facts and history | `parent_population_missing` | Expected parent keys are absent from the model. | `identifier` |
+| Declared facts and history | `parent_population_unexpected` | Model keys are absent from the declared parent. | `identifier` |
+| Declared facts and history | `population_delta` | Comparison with an inferred parent found a population difference to resolve. | `identifier` |
+| Declared facts and history | `freshness_exceeded` | The latest observation exceeds the allowed lag. | `identifier`, `column` |
+| Declared facts and history | `deadline_missed` | The model missed its declared freshness deadline. | `identifier`, `column` |
+| Declared facts and history | `future_values` | Values are later than the warehouse's clock in a column declared `not_future`. | `identifier`, `column` |
+| Declared facts and history | `temporal_transition_count_mismatch` | A transition count disagrees with the declared history. | `identifier` |
+| Declared facts and history | `temporal_latest_transition_mismatch` | The latest target transition time disagrees with history. | `identifier` |
+| Declared facts and history | `temporal_first_attainment_mismatch` | The first target attainment time disagrees with history. | `identifier` |
+| Declared facts and history | `temporal_population_missing` | Expected history entities are missing from the model. | `identifier` |
+| Declared facts and history | `temporal_population_unexpected` | The model includes entities outside the history population. | `identifier` |
+| Declared facts and history | `temporal_provenance_contradicted` | The timestamp source conflicts with the declared time basis. | `identifier` |
+| Orchestration | `deadline_unreachable` | The schedule cannot meet a declared deadline. | `identifier` |
+| Orchestration | `orchestration_unloadable` | The orchestration code location failed to load. | `identifier` |
+| Orchestration | `root_untriggered` | A root asset lacks a trigger. | `identifier` |
+| Orchestration | `schedule_entry_dangling` | A schedule entry references a missing target. | `identifier`, `data.kind` |
+| Orchestration | `deadline_at_risk` | The observed timing puts a deadline at risk. | `identifier` |
+| Orchestration | `deadline_unchecked` | A deadline risk assessment could not be completed. | `identifier` |
+| Orchestration | `orchestration_definition_changed` | An orchestration definition changed since the snapshot. | `identifier` |
+| Orchestration | `orchestration_stale` | The schedule no longer matches the declarations. | `identifier`, `data.kind` |
+| Orchestration | `schedule_hand_edited` | A generated schedule entry was edited by hand. | `identifier`, `data.kind` |
+
+<!-- drift-codes:end -->
+
 ## The query firewall
 
 `explore query` executes SQL the agent wrote; the engine generates nothing and
@@ -3684,6 +4248,28 @@ Rules the envelope enforces, all of them Tier-2 eval targets:
   is, so a `config` diff withholds its own: any value under a credential-like
   name, including one on a context line, reads `<withheld>`. This is a
   release-blocking safety guarantee.
+
+### Versioned payloads
+
+A payload Dex publishes a JSON schema for (`explore lineage`'s `data`, and the
+Dagster entries `dex_diagnosis`, `dex_observation` and `dex_verify`) names its
+contract with `schema` and `schema_version`, and the schema ships in the package
+under `exmergo_dex_core/schemas/`. A version grows only by addition: a new
+optional field at any level, or a new value of any code. Its schema therefore
+accepts keys it does not list, and each code lists its known values without
+refusing others, so a consumer holding the schema from an earlier release keeps
+validating what later releases add. A consumer ignores a key it does not know
+and treats a code it does not know as unknown. A removal, a rename, a change of
+type or a change of meaning moves the version, and the old schema keeps shipping
+as released.
+
+`explore lineage` follows this from version 2. Its version 1 and the Dagster
+schemas at version 1 were written closed (every object refuses unlisted keys,
+every code refuses unlisted values), so an added field fails a copy of them;
+each moves to an open version at its next change. Dex's own tests hold its
+output to a closed variant of the current schema
+(`exmergo_dex_core.explore.lineage.strict_schema()`), which catches a misspelt
+field or an unlisted code in Dex's output and is no consumer's contract.
 
 ## Why this is the first artifact
 
