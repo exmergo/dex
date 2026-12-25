@@ -10,7 +10,10 @@ and the honest hosted cost posture.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import sys
+import threading
 from pathlib import Path
 from typing import ClassVar
 
@@ -3055,3 +3058,61 @@ def test_the_hosted_surface_needs_nothing_on_the_filesystem(
     assert result.catalog is not None
     assert {p.name for p in tmp_path.rglob("*")} == before
     assert not (tmp_path / ".dex").exists()
+
+
+def test_capture_library_output_keeps_other_threads_output_out_of_warnings():
+    """Unrelated threads writing while a command runs stay out of its warnings,
+    while the calling thread's output is captured (issue #1861, concurrency
+    follow-up)."""
+
+    from exmergo_dex_core.explore.semantic.commands import _capture_library_output
+
+    def call():
+        logging.warning("calling-thread-warning")
+        sys.stdout.write("calling-thread-stdout\n")
+
+        other_seen = threading.Event()
+
+        def other():
+            # Unrelated output produced while the capture window is open.
+            logging.warning("other-thread-warning")
+            sys.stdout.write("other-thread-stdout\n")
+            other_seen.set()
+
+        thread = threading.Thread(target=other)
+        thread.start()
+        thread.join()
+        assert other_seen.is_set()
+        return "result"
+
+    result, messages = _capture_library_output(call)
+
+    assert result == "result"
+    assert "calling-thread-warning" in messages
+    assert "calling-thread-stdout" in messages
+    assert "other-thread-warning" not in messages
+    assert "other-thread-stdout" not in messages
+
+
+def test_capture_library_output_attaches_messages_on_failure():
+    """When a handler raises after logging or printing, the collected output
+    rides on the exception instead of being lost or overwritten with empty."""
+
+    from exmergo_dex_core.explore.semantic.commands import _capture_library_output
+
+    class Boom(RuntimeError):
+        pass
+
+    def call():
+        logging.warning("boom-warning")
+        sys.stdout.write("boom-stdout\n")
+        raise Boom("kaboom")
+
+    try:
+        _capture_library_output(call)
+    except Boom as exc:
+        assert "boom-warning" in exc.messages
+        assert "boom-stdout" in exc.messages
+        assert exc.messages == ["boom-stdout", "boom-warning"]
+    else:
+        raise AssertionError("_capture_library_output did not re-raise")
