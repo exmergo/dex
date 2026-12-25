@@ -15,7 +15,10 @@ from pydantic import BaseModel, Field
 
 from ..explore.summary import ExcludedObjects
 from ..results import Result
+from .acknowledgements import Acknowledged, NotApplied
+from .advance import Advance
 from .drift import AxisResult, DriftFinding
+from .provenance import configuration_data, revision_data
 from .reconcile import Proposal
 from .selection import PlanAnswer, Selection
 from .snapshot import Snapshot
@@ -90,6 +93,10 @@ class SnapshotResult(Result):
     #: value read from a table. ``None`` outside the mode, where nothing is
     #: claimed and the key is left out.
     baseline_values: Literal["none"] | None = None
+    #: What moved and what was carried forward, on a snapshot of selected findings or
+    #: relations (#2049). ``None`` on a whole one, which leaves the key out. Its
+    #: ``carried_forward`` is complete here and capped in the payload.
+    advance: Advance | None = None
 
     def _orchestration_data(self) -> dict[str, Any] | None:
         """The orchestration layer pinned (#1736), as counts: ``None`` where
@@ -119,6 +126,12 @@ class SnapshotResult(Result):
                 "cache_updated_at": self.cache_updated_at,
                 "carried_forward": self.warehouse_carried_forward,
                 "profile_check": self.profile_check,
+                "revision": revision_data(
+                    self.snapshot.revision if self.snapshot else None
+                ),
+                "configuration": configuration_data(
+                    self.snapshot.configuration if self.snapshot else None
+                ),
                 **(
                     {"values": self.baseline_values}
                     if self.baseline_values is not None
@@ -136,7 +149,23 @@ class SnapshotResult(Result):
                 else None
             ),
             "orchestration_layer": self._orchestration_data(),
+            **({"advance": self.advance.data()} if self.advance is not None else {}),
         }
+
+
+def acknowledgement_data(
+    acknowledged: list[Acknowledged], not_applied: list[NotApplied]
+) -> dict[str, Any]:
+    """The payload keys every report of maintain findings carries (#646).
+    ``acknowledged`` is always there; the other only where an entry named a
+    finding it did not cover."""
+
+    payload: dict[str, Any] = {"acknowledged": [a.data() for a in acknowledged]}
+    if not_applied:
+        payload["acknowledgements_not_applied"] = [
+            n.model_dump(mode="json") for n in not_applied
+        ]
+    return payload
 
 
 class DriftResult(Result):
@@ -168,11 +197,23 @@ class DriftResult(Result):
     #: ``none``, or ``withheld`` where it does and this run left them out of what
     #: it read. ``None`` outside the mode, which leaves the key out.
     baseline_values: Literal["none", "withheld"] | None = None
+    #: The commit and the configuration the baseline was taken at, each held to the
+    #: current one (#2050): see :mod:`.provenance`.
+    revision: dict[str, Any] = Field(default_factory=dict)
+    configuration: dict[str, Any] = Field(default_factory=dict)
+    #: Findings taken out of ``findings`` because
+    #: ``maintain.acknowledged_findings`` accounts for them, and the entries that
+    #: name a finding here and do not (#646).
+    acknowledged: list[Acknowledged] = Field(default_factory=list)
+    acknowledgements_not_applied: list[NotApplied] = Field(default_factory=list)
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "findings": [f.model_dump(mode="json") for f in self.findings],
             "finding_count": len(self.findings),
+            **acknowledgement_data(
+                self.acknowledged, self.acknowledgements_not_applied
+            ),
             "axes_run": sorted(self.by_axis),
             "axes": {
                 axis: {
@@ -184,6 +225,8 @@ class DriftResult(Result):
             "baseline": {
                 "snapshot_created_at": self.snapshot_created_at,
                 "from": self.warehouse_from,
+                "revision": self.revision,
+                "configuration": self.configuration,
             },
             "drift_path": self.drift_path,
         }
@@ -227,6 +270,11 @@ class VerifyResult(Result):
     temporal_contracts: list[dict] | None = None
     #: One record per declared ``freshness`` on a time column (#1460).
     freshness: list[dict] | None = None
+    #: One record per declared ``not_future`` on a time column (#2053).
+    not_future: list[dict] | None = None
+    #: One record per limit declared on a metric (#2055): ``satisfied``,
+    #: ``contradicted``, or ``unchecked`` with a ``reason_code``.
+    metric_limits: list[dict] | None = None
     #: One record per declared grain key (#1223): ``proven``, ``broken``,
     #: ``not_applicable``, ``unchecked`` or ``not_planned``, each with a
     #: ``reason`` code where it was not judged. ``None`` when the grain class
@@ -241,12 +289,20 @@ class VerifyResult(Result):
     #: ``cold``, ``invoked_by``, ``latest`` and the count of ``nodes`` judged
     #: by it, plus the runs ``ignored`` and why. ``None`` when no run was read.
     build_status_runs: dict | None = None
+    #: Findings taken out of ``findings`` because
+    #: ``maintain.acknowledged_findings`` accounts for them, and the entries that
+    #: name a finding here and do not (#646).
+    acknowledged: list[Acknowledged] = Field(default_factory=list)
+    acknowledgements_not_applied: list[NotApplied] = Field(default_factory=list)
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "findings": [f.model_dump(mode="json") for f in self.findings],
             "model_relations": self.model_relations,
             "finding_count": len(self.findings),
+            **acknowledgement_data(
+                self.acknowledged, self.acknowledgements_not_applied
+            ),
             "suppressed": self.suppressed,
         }
         if self.build_status_runs is not None:
@@ -263,6 +319,10 @@ class VerifyResult(Result):
             payload["temporal_contracts"] = self.temporal_contracts
         if self.freshness:
             payload["freshness"] = self.freshness
+        if self.not_future:
+            payload["not_future"] = self.not_future
+        if self.metric_limits:
+            payload["metric_limits"] = self.metric_limits
         if self.target is not None:
             payload["target"] = self.target
         if self.judged_namespace is not None:

@@ -398,11 +398,23 @@ class DriftCode(StrEnum):
         "Non-null rows fall outside a declared range.",
         ("identifier", "column"),
     )
+    METRIC_OUT_OF_BOUNDS = (
+        "metric_out_of_bounds",
+        "Declared facts and history",
+        "A metric's value over its declared period is outside its declared limit.",
+        ("identifier",),
+    )
     UNIT_OUT_OF_RANGE = (
         "unit_out_of_range",
         "Declared facts and history",
         "A fraction falls outside 0 to 1, or all observed percentages "
         "fall within 0 to 1 and may use the wrong scale.",
+        ("identifier", "column"),
+    )
+    DATE_FORMAT_MISMATCH = (
+        "date_format_mismatch",
+        "Declared facts and history",
+        "Non-null text is not a date in the column's declared format.",
         ("identifier", "column"),
     )
     POPULATION_CONTRADICTED = (
@@ -439,6 +451,13 @@ class DriftCode(StrEnum):
         "deadline_missed",
         "Declared facts and history",
         "The model missed its declared freshness deadline.",
+        ("identifier", "column"),
+    )
+    FUTURE_VALUES = (
+        "future_values",
+        "Declared facts and history",
+        "Values are later than the warehouse's clock in a column declared "
+        "`not_future`.",
         ("identifier", "column"),
     )
     TEMPORAL_TRANSITION_COUNT_MISMATCH = (

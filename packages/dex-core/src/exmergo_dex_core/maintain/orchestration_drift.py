@@ -34,7 +34,7 @@ from .drift_codes import DriftCode
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
-    from .snapshot import Snapshot
+    from .snapshot import OrchestrationLayer, Snapshot
 
 __all__ = ["AXIS", "DEADLINE_RUNS", "OrchestrationDrift", "orchestration_drift"]
 
@@ -149,6 +149,21 @@ def _definitions(
             )
         )
     return found
+
+
+def definition_drift(
+    pinned: OrchestrationLayer, current: OrchestrationLayer
+) -> list[DriftFinding]:
+    """The ``defs.yaml`` files that differ between two fingerprints, less any
+    either side could not read."""
+
+    unread = set(pinned.definitions_unread) | set(current.definitions_unread)
+    return _definitions(
+        {p: h for p, h in pinned.definitions.items() if p not in unread},
+        {p: h for p, h in current.definitions.items() if p not in unread},
+        before_complete=pinned.definitions_complete,
+        after_complete=current.definitions_complete,
+    )
 
 
 def _lag(seconds: int | None) -> str:
@@ -319,14 +334,7 @@ def _drift(engine: DexEngine, snap: Snapshot) -> OrchestrationDrift:
         current = orchestration_layer(engine.config, engine.repo_root)
         if current is not None:
             unread = set(pinned.definitions_unread) | set(current.definitions_unread)
-            findings.extend(
-                _definitions(
-                    {p: h for p, h in pinned.definitions.items() if p not in unread},
-                    {p: h for p, h in current.definitions.items() if p not in unread},
-                    before_complete=pinned.definitions_complete,
-                    after_complete=current.definitions_complete,
-                )
-            )
+            findings.extend(definition_drift(pinned, current))
             if unread:
                 warnings.append(
                     "orchestration axis: "

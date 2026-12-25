@@ -21,6 +21,8 @@ from transform.generated_parity import (
     CONTINUITY_HOUR,
     CONTINUITY_MONTH,
     CONTINUITY_WEEK,
+    DATE_FORMAT_DAY,
+    DATE_FORMAT_TIME,
     FRESHNESS_AT_LIMIT,
     FRESHNESS_EMPTY,
     FRESHNESS_STALE,
@@ -28,6 +30,9 @@ from transform.generated_parity import (
     JOIN_COVERAGE_INNER,
     JOIN_COVERAGE_LEFT,
     JOIN_COVERAGE_NO_MATCH,
+    NOT_FUTURE_CLOCK,
+    NOT_FUTURE_DATE,
+    NOT_FUTURE_TIMESTAMP,
     PARENT_MISSING,
     PARENT_MISSING_FILTERED,
     PARENT_MISSING_UNAPPLIED,
@@ -493,6 +498,52 @@ def test_a_macro_missing_the_lower_bound_fails_on_the_count(
     ]
 
 
+# --- dex_date_format (#2052) ---------------------------------------------------------
+
+DATE_FORMAT_ROWS = (DATE_FORMAT_DAY, DATE_FORMAT_TIME)
+#: Checks the shape alone: a February 30th passes.
+SHAPE_ONLY = (
+    "select count(*) as dex_violating_rows from {{ model }} "
+    "where not regexp_full_match({{ column_name }}, "
+    "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]') having count(*) > 0"
+)
+
+
+def test_the_date_format_rows_agree(repo: Path, dbt_project_dir: Path, capsys):
+    report = run_parity(
+        _runner(capsys),
+        repo,
+        dbt_project_dir,
+        connector="duckdb",
+        rows=DATE_FORMAT_ROWS,
+    )
+
+    assert report.disagreements == [], report.disagreements
+    assert report.agreed == [row.label for row in DATE_FORMAT_ROWS]
+    assert "macros/dex_date_format.sql" in report.envelopes["plan"]["data"]["paths"]
+
+
+def test_a_date_format_macro_reading_the_shape_alone_disagrees(
+    repo: Path, dbt_project_dir: Path, capsys
+):
+    report = run_parity(
+        _runner(capsys),
+        repo,
+        dbt_project_dir,
+        connector="duckdb",
+        rows=(DATE_FORMAT_DAY,),
+        extra_edits=[
+            _planted("duckdb", SHAPE_ONLY, gt.DATE_FORMAT, "model, column_name, format")
+        ],
+    )
+
+    violating = DATE_FORMAT_DAY.model("violating")
+    assert report.disagreements == [
+        f"{DATE_FORMAT_DAY.label} on {violating}: dbt counts 5 failure(s), "
+        "maintain verify counts 6"
+    ]
+
+
 # --- dex_join_coverage (#1456) -------------------------------------------------------
 
 JOIN_ROWS = (
@@ -832,6 +883,59 @@ def test_a_freshness_macro_reading_the_limit_as_exclusive_fails_the_harness(
         f"{FRESHNESS_AT_LIMIT.label} on {clean}: the test should pass on the "
         "clean fixture, dbt says 'fail'"
     ]
+
+
+# --- dex_not_future (#2053) ------------------------------------------------------
+
+NOT_FUTURE_ROWS = (NOT_FUTURE_CLOCK, NOT_FUTURE_TIMESTAMP, NOT_FUTURE_DATE)
+
+#: The clock read as exclusive: a value equal to it fails.
+CLOCK_EXCLUSIVE = """select dex_violating_rows from (
+    select count(case when {{ column_name }} >= current_timestamp then 1 end)
+        as dex_violating_rows
+    from {{ model }}
+) as dex_counted where dex_violating_rows > 0"""
+
+#: A flag in place of a count.
+FUTURE_FLAG = """select 1 as dex_violating_rows
+from (select max({{ column_name }}) as newest from {{ model }}) as dex_newest
+where newest > current_timestamp"""
+
+NOT_FUTURE_SIGNATURE = "model, column_name, timezone, tolerance_seconds"
+
+
+def test_the_not_future_rows_agree_and_the_plan_writes_their_macro(
+    repo: Path, dbt_project_dir: Path, capsys
+):
+    report = run_parity(
+        _runner(capsys), repo, dbt_project_dir, connector="duckdb", rows=NOT_FUTURE_ROWS
+    )
+
+    assert report.disagreements == [], report.disagreements
+    assert report.agreed == [row.label for row in NOT_FUTURE_ROWS]
+    assert "macros/dex_not_future.sql" in report.envelopes["plan"]["data"]["paths"]
+
+
+@pytest.mark.parametrize(
+    ("row", "planted", "side"),
+    [
+        (NOT_FUTURE_CLOCK, CLOCK_EXCLUSIVE, "clean"),
+        (NOT_FUTURE_TIMESTAMP, FUTURE_FLAG, "violating"),
+    ],
+)
+def test_a_not_future_macro_that_disagrees_fails_the_harness(
+    repo: Path, dbt_project_dir: Path, capsys, row, planted: str, side: str
+):
+    report = run_parity(
+        _runner(capsys),
+        repo,
+        dbt_project_dir,
+        connector="duckdb",
+        rows=(row,),
+        extra_edits=[_planted("duckdb", planted, gt.NOT_FUTURE, NOT_FUTURE_SIGNATURE)],
+    )
+    [disagreement] = report.disagreements
+    assert row.model(side) in disagreement
 
 
 # --- dex_continuity (#1461): no maintain verify twin, dbt's count is the verdict --

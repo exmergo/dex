@@ -50,8 +50,10 @@ from ..dbt_project import (
     yaml_documents,
 )
 from ..guards.pii_meta import entry_meta
+from ..metric_annotations import AnnotatedMetric, AnnotationKind, native_annotations
 from ..model_versions import entry_variants, version_map
 from ..values_free import COLUMN_VALUE_FIELDS, withheld_type
+from .provenance import ConfigurationStamp, Revision
 
 #: The ``config.meta`` namespace a declaration lives under. The same string as
 #: ``transform.declarations.DEX_META_KEY``, restated rather than imported so
@@ -389,6 +391,30 @@ class MetricDef(BaseModel):
     content_sha256: str
     input_measures: list[str] = Field(default_factory=list)
     input_metrics: list[str] = Field(default_factory=list)
+    #: What Dex adds to the metric and where it was written (a declared limit,
+    #: #2055), as :meth:`~..metric_annotations.AnnotatedMetric.data` spells it.
+    annotations: dict[str, Any] | None = None
+
+    def annotate(
+        self, found: AnnotatedMetric | None, *, hashed: bool = True
+    ) -> MetricDef:
+        """Record ``found`` on this metric, and return it.
+
+        An annotation in the metric's own metadata is already in its content
+        hash, unless the layer leaves metadata out of it (``hashed=False``,
+        Cube). That one, and one in a companion file, is folded in here, so a
+        changed limit is ``definition_changed`` in every layer; a metric with none
+        keeps the hash an existing baseline pinned."""
+
+        if found is None:
+            return self
+        self.annotations = found.data()
+        if not hashed or found.source.kind is AnnotationKind.COMPANION_FILE:
+            stated = {k: v for k, v in self.annotations.items() if k != "source"}
+            self.content_sha256 = _definition_hash(
+                {"definition": self.content_sha256, "annotations": stated}
+            )
+        return self
 
 
 class RelationshipDef(BaseModel):
@@ -540,6 +566,11 @@ class Snapshot(BaseModel):
     ``warehouse_from`` records how the warehouse side was captured ("cache" or
     "metadata"), because a metadata-only baseline cannot back the grain or
     cardinality axes and `check` must say so instead of reporting a clean bill.
+
+    ``created_at`` is when this document was written, which is what a drift report
+    names its baseline by. How old the state in it is, relation by relation, is
+    :meth:`pinned_at`. On a partly advanced baseline ``warehouse_from``,
+    ``cache_updated_at`` and ``tool_version`` describe the part carried forward.
     """
 
     schema_version: int = SNAPSHOT_SCHEMA_VERSION
@@ -553,6 +584,28 @@ class Snapshot(BaseModel):
     semantic_layer: SemanticLayerSnapshot | None = None
     #: ``None`` where orchestration is off, or the baseline predates #1736.
     orchestration_layer: OrchestrationLayer | None = None
+    #: When the warehouse block was last pinned whole, on a baseline written after
+    #: that: part of it advanced (#2049), or only the project's layers were
+    #: re-pinned. ``None`` where it was pinned at ``created_at``.
+    warehouse_pinned_at: str | None = None
+    #: Each relation pinned on its own since then, and when its columns and counts
+    #: were read. Its keys can rest on an earlier profile (``Dataset.profiled_at``).
+    #: One accepted as gone keeps its entry here and has none in ``warehouse``.
+    advanced: dict[str, str] = Field(default_factory=dict)
+    #: The commit and the configuration this was taken at (#2050). ``None`` on a
+    #: baseline that predates them, which reads as not recorded, never as matching.
+    revision: Revision | None = None
+    configuration: ConfigurationStamp | None = None
+
+    def warehouse_time(self) -> str:
+        """When the warehouse block as a whole was pinned."""
+
+        return self.warehouse_pinned_at or self.created_at
+
+    def pinned_at(self, relation: str) -> str:
+        """How old ``relation``'s part of the baseline is."""
+
+        return self.advanced.get(relation) or self.warehouse_time()
 
     def without_values(self) -> Snapshot:
         """This baseline as values-free mode stores and reads it (#2047).
@@ -1002,4 +1055,4 @@ def _metric_def(entry: dict[str, Any], path: str) -> MetricDef:
         content_sha256=_definition_hash(entry),
         input_measures=measures,
         input_metrics=metrics,
-    )
+    ).annotate(native_annotations(entry_meta(entry)))

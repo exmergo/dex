@@ -612,6 +612,13 @@ class DexEngine:
         return self.config
 
     @property
+    def mirror_of(self) -> str | None:
+        """The MotherDuck database whose local mirror serves this engine's reads, or
+        ``None`` where they are not served from one."""
+
+        return getattr(self, "_mirror_of", None)
+
+    @property
     def has_declared_config(self) -> bool:
         """Whether a configuration was actually resolved, injected or loaded.
 
@@ -1562,8 +1569,16 @@ class DexEngine:
         self,
         *,
         project_only: bool = False,
+        findings: list[str] | None = None,
+        relations: list[str] | None = None,
         result_mode: ResultMode | str | None = None,
     ) -> SnapshotResult:
+        """Pin the baseline drift is measured against.
+
+        ``findings`` (``finding_id`` values) and ``relations`` advance only the parts
+        of the baseline they name and carry the rest forward unchanged (#2049).
+        """
+
         from .maintain import commands as maintain
 
         mode = self.resolve_result_mode(result_mode)
@@ -1572,6 +1587,8 @@ class DexEngine:
             maintain.snapshot,
             self,
             project_only=project_only,
+            findings=findings,
+            relations=relations,
             result_mode=mode,
         )
 
@@ -1646,17 +1663,24 @@ class DexEngine:
         *,
         findings: list[str] | None = None,
         relations: list[str] | None = None,
+        renames: list[str] | None = None,
     ) -> ReconcileResult:
         """The edits that reconcile detected drift, as stored plans.
 
         ``findings`` (``finding_id`` values) and ``relations`` select part of the
         drift report (#2048); a name that matches no finding is refused.
+        ``renames`` (``relation.old=new``) are possible renames a person confirmed
+        (#2054), planned as renames.
         """
 
         from .maintain import commands as maintain
 
         return maintain.reconcile(
-            self, drift_class, findings=findings, relations=relations
+            self,
+            drift_class,
+            findings=findings,
+            relations=relations,
+            renames=renames,
         )
 
     def verify(
@@ -1664,10 +1688,19 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         target: str | None = None,
+        api: bool = False,
+        local: bool = False,
     ) -> VerifyResult:
+        """Is the project correct right now, with no baseline.
+
+        ``api`` and ``local`` choose who computes the metrics that declare a limit,
+        as they do on :meth:`semantic_query`: the vendor, which no cost ceiling can
+        bound, or Dex from the repository's own project. Neither changes any other
+        check, and neither is remembered."""
+
         from .maintain import commands as maintain
 
-        return maintain.verify(self, objects, target=target)
+        return maintain.verify(self, objects, target=target, api=api, local=local)
 
     def coverage(
         self,

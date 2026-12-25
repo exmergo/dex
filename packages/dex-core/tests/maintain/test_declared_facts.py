@@ -283,6 +283,65 @@ def test_a_composite_grain_is_checked_with_no_dbt_utils_test(
     assert "population filters" in suppressed["population"]
 
 
+# --- date format (#2052) --------------------------------------------------------------
+
+#: The planted text no output may carry.
+_LEAK = "2026-02-30-LEAKED"
+_WRITTEN = (
+    "CREATE TABLE written AS SELECT * FROM (VALUES "
+    "(1, '2026-02-28', 7, NULL::VARCHAR), (2, '2026-02-30', 8, NULL), "
+    "(3, '2026-02-30-LEAKED', 9, NULL), (4, '', 9, NULL), (5, NULL, 9, NULL)) "
+    "t(id, day, num, nothing)"
+)
+
+
+def _written(tmp_path: Path, column: str, fmt: str = "YYYY-MM-DD"):
+    model = _model("written", columns={column: {"date_format": fmt}})
+    return _run(tmp_path, {"model.p.written": model}, _WRITTEN)
+
+
+def test_text_outside_the_declared_date_format_is_counted_and_never_shown(
+    tmp_path: Path,
+):
+    result = _written(tmp_path, "day")
+    assert _codes(result) == ["date_format_mismatch"]
+    [finding] = result.findings
+    assert finding.severity == "medium"
+    # A February 30th, another shape and an empty string; the NULL is neither.
+    assert finding.data == {
+        "model": "written",
+        "column": "day",
+        "declared_format": "YYYY-MM-DD",
+        "non_null_count": 4,
+        "mismatched_rows": 3,
+    }
+    assert "date_format" not in result.suppressed
+    assert _LEAK not in repr(result) and "2026-02-30" not in repr(result)
+
+
+@pytest.mark.parametrize(
+    ("column", "why"),
+    [
+        ("num", "not text"),
+        ("nothing", "holds no non-NULL value"),
+        ("absent", "names column(s) the built relation does not have"),
+    ],
+)
+def test_a_date_format_nothing_measured_is_never_clean(tmp_path: Path, column, why):
+    result = _written(tmp_path, column)
+    assert result.findings == []
+    assert result.measured == set()
+    assert "date_format" in result.suppressed
+    assert any(why in note and "date_format" in note for note in result.notes)
+
+
+def test_a_format_edited_into_the_yaml_that_dex_cannot_read_is_said(tmp_path: Path):
+    result = _written(tmp_path, "day", "DD-MON-YYYY")
+    assert result.findings == []
+    assert "date_format" in result.suppressed
+    assert any("not a format dex supports" in note for note in result.notes)
+
+
 # --- unit ---------------------------------------------------------------------------
 
 
@@ -948,7 +1007,7 @@ def test_the_combined_handshake_prices_all_three_axes_in_one_ask(monkeypatch):
             calls.append((estimate, kwargs)) or "offer"
         ),
     )
-    row_ask, join_ask, facts_ask, _fk_ask = _combined_scan_handshake(
+    row_ask, join_ask, facts_ask, _fk_ask, _limits_ask = _combined_scan_handshake(
         object(), lambda: (5.0, 2), lambda: (7.0, 3)
     )
     assert row_ask(10.0, 1) == "offer"
@@ -979,7 +1038,7 @@ def test_facts_alone_are_priced_once_when_nothing_else_asks(monkeypatch):
         ),
     )
     lazy = []
-    _row, _join, facts_ask, _fk = _combined_scan_handshake(
+    _row, _join, facts_ask, _fk, _limits_ask = _combined_scan_handshake(
         object(), lambda: (5.0, 2), lambda: lazy.append(1) or (7.0, 3)
     )
     assert facts_ask(7.0, 3) == "offer"

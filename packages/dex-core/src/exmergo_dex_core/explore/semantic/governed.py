@@ -41,6 +41,7 @@ silent. So this module imports no layer: neither MetricFlow nor SLayer.
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from ... import command_args
@@ -55,6 +56,20 @@ from .policy import READS, UNREADABLE, cap_columnar, utc_timestamps
 PhysicalColumns = Mapping[str, tuple[str, str]]
 #: ``dimension token -> (relation, SQL expression)``, for a computed element.
 ComputedColumns = Mapping[str, tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class PreparedSql:
+    """A rendered statement that passed every free step and has not run.
+
+    ``estimate`` is what the caller's handshake has to admit before ``execute``,
+    in the adapter's unit. Nothing here asks: a command pricing several statements
+    in one offer (``maintain verify``) holds many of these behind one decision.
+    """
+
+    adapter: Any
+    estimate: float
+    execute: Callable[[], Any]
 
 
 class GovernedSql:
@@ -94,6 +109,7 @@ class GovernedSql:
         self._computed_columns = computed_columns or dict
         self._recompile_hint = recompile_hint
         self._opened: tuple[str, Any] | None = None
+        self._borrowed: Any = None
 
     def run(
         self,
@@ -111,7 +127,47 @@ class GovernedSql:
         live_relations: list[str] | None = None,
         **fields,
     ):
-        """Take rendered SQL to a stamped result, in the order the module states.
+        """Take rendered SQL to a stamped result, in the order the module states:
+        :meth:`prepare`, the cost handshake, then the statement."""
+
+        try:
+            prepared = self.prepare(
+                sql,
+                cache,
+                backend=backend,
+                command=command,
+                result_type=result_type,
+                extra_notes=extra_notes,
+                column_names=column_names,
+                utc_session=utc_session,
+                timestamps=timestamps,
+                priced_relations=priced_relations,
+                live_relations=live_relations,
+                **fields,
+            )
+            command_args.billed_handshake(command, prepared.adapter, prepared.estimate)
+            return command_args.stamp_spend(prepared.execute(), prepared.adapter)
+        finally:
+            self.release()
+
+    def prepare(
+        self,
+        sql: str,
+        cache,
+        *,
+        backend: Any,
+        command: str,
+        result_type,
+        extra_notes: list[str] | None = None,
+        column_names: Mapping[str, str] | None = None,
+        utc_session: bool = False,
+        timestamps: Collection[str] = (),
+        priced_relations: list[str] | None = None,
+        live_relations: list[str] | None = None,
+        **fields,
+    ) -> PreparedSql:
+        """Every free step, ending in a price: SELECT-only, the relation
+        pre-check and the estimate. The caller owns the handshake.
 
         ``backend`` is the answering backend itself, whose provenance the result
         carries; ``fields`` are the result type's own fields beyond the columnar
@@ -133,43 +189,55 @@ class GovernedSql:
         by, where the adapter prices relations.
         """
 
+        from ...guards.sql_guard import NotSelectOnlyError, assert_select_only
+
+        dialect = get_dialect(self._connector)
         try:
-            from ...guards.sql_guard import NotSelectOnlyError, assert_select_only
+            assert_select_only(sql, dialect=dialect)
+        except NotSelectOnlyError as exc:
+            raise SemanticQueryRefusedError(
+                f"rendered metric SQL was not read-only: {exc}"
+            ) from exc
 
-            dialect = get_dialect(self._connector)
-            try:
-                assert_select_only(sql, dialect=dialect)
-            except NotSelectOnlyError as exc:
-                raise SemanticQueryRefusedError(
-                    f"rendered metric SQL was not read-only: {exc}"
-                ) from exc
+        adapter = self.adapter(command)
+        if (
+            utc_session
+            and self._borrowed is None
+            and (pin := getattr(adapter, "pin_utc_session", None))
+        ):
+            pin()
 
-            adapter = self.adapter(command)
-            if utc_session and (pin := getattr(adapter, "pin_utc_session", None)):
+        def live() -> list[str]:
+            listed = [meta.identifier for meta in adapter.list_objects()]
+            return [*listed, *(live_relations or [])]
+
+        refusal, unprofiled = self.relation_precheck(sql, cache, dialect, live)
+        if refusal is not None:
+            raise SemanticBackendError(refusal)
+        if live_relations:
+            # A semantic object is never profiled; the PII gate screened the
+            # base relations behind it, so those are what the disclosure names.
+            unprofiled = [
+                *(r for r in unprofiled if not match_identifier(r, live_relations)),
+                *unprofiled_in(priced_relations or [], cache),
+            ]
+
+        by_relations = getattr(adapter, "relations_estimate", None)
+        estimate_fn = getattr(adapter, "query_estimate", None)
+        if priced_relations and by_relations is not None:
+            estimate = by_relations(priced_relations)
+        else:
+            estimate = estimate_fn(sql) if estimate_fn else 0.0
+
+        def execute():
+            # A lent session is always read in UTC: a declared period is cut on UTC
+            # dates, and a bare date literal beside a zoned timestamp is read in
+            # the session's zone. Pinned only now, once the command that lent it
+            # has run every statement that expects its own zone.
+            if self._borrowed is not None and (
+                pin := getattr(adapter, "pin_utc_session", None)
+            ):
                 pin()
-
-            def live() -> list[str]:
-                listed = [meta.identifier for meta in adapter.list_objects()]
-                return [*listed, *(live_relations or [])]
-
-            refusal, unprofiled = self.relation_precheck(sql, cache, dialect, live)
-            if refusal is not None:
-                raise SemanticBackendError(refusal)
-            if live_relations:
-                # A semantic object is never profiled; the PII gate screened the
-                # base relations behind it, so those are what the disclosure names.
-                unprofiled = [
-                    *(r for r in unprofiled if not match_identifier(r, live_relations)),
-                    *unprofiled_in(priced_relations or [], cache),
-                ]
-
-            by_relations = getattr(adapter, "relations_estimate", None)
-            estimate_fn = getattr(adapter, "query_estimate", None)
-            if priced_relations and by_relations is not None:
-                estimate = by_relations(priced_relations)
-            else:
-                estimate = estimate_fn(sql) if estimate_fn else 0.0
-            command_args.billed_handshake(command, adapter, estimate)
             result = adapter.run_query(
                 sql,
                 max_rows=self._limits.max_rows,
@@ -194,10 +262,16 @@ class GovernedSql:
                     *unprofiled_note(unprofiled),
                 ],
             )
-            record = result_type.from_capped(capped, backend=backend, **fields)
-            return command_args.stamp_spend(record, adapter)
-        finally:
-            self.release()
+            return result_type.from_capped(capped, backend=backend, **fields)
+
+        return PreparedSql(adapter=adapter, estimate=estimate, execute=execute)
+
+    def borrow(self, adapter: Any) -> None:
+        """Run on a connection another command opened, under its one cost gate,
+        instead of opening one: `maintain verify` prices a metric beside its other
+        scans, and a second gate would book the same budget twice."""
+
+        self._borrowed = adapter
 
     def adapter(self, command: str):
         """The command's one adapter, opened once.
@@ -209,6 +283,8 @@ class GovernedSql:
         asking twice would settle and rebuild a gate for nothing.
         """
 
+        if self._borrowed is not None:
+            return self._borrowed
         if self._opened is None or self._opened[0] != command:
             self._opened = (command, self._dex._adapter(command))
         return self._opened[1]

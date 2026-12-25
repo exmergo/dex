@@ -8,7 +8,8 @@ entry each check result carries, versioned as ``dex.dagster.verify`` 2 and
 published as ``schemas/dagster-verify.v2.json``.
 
 - **Unmeasured never reads as passed.** A claim is ``passed`` only where verify
-  measured it (a record, a compared count, a read relation) and found nothing;
+  measured it (a record, a compared count, a read relation) and found nothing,
+  or nothing but findings the config acknowledges (``reason``: ``acknowledged``);
   ``failed`` where a finding maps to it; ``not_applicable`` where verify's own
   record says there was nothing to judge (an empty input, a deadline not yet
   due); otherwise ``unchecked`` with a ``reason`` code.
@@ -105,10 +106,14 @@ COUNTS = frozenset(
         "null_rows",
         "non_null_count",
         "out_of_range_rows",
+        # date formats
+        "mismatched_rows",
         # freshness
         "rows",
         "lag_seconds",
         "stale",
+        # not in the future
+        "future_rows",
         # temporal contracts
         "compared",
         "mismatched_entities",
@@ -147,12 +152,14 @@ CODE_KINDS: Mapping[str, ClaimKind] = {
     "grain_broken": ClaimKind.GRAIN,
     "range_out_of_bounds": ClaimKind.RANGE,
     "unit_out_of_range": ClaimKind.UNIT,
+    "date_format_mismatch": ClaimKind.DATE_FORMAT,
     "additivity_contradicted": ClaimKind.ADDITIVITY,
     "population_contradicted": ClaimKind.POPULATION_FILTER,
     "parent_population_missing": ClaimKind.POPULATION_PARENT,
     "parent_population_unexpected": ClaimKind.POPULATION_PARENT,
     "freshness_exceeded": ClaimKind.FRESHNESS,
     "deadline_missed": ClaimKind.DEADLINE,
+    "future_values": ClaimKind.NOT_FUTURE,
     "temporal_transition_count_mismatch": ClaimKind.HISTORY,
     "temporal_latest_transition_mismatch": ClaimKind.HISTORY,
     "temporal_first_attainment_mismatch": ClaimKind.HISTORY,
@@ -435,6 +442,18 @@ def _judge(
             relation,
         )
     status, reason = _measured(claim, result, evidence, cadence)
+    accepted = [a.finding for a in result.acknowledged if _about(a.finding, claim)]
+    if accepted and status is CheckStatus.PASSED:
+        # Measured in full, and all it found is acknowledged (#646): a pass that
+        # says so and keeps the counts, so it never reads as a clean one.
+        return _entry(
+            claim,
+            status,
+            "acknowledged",
+            tuple(_finding_codes(f) for f in accepted),
+            common,
+            relation,
+        )
     return _entry(claim, status, reason, (), common, relation)
 
 
@@ -539,6 +558,7 @@ def _measured(
     if kind in (
         ClaimKind.RANGE,
         ClaimKind.UNIT,
+        ClaimKind.DATE_FORMAT,
         ClaimKind.ADDITIVITY,
         ClaimKind.POPULATION_FILTER,
     ):
@@ -564,6 +584,14 @@ def _measured(
             r
             for r in result.temporal_contracts or ()
             if str(r.get("model") or "").lower() == model
+        ]
+        return _from_records(records)
+    if kind is ClaimKind.NOT_FUTURE:
+        records = [
+            r
+            for r in result.not_future or ()
+            if str(r.get("model") or "").lower() == model
+            and str(r.get("column") or "").lower() == column
         ]
         return _from_records(records)
     # freshness and deadline
@@ -626,7 +654,12 @@ def _from_records(
         return CheckStatus.UNCHECKED, "not_measured"
     statuses = [str(r.get("status") or "") for r in records]
     for record, status in zip(records, statuses, strict=True):
-        if status not in ("satisfied", "not_applicable", "contradicted"):
+        if status not in (
+            "satisfied",
+            "acknowledged",
+            "not_applicable",
+            "contradicted",
+        ):
             return CheckStatus.UNCHECKED, _code(
                 record.get("reason_code") or record.get("reason"), "not_measured"
             )

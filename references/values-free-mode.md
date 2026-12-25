@@ -228,6 +228,13 @@ its values and keeps the warehouse side drift is measured against; it re-pins th
 project's own files as they are now, so check `maintain schema` first for model
 changes you have not reviewed.
 
+**Advancing part of it.** `--finding` and `--relation` work in the mode. The parts
+carried forward are stored without their values too, as with `--project-only`.
+
+**What it was taken at.** `data.baseline.revision` and `data.baseline.configuration`
+are reported in the mode as outside it: a commit, the paths of project files, a
+digest of settings, and codes. None is read from a table.
+
 **Types that spell values out.** An enum's type is its value domain: DuckDB
 reports `ENUM('gold', 'silver')`, ClickHouse `Enum8('gold' = 1)`. In a value-free
 baseline, and in every finding the mode reports, a type that quotes anything keeps
@@ -245,6 +252,9 @@ published meaning of their code as `detail`. Notes and errors from a project
 reader are replaced by a sentence saying they were withheld. A finding's
 [`finding_id`](command-contract.md#finding-identity) is the same in the mode and
 out of it; it is a digest of names, never of a value.
+`data.acknowledged` is always empty in the mode: no finding of the schema or volume
+axis can be [acknowledged](command-contract.md#acknowledged-findings), so the reason
+a person wrote for one is never returned.
 
 The findings are written to `.dex/drift.json` like any others, one axis at a time:
 an axis an earlier run recorded and this one did not run is kept as it was.
@@ -306,6 +316,13 @@ drift fingerprints are unchanged. Use `explore profile|map --use-project` for th
 structured population, screened by the declaration withholding policy. A
 description with no `dex.population` metadata is never edited, even when it says
 `Population:`. The hosted dbt Cloud catalog is not covered.
+
+### Metric limits
+
+A metric's value is a value read from a table, so `maintain verify`, which holds a
+metric to its declared limit, stays refused in this mode, and `verify_codes`
+carries no metric claim. `explore semantic list` shows the declared limit itself,
+which is repository text.
 
 ### Production verification
 

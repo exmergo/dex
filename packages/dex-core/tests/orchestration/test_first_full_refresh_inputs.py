@@ -248,19 +248,25 @@ def test_each_group_judges_the_range_on_its_own_definition(
     assert isinstance(daily.partitions_def, dg.DailyPartitionsDefinition)
     assert hourly is not daily
 
-    first, last = whole_range(definitions, HOURLY_MODEL)
+    from dagster._core.test_utils import freeze_time
+    from dagster._time import get_current_datetime
+
     started = record_invocations(monkeypatch)
-    narrow = run(definitions, HOURLY_MODEL, last, last, full_refresh=True)
+    with freeze_time(get_current_datetime()):
+        first, last = whole_range(definitions, HOURLY_MODEL)
+        narrow = run(definitions, HOURLY_MODEL, last, last, full_refresh=True)
     assert not narrow.success
     assert started == []
     assert f"{first}...{last}" in failure(narrow)
 
-    full = run(definitions, HOURLY_MODEL, first, last, full_refresh=True)
+    with freeze_time(get_current_datetime()):
+        first, last = whole_range(definitions, HOURLY_MODEL)
+        full = run(definitions, HOURLY_MODEL, first, last, full_refresh=True)
     assert full.success, failure(full)
     (build,) = builds(started)
     assert "--full-refresh" in build
     assert len(materialized(full, HOURLY_MODEL)) == partition_count(
-        definitions, HOURLY_MODEL
+        definitions, HOURLY_MODEL, first, last
     )
     # The daily group is untouched by the hourly run: still never built.
     assert not relation_exists(fixture, "main", INCREMENTAL_MODEL)

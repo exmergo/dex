@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..adapters.base import Adapter
     from ..engine import DexEngine
+    from ..maintain.acknowledgements import Acknowledged, NotApplied
     from ..maintain.drift import DriftFinding
     from ..results import ConfirmationRequest
     from .downstream_impact import ImpactInput
@@ -89,6 +90,8 @@ class BuildVerification:
     #: One record per declared ``freshness`` among the built models (#1460).
     freshness: list[dict] = field(default_factory=list)
     unchecked_ranges: list[dict] = field(default_factory=list)
+    #: One record per declared ``not_future`` among the built models (#2053).
+    not_future: list[dict] = field(default_factory=list)
     #: One record per built model measured against a drafted parent, and per
     #: model the plan is about that no parent could be drafted for (#1228).
     population_delta: list[dict] = field(default_factory=list)
@@ -119,9 +122,17 @@ class BuildVerification:
     #: What the named plan did to the models it rewrote and the unedited models
     #: below them (#1231); ``None`` when no plan was named.
     impact: dict[str, Any] | None = None
+    #: Findings ``maintain.acknowledged_findings`` accounts for, out of
+    #: ``findings``, and the entries that name one here and do not (#646).
+    acknowledged: list[Acknowledged] = field(default_factory=list)
+    acknowledgements_not_applied: list[NotApplied] = field(default_factory=list)
+    #: The acknowledged findings' fingerprints, kept apart in the history.
+    acknowledged_fingerprints: list[str] = field(default_factory=list)
 
     def payload(self) -> dict[str, Any]:
         """Serialize the measured build checks and their explicit suppressions."""
+
+        from ..maintain.results import acknowledgement_data
 
         if not self.ran:
             return {"ran": False, "reason": self.reason}
@@ -131,6 +142,9 @@ class BuildVerification:
             "scope_not_built": self.scope_not_built,
             "findings": self._findings(),
             "finding_count": len(self.findings),
+            **acknowledgement_data(
+                self.acknowledged, self.acknowledgements_not_applied
+            ),
             "suppressed": self.suppressed,
         }
         if self.attribution is not None:
@@ -150,6 +164,8 @@ class BuildVerification:
             payload["unchecked_ranges"] = self.unchecked_ranges
         if self.freshness:
             payload["freshness"] = self.freshness
+        if self.not_future:
+            payload["not_future"] = self.not_future
         if self.population_delta:
             payload["population_delta"] = self.population_delta
         if self.column_contract is not None:
@@ -364,6 +380,7 @@ def verify_build(
     they set.
     """
 
+    from ..maintain import acknowledgements as ack_mod
     from ..maintain import drift as drift_mod
     from ..maintain import verify as verify_mod
 
@@ -380,6 +397,11 @@ def verify_build(
         scope_not_built=sorted(
             label for uid, label in built.items() if uid not in successful
         ),
+    )
+    # A limit is held to live values, and dev often carries part of the data: it
+    # would fail there for reasons the build has nothing to do with (#2055).
+    result.suppressed["metric_limit"] = (
+        "a build does not hold metrics to their declared limits; run `maintain verify`"
     )
 
     # Every sweep below reads the namespaces dbt derived from the dev namespace
@@ -478,7 +500,16 @@ def verify_build(
     if impact is not None:
         _downstream_impact(engine, summary, impact, adapter_once, result)
 
-    result.findings = drift_mod.rank_findings(findings + result.findings)
+    # Before attribution and the cap (#646): what a person accepted is neither
+    # introduced nor worth one of the listed places.
+    applied = ack_mod.apply(
+        drift_mod.rank_findings(findings + result.findings), engine.config.maintain
+    )
+    ack_mod.mark_records(result.join_coverage, applied)
+    result.findings = applied.findings
+    result.acknowledged = applied.acknowledged
+    result.acknowledgements_not_applied = applied.not_applied
+    result.warnings.extend(applied.warnings())
     _attribute(project_dir, attribution, result)
     if len(result.findings) > MAX_FINDINGS:
         dropped = len(result.findings) - MAX_FINDINGS
@@ -657,6 +688,9 @@ def _attribute(
     from . import finding_attribution as attr
 
     result.fingerprints = [attr.fingerprint(f) for f in result.findings]
+    result.acknowledged_fingerprints = [
+        attr.fingerprint(a.finding) for a in result.acknowledged
+    ]
     if given is None:
         return
     reach: attr.Reach | None = None
@@ -669,7 +703,12 @@ def _attribute(
         reach = attr.plan_reach(given.edits, manifest)
     except (OSError, ValueError):
         reach = None
-    ordered, judged = attr.attribute(result.findings, given.baseline, reach)
+    moved = {
+        n.finding_id
+        for n in result.acknowledgements_not_applied
+        if n.reason_code == "moved"
+    }
+    ordered, judged = attr.attribute(result.findings, given.baseline, reach, moved)
     result.findings = ordered
     result.finding_attribution = judged
     result.introduced = attr.introduced_refs(ordered, judged)
@@ -1370,6 +1409,7 @@ def _declared_facts(
         for column, _ in m.ranges
         if (m.model, "range", column.lower()) not in facts.measured
     ]
+    result.not_future = facts.not_future
     result.population_delta.extend(facts.population_delta)
     for finding_class, reason in facts.suppressed.items():
         result.suppressed[finding_class] = reason

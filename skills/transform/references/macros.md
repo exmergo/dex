@@ -76,6 +76,22 @@ number. The SQL goes through dbt's dispatch, `default__dex_unit_range` holds on
 every connector, and a project overrides one warehouse with its own
 `<adapter>__dex_unit_range(model, column_name)` macro.
 
+## `dex_date_format`
+
+The generic test a text column's declared `date_format` renders
+([declarations](declarations.md#dex_date_format-a-text-columns-date-format)),
+where `declarations.render_tests` turns it on. A declaration plan adds it for
+you; this command scaffolds or diffs it on its own. It fails with the count of
+non-NULL values that are not a date in the `format` argument, an impossible date
+included, and never selects a value. It calls no date parser: it compares the
+text's length and matches it against one regular expression for the calendar, so
+the answer is the same on every warehouse. A column that is not text raises, as
+does a format the macro does not support. The SQL goes through dbt's dispatch:
+`default__dex_date_format` holds on every connector, and only the match is
+spelled per warehouse, as `dex_date_format_matches(column_name, pattern)`. A
+project overrides one warehouse with its own
+`<adapter>__dex_date_format(model, column_name, format)` macro.
+
 ## `dex_join_coverage`
 
 The generic test an INNER join a declared `references` requires (or a LEFT
@@ -144,6 +160,22 @@ and each other warehouse has its own `<adapter>__dex_freshness_epoch(expression,
 kind)` and `<adapter>__dex_freshness_now()`, the expressions `maintain verify`
 sends; a project overrides one warehouse with its own
 `<adapter>__dex_freshness(model, column_name, max_lag_seconds)` or either piece.
+
+## `dex_not_future`
+
+The generic test a time column's declared `not_future` renders
+([declarations](declarations.md#dex_not_future-a-time-column-not-in-the-future)),
+where `declarations.render_tests` turns it on. A declaration plan adds it for
+you; this command scaffolds or diffs it on its own. It takes an optional
+`timezone` and `tolerance_seconds`, and fails with the count of rows later than
+the warehouse's clock plus the tolerance, never a value. A date column with no
+`timezone`, a column that is no date or timestamp, or one whose type cannot be
+read (an ephemeral model) is a compile error. Two
+pieces are dispatched on their own, the expressions `maintain verify` sends:
+`<adapter>__dex_not_future_clock()` and `<adapter>__dex_not_future_limit(clock,
+kind, timezone, tolerance)`. A project overrides one warehouse with either, or
+with `<adapter>__dex_not_future(model, column_name, timezone,
+tolerance_seconds)`.
 
 ## `dex_continuity`
 

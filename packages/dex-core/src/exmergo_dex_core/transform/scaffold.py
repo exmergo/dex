@@ -91,6 +91,12 @@ MACRO_ASSETS: dict[str, str] = {
         "with the count of rows whose value sits below 0 or above 1, never a "
         "value; a declaration plan adds it where the project lacks it"
     ),
+    "dex_date_format": (
+        "the generic test a text column's declared date format renders (#2052): "
+        "fails with the count of non-NULL values that are not a date in that "
+        "format, an impossible date included, never a value; a declaration plan "
+        "adds it where the project lacks it"
+    ),
     "dex_freshness": (
         "the generic test a time column's declared freshness renders (#1460): "
         "fails with one row when the column's newest value trails the "
@@ -98,6 +104,12 @@ MACRO_ASSETS: dict[str, str] = {
         "counting rows within the limit and never computing the newest value; a "
         "declaration plan adds "
         "it where the project lacks it"
+    ),
+    "dex_not_future": (
+        "the generic test a time column declared not_future renders (#2053): "
+        "fails with the count of rows later than the warehouse's clock plus the "
+        "declared tolerance, a date read in the declared time zone, never a "
+        "value; a declaration plan adds it where the project lacks it"
     ),
     "dex_continuity": (
         "the generic test a time column's declared continuity renders (#1461): "
