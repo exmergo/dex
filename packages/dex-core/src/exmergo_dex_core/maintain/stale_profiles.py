@@ -224,7 +224,7 @@ class ProfileCheck:
                 "profile taken before a build changed the relation may be pinned "
                 "as it was"
             )
-        if self.listing_status != "checked":
+        if self.listing_status != "checked" and self.listing_reason is not None:
             why = (
                 "reading this connection's catalog can bill, and a snapshot "
                 "does not spend unasked"
