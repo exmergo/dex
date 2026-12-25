@@ -647,7 +647,12 @@ def _check_pinned_profiles(
     if adapter is not None:
         # The listing is what tells a relation already gone from one that
         # cannot be read this time (#1661); it failing leaves every entry as
-        # it is, never dropping on missing evidence.
+        # it is, never dropping on missing evidence. A reused engine's adapter
+        # can still hold an earlier command's inventory, which is not evidence
+        # for a drop: forget it before reading.
+        forget = getattr(adapter, "forget_metadata", None)
+        if forget is not None:
+            forget()
         listing, check.listing_reason = stale_mod.scope_listing(adapter)
         if listing is not None:
             check.listing_status = "checked"
