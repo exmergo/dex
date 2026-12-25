@@ -130,6 +130,23 @@ def test_an_empty_allowlist_reads_every_schema_but_the_hidden_ones(warehouse):
     assert schemas == {"shop", "other"}
 
 
+def test_listing_covered_reads_a_single_part_namespace_as_a_schema(warehouse):
+    """A legacy ``schema.relation`` cache spelling hands the schema name alone;
+    it matching the database's name is not coverage (#1661)."""
+
+    adapter, _ = _adapter(warehouse)
+    assert adapter.listing_covered(f"{DATABASE}.shop") is True
+    assert adapter.listing_covered(f"{DATABASE}.other") is False
+    assert adapter.listing_covered("shop") is True
+    assert adapter.listing_covered("other") is False
+    # A schema named like the database is still outside the read allowlist.
+    assert adapter.listing_covered(DATABASE) is False
+
+    unscoped, _ = _adapter(warehouse, schemas=[])
+    assert unscoped.listing_covered(DATABASE) is True
+    assert unscoped.listing_covered("other") is True
+
+
 def test_row_counts_come_from_metadata_with_no_count_star(warehouse):
     adapter, recorder = _adapter(warehouse)
     meta, columns = adapter.table_metadata(f"{DATABASE}.shop.orders")
