@@ -249,13 +249,17 @@ def test_the_ejected_location_refuses_a_never_built_partitioned_run(
     assert "never built" in failure(never)
     assert len(relation_reads(started)) == 1
     assert builds(started) == []
-    first, last = whole_range(ejected, INCREMENTAL_MODEL)
-    full = run(ejected, INCREMENTAL_MODEL, first, last, full_refresh=True)
+    from dagster._core.test_utils import freeze_time
+    from dagster._time import get_current_datetime
+
+    with freeze_time(get_current_datetime()):
+        first, last = whole_range(ejected, INCREMENTAL_MODEL)
+        full = run(ejected, INCREMENTAL_MODEL, first, last, full_refresh=True)
     assert full.success, failure(full)
     (build,) = builds(started)
     assert "--full-refresh" in build
     assert len(materialized(full, INCREMENTAL_MODEL)) == partition_count(
-        ejected, INCREMENTAL_MODEL
+        ejected, INCREMENTAL_MODEL, first, last
     )
 
 
