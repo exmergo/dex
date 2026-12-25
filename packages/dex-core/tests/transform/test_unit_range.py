@@ -320,6 +320,73 @@ def test_the_macro_classification_agrees_with_is_numeric_type():
     assert is_numeric_type("NUMBER(38,0)") is False
 
 
+class _Column:
+    """One column as a relation's metadata spells it: `dtype` is the field's
+    type, `data_type` the column's. A BigQuery `REPEATED` column has the
+    `dtype` `INT64` and the `data_type` `ARRAY<INT64>`; a column whose
+    metadata carries no `data_type` has none."""
+
+    def __init__(self, name: str, dtype: str, data_type: str | None = None):
+        self.name = name
+        self.dtype = dtype
+        self.data_type = data_type
+
+
+class _Adapter:
+    """The one adapter call the unit-range macro makes."""
+
+    def __init__(self, columns):
+        self._columns = columns
+
+    def get_columns_in_relation(self, model):
+        return self._columns
+
+
+def _range_check_sql(column) -> str:
+    """The shipped `default__dex_unit_range` rendered over one column's
+    metadata, so the macro's own read of the column's type is what the test
+    pins. The dbt cases can only build DuckDB types, and a BigQuery
+    `REPEATED` column is not one of them, so the macro is rendered with plain
+    Jinja over a stub adapter instead."""
+
+    import jinja2
+
+    macros = re.findall(
+        r"\{%[-\s]*macro (?:default__dex_unit_range|dex_unit_range_numeric)"
+        r".*?\{%[-\s]*endmacro\s*%\}",
+        _asset(),
+        re.DOTALL,
+    )
+    assert len(macros) == 2, "the shipped macro lost a macro the test renders"
+    module = (
+        jinja2.Environment(autoescape=True)
+        .from_string("\n".join(macros))
+        .make_module({"execute": True, "adapter": _Adapter([column])})
+    )
+    return str(module.default__dex_unit_range("fct_orders", column.name))
+
+
+def test_the_macro_reads_data_type_so_a_repeated_column_is_not_checked():
+    """dbt-bigquery fills `dtype` from the field's type alone, so a repeated
+    numeric column arrives as `INT64` with the `REPEATED` mode and only
+    `data_type` spells it `ARRAY<INT64>`. The macro has to read `data_type`:
+    reading `dtype` would compile a range check against an array while
+    `is_numeric_type` reads the same column as no number."""
+
+    repeated = _range_check_sql(_Column("share", "INT64", "ARRAY<INT64>"))
+    assert "1 = 0" in repeated
+    assert "< 0 or" not in repeated
+
+    scalar = _range_check_sql(_Column("share", "INT64", "INT64"))
+    assert "< 0 or" in scalar
+    assert "1 = 0" not in scalar
+
+    # a column whose metadata carries no `data_type` falls back to `dtype`
+    fallback = _range_check_sql(_Column("share", "INT64"))
+    assert "< 0 or" in fallback
+    assert "1 = 0" not in fallback
+
+
 def _repo(tmp_path: Path, render_tests: str) -> Path:
     (tmp_path / ".dex").mkdir(exist_ok=True)
     (tmp_path / ".dex" / "config.yml").write_text(
