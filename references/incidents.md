@@ -640,9 +640,13 @@ and takes each open incident to a cause, or to none.
     builds recorded by Elementary to establish which materialization was
     deployed. For an ephemeral parent, a matching manifest and a child built
     in that invocation establish it was inlined. An ephemeral tested model
-    is inlined into the test itself. A live parent or child at the failing
-    run rules out the schedule with
-    `parent_reads_live` or `child_reads_live`. A table at both runs keeps its
+    is inlined into the test itself. Without an observed pass before the
+    failure, Dex returns `not_checked` with `after_unknown` before checking
+    materialization. When the build history is available and shows a live
+    parent or child at failure, Dex rules out stale rows in that model with
+    `parent_reads_live` or `child_reads_live`. Build times alone cannot tell
+    whether a stored child read an earlier view definition.
+    A table at both runs keeps its
     build-order comparison even if the current manifest now calls it a view.
     If a currently live model lacks sufficient historical materialization,
     the result is `not_checked` (`parent_materialization_unknown` or
