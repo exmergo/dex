@@ -289,10 +289,14 @@ connection, so it is free everywhere. With no manifest it refuses and names
 Each node carries `id` (the manifest unique id), `label` (`<name>.v<N>` for a
 model version), `kind`, `package`, `path`, `materialization`, the declared
 `grain`, the declared `population` as a shape (`form`, `filter_columns`,
-`parent`), its `pii` flags and its `tests` (kind, test, column, severity).
+`parent`), its `pii` flags and its `tests` (kind, test, column, severity, thresholds).
 Each generic or singular test reports the severity dbt resolved from YAML,
-SQL or project defaults, `warn` or `error` (the default). Unit tests carry
-`null`. Source freshness reports `error` if an error threshold exists and
+SQL or project defaults, `warn` or `error` (the default). Its `thresholds`
+lists `warn_if` then `error_if` when they differ from dbt's default of `!= 0`.
+A `warn` test ignores `error_if`. An empty list means applicable defaults.
+Older v2 items can omit the field, leaving the thresholds unknown.
+Unit and freshness checks use `thresholds: null`. Unit tests also carry
+`severity: null`. Source freshness reports `error` if an error threshold exists and
 `warn` for a warning threshold alone. Severity describes configuration.
 Consult run evidence to determine what actually failed. Population rules,
 filter values, test arguments and threshold expressions stay out.

@@ -184,9 +184,11 @@ the project edits, migrations and dev builds described below.
    column that came back all NULL, a parent that vanished, or rows that
    multiplied is a defect to fix, not a data issue to report. Each record in
    `join_coverage`, `parent_population` and `temporal_contracts` is `satisfied`,
-   `contradicted` (a finding to fix), `not_applicable` (nothing to judge, such as
-   an empty input, which is not full coverage) or `unchecked` (its `reason_code`
-   says why, and it is not clean). The same holds for
+   `contradicted` (a finding to fix), `acknowledged` (a join finding a person
+   accepted in `.dex/config.yml`; adding one is never your decision),
+   `not_applicable` (nothing to judge, such as an empty input, which is not full
+   coverage) or `unchecked` (its `reason_code` says why, and it is not clean). The
+   same holds for
    `data.completion.obligations`: a `comparison` entry that is not `satisfied`
    (a rewrite applied uncompared, or compared without an `as_expected` or
    `equivalent` verdict) and an `incremental_replay` entry that is not
@@ -535,14 +537,14 @@ meaning from its name.
 | `semantic cube define\|update\|plan ... --edits-file <f>` | Cube YAML model files authored natively, validated by Dex's port of Cube's rules |
 | `semantic databricks define\|update\|plan ... --edits-file <f>` | Databricks Metric View YAML files authored natively; nothing is deployed |
 | `semantic snowflake define\|update\|plan ... --edits-file <f>` | Snowflake Semantic View YAML files authored natively; nothing is deployed |
-| `maintain snapshot [--project-only]` | captures the known-good baseline in `.dex/snapshot.json` |
+| `maintain snapshot [--project-only] [--finding <id>...] [--relation <name>...]` | captures the known-good baseline in `.dex/snapshot.json`; `--finding` and `--relation` advance only what they name and carry the rest forward |
 | `maintain check [<objects>] [--include-elementary]` | sweeps every drift axis against the snapshot; the free axes return `ok`, the scanning ones are offered under `data.offer` |
 | `maintain schema [<objects>] [--include-elementary]` | structural drift: columns and tables added, dropped, retyped, renamed; free |
 | `maintain volume [<objects>] [--include-elementary]` | row counts that collapsed, emptied or spiked; free metadata |
 | `maintain grain [<objects>] [--include-elementary]` | lost key uniqueness, changed grain, join fanout and orphans; scans, gated on billed connectors |
 | `maintain semantic [<objects>]` | definition and declaration drift and dangling refs (free), plus dimension cardinality change (offered) |
-| `maintain reconcile [<class>]` | the edits that reconcile detected drift, as a stored plan of diffs tagged mechanical or advisory |
-| `maintain verify [<selector>]` | whether the project is correct right now, with no baseline: build status, column contract, row population, grain, joins, declared facts |
+| `maintain reconcile [<class>] [--finding <id>] [--relation <name>] [--rename <relation>.<old>=<new>]` | the edits that reconcile detected drift, or the selected findings of it, as a stored plan of diffs tagged mechanical or advisory, each advisory with the `reason_code` it holds no edit for; `--rename` hands back a rename a person confirmed |
+| `maintain verify [<selector>] [--local\|--api]` | whether the project is correct right now, with no baseline: build status, column contract, row population, grain, joins, declared facts, metric limits |
 | `maintain coverage [<selector>] [--full] [--mutate [--max-models <n>] [--target dev]]` | which resources the dbt tests reach, how each test last ran, how strong they are, and which declared facts nothing checks |
 | `maintain incidents [<selector>] [--invocations <n>]` | the incidents the test history holds, each `open`, `closed` or `no_longer_observed`, with the sources read |
 | `maintain diagnose [<selector>] [--invocations <n>]` | each open incident taken to a cause, with every candidate and the check that answered it |

@@ -288,3 +288,67 @@ def test_a_document_that_writes_files_is_the_newest_applied_again(
         assert store.load_plan(planned.plan_id).applied_at == first
         commands._record_document(engine, document, wrote=True)
         assert store.load_plan(planned.plan_id).applied_at > first
+
+
+# --- 5. a recorded derivation a newer reader refuses is still the reference -----
+
+
+def test_a_recorded_cron_now_refused_still_names_what_dex_wrote():
+    """A derivation recorded before equal-ended ranges were refused (#1960)
+    holds a cron the live reader now refuses. Read as the reference, it must
+    still name the entries and the job Dex wrote, and keep the removals
+    recorded beside it, or a hand-removed entry or job reads as never
+    written and is added back. The job's cron also names February 31st, a
+    day the live reader refuses, so the recorded read must not run that
+    refusal either. The same text as a live file stays refused."""
+
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.orchestration_schedule import ScheduleFileError
+    from exmergo_dex_core.transform import orchestration_jobs_plan as jobs_plan
+    from exmergo_dex_core.transform.orchestration_schedule_plan import _reference
+
+    derived = (
+        "version: 1\n"
+        "entries:\n"
+        "  - model: stg_shipments\n"
+        "    trigger: on_cron\n"
+        '    cron: "0 5-5 * * *"\n'
+        f"    tz: {ROME}\n"
+        "jobs:\n"
+        "  - name: dex_scheduled_checks\n"
+        '    cron: "0 3-3 31 2 *"\n'
+        "    tz: UTC\n"
+        '    select: "tag:dex_scheduled"\n'
+    )
+    with pytest.raises(ScheduleFileError, match="two ends are equal"):
+        load_schedule(derived)
+
+    recorded = SimpleNamespace(
+        plan_id="plan-recorded",
+        applied_at=datetime(2026, 12, 1, tzinfo=UTC),
+        created_at=datetime(2026, 12, 1, tzinfo=UTC),
+        orchestration={
+            "schedule": SCHEDULE,
+            "derived": derived,
+            "removed": [
+                {
+                    "kind": "model",
+                    "name": "stg_orders",
+                    "text": "- model: stg_orders\n  trigger: downstream",
+                }
+            ],
+        },
+    )
+    store = SimpleNamespace(list_plans=lambda: [recorded])
+    engine = SimpleNamespace(require_full_store=lambda _why: store)
+
+    kind, reference, plan_id = _reference(engine, SCHEDULE)
+    assert (kind, plan_id) == ("last_plan", "plan-recorded")
+    assert reference is not None
+    assert ("model", "stg_shipments") in reference
+    assert ("model", "stg_orders") in reference
+    assert set(jobs_plan.reference_jobs(engine, SCHEDULE) or {}) == {
+        "dex_scheduled_checks"
+    }

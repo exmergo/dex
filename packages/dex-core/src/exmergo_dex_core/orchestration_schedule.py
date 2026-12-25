@@ -300,8 +300,16 @@ def read_schedule(path: Path | str) -> ScheduleFile:
     return load_schedule(text)
 
 
-def load_schedule(text: str) -> ScheduleFile:
-    """Check ``text`` as a version 1 schedule file and return what it holds."""
+def load_schedule(text: str, *, recorded: bool = False) -> ScheduleFile:
+    """Check ``text`` as a version 1 schedule file and return what it holds.
+
+    ``recorded`` reads a derivation an applied plan recorded, as history: a
+    cron this version refuses (an equal-ended range, #1960) is kept as
+    written instead of refusing the whole record, so what Dex last wrote
+    stays named and a hand removal beside it still stands. Only the cron
+    values are read that way, and only to name what was written: a recorded
+    schedule is never applied, and the same text as a live file is refused.
+    """
 
     _refuse_templates(text)
     try:
@@ -341,8 +349,10 @@ def load_schedule(text: str) -> ScheduleFile:
     # refused as the version it is.
     _refuse_unknown(document, _TOP_KEYS, "the file")
     lines = text.splitlines(keepends=True)
-    entries = _entries(document.get("entries"), _items(root, "entries"), lines)
-    jobs = _jobs(document.get("jobs"), _items(root, "jobs"), lines)
+    entries = _entries(
+        document.get("entries"), _items(root, "entries"), lines, recorded=recorded
+    )
+    jobs = _jobs(document.get("jobs"), _items(root, "jobs"), lines, recorded=recorded)
     return ScheduleFile(
         version=version,
         entries=entries,
@@ -420,7 +430,7 @@ def _refuse_unknown(found: Mapping[str, Any], known: Sequence[str], where: str) 
 
 
 def _entries(
-    raw: Any, nodes: list[yaml.Node], lines: Sequence[str]
+    raw: Any, nodes: list[yaml.Node], lines: Sequence[str], *, recorded: bool = False
 ) -> tuple[ScheduleEntry, ...]:
     if raw is None:
         return ()
@@ -431,7 +441,7 @@ def _entries(
     for index, item in enumerate(raw):
         node = nodes[index] if index < len(nodes) else None
         line, text = _as_written(node, lines)
-        entry = _entry(item, index, line, text)
+        entry = _entry(item, index, line, text, recorded=recorded)
         identity = (entry.kind, entry.name)
         if identity in seen:
             raise ScheduleFileError(
@@ -443,7 +453,9 @@ def _entries(
     return tuple(found)
 
 
-def _entry(item: Any, index: int, line: int, text: str) -> ScheduleEntry:
+def _entry(
+    item: Any, index: int, line: int, text: str, *, recorded: bool = False
+) -> ScheduleEntry:
     where = f"entry {index + 1} (line {line})"
     if not isinstance(item, dict):
         raise ScheduleFileError(f"{SCHEDULE_FILE}: {where} is not a mapping")
@@ -491,7 +503,7 @@ def _entry(item: Any, index: int, line: int, text: str) -> ScheduleEntry:
                 f"{SCHEDULE_FILE}: {label}: on_cron needs a tz, the zone its cron "
                 "and its freshness policy are read in"
             )
-        cron = _cron(label, "cron", cron)
+        cron = _cron(label, "cron", cron, recorded=recorded)
     elif cron is not None:
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: {label}: a cron belongs to trigger on_cron only, and "
@@ -516,7 +528,7 @@ def _entry(item: Any, index: int, line: int, text: str) -> ScheduleEntry:
             "component defines no asset for a dbt source, so no policy would be "
             "applied to it"
         )
-    freshness = _freshness(label, item.get("freshness"), tz)
+    freshness = _freshness(label, item.get("freshness"), tz, recorded=recorded)
     if kind == "source" and item.get("partitions") is not None:
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: {label}: a source entry takes no partitions; only a "
@@ -591,7 +603,11 @@ def _partitions(label: str, raw: Any) -> Partitions | None:
     return Partitions(grain=grain, start=start, column=column)
 
 
-def _cron(label: str, setting: str, value: Any) -> str:
+def _cron(label: str, setting: str, value: Any, *, recorded: bool = False) -> str:
+    if recorded and isinstance(value, str):
+        # As written, spacing set aside: the record names what Dex wrote,
+        # and a cron a newer reader refuses must not unname the rest.
+        return " ".join(value.split())
     try:
         return valid_cron(setting, value)
     except ValueError as error:
@@ -643,7 +659,9 @@ def _has_tz(value: Mapping[str, Any]) -> bool:
     return any(key in ("tz", "timezone") for key in value)
 
 
-def _freshness(label: str, raw: Any, tz: str | None) -> Freshness | None:
+def _freshness(
+    label: str, raw: Any, tz: str | None, *, recorded: bool = False
+) -> Freshness | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -676,7 +694,12 @@ def _freshness(label: str, raw: Any, tz: str | None) -> Freshness | None:
             )
         return Freshness(
             kind=kind,
-            deadline_cron=_cron(label, "freshness.deadline_cron", raw["deadline_cron"]),
+            deadline_cron=_cron(
+                label,
+                "freshness.deadline_cron",
+                raw["deadline_cron"],
+                recorded=recorded,
+            ),
             lower_bound_delta=_duration(
                 label, "freshness.lower_bound_delta", raw["lower_bound_delta"]
             ),
@@ -766,7 +789,9 @@ def _not_carried(label: str, raw: Any) -> tuple[str, ...]:
     return tuple(raw)
 
 
-def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, ...]:
+def _jobs(
+    raw: Any, nodes: list[yaml.Node], lines: Sequence[str], *, recorded: bool = False
+) -> tuple[Job, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, list):
@@ -816,10 +841,10 @@ def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, 
                 f"{SCHEDULE_FILE}: {label}: `select` is empty; name what the job "
                 "runs (for example 'tag:dex_scheduled')"
             )
-        cron = _cron(label, "cron", item["cron"])
+        cron = _cron(label, "cron", item["cron"], recorded=recorded)
         from .check_cadence import impossible_day
 
-        never = impossible_day(cron)
+        never = None if recorded else impossible_day(cron)
         if never is not None:
             raise ScheduleFileError(f"{SCHEDULE_FILE}: {label}: cron {never}")
         tz = _tz(label, "tz", item["tz"])

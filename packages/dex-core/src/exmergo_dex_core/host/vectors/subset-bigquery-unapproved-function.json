@@ -1,0 +1,16 @@
+{
+  "name": "subset-bigquery-unapproved-function",
+  "contract": "guarded-subset",
+  "description": "bigquery guarded statement, expecting unapproved_function.",
+  "payload": {
+    "dialect": "bigquery",
+    "node": "model.demo.orders",
+    "sql": "select dev.remote_score(amount) from orders",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "unapproved_function"
+  }
+}

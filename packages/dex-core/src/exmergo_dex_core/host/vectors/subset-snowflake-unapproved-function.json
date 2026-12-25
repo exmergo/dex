@@ -1,0 +1,16 @@
+{
+  "name": "subset-snowflake-unapproved-function",
+  "contract": "guarded-subset",
+  "description": "snowflake guarded statement, expecting unapproved_function.",
+  "payload": {
+    "dialect": "snowflake",
+    "node": "model.demo.orders",
+    "sql": "select dev.remote_score(amount) from orders",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "unapproved_function"
+  }
+}

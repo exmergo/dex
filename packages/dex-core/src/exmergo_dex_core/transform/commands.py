@@ -1336,7 +1336,9 @@ def _declare(
             and getattr(found.grain, "value", found.grain) == "hour"
             for d in parsed
         )
-        if filtered or hourly or monitor_gate is not None:
+        # A date_format holds on text only, so its column's type is read too (#2052).
+        formatted = any(declarations_mod.states_date_format(d, texts) for d in parsed)
+        if filtered or hourly or formatted or monitor_gate is not None:
             from ..storage import CacheUnreadableError
 
             # An unreadable cache narrows the filter check to column names, and
@@ -7113,6 +7115,14 @@ def _build_project(
         build as run_build,
     )
 
+    if getattr(engine.config.guards, "guarded_subset", False):
+        from ..guards.sql_guard import GuardedBuildError
+        from ..guards.subset import classification
+
+        connector = engine.connector or engine.config.connector
+        if not classification(connector, True)["covered"]:
+            raise GuardedBuildError("unsupported_connector", node=None)
+
     engine._last_spend = None
     store = engine.store
     config = engine.config
@@ -7197,6 +7207,7 @@ def _build_project(
             document_binding=binding,
             dev_target_check=dev_check,
             dependencies=dependencies,
+            guarded_subset=getattr(config.guards, "guarded_subset", False),
             approved_functions=frozenset(config.guards.approved_functions),
             relation_columns=dev_target.seed_relation_columns(
                 project, target, repo_root, effective, engine.connection
@@ -7304,32 +7315,38 @@ def _build_project(
         if verify
         else None
     )
-    estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
-        engine,
-        checkout,
-        target,
-        run_select,
-        verify=verify,
-        artifact_directory=artifacts_dir,
-        full_refresh=full_refresh,
-        focus=(
-            plan_models(_plan_edits(engine, for_plan, for_plan_document))
-            if verify
-            else None
-        ),
-        impact=impact,
-    )
-    unpriced = None
-    # Every code the estimate leaves out (#1099): the nodes and the --verify
-    # phases pricing could not reach, then the Elementary package's work.
-    unpriced_codes: list[str] = list(gaps)
-    if estimate is not None:
-        # The estimate prices compiled nodes, and the Elementary package runs
-        # work no node shows (#1309); read off the pricing compile's artifacts,
-        # so it answers for the build's own target and selection.
-        from .build import unpriced_elementary_work
+    from .build import compile_directory
 
-        unpriced = unpriced_elementary_work(checkout, artifacts_dir)
+    with compile_directory(
+        artifacts_dir, getattr(config.guards, "guarded_subset", False)
+    ) as pricing_dir:
+        estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
+            engine,
+            checkout,
+            target,
+            run_select,
+            verify=verify,
+            artifact_directory=pricing_dir,
+            full_refresh=full_refresh,
+            focus=(
+                plan_models(_plan_edits(engine, for_plan, for_plan_document))
+                if verify
+                else None
+            ),
+            impact=impact,
+        )
+        unpriced = None
+        # Every code the estimate leaves out (#1099): the nodes and the --verify
+        # phases pricing could not reach, then the Elementary package's work.
+        unpriced_codes: list[str] = list(gaps)
+        if estimate is not None:
+            # The estimate prices compiled nodes, and the Elementary package runs
+            # work no node shows (#1309); read off the pricing compile's artifacts,
+            # so it answers for the build's own target and selection.
+            from .build import unpriced_elementary_work
+
+            unpriced = unpriced_elementary_work(checkout, pricing_dir)
+    if estimate is not None:
         price_notes = [*price_notes, *unpriced.warnings()]
         unpriced_codes = [*unpriced_codes, *unpriced.codes]
         command_args.billed_handshake(
@@ -7374,6 +7391,7 @@ def _build_project(
             # engine from opening its own connection a second time.
             dev_target_check=None,
             dependencies=dependencies,
+            guarded_subset=getattr(config.guards, "guarded_subset", False),
             approved_functions=frozenset(config.guards.approved_functions),
             artifact_directory=artifacts_dir,
             full_refresh=full_refresh,
@@ -7973,6 +7991,7 @@ def _verify_build(
             suppressed=result.suppressed,
             fingerprints=result.fingerprints,
             unchecked=unchecked_keys(result.payload()),
+            acknowledged=result.acknowledged_fingerprints,
             invocation_id=invocation_id,
             plan_id=plan_id,
             document_digest=document_digest,
@@ -8768,11 +8787,14 @@ def _price_build(
             engine.budget if engine.budget is not None else engine.config.budget.ceiling
         )
         compile_env = _build_env(connector, adapter.paradigm, ceiling)
-        guard_options = (
+        guard_options: dict[str, Any] = (
             {"approved_functions": frozenset(engine.config.guards.approved_functions)}
             if engine.config.guards.approved_functions
             else {}
         )
+        strict = getattr(engine.config.guards, "guarded_subset", False)
+        if strict:
+            guard_options["guarded_subset"] = True
         # Quoted before anything is priced: it is one line of its own rather
         # than folded into whichever node is priced first, and the model reads
         # the warehouse as this build found it, before dbt wakes it.
@@ -8783,7 +8805,12 @@ def _price_build(
             target=target,
             select=select,
             env=compile_env,
-            overhead=uptime.quote() if uptime is not None else 0.0,
+            overhead=uptime.quote() if uptime is not None and not strict else 0.0,
+            **(
+                {"quote_overhead": uptime.quote}
+                if strict and uptime is not None
+                else {}
+            ),
             artifact_directory=artifact_directory,
             full_refresh=full_refresh,
             **guard_options,
@@ -8891,7 +8918,9 @@ def _price_build(
             estimate, per_node, notes, upper_bounds, adapter, tuple(unpriced)
         )
     except Exception as exc:
-        if engine.config.guards.approved_functions:
+        if engine.config.guards.approved_functions or getattr(
+            engine.config.guards, "guarded_subset", False
+        ):
             # An enabled execution check cannot degrade to an unchecked build.
             raise
         if cloud_capacity_required and not cloud_capacity_proved:

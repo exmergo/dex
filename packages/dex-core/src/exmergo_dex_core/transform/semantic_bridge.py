@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 from ..edits import SemanticEditTarget
 from ..errors import RequestError
 from ..metric_views.dependency import CONVERTER_COMMIT
+from ..semantic_companions import without_companions
 from .plans import EditKind, PlanEdit
 from .results import BridgeResult
 
@@ -128,10 +129,11 @@ def _place_document(layer: Any, model: str) -> str:
 
 
 def _documents(layer: Any, path: str, content: str) -> dict[str, str]:
+    files = layer.semantic_edit_view().files
     documents = {
-        p: entry.content
-        for p, entry in layer.semantic_edit_view().files.items()
-        if entry.content is not None
+        p: files[p].content
+        for p in without_companions(files)
+        if files[p].content is not None
     }
     documents[path] = content
     return documents
@@ -603,7 +605,11 @@ def _adopt(
     The rerun converts every source again, so its mode follows every output it
     writes (``outputs``), configured ones included, not only ``paths``."""
     listed = _yaml_list(
-        list(dict.fromkeys([*layer.semantic_editing_surface(), *paths]))
+        list(
+            dict.fromkeys(
+                [*without_companions(layer.semantic_editing_surface()), *paths]
+            )
+        )
     )
     # `define` refuses a file that already exists and `update` one that does not,
     # and an unconfigured path can be either: a batch holding both is a `plan`.

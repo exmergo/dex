@@ -1046,7 +1046,11 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     },
     ("maintain", "snapshot"): {
         "method": "snapshot",
-        "args": {"project_only": "project_only"},
+        "args": {
+            "project_only": "project_only",
+            "findings": "findings",
+            "relations": "relations",
+        },
     },
     ("maintain", "check"): {
         "method": "check",
@@ -1070,7 +1074,12 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     },
     ("maintain", "verify"): {
         "method": "verify",
-        "args": {"objects": "objects", "target": "target"},
+        "args": {
+            "objects": "objects",
+            "target": "target",
+            "api": "api",
+            "local": "local",
+        },
     },
     ("maintain", "coverage"): {
         "method": "coverage",
@@ -1092,7 +1101,12 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     },
     ("maintain", "reconcile"): {
         "method": "reconcile",
-        "args": {"drift_class": "drift_class"},
+        "args": {
+            "drift_class": "drift_class",
+            "findings": "findings",
+            "relations": "relations",
+            "renames": "renames",
+        },
     },
     ("demo", None): {
         "reason": (

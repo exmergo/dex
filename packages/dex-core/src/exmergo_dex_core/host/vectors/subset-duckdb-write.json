@@ -1,0 +1,16 @@
+{
+  "name": "subset-duckdb-write",
+  "contract": "guarded-subset",
+  "description": "duckdb guarded statement, expecting write.",
+  "payload": {
+    "dialect": "duckdb",
+    "node": "model.demo.orders",
+    "sql": "delete from orders",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "write"
+  }
+}

@@ -249,6 +249,107 @@ def test_over_ceiling_grain_cannot_be_confirmed_through(
     assert all(c.dry_run for c in fake_bq_client.query_calls)
 
 
+#: The Elementary package's dataset, beside the project's: three of its tables,
+#: one an anchor, is the signature that recognises them (#1311).
+ELEMENTARY_DATASET = "test-proj.shop_elementary"
+ELEMENTARY_TABLES = ("dbt_invocations", "dbt_run_results", "elementary_test_results")
+
+
+def _add_elementary_package(fake_bq_client, tmp_path: Path) -> list[str]:
+    """The package's tables in the warehouse and in the baseline, each with a
+    proven unique key, so a grain run that did not leave them out would plan a
+    scan on every one."""
+
+    from fakes.bigquery import FakeTable
+    from google.cloud import bigquery
+
+    identifiers = []
+    store = FilesystemStore(tmp_path)
+    snap = store.load_snapshot()
+    for name in ELEMENTARY_TABLES:
+        table = FakeTable(
+            project="test-proj",
+            dataset_id="shop_elementary",
+            table_id=name,
+            schema=[bigquery.SchemaField("id", "INTEGER", mode="REQUIRED")],
+            num_rows=100,
+            num_bytes=5_000,
+        )
+        fake_bq_client.tables[table.identifier] = table
+        identifiers.append(table.identifier)
+        snap.warehouse.datasets.append(
+            Dataset(
+                identifier=table.identifier,
+                row_count=100,
+                byte_size=5_000,
+                columns=[
+                    ColumnProfile(
+                        name="id",
+                        data_type="INTEGER",
+                        nullable=False,
+                        distinct_count=100,
+                        distinct_count_exact=True,
+                        is_unique=True,
+                    )
+                ],
+                candidate_keys=[["id"]],
+                grain=["id"],
+                profiled_at=snap.created_at,
+            )
+        )
+    store.save_snapshot(snap)
+    return sorted(identifiers)
+
+
+def test_grain_s_cost_ask_carries_what_it_leaves_out(
+    fake_bq_client, route_adapter, tmp_path
+):
+    """The ask is the answer an unconfirmed ``maintain grain`` gives, so it
+    carries ``data.excluded`` and its note as the settled result does (#1690).
+    The estimate already prices none of the package's tables."""
+
+    _seed_snapshot(tmp_path)
+    package = _add_elementary_package(fake_bq_client, tmp_path)
+    route_adapter(fake_bq_client)
+
+    envelope = _dispatch(tmp_path, "grain")
+    assert envelope.status.value == "needs_confirmation", envelope
+    assert envelope.data["per_table_bytes"] == {"test-proj.shop.customers": 10 * MB}
+    assert envelope.data["excluded"] == {
+        "count": len(package),
+        "reason": "elementary",
+        "by_namespace": [{"namespace": ELEMENTARY_DATASET, "count": len(package)}],
+        "objects": package,
+        "elided": 0,
+        "elided_namespaces": 0,
+    }
+    [note] = [n for n in envelope.data["notes"] if "Elementary" in n]
+    assert f"left {len(package)} table(s)" in note
+    assert "`maintain grain`" in note and "--include-elementary" in note
+    # The hint the ask is answered with is still the cost ask's own.
+    assert "--confirm" in envelope.data["hint"]
+    assert all(c.dry_run for c in fake_bq_client.query_calls)
+
+
+def test_grain_s_cost_ask_with_the_package_included_leaves_nothing_out(
+    fake_bq_client, route_adapter, tmp_path
+):
+    """The other arm: with ``--include-elementary`` the package's tables are
+    priced with the rest, and the block is there with ``count: 0`` and no note,
+    as the settled result reports it."""
+
+    _seed_snapshot(tmp_path)
+    package = _add_elementary_package(fake_bq_client, tmp_path)
+    route_adapter(fake_bq_client)
+
+    envelope = _dispatch(tmp_path, "grain", include_elementary=True)
+    assert envelope.status.value == "needs_confirmation", envelope
+    assert set(package) <= set(envelope.data["per_table_bytes"])
+    assert envelope.data["excluded"]["count"] == 0
+    assert envelope.data["excluded"]["reason"] is None
+    assert not any("Elementary" in n for n in envelope.data.get("notes", []))
+
+
 def test_unconfirmed_check_answers_and_offers(fake_bq_client, route_adapter, tmp_path):
     """The free axes are the answer, not a pending charge.
 

@@ -293,28 +293,38 @@ def test_tests_are_attached_by_test_and_column_never_by_their_arguments():
         "test": "unique",
         "column": "order_id",
         "severity": "error",
+        "thresholds": [],
     } in items
     assert {
         "kind": "generic",
         "test": "accepted_values",
         "column": "status",
         "severity": "error",
+        "thresholds": [],
     } in items
     assert {
         "kind": "singular",
         "test": "assert_no_negatives",
         "column": None,
         "severity": "error",
+        "thresholds": [],
     } in items
     assert {
         "kind": "unit",
         "test": "test_fct",
         "column": None,
         "severity": None,
+        "thresholds": None,
     } in items
     assert "SENTINEL" not in json.dumps(items)
     assert graph.tests["source.shop.raw.orders"] == [
-        {"kind": "freshness", "test": "freshness", "column": None, "severity": "error"}
+        {
+            "kind": "freshness",
+            "test": "freshness",
+            "column": None,
+            "severity": "error",
+            "thresholds": None,
+        }
     ]
 
 
@@ -822,6 +832,9 @@ def test_a_stale_manifest_warns(demo, capsys):
     os.utime(model, (later, later))
     payload = _lineage(demo, capsys)
     assert payload["data"]["manifest"]["stale"] is True
+    assert payload["data"]["warning_codes"] == [
+        {"code": "manifest_stale", "count": 1, "leaves_out": True}
+    ]
     assert any("dbt parse" in warning for warning in payload["warnings"])
 
 
@@ -917,6 +930,7 @@ def test_a_model_level_test_shows_no_column_from_its_arguments():
         "test": "unique",
         "column": None,
         "severity": "error",
+        "thresholds": [],
     } in items
     assert "SENTINEL" not in json.dumps(items)
 
@@ -1551,6 +1565,11 @@ def test_an_unresolved_input_is_listed_with_its_reason_never_dropped():
     assert nodes["metric.shop.stray"]["metric"]["inputs"][0]["reason_code"] == (
         "not_a_parent"
     )
+    assert {
+        "code": "metric_inputs_unplaced",
+        "count": 4,
+        "leaves_out": False,
+    } in envelope["data"]["warning_codes"]
     assert any(
         w.startswith("4 metric input(s) name no node") for w in envelope["warnings"]
     )
@@ -2154,7 +2173,11 @@ def test_configured_severity_is_a_code_on_every_attachment(raw, expected):
         ("model.shop.fct_orders", "assert_no_negatives"),
         ("model.shop.stg_orders", "assert_no_negatives"),
     ]:
-        assert [t["severity"] for t in tests[uid] if t["test"] == name] == [expected]
+        [item] = [t for t in tests[uid] if t["test"] == name]
+        assert item["severity"] == expected
+        assert item["thresholds"] == (
+            ["warn_if"] if expected == "warn" else ["warn_if", "error_if"]
+        )
     assert all(t["test"] != "accepted_values" for t in tests["model.shop.fct_orders"])
 
 
@@ -2177,7 +2200,7 @@ def test_test_severity_survives_caps_and_extends_open_v2(demo, capsys):
     nodes = {uid: model}
     for i in range(14):
         key, test = _generic_test("unique", uid, f"c{i}")
-        test["config"]["severity"] = "warn"
+        test["config"].update(severity="warn", error_if=">4")
         nodes[key] = test
     for full in (False, True):
         result = lineage_mod.compose({"nodes": nodes}, full=full)
@@ -2186,6 +2209,7 @@ def test_test_severity_survives_caps_and_extends_open_v2(demo, capsys):
         assert [t["severity"] for t in tests["items"]] == ["warn"] * (
             14 if full else 12
         )
+        assert all(t["thresholds"] == [] for t in tests["items"])
         assert result.elided_test_count == (0 if full else 2)
     data = _lineage(demo, capsys)["data"]
     item = next(
@@ -2201,6 +2225,110 @@ def test_test_severity_survives_caps_and_extends_open_v2(demo, capsys):
     item["severity"] = "future"
     assert validator.is_valid(data) and not strict.is_valid(data)
     del item["severity"]
+    for bad in (None, "warn_if", [1], ["warn_if", "warn_if"]):
+        item["thresholds"] = bad
+        assert not validator.is_valid(data)
+    item["thresholds"] = ["future"]
+    assert validator.is_valid(data) and not strict.is_valid(data)
+    del item["thresholds"]
     assert validator.is_valid(data)
     item["future"] = 1
     assert validator.is_valid(data) and not strict.is_valid(data)
+
+
+def test_threshold_codes_only_in_both_lineage_modes(demo, capsys):
+    path = demo / "demo_project/dbt/target/manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    tests = [n for n in manifest["nodes"].values() if n["resource_type"] == "test"]
+    for test in tests:
+        test["config"].update(warn_if=" != 0 ", error_if="!=0")
+    tests[0]["config"].update(severity="error", error_if="> 87654321")
+    tests[1]["config"].update(
+        severity="warn", warn_if="> 76543210", error_if="> 98765432"
+    )
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    for args in ((), ("--values-free",)):
+        envelope = _lineage(demo, capsys, "--full", *args)
+        _validate(envelope["data"])
+        for literal in ("87654321", "76543210", "98765432", "!=0", "!= 0"):
+            assert literal not in json.dumps(envelope)
+        codes = [
+            t["thresholds"]
+            for node in envelope["data"]["nodes"]
+            for t in node["tests"]["items"]
+            if t["kind"] in ("generic", "singular")
+        ]
+        assert codes.count(["error_if"]) == codes.count(["warn_if"]) == 1
+        assert codes.count([]) == len(tests) - 2
+
+
+def test_warning_codes_follow_lineage_sentences_after_cli_notices(
+    demo, capsys, monkeypatch
+):
+    from exmergo_dex_core import engine_version
+
+    monkeypatch.setattr(engine_version, "pin_warning", lambda path: "version notice")
+    assert _lineage(demo, capsys)["data"]["warning_codes"] == []
+    result = _lineage(demo, capsys, "--select", "absent other_absent")
+    assert result["warnings"] == [
+        "version notice",
+        "the selector `absent` matched no node in the manifest",
+        "the selector `other_absent` matched no node in the manifest",
+    ]
+    assert (
+        result["data"]["warning_codes"]
+        == [
+            {"code": "selector_unmatched", "leaves_out": False},
+        ]
+        * 2
+    )
+    _validate(result["data"])
+
+
+def test_multiple_warning_codes_follow_sentences_and_ignore_caps():
+    manifest = _manifest()
+    manifest["nodes"]["model.shop.stg_customers"]["columns"] = [None]
+    manifest["semantic_models"]["semantic_model.shop.orders"]["dimensions"] = [
+        None,
+        None,
+    ]
+    plan = lineage_mod.PlanInput("p1", [_edit("models/marts/new.sql", old=None)])
+    for full in (False, True):
+        result = lineage_mod.compose(manifest, plan=plan, newer_files=3, full=full)
+        assert result.warning_codes[:4] == [
+            {"code": "plan_files_unplaced", "count": 1, "leaves_out": True},
+            {"code": "manifest_stale", "count": 3, "leaves_out": True},
+            {"code": "column_entries_unreadable", "count": 1, "leaves_out": True},
+            {
+                "code": "semantic_model_entries_unreadable",
+                "count": 2,
+                "leaves_out": True,
+            },
+        ]
+        assert len(result.warnings) == len(result.warning_codes)
+        assert result.warnings[2:4] == [
+            "Skipped 1 unreadable column entries or collections",
+            "Skipped 2 unreadable semantic model entries or collections",
+        ]
+
+
+def test_warning_schema_is_open_for_readers_and_closed_for_the_producer(demo, capsys):
+    data = _lineage(demo, capsys)["data"]
+    data.pop("warning_codes")
+    reader = _open_validator()
+    reader.validate(data)
+    producer = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.strict_schema()
+    )
+    entry = {"code": "manifest_stale", "leaves_out": True, "count": 1}
+    for change in ({"code": "future"}, {"extra": True}):
+        future = data | {"warning_codes": [entry | change]}
+        reader.validate(future)
+        assert not producer.is_valid(future)
+    for bad in (
+        {"code": "future"},
+        {"leaves_out": True},
+        entry | {"count": 0},
+        entry | {"count": "1"},
+    ):
+        assert not reader.is_valid(data | {"warning_codes": [bad]})

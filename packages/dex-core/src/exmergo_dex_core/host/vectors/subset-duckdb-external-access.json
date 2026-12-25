@@ -1,0 +1,16 @@
+{
+  "name": "subset-duckdb-external-access",
+  "contract": "guarded-subset",
+  "description": "duckdb guarded statement, expecting external_access.",
+  "payload": {
+    "dialect": "duckdb",
+    "node": "model.demo.orders",
+    "sql": "select * from read_csv('https://example.com/orders.csv')",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "external_access"
+  }
+}
