@@ -44,58 +44,14 @@
 {%- if execute -%}
     {%- for column in adapter.get_columns_in_relation(model)
         if column.name | lower == dex_name | lower -%}
-        {#- A number is read as `maintain verify` reads one
-            (`explore/profile.py::is_numeric_type`): a composite spelling
-            (a list, struct, map, range, row or tuple, under a
-            `Nullable(...)`/`LowCardinality(...)` wrapper or not) is not a
-            number, then a numeric hint in the type, and no boolean or
-            temporal one. `NUMBER` is Snowflake's spelling in dbt's
-            metadata, where verify reads `FIXED`: the hint list carries
-            it, which is the one place this read and `is_numeric_type`
-            differ. dbt's own `is_number()` is not used: it reads
-            `DECIMAL(2,1)`, `FLOAT64` and `NUMBER(38,0)` as no number. -#}
-        {%- set dtype = column.dtype | upper | trim -%}
-        {%- set inner = namespace(value=dtype) -%}
-        {%- for step in [1, 2, 3] -%}
-            {%- if inner.value.startswith('NULLABLE(')
-                and inner.value.endswith(')') -%}
-                {%- set inner.value = inner.value[9:-1] | trim -%}
-            {%- elif inner.value.startswith('LOWCARDINALITY(')
-                and inner.value.endswith(')') -%}
-                {%- set inner.value = inner.value[15:-1] | trim -%}
-            {%- endif -%}
-        {%- endfor -%}
-        {%- set dtype = inner.value -%}
-        {%- set composite = namespace(on=false) -%}
-        {%- if '[' in dtype -%}
-            {%- set composite.on = true -%}
-        {%- endif -%}
-        {#- Postgres's range types, the spellings that end in RANGE and are
-            containers. A domain over a numeric type carries a name the user
-            chose (`int_price_range`), so the suffix alone is not a range. -#}
-        {%- if dtype in ['INT4RANGE', 'INT8RANGE', 'NUMRANGE', 'TSRANGE',
-            'TSTZRANGE', 'DATERANGE', 'INT4MULTIRANGE', 'INT8MULTIRANGE',
-            'NUMMULTIRANGE', 'TSMULTIRANGE', 'TSTZMULTIRANGE',
-            'DATEMULTIRANGE'] -%}
-            {%- set composite.on = true -%}
-        {%- endif -%}
-        {%- for hint in ['STRUCT', 'ARRAY', 'MAP', 'LIST', 'UNION', 'JSON',
-            'VARIANT', 'OBJECT', 'GEOGRAPHY', 'GEOMETRY', 'INTERVAL', 'BLOB',
-            'BYTEA', 'BINARY', 'VARBINARY', 'BYTES', 'RECORD', 'ROW', 'TUPLE']
-            if dtype.startswith(hint) -%}
-            {%- set composite.on = true -%}
-        {%- endfor -%}
-        {%- set numeric = namespace(on=false) -%}
-        {%- if not composite.on -%}
-            {%- for hint in ['INT', 'DECIMAL', 'NUMERIC', 'NUMBER', 'DOUBLE',
-                'FLOAT', 'REAL', 'HUGEINT', 'FIXED'] if hint in dtype -%}
-                {%- set numeric.on = true -%}
-            {%- endfor -%}
-            {%- for hint in ['BOOL', 'DATE', 'TIME', 'INTERVAL'] if hint in dtype -%}
-                {%- set numeric.on = false -%}
-            {%- endfor -%}
-        {%- endif -%}
-        {%- if not numeric.on -%}
+        {#- `data_type` is read, not `dtype`: dbt-bigquery fills `dtype` from
+            the field's type alone, so a repeated numeric column arrives as
+            `INT64` with the `REPEATED` mode, while `data_type` spells it
+            `ARRAY<INT64>` and `dex_unit_range_numeric` reads it as the
+            container it is. `dtype` is the fallback for a column whose
+            metadata carries no `data_type`. -#}
+        {%- set dtype = (column.data_type or column.dtype) | upper | trim -%}
+        {%- if not dex_unit_range_numeric(dtype) -%}
             {%- set checked.on = false -%}
         {%- endif -%}
     {%- endfor -%}
@@ -111,4 +67,68 @@ from (
     {%- endif %}
 ) as dex_violations
 where dex_violating_rows > 0
+{% endmacro %}
+
+{#-
+  dex_unit_range_numeric: whether a type spelling reads as a number, as
+  `maintain verify` reads one (`explore/profile.py::is_numeric_type`): a
+  composite spelling (a list, struct, map, range, row or tuple, under a
+  `Nullable(...)`/`LowCardinality(...)` wrapper or not) is not a number,
+  then a numeric hint in the type, and no boolean or temporal one.
+  `NUMBER` is Snowflake's spelling in dbt's metadata, where verify reads
+  `FIXED`: the hint list carries it, which is the one place this read and
+  `is_numeric_type` differ. dbt's own `is_number()` is not used: it reads
+  `DECIMAL(2,1)`, `FLOAT64` and `NUMBER(38,0)` as no number. Pure Jinja on
+  the spelling, so `test_unit_range.py` renders it over a list of type
+  spellings and compares each answer with `is_numeric_type`. Returns "1"
+  for a number and an empty string otherwise.
+-#}
+{% macro dex_unit_range_numeric(dtype) %}
+{%- set inner = namespace(value=dtype | upper | trim) -%}
+{%- for step in [1, 2, 3] -%}
+    {%- if inner.value.startswith('NULLABLE(')
+        and inner.value.endswith(')') -%}
+        {%- set inner.value = inner.value[9:-1] | trim -%}
+    {%- elif inner.value.startswith('LOWCARDINALITY(')
+        and inner.value.endswith(')') -%}
+        {%- set inner.value = inner.value[15:-1] | trim -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set spelling = inner.value -%}
+{%- set composite = namespace(on=false) -%}
+{%- if '[' in spelling -%}
+    {%- set composite.on = true -%}
+{%- endif -%}
+{#- Postgres's range types, the spellings that end in RANGE and are
+    containers. A domain over a numeric type carries a name the user
+    chose (`int_price_range`), so the suffix alone is not a range. -#}
+{%- if spelling in ['INT4RANGE', 'INT8RANGE', 'NUMRANGE', 'TSRANGE',
+    'TSTZRANGE', 'DATERANGE', 'INT4MULTIRANGE', 'INT8MULTIRANGE',
+    'NUMMULTIRANGE', 'TSMULTIRANGE', 'TSTZMULTIRANGE',
+    'DATEMULTIRANGE'] -%}
+    {%- set composite.on = true -%}
+{%- endif -%}
+{%- for hint in ['STRUCT', 'ARRAY', 'MAP', 'LIST', 'UNION', 'JSON',
+    'VARIANT', 'OBJECT', 'GEOGRAPHY', 'GEOMETRY', 'INTERVAL', 'BLOB',
+    'BYTEA', 'BINARY', 'VARBINARY', 'BYTES', 'RECORD']
+    if spelling.startswith(hint) -%}
+    {%- set composite.on = true -%}
+{%- endfor -%}
+{#- `row` and `tuple` spell the container name up front, and the name is
+    the spelling before any `(`: a Postgres domain called `row_int` is a
+    number, not a row. -#}
+{%- if (spelling.split('(')[0] | trim) in ['ROW', 'TUPLE'] -%}
+    {%- set composite.on = true -%}
+{%- endif -%}
+{%- set numeric = namespace(on=false) -%}
+{%- if not composite.on -%}
+    {%- for hint in ['INT', 'DECIMAL', 'NUMERIC', 'NUMBER', 'DOUBLE',
+        'FLOAT', 'REAL', 'HUGEINT', 'FIXED'] if hint in spelling -%}
+        {%- set numeric.on = true -%}
+    {%- endfor -%}
+    {%- for hint in ['BOOL', 'DATE', 'TIME', 'INTERVAL'] if hint in spelling -%}
+        {%- set numeric.on = false -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- if numeric.on %}1{% endif -%}
 {% endmacro %}
