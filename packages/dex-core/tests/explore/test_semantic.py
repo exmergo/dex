@@ -3094,6 +3094,31 @@ def test_capture_library_output_keeps_other_threads_output_out_of_warnings():
     assert "other-thread-stdout" not in messages
 
 
+def test_capture_library_output_preserves_handlers_added_during_capture():
+    """A handler another thread installs while a command runs survives the
+    restore instead of being discarded by the pre-capture snapshot."""
+
+    from exmergo_dex_core.explore.semantic.commands import _capture_library_output
+
+    root = logging.getLogger()
+    before = root.handlers[:]
+    added = logging.NullHandler()
+
+    def call():
+        root.addHandler(added)
+        return "result"
+
+    try:
+        result, _messages = _capture_library_output(call)
+        assert result == "result"
+        assert added in root.handlers
+        assert root.handlers[: len(before)] == before
+        assert added not in before
+    finally:
+        if added in root.handlers:
+            root.removeHandler(added)
+
+
 def test_capture_library_output_attaches_messages_on_failure():
     """When a handler raises after logging or printing, the collected output
     rides on the exception instead of being lost or overwritten with empty."""

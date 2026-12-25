@@ -127,7 +127,9 @@ def _capture_library_output(call: Callable[[], _ResultT]) -> tuple[_ResultT, lis
     Capture is scoped to the calling thread: other threads' stdout writes are
     forwarded to the original stream and their log records are forwarded to the
     original root handlers, so unrelated output stays out of the semantic
-    warnings and keeps its normal destination. When ``call`` raises, the
+    warnings and keeps its normal destination. Restoration preserves handlers
+    or a root level another thread set while capture was running instead of
+    overwriting them with the pre-capture snapshot. When ``call`` raises, the
     messages gathered so far are attached to the exception before re-raising so
     the error envelope does not lose them.
     """
@@ -151,8 +153,20 @@ def _capture_library_output(call: Callable[[], _ResultT]) -> tuple[_ResultT, lis
             exc.messages = _unique_messages(stream, records)
             raise
         finally:
-            root.handlers = previous_handlers
-            root.setLevel(previous_level)
+            # Restore only what capture changed. Another thread may have
+            # added a handler or set a level while the window was open, and
+            # a blind assignment here would silently discard it.
+            added = [
+                h
+                for h in root.handlers
+                if h is not handler and h not in previous_handlers
+            ]
+            root.handlers = [*previous_handlers, *added]
+            if (
+                (previous_level == logging.NOTSET or previous_level > logging.WARNING)
+                and root.level == logging.WARNING
+            ):
+                root.setLevel(previous_level)
 
         return result, _unique_messages(stream, records)
 
