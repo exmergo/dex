@@ -1399,10 +1399,12 @@ def check_first_build(
       run-operation` runs over the selected models: it reads whether each
       model's relation exists (`adapter.get_relation`, metadata only), with
       the build's own `--vars`, `--profile`, `--target` and `--profiles-dir`
-      (`build_flags`, :func:`read_args`), so it reads where the build writes
-      and a var a project's `generate_schema_name` reads resolves as the
-      build's does, at info log level whatever the environment sets; a
-      failure inside it refuses the run;
+      (`build_flags`, :func:`read_args`) and under the build's job
+      environment (:func:`job_environment`, #1921), so it reads where the
+      build writes and a var or an `env_var()` a project's profile or
+      `generate_schema_name` reads resolves as the build's does, at info log
+      level whatever the environment sets; a failure inside it refuses the
+      run;
     - a model whose relation does not exist refuses a run without
       `full_refresh`, naming the flag and the whole range: dbt's first run of
       an incremental model loads its whole history, while Dagster would record
@@ -1429,28 +1431,34 @@ def check_first_build(
             f"writes it, and `dex transform macro {RELATIONS_MACRO}` writes it "
             "alone"
         )
-    invocation = dbt.cli(
-        [
-            "run-operation",
-            RELATIONS_MACRO,
-            "--args",
-            json.dumps({"unique_ids": models}),
-            *(build_flags or []),
-            # The answer is an info log line: read at info, whatever
-            # DBT_LOG_LEVEL or DBT_QUIET the deployment sets.
-            "--log-format",
-            "json",
-            "--log-level",
-            "info",
-            "--no-quiet",
-        ],
-        raise_on_error=False,
-    )
-    messages = [
-        ((getattr(event, "raw_event", None) or {}).get("info") or {}).get("msg")
-        for event in invocation.stream_raw_events()
-    ]
-    if not invocation.is_successful():
+    # The read runs under the build's job environment (#1921): a profile or
+    # `generate_schema_name` reading `env_var('ORCHESTRATOR')` resolves the
+    # schema the build writes to, not the one an unset variable names. The
+    # variables are restored after the read, as they are after the build.
+    with job_environment(context.run_id):
+        invocation = dbt.cli(
+            [
+                "run-operation",
+                RELATIONS_MACRO,
+                "--args",
+                json.dumps({"unique_ids": models}),
+                *(build_flags or []),
+                # The answer is an info log line: read at info, whatever
+                # DBT_LOG_LEVEL or DBT_QUIET the deployment sets.
+                "--log-format",
+                "json",
+                "--log-level",
+                "info",
+                "--no-quiet",
+            ],
+            raise_on_error=False,
+        )
+        messages = [
+            ((getattr(event, "raw_event", None) or {}).get("info") or {}).get("msg")
+            for event in invocation.stream_raw_events()
+        ]
+        successful = invocation.is_successful()
+    if not successful:
         raise PartitionedRunRefusedError(
             f"dbt failed inside `dbt run-operation {RELATIONS_MACRO}`, so whether "
             "the partitioned models were ever built is unknown, and the run stops "

@@ -16,6 +16,9 @@ and the warehouse did.
   against its own definition.
 - **The build's own profile.** A component building under another profile
   (``cli_args: [build, --profile, other]``) has the relation read there too.
+- **The build's job environment.** A profile naming its schema from
+  ``env_var('ORCHESTRATOR', 'local')`` has the relation read where the build
+  writes (``dagster``), under the run's ``JOB_RUN_ID`` (#1921).
 """
 
 from __future__ import annotations
@@ -36,10 +39,12 @@ from .partition_runs import (
     failure,
     materialized,
     partition_count,
+    record_invocation_environments,
     record_invocations,
     relation_exists,
     relation_reads,
     run,
+    schema_from_orchestrator,
     whole_range,
 )
 
@@ -294,3 +299,64 @@ def test_a_model_built_under_the_builds_own_profile_is_read_there(
     assert read[read.index("--profile") + 1] == OTHER_PROFILE
     (build,) = builds(started)
     assert "--full-refresh" not in build
+
+
+# --- the build's job environment -----------------------------------------------------
+
+
+def test_a_profile_naming_its_schema_from_the_orchestrator_is_read_there(
+    built, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The profile's schema is ``env_var('ORCHESTRATOR', 'local')`` (#1921):
+    the build writes to ``dagster`` under the job environment, so the
+    relation read runs under it too. Absent there, one partition is refused
+    naming the flag and the whole range; built there by the whole-range
+    full refresh, one partition proceeds. The read carries the run's id as
+    ``JOB_RUN_ID``, and neither variable is left set after a run."""
+
+    import os
+    import shutil
+    from dataclasses import replace
+
+    monkeypatch.delenv("ORCHESTRATOR", raising=False)
+    monkeypatch.delenv("JOB_RUN_ID", raising=False)
+    fixture = built("partitioned")
+    root = tmp_path / "copy"
+    shutil.copytree(fixture.root, root)
+    fixture = replace(fixture, root=root)
+    schema_from_orchestrator(fixture)
+    definitions = load_definitions(fixture)
+    assert materialize(definitions, ["stg_shipments"]).success
+    assert not relation_exists(fixture, "dagster", INCREMENTAL_MODEL)
+    assert not relation_exists(fixture, "local", INCREMENTAL_MODEL)
+    first, last = whole_range(definitions, INCREMENTAL_MODEL)
+    started = record_invocation_environments(monkeypatch)
+
+    never = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+
+    assert not never.success
+    message = failure(never)
+    assert "never built" in message
+    assert "full_refresh: true" in message
+    assert f"{first}...{last}" in message
+    (read,) = [(args, env) for args, env in started if relation_reads([args])]
+    assert read[1] == {"ORCHESTRATOR": "dagster", "JOB_RUN_ID": never.run_id}
+    assert builds([args for args, _env in started]) == []
+    assert "ORCHESTRATOR" not in os.environ
+    assert "JOB_RUN_ID" not in os.environ
+
+    started.clear()
+    full = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
+    assert full.success, failure(full)
+    assert relation_exists(fixture, "dagster", INCREMENTAL_MODEL)
+    assert not relation_exists(fixture, "local", INCREMENTAL_MODEL)
+
+    started.clear()
+    one = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+
+    assert one.success, failure(one)
+    assert materialized(one, INCREMENTAL_MODEL) == ["2026-03-05"]
+    (read,) = [(args, env) for args, env in started if relation_reads([args])]
+    assert read[1] == {"ORCHESTRATOR": "dagster", "JOB_RUN_ID": one.run_id}
+    assert "ORCHESTRATOR" not in os.environ
+    assert "JOB_RUN_ID" not in os.environ

@@ -1246,11 +1246,13 @@ builds:
   case and quoting rules, the call dbt's own materialization reads the
   relation by. It passes the `--vars`, `--profile`, `--target` and
   `--profiles-dir` the run's `dbt build` passes (the last of each, as dbt reads
-  them), so it reads the connection and schema the build writes to (a
-  component's `cli_args: [build, --profile, other]` included) and a var a
-  project's `generate_schema_name` reads resolves as the build's does, and it
-  runs at info log level whatever `DBT_LOG_LEVEL` or `DBT_QUIET` the
-  deployment sets. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST
+  them), and it runs under the build's job environment, `ORCHESTRATOR=dagster`
+  and `JOB_RUN_ID` set to the run's id, restored after the read as they are
+  after the build (#1921), so it reads the connection and schema the build
+  writes to (a component's `cli_args: [build, --profile, other]` included) and
+  a var or an `env_var()` a project's profile or `generate_schema_name` reads
+  resolves as the build's does, and it runs at info log level whatever
+  `DBT_LOG_LEVEL` or `DBT_QUIET` the deployment sets. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST
   <JSON object>`, holds a boolean for each model asked about and nothing else;
   any other answer fails the run, and the failure message repeats none of the
   macro's text (dagster-dbt still writes each dbt event of the read, the
