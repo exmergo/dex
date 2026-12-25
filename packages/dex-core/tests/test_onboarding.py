@@ -1336,8 +1336,9 @@ def test_a_prerelease_plugin_release_does_not_beat_its_release(tmp_path, monkeyp
     status = skills_status(tmp_path)
 
     assert status["missing"] == []
-    assert all("/1.10.0/" in path for path in status["locations"].values())
-    assert all("beta" not in path for path in status["locations"].values())
+    locations = status["locations"].values()
+    assert all("1.10.0" in Path(path).parts for path in locations)
+    assert all("beta" not in Path(path).parts for path in locations)
 
 
 def test_the_skill_directory_of_the_running_wrapper_is_detected(

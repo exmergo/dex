@@ -88,7 +88,16 @@ def _version_key(name: str) -> tuple:
         if not part:
             continue
         key.append((1, int(part)) if part.isdigit() else (0, part.lower()))
-    return (tuple(key), 0 if prerelease else 1, prerelease.lower())
+    pre_key: list[tuple[int, object]] = []
+    if prerelease:
+        for part in re.split(r"[.-]", prerelease):
+            if not part:
+                continue
+            if part.isdigit():
+                pre_key.append((0, int(part)))
+            else:
+                pre_key.append((1, part.lower()))
+    return (tuple(key), 0 if prerelease else 1, tuple(pre_key))
 
 
 def _highest_plugin_skills(cache: Path) -> Path | None:
@@ -96,9 +105,13 @@ def _highest_plugin_skills(cache: Path) -> Path | None:
 
     if not cache.is_dir():
         return None
+    try:
+        children = list(cache.iterdir())
+    except OSError:
+        return None
     releases = [
         child
-        for child in cache.iterdir()
+        for child in children
         if child.is_dir() and (child / "skills").is_dir()
     ]
     if not releases:

@@ -783,11 +783,12 @@ def test_the_child_env_withholds_unread_credentials_and_keeps_discovery(
     assert os.environ["VIRTUAL_ENV"] == "/somewhere/.venv"
 
 
-def test_the_child_env_names_the_skill_directory_of_this_wrapper(wrapper):
+def test_the_child_env_names_the_skill_directory_of_this_wrapper(wrapper, monkeypatch):
     """`dex init` reads this to report the skills as installed when a shell shim
     called the wrapper and the host set none of its own variables. It comes from
     the wrapper's path, not the environment, so it cannot be redirected."""
 
+    monkeypatch.setenv(wrapper.SKILL_DIR_ENV, "/elsewhere/skills")
     env = wrapper._child_env()
 
     assert env[wrapper.SKILL_DIR_ENV] == str((SKILLS / "explore").resolve())
