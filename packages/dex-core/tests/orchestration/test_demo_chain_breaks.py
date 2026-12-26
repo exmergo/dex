@@ -57,10 +57,11 @@ pytestmark = requires_orchestration
 
 
 def _before_midnight() -> datetime:
-    """Today at 23:59:30 UTC: step 8's clock, half a minute before the
-    partition boundary its runs must not wait for (#1927)."""
+    """Yesterday at 23:59:30 UTC: step 8's clock, half a minute before a
+    partition boundary the runs execute after, without waiting (#1927)."""
 
-    return datetime.now(UTC).replace(hour=23, minute=59, second=30, microsecond=0)
+    yesterday = datetime.now(UTC) - timedelta(days=1)
+    return yesterday.replace(hour=23, minute=59, second=30, microsecond=0)
 
 
 def test_with_no_deadline_declared_the_mart_takes_the_default_schedule(tmp_path: Path):
