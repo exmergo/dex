@@ -209,7 +209,9 @@ def test_a_source_keeping_its_table_keeps_the_manifests_relation():
     sources = osp._sources(
         _source_files(None), _manifest_relation('"wh"."shop"."orders"'), None, []
     )
-    assert sources["shop.orders"].relation == "wh.shop.orders"
+    # Quoting included (#1848): a quoted part's case is its identity, and the
+    # probe price is what unquotes it for the catalog.
+    assert sources["shop.orders"].relation == '"wh"."shop"."orders"'
 
 
 def test_a_source_whose_identifier_changed_is_read_from_its_yaml():

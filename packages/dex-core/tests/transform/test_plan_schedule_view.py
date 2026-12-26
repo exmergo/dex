@@ -1045,6 +1045,37 @@ def test_a_connector_that_declares_no_metadata_cost_is_unknown_never_zero():
     assert "per_tick" not in cost
 
 
+def test_a_quoted_mixed_case_snowflake_probe_is_priced_from_its_own_table():
+    # "Orders" beside ORDERS (#1848): the statement and the catalog read keep
+    # the quoted case, and an unquoted source is upper-cased as today.
+    sizes = {"DB.RAW.Orders": (111, "table"), "DB.RAW.ORDERS": (999, "table")}
+    adapter = _Adapter(sizes, name="snowflake")
+    report, _ = _price(
+        _engine("snowflake", prod="DB.ANALYTICS"),
+        _observed(**{"shop.orders": "scan"}),
+        adapter,
+        relations={"shop.orders": '"DB"."RAW"."Orders"'},
+    )
+    cost = _costs(report)["shop.orders"]
+    assert cost["relation"] == "DB.RAW.Orders"
+    assert cost["per_tick"] == 111.0
+    assert 'FROM "DB"."RAW"."Orders"' in cost["statement"]
+    assert adapter.asked == ["DB.RAW.Orders"]
+
+    adapter = _Adapter(sizes, name="snowflake")
+    report, _ = _price(
+        _engine("snowflake", prod="DB.ANALYTICS"),
+        _observed(**{"shop.orders": "scan"}),
+        adapter,
+        relations={"shop.orders": "db.raw.orders"},
+    )
+    cost = _costs(report)["shop.orders"]
+    assert cost["relation"] == "DB.RAW.ORDERS"
+    assert cost["per_tick"] == 999.0
+    assert 'FROM "DB"."RAW"."ORDERS"' in cost["statement"]
+    assert adapter.asked == ["DB.RAW.ORDERS"]
+
+
 @pytest.mark.parametrize(
     "connector",
     ["duckdb", "bigquery", "redshift"],
@@ -1624,3 +1655,28 @@ def test_probe_prices_the_planned_source(change, expected):
     else:
         assert cost["reason"] == "placement_changed"
         assert not day["complete"] and day["estimate"] is None
+
+
+def test_the_schedule_plan_keeps_a_manifest_sources_quoting():
+    # The manifest's "Orders" reaches the probe price quoted (#1848), where
+    # the YAML alone names it unquoted.
+    from exmergo_dex_core.transform.orchestration_schedule_plan import _sources
+
+    path = "models/sources.yml"
+    text = (
+        "version: 2\nsources:\n  - name: shop\n    database: DB\n"
+        "    schema: RAW\n    tables:\n      - name: orders\n"
+        "        identifier: Orders\n        loaded_at_field: loaded_at\n"
+    )
+    manifest = {
+        "sources": {
+            "source.p.shop.orders": {
+                "name": "orders",
+                "source_name": "shop",
+                "relation_name": '"DB"."RAW"."Orders"',
+            }
+        }
+    }
+    project = SimpleNamespace(files={path: SimpleNamespace(content=text)})
+    sources = _sources({path: text}, manifest, project, [])
+    assert sources["shop.orders"].relation == '"DB"."RAW"."Orders"'

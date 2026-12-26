@@ -903,9 +903,10 @@ def _sources(
                     node.get("source_name"),
                     node.get("name"),
                 )
-                manifest_relations[key] = (
-                    node["relation_name"].replace("`", "").replace('"', "")
-                )
+                # Double quotes stay (#1848): they carry a quoted part's exact
+                # case to the probe's statement and catalog read. Backticks
+                # go, as the BigQuery catalog keys the relation without them.
+                manifest_relations[key] = node["relation_name"].replace("`", "")
     for path in sorted(files):
         if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
             continue
@@ -973,7 +974,7 @@ def _agreeing(
 
     if relation is None:
         return None
-    parts = [p.lower() for p in relation.split(".")]
+    parts = [p.strip('"`').lower() for p in relation.split(".")]
     stated = (
         (table.get("identifier") or table.get("name"), 1),
         (source.get("schema") or source.get("dataset") or source.get("name"), 2),
@@ -998,7 +999,20 @@ def _relation(source: Mapping[str, Any], table: Mapping[str, Any]) -> str | None
     identifier = table.get("identifier") or table.get("name")
     if not all(isinstance(p, str) and p for p in (database, schema, identifier)):
         return None
-    return f"{database}.{schema}.{identifier}"
+    quoting: dict[str, Any] = {}
+    for block in (source, table):
+        stated = block.get("quoting")
+        if isinstance(stated, Mapping):
+            quoting.update(stated)
+    parts = [
+        '"' + part.replace('"', '""') + '"' if quoting.get(field) else part
+        for field, part in (
+            ("database", database),
+            ("schema", schema),
+            ("identifier", identifier),
+        )
+    ]
+    return ".".join(parts)
 
 
 def _reference(
