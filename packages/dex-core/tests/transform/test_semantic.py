@@ -1783,6 +1783,208 @@ def test_removing_a_definition_the_project_does_not_declare_is_refused(
     assert "nothing to remove" in envelope["errors"][0]
 
 
+def test_a_latest_spec_definition_is_read_but_not_edited_in_place(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """dbt's latest spec nests a metric under its model (#1790). The read sees
+    it, so a removal names the file that declares it rather than saying the
+    project has none; the editor writes the top-level spelling only, so it
+    refuses to lift the metric out instead of guessing."""
+
+    (dbt_project_dir / "models" / "staging" / "semantic.yml").write_text(
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    columns:\n"
+        "      - name: order_id\n"
+        "        entity: primary\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "metric", "name": "revenue", "op": "delete"}],
+        "latest.json",
+    )
+    assert rc == 1
+    assert "nothing to remove" not in envelope["errors"][0]
+    assert "models/staging/semantic.yml" in envelope["errors"][0]
+    assert "written under a model" in envelope["errors"][0]
+
+    # A replacement, with or without the path, is refused the same way rather
+    # than appending a top-level copy beside the nested one.
+    for extra in ({}, {"path": "models/staging/semantic.yml"}):
+        rc, envelope = _plan_definitions(
+            tmp_path,
+            capsys,
+            [
+                {
+                    "kind": "metric",
+                    "content": "name: revenue\ntype: simple\n"
+                    "type_params:\n  measure: order_total\n",
+                    **extra,
+                }
+            ],
+            "latest-update.json",
+            mode="update",
+        )
+        assert rc == 1, envelope
+        assert "written under a model" in envelope["errors"][0]
+
+
+def test_a_nested_refusal_names_the_file_that_nests_it(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """With a top-level copy of the name elsewhere, which the project's own
+    duplicate makes the read's winner, the refusal still names the nested file."""
+
+    staging = dbt_project_dir / "models" / "staging"
+    (staging / "z_top.yml").write_text(
+        "metrics:\n  - name: revenue\n    type: simple\n"
+        "    type_params: {measure: order_total}\n",
+        encoding="utf-8",
+    )
+    (staging / "a_nested.yml").write_text(
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "metric", "name": "revenue", "op": "delete"}],
+        "both.json",
+    )
+    assert rc == 1
+    assert (
+        "written under a model in 'models/staging/a_nested.yml'"
+        in (envelope["errors"][0])
+    )
+
+
+def test_a_nested_simple_metric_does_not_read_a_removed_measure(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A latest-spec simple metric reads its own model's lineage measure (#1790),
+    so removing a top-level measure of the same name orphans nothing."""
+
+    two_models = _VALID_SEMANTIC_YAML.replace(
+        "\nmetrics:\n",
+        "  - name: orders\n"
+        "    model: ref('stg_orders')\n"
+        "    entities:\n"
+        "      - {name: order, type: primary, expr: id}\n"
+        "    measures:\n"
+        "      - {name: revenue, agg: sum, expr: amount}\n"
+        "\nmetrics:\n",
+    )
+    _land_baseline(tmp_path, capsys, two_models)
+    (dbt_project_dir / "models" / "staging" / "nested.yml").write_text(
+        "models:\n"
+        "  - name: stg_payments\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "semantic_model", "name": "orders", "op": "delete"}],
+        "orders-gone.json",
+    )
+
+    assert rc == 0, envelope
+    assert envelope["data"]["removed"] == ["orders"]
+
+
+def test_a_nested_duplicate_does_not_hide_a_real_reader(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A top-level metric that reads a removed measure is reported even where a
+    nested metric elsewhere repeats its name: only the nested one is exempt."""
+
+    _land_baseline(
+        tmp_path,
+        capsys,
+        _VALID_SEMANTIC_YAML.replace(
+            "\nmetrics:\n",
+            "  - name: orders\n"
+            "    model: ref('stg_orders')\n"
+            "    entities:\n"
+            "      - {name: order, type: primary, expr: id}\n"
+            "    measures:\n"
+            "      - {name: order_total, agg: sum, expr: amount}\n"
+            "\nmetrics:\n",
+        ),
+    )
+    staging = dbt_project_dir / "models" / "staging"
+    (staging / "a_nested.yml").write_text(
+        "models:\n"
+        "  - name: stg_payments\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    (staging / "z_top.yml").write_text(
+        "metrics:\n  - name: revenue\n    type: simple\n"
+        "    type_params: {measure: order_total}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "semantic_model", "name": "orders", "op": "delete"}],
+        "orders-read.json",
+    )
+
+    assert rc == 1, envelope
+    assert "still reads measure 'order_total'" in envelope["errors"][0]
+
+
+def test_a_nested_simple_metric_is_no_measure_to_a_new_metric(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A latest-spec simple metric stands for a measure of its own name only for
+    lineage (#1790); an authored metric still cannot draw on it as a measure."""
+
+    (dbt_project_dir / "models" / "staging" / "semantic.yml").write_text(
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [
+            {
+                "kind": "metric",
+                "path": "models/staging/extra.yml",
+                "content": "name: gross\nlabel: Gross\ntype: simple\n"
+                "type_params:\n  measure: revenue\n",
+            }
+        ],
+        "placeholder.json",
+        mode="define",
+    )
+    assert rc == 1
+    assert "revenue" in envelope["errors"][0]
+
+
 def test_a_delete_entry_is_a_name_and_no_content(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):

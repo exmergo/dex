@@ -124,8 +124,9 @@ def stale_semantic_files(project: Path | str) -> list[str]:
     ``transform apply`` writes the YAML and leaves the compiled manifest alone, so
     until ``dbt parse`` runs, a local read answers from the old layer (#1269,
     #1417). Only files newer than the manifest are parsed, to see whether their
-    top level declares ``semantic_models`` or ``metrics``. Empty with no manifest,
-    which has its own message.
+    top level declares ``semantic_models`` or ``metrics``, or one of their
+    ``models:`` carries a ``semantic_model`` or ``metrics`` (dbt's latest spec).
+    Empty with no manifest, which has its own message.
     """
 
     root = Path(project)
@@ -148,9 +149,13 @@ def stale_semantic_files(project: Path | str) -> list[str]:
                 parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, yaml.YAMLError):
                 continue
-            if (
-                isinstance(parsed, dict)
-                and {"semantic_models", "metrics"} & parsed.keys()
+            if isinstance(parsed, dict) and (
+                {"semantic_models", "metrics"} & parsed.keys()
+                or any(
+                    isinstance(model, dict)
+                    and {"semantic_model", "metrics"} & model.keys()
+                    for model in _list_of(parsed.get("models"))
+                )
             ):
                 stale.append(path.relative_to(root).as_posix())
     return stale
@@ -1393,22 +1398,175 @@ def semantic_yaml_entries(
     path)`` triples, kind being ``"semantic_model"`` or ``"metric"``.
 
     Sourced from the YAML files only, never a compiled artifact, so consumers
-    that fingerprint definitions hash exactly what the author wrote.
+    that fingerprint definitions hash exactly what the author wrote. Both of
+    dbt's spellings are read: the top-level lists, then what
+    :func:`latest_spec_entries` finds under ``models:``.
     """
 
     entries: list[tuple[str, dict[str, Any], str]] = []
     for parsed, path in yaml_documents(view):
         entries.extend(
-            ("semantic_model", entry, path)
-            for entry in parsed.get("semantic_models") or []
-            if isinstance(entry, dict) and entry.get("name")
-        )
-        entries.extend(
-            ("metric", entry, path)
-            for entry in parsed.get("metrics") or []
-            if isinstance(entry, dict) and entry.get("name")
+            (kind, entry, path) for kind, entry in document_semantic_entries(parsed)
         )
     return entries
+
+
+def document_semantic_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
+    """The semantic models and metrics one parsed YAML document declares, as
+    ``(kind, entry)`` pairs: the top-level ``semantic_models`` and ``metrics``
+    first, in that order, then :func:`latest_spec_entries`."""
+
+    if not isinstance(parsed, dict):
+        return []
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for kind, key in (("semantic_model", "semantic_models"), ("metric", "metrics")):
+        entries.extend(
+            (kind, entry)
+            for entry in parsed.get(key) or []
+            if isinstance(entry, dict) and entry.get("name")
+        )
+    entries.extend(latest_spec_entries(parsed))
+    return entries
+
+
+def latest_spec_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
+    """The semantic models and metrics dbt's latest YAML spec (dbt 1.12 and
+    later) nests under ``models:``, in the shape of the top-level spelling.
+
+    A model with ``semantic_model: {enabled: true}`` is one semantic model,
+    named by its ``name`` or else the model's. The entry is built, not copied:
+    ``model`` is ``ref('<model>')``; ``entities`` and ``dimensions`` come from
+    the columns' ``entity`` / ``dimension`` (named by their own ``name`` or the
+    column's, with the column as ``expr`` where the two differ, and a column's
+    ``granularity`` as ``type_params.time_granularity``) and then from
+    ``derived_semantics``; ``defaults.agg_time_dimension`` and
+    ``primary_entity`` come from the model.
+
+    A simple metric in this spec names no measure: ``agg`` and ``expr`` sit on
+    the metric, under its model. Each one is also listed as a measure of the
+    same name on that semantic model, and :func:`metric_inputs` reads such a
+    metric as drawing from that measure, so lineage and column tracing reach
+    the model the metric aggregates. The metrics under a model are returned as
+    written, after its semantic model.
+    """
+
+    if not isinstance(parsed, dict):
+        return []
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for model in _list_of(parsed.get("models")):
+        if not isinstance(model, dict) or not isinstance(model.get("name"), str):
+            continue
+        semantic = model.get("semantic_model")
+        if not isinstance(semantic, dict) or semantic.get("enabled") is not True:
+            continue
+        metrics = [
+            metric
+            for metric in _list_of(model.get("metrics"))
+            if isinstance(metric, dict) and metric.get("name")
+        ]
+        entries.append(("semantic_model", _latest_semantic_model(model, metrics)))
+        entries.extend(("metric", metric) for metric in metrics)
+    return entries
+
+
+def _list_of(value: Any) -> list[Any]:
+    """``value`` if the YAML wrote a list there, else nothing: a hand-written
+    file with ``models: 1`` must not stop the reader."""
+
+    return value if isinstance(value, list) else []
+
+
+def _latest_semantic_model(
+    model: dict[str, Any], metrics: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """One :func:`latest_spec_entries` semantic model, from its dbt model."""
+
+    semantic = model["semantic_model"]
+    entry: dict[str, Any] = {
+        "name": semantic.get("name") or model["name"],
+        "model": f"ref('{model['name']}')",
+    }
+    for key in ("description", "label", "group", "config"):
+        if key in semantic:
+            entry[key] = semantic[key]
+    if model.get("agg_time_dimension") is not None:
+        entry["defaults"] = {"agg_time_dimension": model["agg_time_dimension"]}
+    if model.get("primary_entity") is not None:
+        entry["primary_entity"] = model["primary_entity"]
+    entities: list[dict[str, Any]] = []
+    dimensions: list[dict[str, Any]] = []
+    for column in _list_of(model.get("columns")):
+        if not isinstance(column, dict) or not isinstance(column.get("name"), str):
+            continue
+        entity = _column_element(column, "entity")
+        if entity is not None:
+            entities.append(entity)
+        dimension = _column_element(column, "dimension")
+        if dimension is not None:
+            dimensions.append(dimension)
+    derived = model.get("derived_semantics")
+    derived = derived if isinstance(derived, dict) else {}
+    for bucket, key in ((entities, "entities"), (dimensions, "dimensions")):
+        for item in _list_of(derived.get(key)):
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                bucket.append(_with_granularity(dict(item), item.get("granularity")))
+    measures = [
+        _simple_metric_measure(metric)
+        for metric in metrics
+        if str(metric.get("type", "")).lower() == "simple"
+    ]
+    elements = {"entities": entities, "dimensions": dimensions, "measures": measures}
+    entry.update({key: items for key, items in elements.items() if items})
+    return entry
+
+
+def _column_element(column: dict[str, Any], key: str) -> dict[str, Any] | None:
+    """A column's ``entity`` or ``dimension``, written as a type alone
+    (``entity: primary``) or as a mapping, in the top-level spelling."""
+
+    written = column.get(key)
+    if isinstance(written, str):
+        written = {"type": written}
+    elif not isinstance(written, dict):
+        return None
+    name = written.get("name")
+    element = {"name": name if isinstance(name, str) and name else column["name"]}
+    element.update((k, v) for k, v in written.items() if k != "name")
+    if element["name"] != column["name"]:
+        element.setdefault("expr", column["name"])
+    if key == "dimension":
+        element = _with_granularity(element, column.get("granularity"))
+    return element
+
+
+def _with_granularity(element: dict[str, Any], granularity: Any) -> dict[str, Any]:
+    """A time dimension's ``granularity`` where the top-level spelling keeps
+    it, in ``type_params`` (with ``validity_params``)."""
+
+    element.pop("granularity", None)
+    params: dict[str, Any] = {}
+    if granularity is not None:
+        params["time_granularity"] = granularity
+    if "validity_params" in element:
+        params["validity_params"] = element.pop("validity_params")
+    if params:
+        element["type_params"] = params
+    return element
+
+
+def _simple_metric_measure(metric: dict[str, Any]) -> dict[str, Any]:
+    """The measure a latest-spec simple metric stands for, named after it."""
+
+    measure: dict[str, Any] = {"name": metric["name"]}
+    for key in ("agg", "expr", "agg_time_dimension", "non_additive_dimension"):
+        if metric.get(key) is not None:
+            measure[key] = metric[key]
+    if metric.get("percentile") is not None:
+        measure["agg_params"] = {
+            "percentile": metric["percentile"],
+            "use_discrete_percentile": metric.get("percentile_type") == "discrete",
+        }
+    return measure
 
 
 def physical_column(entry: Any) -> str | None:
@@ -1433,11 +1591,19 @@ def metric_inputs(entry: dict[str, Any]) -> tuple[list[str], list[str]]:
     Simple/cumulative metrics ground in one measure; ratio and derived metrics
     reference other metrics; conversion metrics ground in two measures. Unknown
     types yield nothing rather than guessing.
+
+    dbt's latest spec drops ``type_params`` and writes its keys on the metric,
+    so those are read where ``type_params`` is absent. There a cumulative
+    metric reads an ``input_metric``, a derived one ``input_metrics``, a
+    conversion one a ``base_metric`` and a ``conversion_metric``, all metrics;
+    and a simple metric with an ``agg`` draws from the measure of its own name
+    that :func:`latest_spec_entries` lists on its semantic model.
     """
 
     metric_type = str(entry.get("type", "")).lower()
     params = entry.get("type_params")
-    params = params if isinstance(params, dict) else {}
+    latest = not isinstance(params, dict)
+    params = entry if latest else params
     measures: list[str] = []
     metrics: list[str] = []
 
@@ -1447,14 +1613,23 @@ def metric_inputs(entry: dict[str, Any]) -> tuple[list[str], list[str]]:
         elif isinstance(value, dict) and isinstance(value.get("name"), str):
             bucket.append(value["name"])
 
-    if metric_type in {"simple", "cumulative"}:
+    if metric_type == "simple" and latest:
+        if entry.get("agg") is not None:
+            add(measures, entry.get("name"))
+    elif metric_type == "cumulative" and latest:
+        add(metrics, entry.get("input_metric"))
+    elif metric_type in {"simple", "cumulative"}:
         add(measures, params.get("measure"))
     elif metric_type == "ratio":
         add(metrics, params.get("numerator"))
         add(metrics, params.get("denominator"))
     elif metric_type == "derived":
-        for input_metric in params.get("metrics") or []:
+        inputs = params.get("input_metrics") if latest else None
+        for input_metric in inputs or params.get("metrics") or []:
             add(metrics, input_metric)
+    elif metric_type == "conversion" and latest:
+        add(metrics, entry.get("base_metric"))
+        add(metrics, entry.get("conversion_metric"))
     elif metric_type == "conversion":
         conversion = params.get("conversion_type_params")
         if isinstance(conversion, dict):

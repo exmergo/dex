@@ -7,6 +7,7 @@ import json
 from types import SimpleNamespace
 
 from exmergo_dex_core.cache import ColumnProfile, Dataset
+from exmergo_dex_core.dbt_project import load
 from exmergo_dex_core.maintain.drift import (
     CardinalityCheck,
     cardinality_drift,
@@ -19,6 +20,7 @@ from exmergo_dex_core.maintain.snapshot import (
     SemanticModelDef,
     Snapshot,
     WarehouseBaseline,
+    semantic_layer_snapshot,
 )
 
 from .conftest import SEMANTIC_YAML
@@ -497,3 +499,53 @@ def test_the_free_half_is_an_answer_and_the_scan_is_an_offer(
         for f in envelope.data["findings"]
         if f["code"] == "dimension_cardinality_changed"
     ]
+
+
+_LATEST_SPEC_YAML = """\
+models:
+  - name: stg_orders
+    description: Orders.
+    semantic_model:
+      enabled: true
+      name: orders
+    columns:
+      - name: order_id
+        entity: primary
+      - name: status
+        description: Where the order is.
+        dimension: categorical
+    metrics:
+      - {name: revenue, type: simple, agg: sum, expr: amount}
+"""
+
+
+def _latest_spec_layer(tmp_path, content: str):
+    (tmp_path / "dbt_project.yml").write_text("name: shop\n", encoding="utf-8")
+    (tmp_path / "models").mkdir(exist_ok=True)
+    (tmp_path / "models" / "orders.yml").write_text(content, encoding="utf-8")
+    return semantic_layer_snapshot(load(tmp_path))
+
+
+def test_a_latest_spec_layer_is_fingerprinted_from_its_semantic_parts(tmp_path):
+    """dbt's latest spec (#1790): the semantic model's hash covers what the
+    model and its columns declare for the layer, including the simple metrics'
+    agg and expr, and nothing else the model says."""
+
+    layer = _latest_spec_layer(tmp_path, _LATEST_SPEC_YAML)
+    (model,) = layer.semantic_models
+    assert (model.name, model.model_ref) == ("orders", "stg_orders")
+    assert model.entities == {"order_id": "order_id"}
+    assert model.dimensions == {"status": "status"}
+    (metric,) = layer.metrics
+    assert metric.input_measures == ["revenue"]
+
+    reworded = _latest_spec_layer(
+        tmp_path, _LATEST_SPEC_YAML.replace("Where the order is.", "Its state.")
+    )
+    assert reworded.semantic_models[0].content_sha256 == model.content_sha256
+
+    summed = _latest_spec_layer(
+        tmp_path, _LATEST_SPEC_YAML.replace("expr: amount", "expr: net_amount")
+    )
+    assert summed.semantic_models[0].content_sha256 != model.content_sha256
+    assert summed.metrics[0].content_sha256 != metric.content_sha256

@@ -21,8 +21,10 @@ from exmergo_dex_core.dbt_project import (
     find_project,
     jinja_calls,
     jinja_regions,
+    latest_spec_entries,
     load,
     mask_yaml_comments,
+    metric_inputs,
     model_file,
     resolve_target,
     write_edits,
@@ -870,6 +872,174 @@ def test_definitions_yaml_derived_metric_lineage(dbt_project_dir: Path):
     )
     defs = definitions(dbt_project_dir)
     assert defs.metric_models == ["stg_orders"]
+
+
+# SEMANTIC_YAML in dbt's latest YAML spec (#1790): the semantic model under its
+# model, entities and dimensions on the columns, measures become simple metrics.
+LATEST_SEMANTIC_YAML = """\
+models:
+  - name: stg_orders
+    semantic_model:
+      enabled: true
+      name: orders
+    agg_time_dimension: ordered_at
+    columns:
+      - name: order_id
+        entity: primary
+      - name: status
+        dimension: categorical
+      - name: ordered_at
+        granularity: day
+        dimension:
+          type: time
+    metrics:
+      - name: revenue
+        label: Revenue
+        type: simple
+        agg: sum
+        expr: amount
+      - name: order_volume
+        label: Order volume
+        type: simple
+        agg: count
+        expr: order_id
+"""
+
+
+def test_definitions_semantic_from_latest_spec_yaml(dbt_project_dir: Path):
+    (dbt_project_dir / "models" / "staging" / "semantic.yml").write_text(
+        LATEST_SEMANTIC_YAML, encoding="utf-8"
+    )
+    defs = definitions(dbt_project_dir)
+    assert defs.semantic_source == "yaml"
+    assert defs.primary_entities == {"stg_orders": "order_id"}
+    assert defs.metric_models == ["stg_orders"]
+
+
+def test_definitions_latest_spec_lineage_through_promoted_keys(dbt_project_dir: Path):
+    # The advanced metrics sit at the top level with their type_params keys on
+    # the metric itself, and still ground in the model the simple ones read.
+    (dbt_project_dir / "models" / "staging" / "semantic.yml").write_text(
+        LATEST_SEMANTIC_YAML.replace("revenue", "gross")
+        + (
+            "metrics:\n"
+            "  - name: revenue_growth\n"
+            "    type: derived\n"
+            "    expr: gross - gross\n"
+            "    input_metrics: [{name: gross}]\n"
+        ),
+        encoding="utf-8",
+    )
+    (dbt_project_dir / "models" / "staging" / "other.yml").write_text(
+        "models:\n  - name: stg_customers\n    semantic_model:\n"
+        "      enabled: false\n    metrics:\n"
+        "      - {name: customers, type: simple, agg: count}\n",
+        encoding="utf-8",
+    )
+    defs = definitions(dbt_project_dir)
+    # A disabled semantic model is no semantic model, and its metrics go with it.
+    assert defs.metric_models == ["stg_orders"]
+    assert "stg_customers" not in defs.primary_entities
+
+
+def test_latest_spec_entries_build_the_top_level_shape():
+    parsed = yaml.safe_load(
+        LATEST_SEMANTIC_YAML.replace(
+            "        entity: primary\n",
+            "        entity: {type: primary, name: order}\n",
+        )
+        + (
+            "    derived_semantics:\n"
+            "      dimensions:\n"
+            "        - {name: order_month, type: time, granularity: month,"
+            " expr: \"date_trunc('month', ordered_at)\"}\n"
+            "  - name: no_semantics\n"
+        )
+    )
+    entries = latest_spec_entries(parsed)
+
+    assert [(kind, entry["name"]) for kind, entry in entries] == [
+        ("semantic_model", "orders"),
+        ("metric", "revenue"),
+        ("metric", "order_volume"),
+    ]
+    model = entries[0][1]
+    assert model["model"] == "ref('stg_orders')"
+    assert model["defaults"] == {"agg_time_dimension": "ordered_at"}
+    # An entity named apart from its column reads that column.
+    assert model["entities"] == [
+        {"name": "order", "type": "primary", "expr": "order_id"}
+    ]
+    assert model["dimensions"] == [
+        {"name": "status", "type": "categorical"},
+        {
+            "name": "ordered_at",
+            "type": "time",
+            "type_params": {"time_granularity": "day"},
+        },
+        {
+            "name": "order_month",
+            "type": "time",
+            "expr": "date_trunc('month', ordered_at)",
+            "type_params": {"time_granularity": "month"},
+        },
+    ]
+    # Each simple metric stands for a measure of its own name on its model.
+    assert model["measures"] == [
+        {"name": "revenue", "agg": "sum", "expr": "amount"},
+        {"name": "order_volume", "agg": "count", "expr": "order_id"},
+    ]
+    # The metrics are returned as written.
+    assert entries[1][1] == parsed["models"][0]["metrics"][0]
+
+
+def test_latest_spec_entries_need_an_enabled_semantic_model():
+    assert latest_spec_entries({"models": [{"name": "a"}]}) == []
+    assert (
+        latest_spec_entries({"models": [{"name": "a", "semantic_model": True}]}) == []
+    )
+    assert latest_spec_entries({"models": [{"name": "a", "semantic_model": {}}]}) == []
+    assert latest_spec_entries({"models": "not a list"}) == []
+    assert latest_spec_entries({"models": 1}) == []
+    # Lists the YAML did not write as lists are read as empty, not iterated.
+    odd = {
+        "name": "x",
+        "semantic_model": {"enabled": True},
+        "columns": 1,
+        "metrics": True,
+        "derived_semantics": {"dimensions": 2},
+    }
+    assert latest_spec_entries({"models": [odd]}) == [
+        ("semantic_model", {"name": "x", "model": "ref('x')"})
+    ]
+
+
+def test_metric_inputs_reads_promoted_type_params_keys():
+    assert metric_inputs({"name": "r", "type": "simple", "agg": "sum"}) == (["r"], [])
+    # A simple metric with neither a measure nor an agg reads nothing.
+    assert metric_inputs({"name": "r", "type": "simple"}) == ([], [])
+    assert metric_inputs(
+        {"name": "c", "type": "cumulative", "input_metric": {"name": "r"}}
+    ) == ([], ["r"])
+    assert metric_inputs(
+        {"name": "q", "type": "ratio", "numerator": "a", "denominator": {"name": "b"}}
+    ) == ([], ["a", "b"])
+    assert metric_inputs(
+        {"name": "d", "type": "derived", "expr": "a - b", "input_metrics": ["a", "b"]}
+    ) == ([], ["a", "b"])
+    assert metric_inputs(
+        {
+            "name": "v",
+            "type": "conversion",
+            "entity": "user",
+            "base_metric": "visits",
+            "conversion_metric": {"name": "buys"},
+        }
+    ) == ([], ["visits", "buys"])
+    # The older spelling reads as before.
+    assert metric_inputs(
+        {"name": "c", "type": "cumulative", "type_params": {"measure": "m"}}
+    ) == (["m"], [])
 
 
 # --- the jinja scanner -----------------------------------------------------------
