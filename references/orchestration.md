@@ -708,11 +708,14 @@ and each probe's cost is under `probe_cost.sources`.
   included. An entry whose `fail_window` or `lower_bound_delta` is longer
   than a year is not judged, and a warning names it and says why; any other entry the judge cannot read is said in a warning
   as not judged. Neither is a refusal. Ticks are placed as
-  Dagster places them ("Deadlines", above), and a cron that ticks every
-  hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a
-  repeated hour. The two day fields combine as Dagster's iterator combines
-  them (#1941): a day field restricts nothing when one of its items is a bare
-  `*`, or when it names every day it can (`*/1`, `1-31`, `0-6`) and the other
+  Dagster places them ("Deadlines", above), and an unrestricted cron that
+  ticks every hour, however written (`*`, `0-23`, `*/1`), ticks at its
+  minute past each UTC hour (#1943), which in a whole-hour zone is both
+  passes of a repeated hour and across `Australia/Lord_Howe`'s half-hour
+  clock changes is one tick an hour with no gap. The two day fields combine
+  as Dagster's iterator combines them (#1941): a day field restricts nothing
+  when one of its items is a bare `*`, or when it names every day it can
+  (`*/1`, `1-31`, `0-6`) and the other
   day field holds a `*`, and where both restrict, either matching is enough.
   So `0 2 */2 * 1` ticks on every other day of the month or on a Monday, and
   `0 2 */2 * 0-6` on every other day of the month only. An entry Dex wrote is

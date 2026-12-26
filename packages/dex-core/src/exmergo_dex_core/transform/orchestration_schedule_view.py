@@ -31,10 +31,13 @@ what a reviewer of the plan needs beside the entries:
   ``fail_window``. Ticks are placed as Dagster places them
   (:func:`~exmergo_dex_core.orchestration_derivation._tick`): a time the
   clocks skip at the first time after the gap, a time that happens twice at
-  the second, and, for a cron that ticks every hour however written, at both
-  passes of a repeated hour; and the two day fields combine as Dagster's
-  iterator combines them (:func:`~exmergo_dex_core.cron.restricted_day_fields`:
-  ``*/2`` restricts the days, ``*/1`` beside a ``*`` does not). Entries Dex
+  the second, and, for an unrestricted cron that ticks every hour however
+  written, at its minute past each UTC hour
+  (:func:`~exmergo_dex_core.cron.every_hour_utc_minutes`, #1943), which in
+  a whole-hour zone is both passes of a repeated hour; and the two day
+  fields combine as Dagster's iterator combines them
+  (:func:`~exmergo_dex_core.cron.restricted_day_fields`: ``*/2`` restricts
+  the days, ``*/1`` beside a ``*`` does not). Entries Dex
   wrote are not judged: the derivation places their triggers inside their
   windows by construction.
 - **The probe price** (:mod:`.probe_cost`).
@@ -54,7 +57,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .. import orchestration_derivation as od
-from ..cron import restricted_day_fields
+from ..cron import every_hour_utc_minutes, restricted_day_fields, utc_hourly_ticks
 from ..semantic_declarations import normalized_lag
 
 __all__ = [
@@ -659,8 +662,14 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
     the next; and an instant already yielded is not yielded again, since a
     time the clocks skip is placed where the gap ends, which another skipped
     time, or the time the gap ends on, can share. Dagster fires that instant
-    once."""
+    once. An unrestricted cron that ticks every hour is placed on the UTC
+    hour instead (:func:`~exmergo_dex_core.cron.every_hour_utc_minutes`,
+    #1943), as the core walker places it."""
 
+    utc_minutes = every_hour_utc_minutes(cron)
+    if utc_minutes is not None:
+        yield from utc_hourly_ticks(utc_minutes, start, end, inclusive_start=True)
+        return
     minutes, hours, days, months, weekdays = (
         _field(text, low, high, names)
         for text, (low, high, names) in zip(cron.split(), _CRON_FIELDS, strict=True)
@@ -671,7 +680,8 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
     # combine by :func:`~exmergo_dex_core.cron.restricted_day_fields`, so
     # ``*/2`` restricts the days and ``*/1`` beside a ``*`` does not; and a
     # cron that ticks every hour however written (``*``, ``0-23``, ``*/1``)
-    # ticks both passes of a repeated hour.
+    # but restricts a day or a month, so the UTC-hour reading above does
+    # not take it, ticks both passes of a repeated hour.
     restricted_day, restricted_weekday = restricted_day_fields(fields[2], fields[4])
     both_passes = hours == set(range(24))
     zone = ZoneInfo(tz)

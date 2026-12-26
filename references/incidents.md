@@ -205,8 +205,13 @@ missed run, so runs started by hand between two ticks never stand for a
 schedule and never shrink it. The clocks changing are read as Dagster reads
 them: a local time the zone skips (a clock moved forward) fires at the first
 instant after the gap, and one it repeats fires once, at its second
-occurrence, except on a cron firing every hour, which fires on both passes. The
-two day fields combine as Dagster's iterator combines them (#1941). A day field
+occurrence. An unrestricted cron firing every hour (`0 * * * *`) is placed at
+its minute past each UTC hour, as Dagster places it (#1943), so in
+`Australia/Lord_Howe`, whose clocks move half an hour, it holds one tick an
+hour across either change, at half past the local hour in standard time and
+on the local hour in daylight time; in a whole-hour zone that reading still
+fires on both passes of a repeated hour. The two day fields combine as
+Dagster's iterator combines them (#1941). A day field
 restricts nothing when one of its items is a bare `*`, or when it names every
 day it can (`*/1`, `1-31`, `0-6`) and the other day field holds a `*`;
 otherwise it restricts the days, `*/2` included. Where both restrict, a day
