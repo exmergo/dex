@@ -347,8 +347,8 @@ and `both_count`, `first_count` and `second_count`, counted before any cap, so
 two nodes with nothing in common read `both_count: 0`. `--feeds` compares what
 each feeds instead. Where a selector matches several nodes, its side is the
 lineage of all of them; one that matches none is refused by name. It takes no
-`--select`, `--upstream` or `--downstream`. Sharing every node says the two read
-the same relations, never that they compute the same number.
+`--select`, `--upstream` or `--downstream`. Without `--feeds`, sharing every node
+says the two read the same relations, never that they compute the same number.
 
 `--for-plan <id>` marks each node `edited`, `reached` or `outside`. Each edited
 and reached node lists one `evidence` entry per check that applies to it:
