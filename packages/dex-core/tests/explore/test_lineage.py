@@ -2332,3 +2332,146 @@ def test_warning_schema_is_open_for_readers_and_closed_for_the_producer(demo, ca
         entry | {"count": "1"},
     ):
         assert not reader.is_valid(data | {"warning_codes": [bad]})
+
+
+# --- comparing two nodes (#2092) -------------------------------------------
+
+
+def _with_model(name: str, parents: list[str]) -> dict:
+    manifest = _manifest()
+    uid, node = _model(name, parents)
+    manifest["nodes"][uid] = node
+    return manifest
+
+
+def _compared(manifest: dict, first: str, second: str, **options) -> tuple[dict, dict]:
+    result = lineage_mod.compose(manifest, compare=[first, second], **options)
+    data = result.data()
+    _validate({**data, "notes": result.notes})
+    return {node["id"]: node["compare"] for node in data["nodes"]}, data
+
+
+def test_two_metrics_share_staging_and_part_at_the_marts():
+    manifest = _with_model("fct_billing", ["model.shop.stg_orders"])
+    manifest["metrics"]["metric.shop.billed"] = {
+        "unique_id": "metric.shop.billed",
+        "resource_type": "metric",
+        "name": "billed",
+        "package_name": "shop",
+        "original_file_path": "models/semantic/_semantic.yml",
+        "fqn": ["shop", "semantic", "billed"],
+        "depends_on": {"nodes": ["model.shop.fct_billing"]},
+    }
+    marks, data = _compared(manifest, "metric:revenue", "metric:billed")
+    assert marks["model.shop.stg_orders"] == "both"
+    assert marks["source.shop.raw.orders"] == "both"
+    assert marks["model.shop.fct_orders"] == marks["metric.shop.revenue"] == "first"
+    assert marks["model.shop.fct_billing"] == marks["metric.shop.billed"] == "second"
+    # What only feeds them is in neither side's lineage.
+    assert "metric.shop.revenue_growth" not in marks
+    assert data["comparison"] == {
+        "first": "metric:revenue",
+        "second": "metric:billed",
+        "walks": "ancestors",
+        "both_count": 2,
+        "first_count": len(marks) - 4,
+        "second_count": 2,
+    }
+    graph = read_graph(manifest)
+    assert {(e["from"], e["to"]) for e in data["edges"]} == {
+        (parent, child)
+        for parent, child, _ in graph.edges
+        if parent in marks and child in marks
+    }
+    assert {n["id"] for n in data["nodes"] if n["selected"]} == {
+        "metric.shop.revenue",
+        "metric.shop.billed",
+    }
+
+
+def test_a_node_compared_with_itself_reads_both_throughout():
+    marks, data = _compared(_manifest(), "fct_orders", "fct_orders")
+    assert set(marks.values()) == {"both"}
+    assert data["comparison"]["both_count"] == len(marks) > 1
+    assert data["comparison"]["first_count"] == 0
+    assert data["comparison"]["second_count"] == 0
+
+
+def test_two_nodes_with_nothing_in_common_say_so_in_a_count():
+    marks, data = _compared(_manifest(), "stg_orders", "orphan")
+    assert "both" not in marks.values()
+    assert data["comparison"]["both_count"] == 0
+    assert data["comparison"]["first_count"] == 2
+    assert data["comparison"]["second_count"] == 1
+
+
+def test_feeds_compares_what_each_node_feeds():
+    marks, data = _compared(_manifest(), "stg_orders", "stg_customers", feeds=True)
+    assert marks["model.shop.fct_orders"] == "both"
+    assert marks["metric.shop.revenue_growth"] == "both"
+    assert marks["model.shop.stg_orders"] == "first"
+    assert marks["model.shop.rpt_legacy"] == "second"
+    assert not any(uid.startswith("source.") for uid in marks)
+    assert data["comparison"]["walks"] == "descendants"
+
+
+def test_a_side_with_several_nodes_is_the_lineage_of_all_of_them():
+    marks, _ = _compared(_manifest(), "stg_*", "fx")
+    assert {uid for uid, mark in marks.items() if mark == "first"} == {
+        "model.shop.stg_orders",
+        "model.shop.stg_customers",
+        "source.shop.raw.orders",
+        "source.shop.raw.customers",
+    }
+
+
+def test_compare_counts_are_taken_before_the_node_cap(monkeypatch):
+    monkeypatch.setattr(lineage_mod, "NODE_CAP", 2)
+    marks, data = _compared(_manifest(), "fct_orders", "stg_orders")
+    comparison = data["comparison"]
+    assert len(marks) == 2
+    assert (
+        comparison["both_count"]
+        + comparison["first_count"]
+        + comparison["second_count"]
+        == len(marks) + data["elided_node_count"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "named"),
+    [
+        ({"compare": ["fct_orders", "no_such_model"]}, "`no_such_model`"),
+        ({"compare": ["fct_orders", "stg_orders typo"]}, "`typo`"),
+        ({"compare": ["fct_orders", "stg_orders,tag:none"]}, "`tag:none`"),
+        ({"compare": ["fct_orders", "stg_orders,fct_orders"]}, "stg_orders,fct_orders"),
+        ({"compare": ["fct_orders"]}, "two selectors"),
+        ({"compare": ["fct_orders", " "]}, "two selectors"),
+        ({"compare": ["fct_orders", "state:modified"]}, "`state`"),
+        ({"compare": ["a", "b"], "select": ["fct_orders"]}, "--select"),
+        ({"compare": ["a", "b"], "upstream": True}, "--upstream"),
+        ({"feeds": True}, "--compare"),
+    ],
+)
+def test_a_comparison_it_cannot_make_is_refused_by_name(options, named):
+    with pytest.raises(select_mod.LineageSelectorError) as refused:
+        lineage_mod.compose(_manifest(), **options)
+    assert named in str(refused.value)
+
+
+def test_a_payload_without_compare_is_unchanged():
+    data = lineage_mod.compose(_manifest(), select=["fct_orders"]).data()
+    assert "comparison" not in data
+    assert all("compare" not in node for node in data["nodes"])
+
+
+def test_the_cli_and_the_engine_compare_alike(demo, capsys):
+    pair = ["metric:revenue", "stg_orders"]
+    payload = _lineage(demo, capsys, "--compare", *pair, "--values-free")
+    assert payload["status"] == "ok"
+    data = payload["data"]
+    _validate(data)
+    assert data["comparison"]["both_count"] > 0
+    refused = _lineage(demo, capsys, "--compare", "metric:revenue", "nope")
+    assert refused["status"] == "error"
+    assert "`nope`" in json.dumps(refused)

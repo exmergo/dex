@@ -250,14 +250,17 @@ dex explore lineage               -> the project graph from the dbt manifest on 
                                      model entities, dimensions and measures by name and
                                      type or aggregation code; identifiers, codes
    --for-plan-file <f>]              and counts only, versioned (schema dex.explore.lineage,
-  [--full]                           schema_version 2) against a shipped JSON schema; free
-                                     and connectionless (no parse, no warehouse); --select
+  [--compare <selector> <selector>   schema_version 2) against a shipped JSON schema; free
+   [--feeds]] [--full]               and connectionless (no parse, no warehouse); --select
                                      is dbt syntax evaluated in-process, and a method only
                                      dbt evaluates is refused by name; --for-plan marks each
                                      node edited, reached or outside, with comparison and
                                      build evidence per node, unchecked with a reason code
                                      where nothing checked it; budgeted (200 nodes, 400
                                      edges), every cut counted; --full lifts the caps.
+                                     --compare marks each node both, first or second, by
+                                     which of two selectors reads it (--feeds: feeds it),
+                                     with uncapped counts in data.comparison
                                      data.warning_codes lists lineage warnings in order
                                      (code, leaves_out and count when stated). Shared CLI
                                      notices may precede them in warnings

@@ -782,6 +782,8 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "for_plan": "for_plan",
             # Read from the file into `for_plan_document`.
             "for_plan_file": _TRANSLATED,
+            "compare": "compare",
+            "feeds": "feeds",
             "full": "full",
         },
     },

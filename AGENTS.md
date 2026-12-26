@@ -502,7 +502,7 @@ meaning from its name.
 | `explore relationships [--verify] [--use-project] [--use-hosted-semantic-layer] [--include-elementary]` | inferred and declared joins with confidences; `--verify` measures each with an overlap probe |
 | `explore map [--detail] [--verify] [--use-project] [--include-elementary]` | writes the `.dex/` map and returns it: top-ranked objects, their grain, keys, notable columns and join edges, budgeted |
 | `explore diagram [--full] [--include-elementary]` | the `.dex/` map as a Mermaid `erDiagram`; free, reads the cache only |
-| `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--for-plan <id>\|--for-plan-file <f>] [--full]` | the project graph from the dbt manifest on disk, with a plan's edited and reached nodes and their evidence; free |
+| `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>\|--for-plan-file <f>] [--full]` | the project graph from the dbt manifest on disk, with a plan's edited and reached nodes and their evidence; free |
 | `explore query "<SELECT ...>" [more...] [--target dev]` | runs agent-authored SELECTs through the query firewall: columnar, capped, PII-gated results |
 | `explore cluster <object> [--features a,b] [-k N]` | k-means over a bounded sample of numeric columns: sizes, centroids, silhouette, never rows |
 | `explore semantic list [--local\|--api] [--metric <m>] [--for-dimension <d>] [--search <t>] [--full] [--deployed]` | the semantic layer's models, metrics, dimensions, entities and measures in one shape, from any vendor; no warehouse query |

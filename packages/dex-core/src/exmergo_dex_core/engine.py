@@ -1448,6 +1448,8 @@ class DexEngine:
         downstream: int | bool | None = None,
         for_plan: str | None = None,
         for_plan_document: Any = None,
+        compare: Sequence[str] | None = None,
+        feeds: bool = False,
         full: bool = False,
         result_mode: ResultMode | str | None = None,
     ) -> LineageResult:
@@ -1466,8 +1468,10 @@ class DexEngine:
         id) or ``for_plan_document`` (an exported plan document) marks each node
         edited, reached or outside, with its evidence. Document builds use
         the digest and invocation recorded beside dbt's results. Comparisons
-        require the stored plan. Returns the envelope the
-        CLI prints; its payload validates against
+        require the stored plan. ``compare`` takes two selectors instead of
+        ``select`` and marks each node ``both``, ``first`` or ``second``, by
+        which of them reads it, or with ``feeds=True`` feeds it. Returns the
+        envelope the CLI prints; its payload validates against
         :func:`~.explore.lineage.schema`.
         """
 
@@ -1484,6 +1488,8 @@ class DexEngine:
             downstream=downstream,
             for_plan=for_plan,
             for_plan_document=for_plan_document,
+            compare=compare,
+            feeds=feeds,
             full=full,
             result_mode=mode,
         )
