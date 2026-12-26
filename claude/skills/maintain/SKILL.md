@@ -537,7 +537,7 @@ retyped source column, or rows that landed after the run read them,
 `source_arrived_late`, from the source's `loaded_at_field` against the run's
 start), the project (a model the range changed, judged by `maintain verify`), a
 package (a version `package-lock.yml` moved), a seed (its file hash) and the
-schedule (a parent model built after its child, from Elementary's build times);
+schedule (a parent model or seed built after its child, from Elementary's build times);
 relay each `not_checked` reason, such as `unpinned`, `no_measured_before`,
 `no_capture_time` or `skipped_by_failed_parent` (kind `parent_build_failed`:
 the latest build skipped the test, with the failed node under
@@ -549,10 +549,14 @@ Where the project has a `dex_schedule.yml`, a schedule step
 (`schedule_parent_downstream`, `observe_late_source`) carries the `transform
 plan` command and its `edits` payload: hand both to the transform workflow,
 which pipes the payload to `--edits-file -`; `schedule_after_arrival` names
-the entry and leaves the new time to the person. `snapshots.series: none` means no baseline was committed, so a
-confirmed cause is present now and when it entered the break is unseen. The
-repair in `next_steps` is a `transform` plan for the transform workflow to
-author; diagnosis writes nothing. Each step also carries a `code` naming the
+the entry and leaves the new time to the person. For a confirmed seed-parent
+cause, relay the job order in `order_parent_before_child`. A seed has no
+schedule entry, so there is no edit. Wait for the seed load, the child rebuild
+and a new test result in that order before reading the incident again.
+`snapshots.series: none` means no baseline was committed, so a
+confirmed cause is present now and when it entered the break is unseen. Pass
+any `transform` plan in `next_steps` to the transform workflow. Diagnosis
+writes nothing. Each step also carries a `code` naming the
 repair (`keep_one_row_per_key`, `verify_changed_models`, ...), which is what a
 Dagster asset's `dex_diagnosis` entry holds in place of the command.
 
