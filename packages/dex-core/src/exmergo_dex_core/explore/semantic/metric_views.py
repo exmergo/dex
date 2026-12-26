@@ -47,6 +47,7 @@ values, which ``scoped_to`` names.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from ...config import QueryLimits
@@ -59,8 +60,9 @@ from .backend import (
     SemanticQueryRefusedError,
 )
 from .catalog import SemanticCatalog
-from .governed import GovernedSql
+from .governed import GovernedSql, PreparedSql
 from .model import SemanticQuery
+from .period import PeriodRequest, predicate_period_query
 from .policy import (
     name_only_note,
     screen_dimension_refs,
@@ -285,6 +287,17 @@ class LocalMetricViewLayer:
     def query(self, q: SemanticQuery) -> SemanticQueryResult:
         """One governed query, rendered with ``MEASURE()`` and run here."""
 
+        return self._query(q, self._governed_sql().run)
+
+    def prepare(self, q: SemanticQuery, adapter: Any) -> PreparedSql:
+        """:meth:`query` up to its price, on ``adapter`` and its cost gate: the same
+        gates in the same order, with the handshake left to the caller."""
+
+        governed = self._governed_sql()
+        governed.borrow(adapter)
+        return self._query(q, governed.prepare)
+
+    def _query(self, q: SemanticQuery, finish: Callable[..., Any]) -> Any:
         from ...metric_views.query import translate_query
 
         self._supported_connector("a governed Metric View query")
@@ -299,13 +312,17 @@ class LocalMetricViewLayer:
             )
         )
         try:
-            return self._run_query(q, plan, governed)
+            return self._run_query(q, plan, governed, finish)
         finally:
             governed.release()
 
     def _run_query(
-        self, q: SemanticQuery, plan: Any, governed: GovernedSql
-    ) -> SemanticQueryResult:
+        self,
+        q: SemanticQuery,
+        plan: Any,
+        governed: GovernedSql,
+        finish: Callable[..., Any],
+    ) -> Any:
         cache = governed.load_cache()
         refs, aliases = self._screened(plan)
         lookup = governed.pii_lookup(cache)
@@ -321,7 +338,7 @@ class LocalMetricViewLayer:
         where, notes = self._deployed(plan, command)
         priced = self._in_scope(plan, command)
         rendered = self._render(plan, where, order_by=q.order_by, limit=q.limit)
-        return governed.run(
+        return finish(
             rendered.sql,
             cache,
             backend=self,
@@ -338,6 +355,11 @@ class LocalMetricViewLayer:
             priced_relations=priced,
             live_relations=[where],
         )
+
+    def period_query(self, metric: Any, request: PeriodRequest) -> SemanticQuery:
+        """A Metric View states no default time axis, so the limit names one."""
+
+        return predicate_period_query(metric, request)
 
     def values(self, dimension: str, metrics: list[str]) -> SemanticValuesResult:
         """One field's values, rendered as a fields-only ``GROUP BY ALL`` and run

@@ -38,7 +38,8 @@ from sqlglot import expressions as exp
 
 from ..dbt_project import DbtProjectView, node_files, node_name
 from ..errors import RequestError
-from ..references import BUILT_KINDS, Lineage, ReferenceIndex
+from ..project_graph import BUILT_KINDS, Lineage
+from ..references import ReferenceIndex
 from .plans import EditKind, PlanEdit
 from .rewrite import RewriteError, output_columns, project_column_in_sql
 

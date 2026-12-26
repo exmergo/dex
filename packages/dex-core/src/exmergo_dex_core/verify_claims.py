@@ -25,8 +25,8 @@ What each cadence holds:
   (a model reading at least two relations), ``grain`` (a declared grain),
   ``unit`` (``fraction`` or ``percent``), ``additivity`` (``additive``),
   ``population_filter`` (one per ``includes`` or ``excludes`` list),
-  ``population_parent``, ``history``, ``freshness`` (a ``max_lag``) and
-  ``deadline`` (a ``freshness.deadline``).
+  ``population_parent``, ``history``, ``freshness`` (a ``max_lag``),
+  ``deadline`` (a ``freshness.deadline``) and ``not_future``.
 
 A filter's values and a history block are hashed into the id and never carried
 anywhere else.
@@ -41,7 +41,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from .date_formats import read_format
 from .guards.pii_meta import entry_meta
+from .semantic_declarations import read_not_future
 from .transform.claims import claim_id
 
 __all__ = [
@@ -71,13 +73,16 @@ class ClaimKind(str, Enum):
     ROW_POPULATION = "row_population"
     JOINS = "joins"
     GRAIN = "grain"
+    RANGE = "range"
     UNIT = "unit"
+    DATE_FORMAT = "date_format"
     ADDITIVITY = "additivity"
     POPULATION_FILTER = "population_filter"
     POPULATION_PARENT = "population_parent"
     HISTORY = "history"
     FRESHNESS = "freshness"
     DEADLINE = "deadline"
+    NOT_FUTURE = "not_future"
 
 
 #: The cadence each kind runs at.
@@ -99,13 +104,16 @@ VERIFY_CLASS: Mapping[ClaimKind, str] = {
     ClaimKind.ROW_POPULATION: "row_population",
     ClaimKind.JOINS: "join_contract",
     ClaimKind.GRAIN: "grain",
+    ClaimKind.RANGE: "range",
     ClaimKind.UNIT: "unit",
+    ClaimKind.DATE_FORMAT: "date_format",
     ClaimKind.ADDITIVITY: "additivity",
     ClaimKind.POPULATION_FILTER: "population",
     ClaimKind.POPULATION_PARENT: "parent_population",
     ClaimKind.HISTORY: "temporal",
     ClaimKind.FRESHNESS: "freshness",
     ClaimKind.DEADLINE: "freshness",
+    ClaimKind.NOT_FUTURE: "not_future",
 }
 
 _CHECKED_UNITS = frozenset({"fraction", "percent"})
@@ -255,12 +263,30 @@ def _model_claims(
         add(ClaimKind.HISTORY, [], {"history": dict(history)})
 
     for name, dex in _column_declarations(node):
+        from .ranges import read_bounds
+
+        bounds = read_bounds(dex.get("range"))
+        if bounds:
+            add(
+                ClaimKind.RANGE,
+                [name],
+                {"check": "dex_range", **bounds.arguments()},
+                column=name,
+            )
         unit = dex.get("unit")
         if isinstance(unit, str) and unit.strip().lower() in _CHECKED_UNITS:
             add(
                 ClaimKind.UNIT,
                 [name],
                 {"unit": unit.strip().lower()},
+                column=name,
+            )
+        date_format = read_format(dex.get("date_format"))
+        if date_format is not None:
+            add(
+                ClaimKind.DATE_FORMAT,
+                [name],
+                {"format": [date_format]},
                 column=name,
             )
         if dex.get("additivity") == "additive":
@@ -287,6 +313,17 @@ def _model_claims(
                     },
                     column=name,
                 )
+        not_future = read_not_future(dex.get("not_future"))
+        if not_future is not None:
+            add(
+                ClaimKind.NOT_FUTURE,
+                [name],
+                {
+                    "timezone": not_future.timezone,
+                    "tolerance_seconds": not_future.tolerance_seconds,
+                },
+                column=name,
+            )
     return claims
 
 

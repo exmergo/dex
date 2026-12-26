@@ -35,6 +35,7 @@ from ..maintain.snapshot import (
     SemanticModelDef,
     native_declaration_fingerprint,
 )
+from ..metric_annotations import native_annotations
 from ..project_definitions import DeclaredRelationship
 from . import catalog as catalog_mod
 from .loader import SCHEMA_SHA256, LoadResult
@@ -224,4 +225,4 @@ def _metric_def(metric: dict[str, Any], path: str) -> MetricDef:
         name=str(metric["name"]),
         path=path,
         content_sha256=_definition_hash(metric),
-    )
+    ).annotate(native_annotations(metric.get("ai_context")))

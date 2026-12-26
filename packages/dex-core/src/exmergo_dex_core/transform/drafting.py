@@ -43,7 +43,7 @@ from ..cache import (
     Relationship,
     match_identifier,
 )
-from ..dbt_project import strip_relation_quoting
+from ..dbt_project import REF_PATTERN, strip_relation_quoting
 from ..guards.pii_meta import entry_meta
 from .declarations import DEX_META_KEY, model_sql_path, snapshot_defined
 
@@ -63,9 +63,12 @@ _COLUMN_FIELDS = (
     "aggregation",
     "additivity",
     "unit",
+    "date_format",
     "references",
     "freshness",
     "continuity",
+    "range",
+    "not_future",
 )
 
 _INTEGER_TYPES = ("int", "integer", "bigint", "smallint", "tinyint", "hugeint")
@@ -3049,10 +3052,7 @@ def _reads_snapshot_history(sql: str, files: Mapping[str, str]) -> bool:
 
     if not _VERSION_WALK.search(sql):
         return False
-    return any(
-        snapshot_defined(files, name)
-        for name in re.findall(r"ref\(\s*['\"]([^'\"]+)['\"]\s*\)", sql)
-    )
+    return any(snapshot_defined(files, name) for name, *_ in REF_PATTERN.findall(sql))
 
 
 def _missing(declared: dict[str, Any], reading: _Reading) -> list[str]:

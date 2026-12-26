@@ -44,6 +44,7 @@ from ..dbt_project import (
     latest_spec_entries,
     metric_inputs,
 )
+from ..metric_annotations import annotation_problems
 from ..yaml_spans import uses_anchors_or_aliases
 from .validate import EditValidationError
 
@@ -87,6 +88,8 @@ def validate_semantic_yaml(path: str, parsed: dict[str, Any]) -> list[str]:
         raise EditValidationError(
             f"{path}: semantic YAML must declare semantic_models or metrics"
         )
+    if problems := annotation_problems({"metrics": metrics}):
+        raise EditValidationError(f"{path}: " + "; ".join(problems))
 
     validators = _metricflow_validators()
     if validators is None:

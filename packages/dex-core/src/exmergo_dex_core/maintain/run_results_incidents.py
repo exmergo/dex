@@ -118,7 +118,8 @@ class RunResultsRead:
     ``status`` and ``reason_code`` say whether the source was read; on
     ``missing`` and ``refused`` there are no observations and no history.
     ``run`` names the invocation found (``invocation_id``, ``generated_at``,
-    ``command``, ``artifact``, ``cold`` and ``logged``), also when refused.
+    ``invocation_started_at``, ``command``, ``artifact``, ``cold`` and
+    ``logged``), also when refused.
     """
 
     status: ReadStatus
@@ -216,7 +217,7 @@ def observe_run_results(
     invocation = _invocation(document)
     if invocation is None:
         return None
-    at = parse_time(_generated_at(document))
+    at = parse_time(_started_at(document) or _generated_at(document))
     current = current_tests(dict(manifest))
     claimed = dict(manifest_claims(manifest) if claims is None else claims)
     severities = _severities(manifest)
@@ -364,12 +365,13 @@ def read_run_results(
     newest = tested[-1]
     passed_over = found[found.index(newest) + 1 :]
     logged = run_is_logged(project, newest)
+    started = _started_at(newest.document)
     run: dict[str, Any] = {
         "invocation_id": newest.invocation_id or None,
         "generated_at": newest.generated_at or None,
         # When the invocation started, where dbt recorded it: another source
         # orders runs by their start, and `generated_at` is the run's end.
-        "invocation_started_at": _started_at(newest.document),
+        "invocation_started_at": started,
         "command": newest.command,
         "artifact": newest.artifact,
         "cold": newest.cold,
@@ -410,6 +412,18 @@ def read_run_results(
         "(first_observed: unknown), and every interval before it is unobserved"
     )
     notes = [unknown_start]
+    if started is not None:
+        notes.append(
+            f"this source dates the run at its invocation_started_at {started}, "
+            f"when dbt began, not its generated_at "
+            f"{newest.generated_at or 'an unrecorded time'}, when it finished"
+        )
+    else:
+        notes.append(
+            "dbt recorded no invocation_started_at for the run, so this source "
+            f"dates it at its generated_at "
+            f"{newest.generated_at or 'an unrecorded time'}, when it finished"
+        )
     if passed_over:
         commands = sorted({later.command for later in passed_over})
         notes.append(

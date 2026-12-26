@@ -47,6 +47,8 @@ aggregate over a single row is that row's value.
 
 from __future__ import annotations
 
+import hashlib
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -104,8 +106,8 @@ class ValuesFreeCode(str, Enum):
 # The commands reviewed for the mode, spelled the way the CLI spells them. Every
 # other command refuses in the mode before it opens anything: `explore cluster`
 # (a small cluster's centroid is a row), `explore semantic values` and `query`
-# (their whole output is dimension values or grouped keys), and the transform and
-# maintain groups, whose payloads were never audited for values.
+# (their whole output is dimension values or grouped keys), the transform group and
+# the rest of the maintain group, whose payloads were never audited for values.
 ALLOWED_COMMANDS = frozenset(
     {
         "connect test",
@@ -123,6 +125,13 @@ ALLOWED_COMMANDS = frozenset(
         # the test it applies, never by its node name, which can carry the
         # values an accepted_values test accepts (#1280).
         "maintain coverage",
+        # The free drift axes and the baseline they read (#2047): names, types,
+        # nullability, counts and hashes. The baseline is stripped of cached
+        # values (`maintain.snapshot.WarehouseBaseline.without_values`) and a
+        # finding's fields go through an allowlist (`maintain.withheld`).
+        "maintain snapshot",
+        "maintain schema",
+        "maintain volume",
         # Package text and marker checks on instruction files; no table is read.
         "procedure",
         # Versions, the platform and the connector's name; no table is read.
@@ -371,6 +380,37 @@ def require_allowed(mode: ResultMode, command: str) -> None:
     raise ValuesFreeError(ValuesFreeCode.COMMAND_NOT_VALUES_FREE, command=command)
 
 
+# The name a type starts with, and the list suffix it may end with: all of a type
+# that quotes a value that is kept.
+_TYPE_NAME = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)")
+_LIST_SUFFIX = re.compile(r"((?:\[\d*\])*)\s*$")
+
+
+def withheld_type(data_type: str) -> str:
+    """``data_type`` with any value it spells out replaced by a digest.
+
+    An enum's type is its value domain (DuckDB's ``ENUM('gold', 'silver')``,
+    ClickHouse's ``Enum8('gold' = 1)``), so a baseline or a finding that carried
+    it would carry the values. A type that quotes anything keeps its leading
+    name and its list suffix, and everything between is one digest:
+    ``ENUM(sha256:<16 hex>)``. Nothing inside the quotes is parsed, so no
+    escaping rule can let a label through, and a nested enum or a quoted time
+    zone is digested with the type around it. A changed label changes the
+    digest, so it still reads as a changed type. Applying it twice changes
+    nothing. A short list of guessable labels can be tested against the digest.
+    """
+
+    if "'" not in data_type:
+        return data_type
+    digest = hashlib.sha256(data_type.encode("utf-8")).hexdigest()[:16]
+    name = _TYPE_NAME.match(data_type)
+    suffix = _LIST_SUFFIX.search(data_type)
+    return (
+        f"{name.group(1) if name else 'TYPE'}(sha256:{digest})"
+        f"{suffix.group(1) if suffix else ''}"
+    )
+
+
 def withhold_values(dataset: Dataset) -> Dataset:
     """Drop every value-bearing field from ``dataset``, in place, and mark it.
 
@@ -399,11 +439,13 @@ def withhold_error(exc: BaseException) -> BaseException:
     Three cases. A :class:`ValuesFreeError` is already safe. A refusal dex
     authored is safe too: its words are dex's own and name objects, columns,
     numbers and fixes, never a value; it keeps its type, so a host's ``except``
-    clauses still match, and gains a code. Anything carrying someone else's words
-    is replaced: a :class:`~.errors.WarehouseQueryError` keeps its type, the object
-    it was reading and its stage but loses the server's text, and any exception
-    dex did not raise on purpose (a driver error that escaped translation) becomes
-    a :class:`ValuesFreeError` with no text of its own.
+    clauses still match, and gains a code. One that quotes somebody else's words
+    states ``values_free_message``, which replaces its message here. Anything
+    carrying someone else's words is replaced: a
+    :class:`~.errors.WarehouseQueryError` keeps its type, the object it was reading
+    and its stage but loses the server's text, and any exception dex did not raise
+    on purpose (a driver error that escaped translation) becomes a
+    :class:`ValuesFreeError` with no text of its own.
 
     The replacement is built from nothing but those fields, so it does not chain
     the original through ``__cause__``.
@@ -421,6 +463,8 @@ def withhold_error(exc: BaseException) -> BaseException:
         withheld.values_free_code = ValuesFreeCode.WAREHOUSE_REFUSED.value
         return withheld
     if isinstance(exc, DexError):
+        if exc.values_free_message is not None:
+            exc.args = (exc.values_free_message,)
         if getattr(exc, "values_free_code", None) is None:
             exc.values_free_code = _authored_code(exc)
         return exc
@@ -467,5 +511,8 @@ def call_withholding(mode: ResultMode, call: Callable[..., T], *args, **kwargs) 
     except Exception as exc:  # every exception is re-raised, rendered or as is
         replacement = withhold_error(exc)
         if replacement is exc:
+            # A refusal raised from a driver's or a parser's exception carries
+            # it, and every traceback would print its words.
+            exc.__cause__ = exc.__context__ = None
             raise
     raise replacement

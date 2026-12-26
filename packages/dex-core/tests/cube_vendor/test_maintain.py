@@ -512,6 +512,34 @@ def test_a_baseline_that_never_recorded_them_flags_nothing(tmp_path: Path, capsy
 # --- reconcile ----------------------------------------------------------------------
 
 
+def test_a_confirmed_rename_never_cuts_the_member_that_reads_it(repo: Path, capsys):
+    """Nor the view that includes the member (#2054)."""
+
+    _cli(repo, capsys, "maintain", "snapshot")
+    _sql(repo, "ALTER TABLE orders RENAME COLUMN status TO state")
+    _cli(repo, capsys, "maintain", "schema")
+    assert "semantic_plan_id" in _cli(repo, capsys, "maintain", "reconcile")["data"]
+
+    payload = _cli(
+        repo, capsys, "maintain", "reconcile", "--rename", "main.orders.status=state"
+    )
+
+    assert payload["_exit"] == 0, payload
+    assert "semantic_plan_id" not in payload["data"]
+    declared = [
+        p
+        for p in payload["data"]["proposals"]
+        if p["finding_code"].startswith("declared_")
+    ]
+    assert {p["finding_code"] for p in declared} == {
+        "declared_column_missing",
+        "declared_dependency_dropped",
+    }
+    assert {(p["kind"], p["reason_code"]) for p in declared} == {
+        ("advisory", "rename_not_placed")
+    }
+
+
 def test_reconcile_plans_the_removal_through_semantic_cube(repo: Path, capsys):
     _cli(repo, capsys, "maintain", "snapshot")
     _sql(repo, "ALTER TABLE orders DROP COLUMN status")
@@ -1341,3 +1369,30 @@ def test_a_pre_declaration_baseline_is_unchecked_until_project_only(
     payload = _cli(root, capsys, "maintain", "semantic")
     assert payload["data"]["declaration_drift"]["checked"] is True
     assert _declarations(payload) == []
+
+
+def test_a_changed_limit_on_a_measure_is_drift(repo: Path, capsys):
+    """Cube's `meta` is left out of a fingerprint, so a limit is folded in by
+    itself (#2055); any other `meta` still changes nothing."""
+
+    def with_meta(meta: dict[str, Any]) -> None:
+        body = _orders()
+        for measure in body["measures"]:
+            measure["meta"] = meta
+        _write(repo, ORDERS_FILE, {"cubes": [body]}, header=HEADER)
+
+    def changed() -> set[str]:
+        payload = _cli(repo, capsys, "maintain", "semantic")
+        return {
+            f["data"]["name"]
+            for f in payload["data"]["findings"]
+            if f["code"] == "definition_changed"
+        }
+
+    _cli(repo, capsys, "explore", "map")
+    _cli(repo, capsys, "maintain", "snapshot")
+    with_meta({"owner": "finance"})
+    assert changed() == set()
+    with_meta({"dex": {"limit": {"max": 1, "period": "all"}}})
+    measures = {f"orders.{m['name']}" for m in _orders()["measures"]}
+    assert measures <= changed()

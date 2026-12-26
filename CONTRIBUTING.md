@@ -92,7 +92,7 @@ the enabling variables named in the skip reason.
 
 CI runs the same suite split into parallel groups, defined in
 `tests/ci_groups.py`: by test file, and test by test (`file::test_name`) for
-the few dbt-heavy files too slow for one job, so every job stays under five
+the few dbt-heavy files too slow for one job, aiming for jobs under five
 minutes. A new test file needs nothing: it lands in the catch-all group until
 someone moves it. To reproduce one group locally, run
 `uv run pytest --ci-group <name>`. The `tests` check stays red unless the groups,
@@ -492,8 +492,8 @@ read from the file and never printed. Run it again with a new file to rotate
 the token, and with `--off` to switch the job off again.
 
 Until the switch is on the job is skipped. After it, a missing token fails the
-job rather than letting the suite skip itself green. The workflow runs on pushes
-to `main`, weekly, and on manual dispatch, not on pull requests.
+job rather than letting the suite skip itself green. The workflow runs on
+`main` once per day and on manual dispatch, not on pull requests or merges.
 
 ## Live Trino integration tests
 
@@ -555,7 +555,7 @@ Postgres dogfood database as `dex_ro`. ClickHouse and Trino are render-only:
 Dex executes over the seeded containers of their own suites, and the Trino
 renderer serves a copy of the model with each table under the `memory`
 catalog, since Dex names every Trino relation with its catalog. No setup and
-no secret: the `cube` job runs it on every push to `main`.
+no secret: the `cube` job runs it once per day on `main`.
 
 ```
 scripts/setup_postgres_dev.sh            # for the Postgres cases
@@ -661,9 +661,8 @@ the adapter reads, not only the model files: a release can keep a column's name
 and type and change what it holds.
 
 In CI both files run in the integration workflow
-(`.github/workflows/integration.yml`): on a push to `main` that matches the
-workflow's `paths` filter (any change under `packages/dex-core/`, for one), on the
-weekly schedule and on a manual dispatch, never on a pull request, since
+(`.github/workflows/integration.yml`): on the daily schedule and on a
+manual dispatch, never on a pull request, since
 installing the package needs the network. The Postgres file runs in the
 `elementary_postgres` job and the DuckDB file in the `elementary_duckdb` job,
 each with `DEX_TEST_ELEMENTARY=1` on its step. Because a skip counts as a pass,
@@ -1470,3 +1469,22 @@ credentials:
   `scripts/setup_databricks_ci.sh`; background in `CONTRIBUTING.md` under
   "Live Databricks integration tests". The budget-alert backstop is manual
   (account console, Usage > Budgets).
+
+## Maintain finding codes
+
+For a new built-in finding, add a member with a category, meaning and identity to
+`maintain/drift_codes.py`. The identity names the fields that tell two findings
+with this code apart in one report and stay the same while the divergence lasts,
+never a count, a type or a before or after value; put a name the finding needs
+for it in `data`. Use `DriftFinding.builtin` in the detector and name
+the code in a changelog fragment for a minor release. Refresh the table from
+the repository root with
+`uv run --project packages/dex-core python scripts/render_drift_codes.py`.
+Follow the [stability policy](references/command-contract.md#maintain-finding-codes)
+before changing an existing code or its
+[identity](references/command-contract.md#finding-identity).
+
+A new reason for an advisory reconcile proposal is a member of
+`maintain/advisory_codes.py`, with what it `needs` and a meaning. Build the proposal
+with `Proposal.advisory(code=...)`. The same script refreshes its table, and the same
+policy covers its stability.

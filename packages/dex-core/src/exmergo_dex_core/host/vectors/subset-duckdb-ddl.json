@@ -1,0 +1,16 @@
+{
+  "name": "subset-duckdb-ddl",
+  "contract": "guarded-subset",
+  "description": "duckdb guarded statement, expecting ddl.",
+  "payload": {
+    "dialect": "duckdb",
+    "node": "model.demo.orders",
+    "sql": "create table demo (x int)",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "ddl"
+  }
+}

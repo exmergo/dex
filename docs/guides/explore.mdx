@@ -110,11 +110,25 @@ declares. For example, `{"count": 2, "items": ["order_id", "amount"]}` means
 the manifest declares two columns in that order. The warehouse may have more.
 Use `--full` to see every declared name when the count exceeds 12.
 
-Read `tests.items` alongside the names. For example,
-`{"kind": "generic", "test": "unique", "column": "order_id", "severity": "warn"}`
-shows a warning configured on the declared key. Data tests default to `error`.
-Unit tests have `null` severity. Source freshness reports the strongest
-configured threshold. Use `--full` for more than 12 tests per node.
+Read `tests.items` alongside the names. A test configured as `error` can
+still warn on a small number of failures. For example, this test uses
+a custom error threshold and the default warning threshold.
+
+```json
+{"kind": "generic", "test": "unique", "column": "order_id", "severity": "error", "thresholds": ["error_if"]}
+```
+
+`thresholds` lists applicable settings that differ from dbt’s defaults.
+An empty list means the defaults apply. A `warn` test ignores `error_if`.
+Lineage omits the expressions. Unit tests have `null` severity and source
+freshness reports the strongest configured policy. Both use `null` for
+`thresholds`. Use `--full` for more than 12 tests per node.
+
+Check `data.warning_codes` before publishing a graph. For example,
+`{"code": "manifest_stale", "count": 2, "leaves_out": true}` means two files
+changed after the manifest was written. Run `dbt parse` and check again.
+An unresolved metric input remains listed with a reason, so its warning has
+`leaves_out: false`. Check the `elided_*` counts separately for capped lists.
 
 Add `--for-plan <plan-id>` to see which nodes a plan edited and
 reached, and whether each one was compared or built. A node nothing checked is

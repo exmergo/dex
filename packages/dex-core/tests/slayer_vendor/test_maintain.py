@@ -613,6 +613,40 @@ def test_reconcile_plans_the_removal_through_semantic_slayer(repo: Path, capsys)
     assert len(before.splitlines()) - len(after.splitlines()) == 2
 
 
+def test_a_selected_finding_plans_its_model_and_names_what_that_answers(
+    repo: Path, capsys
+):
+    """SLayer computes one removal per model, so a second finding on the model is
+    answered by the same edit, and one on another model is left out (#2048)."""
+
+    _cli(repo, capsys, "maintain", "snapshot")
+    _sql(
+        repo,
+        "ALTER TABLE orders DROP COLUMN status",
+        "ALTER TABLE orders DROP COLUMN amount",
+        "ALTER TABLE customers DROP COLUMN region",
+    )
+    found = {
+        f["column"]: f["finding_id"]
+        for f in _cli(repo, capsys, "maintain", "schema")["data"]["findings"]
+        if f["code"] == "declared_column_missing"
+    }
+
+    data = _cli(repo, capsys, "maintain", "reconcile", "--finding", found["status"])[
+        "data"
+    ]
+
+    assert data["selection"]["also_answered"] == [found["amount"]]
+    assert data["selection"]["shared_files"] == []
+    assert data["answers"] == [
+        {
+            "plan_id": data["semantic_plan_id"],
+            "paths": [ORDERS],
+            "finding_ids": [found["status"], found["amount"]],
+        }
+    ]
+
+
 def test_reconcile_never_removes_a_whole_model(repo: Path, capsys):
     _cli(repo, capsys, "maintain", "snapshot")
     _sql(repo, "DROP TABLE customers")
@@ -874,3 +908,36 @@ def test_a_pre_declaration_baseline_is_unchecked_until_project_only(repo: Path, 
     payload = _cli(repo, capsys, "maintain", "semantic")
     assert payload["data"]["declaration_drift"]["checked"] is True
     assert _declarations(payload) == []
+
+
+def test_one_slayer_definition_advances_with_its_declaration(repo: Path, capsys):
+    """The baseline accepts one model's edit and still reports the other's (#2049)."""
+
+    _cli(repo, capsys, "maintain", "snapshot")
+    for name in ("orders", "customers"):
+        [path] = [p for p in repo.rglob(f"{name}.y*ml") if ".dex" not in p.parts]
+        path.write_text(path.read_text() + "description: reworded\n")
+    ids = {
+        f["data"]["name"]: f["finding_id"]
+        for f in _cli(repo, capsys, "maintain", "check")["data"]["findings"]
+        if f["code"] == "definition_changed"
+    }
+    edited, other = ids["orders"], ids["customers"]
+
+    # The relation under a definition is another part of the baseline.
+    table = _cli(repo, capsys, "maintain", "snapshot", "--relation", "orders")
+    assert table["data"]["advance"]["accepted_findings"] == []
+    assert table["data"]["advance"]["still_reported"] == []
+
+    advance = _cli(repo, capsys, "maintain", "snapshot", "--finding", edited)["data"][
+        "advance"
+    ]
+    assert advance["accepted_findings"] == [edited]
+    assert [(p["kind"], p["name"]) for p in advance["advanced"]] == [
+        ("definition", "orders")
+    ]
+    left = {
+        f["finding_id"]
+        for f in _cli(repo, capsys, "maintain", "check")["data"]["findings"]
+    }
+    assert edited not in left and other in left

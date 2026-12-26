@@ -12,7 +12,7 @@ name: Integration
 # else a job runs (uv, pytest's plugins, dbt, the engine) never inherits them.
 # Deliberately NOT a merge or release gate: ci.yml stays deterministic and
 # fork-runnable; this workflow answers "does the connector still work against
-# the real service" on main and on a schedule. Each suite reads shared/public
+# the real service" on main, once per day. Each suite reads shared/public
 # sample data, writes only to its scratch scope, and caps every statement
 # (bytes on BigQuery, seconds on Snowflake, Databricks, Redshift, and
 # Postgres). ClickHouse additionally refuses at its 2 CHC UTC-day threshold.
@@ -78,28 +78,11 @@ name: Integration
 #   trino-iceberg-integration environment, through an IAM role that trusts only
 #   that environment's OIDC tokens and may write only the dbt dev database
 #   (scripts/setup_trino_iceberg_ci.sh; a budget alert is the backstop).
+# Once per day, not per merge: every run bills the cloud warehouses, so the
+# cost must not grow with the number of merges (#2078).
 on:
-  push:
-    branches: [main]
-    paths:
-      - "packages/dex-core/**"
-      - "scripts/clickhouse*"
-      - "scripts/clickhouse_cloud/**"
-      - "scripts/setup_*_dev.sh"
-      - "scripts/setup_clickhouse_cloud_ci.sh"
-      - "scripts/postgres_seed.sql"
-      - "scripts/check_container_hardening.sh"
-      - "scripts/check_no_skips.py"
-      - "scripts/trino*"
-      - "scripts/trino/**"
-      - "scripts/cube/**"
-      - "scripts/cube_cloud/**"
-      - "scripts/setup_cube_cloud_ci.sh"
-      - "scripts/setup_trino_iceberg_ci.sh"
-      - "scripts/setup_motherduck_ci.sh"
-      - ".github/workflows/integration.yml"
   schedule:
-    - cron: "17 5 * * 1"
+    - cron: "17 5 * * *"
   workflow_dispatch:
 
 permissions:
@@ -197,7 +180,7 @@ jobs:
       # Exports Application Default Credentials (credential file plus
       # GOOGLE_APPLICATION_CREDENTIALS/GOOGLE_CLOUD_PROJECT), which is exactly
       # the discovery path the engine uses: no CI special-casing anywhere.
-      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_INTEGRATION_SA }}

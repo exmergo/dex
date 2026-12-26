@@ -258,3 +258,37 @@ def test_sub_threshold_note_stays_quiet_for_bare_clearance():
 
     assert lookup("order__status") == {"pii": False}
     assert sub_threshold_note(["order__status"], meta_lookup=lookup) == []
+
+
+def test_a_lent_session_is_read_in_utc_and_only_when_the_query_runs():
+    """A declared period is cut on UTC dates (#2055). A bare date literal beside a
+    zoned timestamp is read in the session's zone, so the same rows fell inside or
+    outside a month depending on where dex ran."""
+
+    from types import SimpleNamespace
+
+    events: list[str] = []
+
+    def run_query(_sql, **_limits):
+        events.append("run")
+        return SimpleNamespace(columns=["n"], types=["int"], cells=[[1]], truncated=0)
+
+    adapter = SimpleNamespace(
+        list_objects=list,
+        query_estimate=lambda _sql: 0.0,
+        pin_utc_session=lambda: events.append("utc"),
+        run_query=run_query,
+    )
+    spine = _spine({})
+    spine.borrow(adapter)
+    prepared = spine.prepare(
+        "SELECT 1 AS n",
+        None,
+        backend=None,
+        command="maintain verify",
+        result_type=SimpleNamespace(from_capped=lambda capped, **_fields: capped),
+    )
+    assert events == []
+    assert prepared.adapter is adapter
+    prepared.execute()
+    assert events == ["utc", "run"]

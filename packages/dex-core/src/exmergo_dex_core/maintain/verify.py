@@ -57,6 +57,7 @@ from ..transform.build import shadow_parse
 from ..transform.evidence import FAILED_STATUSES, status_kind
 from ..value_mask import mask_values
 from .drift import DriftFinding, _grain_severity
+from .drift_codes import DriftCode
 
 #: dbt's own run_results.json status strings that mean the node did not build.
 _FAILURE_STATUSES = FAILED_STATUSES
@@ -125,9 +126,9 @@ def compile_failure(result: dict) -> tuple[DriftFinding | None, list[str]]:
     if result["success"]:
         return None, []
     detail = result["messages"][0] if result["messages"] else "dbt parse failed"
-    finding = DriftFinding(
+    finding = DriftFinding.builtin(
         axis="build",
-        code="project_does_not_compile",
+        code=DriftCode.PROJECT_DOES_NOT_COMPILE,
         severity="high",
         detail=detail,
         data={"messages": result["messages"]},
@@ -481,13 +482,13 @@ def build_status_findings(
             message = _dbt_message(result, status)
             run_data, said = provenance(run)
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="node_warned",
+                    code=DriftCode.NODE_WARNED,
                     identifier=name,
                     severity="low",
                     detail=f"'{name}' warned rather than failed: {message}{said}",
-                    data={"status": status, "run": run_data},
+                    data={"unique_id": uid, "status": status, "run": run_data},
                 )
             )
             continue
@@ -495,13 +496,13 @@ def build_status_findings(
             message = _dbt_message(result, status)
             run_data, said = provenance(run)
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="node_failed",
+                    code=DriftCode.NODE_FAILED,
                     identifier=name,
                     severity="high",
                     detail=f"'{name}' failed to build: {message}{said}",
-                    data={"status": status, "run": run_data},
+                    data={"unique_id": uid, "status": status, "run": run_data},
                 )
             )
             continue
@@ -510,9 +511,9 @@ def build_status_findings(
             cause = name_of(ancestor) if ancestor else None
             run_data, said = provenance(run)
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="node_skipped",
+                    code=DriftCode.NODE_SKIPPED,
                     identifier=name,
                     # A named cause is a definite causal chain; an unnamed one
                     # (a selector exclusion, an upstream error dbt did not
@@ -525,9 +526,9 @@ def build_status_findings(
                     )
                     + said,
                     data=(
-                        {"caused_by": cause, "run": run_data}
+                        {"unique_id": uid, "caused_by": cause, "run": run_data}
                         if cause
-                        else {"run": run_data}
+                        else {"unique_id": uid, "run": run_data}
                     ),
                 )
             )
@@ -625,9 +626,9 @@ def missing_relation_findings(
                 continue
 
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="build",
-                code="no_relation",
+                code=DriftCode.NO_RELATION,
                 identifier=name,
                 severity="high",
                 detail=(
@@ -917,9 +918,9 @@ def column_contract_check(
 
         if missing:
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="column_missing",
+                    code=DriftCode.COLUMN_MISSING,
                     identifier=model,
                     severity="high",
                     detail=(
@@ -945,9 +946,9 @@ def column_contract_check(
             if package_entry:
                 extra_data["package_entry"] = package_entry
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="column_undeclared",
+                    code=DriftCode.COLUMN_UNDECLARED,
                     identifier=model,
                     severity="low",
                     detail=detail,
@@ -956,9 +957,9 @@ def column_contract_check(
             )
         if mismatched:
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="column_type_mismatch",
+                    code=DriftCode.COLUMN_TYPE_MISMATCH,
                     identifier=model,
                     severity="medium",
                     detail=(
@@ -1248,9 +1249,9 @@ def _grain_broken_finding(
         if source == "declaration"
         else f"{_GRAIN_SOURCE_PHRASE[source]} {columns_text} {unique_word}"
     )
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="grain",
-        code="grain_broken",
+        code=DriftCode.GRAIN_BROKEN,
         identifier=model,
         column=columns[0] if len(columns) == 1 else None,
         severity=severity,
@@ -2577,9 +2578,9 @@ def row_population_findings(
                 else ""
             )
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="row_population",
-                    code="row_loss",
+                    code=DriftCode.ROW_LOSS,
                     identifier=check.model,
                     severity=(
                         "high" if -fraction >= _ROW_LOSS_HIGH_FRACTION else "medium"
@@ -2609,9 +2610,9 @@ def row_population_findings(
                 data["severity_cap_applied"] = "join_key_unread"
                 cap = _UNREAD_KEY_CAP
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="row_population",
-                code="row_fanout",
+                code=DriftCode.ROW_FANOUT,
                 identifier=check.model,
                 severity=severity,
                 detail=(
@@ -5307,8 +5308,8 @@ def _judge_coverage(
         {"unmatched_rows": 0}
         if required
         else {
-            "join_zero_overlap": _JOIN_ZERO_OVERLAP_THRESHOLD,
-            "join_orphans": _JOIN_ORPHANS_THRESHOLD,
+            DriftCode.JOIN_ZERO_OVERLAP.value: _JOIN_ZERO_OVERLAP_THRESHOLD,
+            DriftCode.JOIN_ORPHANS.value: _JOIN_ORPHANS_THRESHOLD,
         }
     )
     child = _side_label(
@@ -5397,7 +5398,7 @@ def _judge_coverage(
 
     accounted = policy.unmatched_accounted_for if unmatched_rows else None
     if matched_rows == 0:
-        code = "join_no_match"
+        code = DriftCode.JOIN_NO_MATCH.value
         severity = "low" if policy.declared_optional and not required else "high"
         detail = (
             f"'{model}' joins ({from_key}) to ({to_key}), and none of its "
@@ -5410,9 +5411,9 @@ def _judge_coverage(
             data["declared_optional"] = True
     elif required and unmatched_rows > 0:
         code = (
-            "join_zero_overlap"
+            DriftCode.JOIN_ZERO_OVERLAP.value
             if orphan_fraction >= _JOIN_ZERO_OVERLAP_THRESHOLD
-            else "join_orphans"
+            else DriftCode.JOIN_ORPHANS.value
         )
         severity = "high"
         detail = (
@@ -5421,7 +5422,7 @@ def _judge_coverage(
         )
         data["threshold"] = 0
     elif orphan_fraction >= _JOIN_ZERO_OVERLAP_THRESHOLD:
-        code = "join_zero_overlap"
+        code = DriftCode.JOIN_ZERO_OVERLAP.value
         severity = "medium" if left else "high"
         detail = (
             f"'{model}' joins ({from_key}) to ({to_key}), but {measured}, at or "
@@ -5435,7 +5436,7 @@ def _judge_coverage(
         )
         data["threshold"] = _JOIN_ZERO_OVERLAP_THRESHOLD
     elif orphan_fraction >= _JOIN_ORPHANS_THRESHOLD and not left:
-        code, severity = "join_orphans", "medium"
+        code, severity = DriftCode.JOIN_ORPHANS.value, "medium"
         detail = (
             f"'{model}' joins ({from_key}) to ({to_key}), but {measured}, at or "
             f"above the default {_JOIN_ORPHANS_THRESHOLD:.0%}"
@@ -5449,7 +5450,7 @@ def _judge_coverage(
             record["unmatched_accounted_for"] = dict(accounted)
         return None
 
-    if accounted is not None and code != "join_no_match":
+    if accounted is not None and code != DriftCode.JOIN_NO_MATCH.value:
         # An INNER join used as a filter, and the declaration says so: the
         # rows it drops are the population the model means (#1162). The counts
         # stay on the record, with the finding the default would have raised.
@@ -5459,7 +5460,7 @@ def _judge_coverage(
 
     record["status"] = "contradicted"
     record["finding"] = code
-    return DriftFinding(
+    finding = DriftFinding.builtin(
         axis="join_contract",
         code=code,
         identifier=model,
@@ -5470,6 +5471,8 @@ def _judge_coverage(
         detail=detail,
         data=data,
     )
+    record["finding_id"] = finding.finding_id
+    return finding
 
 
 def _judge_derived_nulls(
@@ -5525,9 +5528,9 @@ def _judge_derived_nulls(
         }
         if _never_null(meta):
             result.findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="join_contract",
-                    code="join_field_all_null",
+                    code=DriftCode.JOIN_FIELD_ALL_NULL,
                     identifier=model,
                     column=column,
                     severity="high",
@@ -5544,9 +5547,9 @@ def _judge_derived_nulls(
         before = (profile or {}).get(column)
         if before is not None and before < 1:
             result.findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="join_contract",
-                    code="join_field_newly_null",
+                    code=DriftCode.JOIN_FIELD_NEWLY_NULL,
                     identifier=model,
                     column=column,
                     severity="medium",

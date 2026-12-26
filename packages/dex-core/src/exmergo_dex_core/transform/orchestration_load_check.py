@@ -1752,7 +1752,11 @@ def _refuse_moved(was: Mapping[str, str | None], now: Mapping[str, str | None]) 
 
 
 def _require_dagster(path: str) -> None:
-    from ..dagster_dependency import DagsterDependencyError, missing_distributions
+    from ..dagster_dependency import (
+        INSTALL_COMMAND,
+        DagsterDependencyError,
+        missing_distributions,
+    )
 
     missing = missing_distributions()
     if missing or not dg_executable().is_file():
@@ -1760,7 +1764,8 @@ def _require_dagster(path: str) -> None:
         raise DagsterDependencyError(
             f"transform plan loads the code location at {path} with `dg check "
             f"defs`, and this install lacks the [dagster] extra ({named}): install "
-            '"exmergo-dex-core[dagster]", or pass --no-parse to store the plan '
+            f'"exmergo-dex-core[dagster]" (for uv tools, run `{INSTALL_COMMAND}` '
+            "with your existing extras), or pass --no-parse to store the plan "
             "without the load check"
         )
 

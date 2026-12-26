@@ -62,6 +62,7 @@ _EXPORTS = {
     "SetupResult": "onboarding",
     "BaselineUnreadableError": "maintain.commands",
     "BudgetExhaustedError": "results",
+    "GuardedBuildError": "guards.sql_guard",
     "BuildEvidenceError": "transform.evidence",
     "CacheLock": "storage",
     "CacheRequiredError": "explore.commands",
@@ -235,6 +236,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     )
     from .guards.dialect import DialectDependencyError
     from .guards.query_firewall import QueryRefusedError
+    from .guards.sql_guard import GuardedBuildError
     from .maintain.commands import BaselineUnreadableError, NoBaselineError
     from .maintain.commit_history import HistoryUnreadableError
     from .maintain.dagster_runs import QueryNotAllowedError
@@ -365,6 +367,7 @@ __all__ = [
     "FilesystemStore",
     "FoldInputError",
     "GraphFileError",
+    "GuardedBuildError",
     "HistoryUnreadableError",
     "IncompatibleArtifactsError",
     "InvalidConfigError",

@@ -162,6 +162,13 @@ def test_the_matrix_comes_from_ci_groups_rather_than_a_list_of_its_own(jobs):
     assert len(parts) == len(set(parts)) == len(ci_groups.PARTS)
 
 
+def test_every_test_job_has_a_time_limit(jobs):
+    # Clear of the slowest groups, which take about nine minutes, and far under
+    # GitHub's 360-minute default, so a hung test fails in minutes.
+    for name, job in _grouped_jobs(jobs):
+        assert 10 <= job.get("timeout-minutes", 360) <= 30, name
+
+
 def test_each_part_fits_one_matrix_and_together_they_hold_every_group():
     # Counted against every supported Python, the most any event runs.
     pythons = len(ci_groups.PYTHONS)

@@ -29,11 +29,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Collection, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import ValidationError
 
@@ -50,19 +51,28 @@ from ..errors import (
     RequestError,
 )
 from ..guards import dialect as dialect_guard
+from ..guards.cost_guard import ConfirmationRequiredError
 from ..guards.dialect import DialectDependencyError
 from ..node_ids import NodeIds
 from ..results import ConfirmationRequest, to_envelope
 from ..storage import Document, FilesystemStore, MaintainStore, Store, readable_cache
+from ..values_free import ResultMode
+from . import acknowledgements as ack_mod
+from . import advance as advance_mod
 from . import declared_facts as facts_mod
 from . import drift as drift_mod
+from . import finding_identity, orchestration_contract
 from . import foreign_keys as fk_mod
-from . import orchestration_contract
+from . import metric_limits as limits_mod
 from . import package_relations as package_mod
+from . import provenance as provenance_mod
+from . import selection as selection_mod
 from . import snapshot as snapshot_mod
 from . import stale_profiles as stale_mod
 from . import verify as verify_mod
+from . import withheld as withheld_mod
 from .coverage_schedule import schedule_not_read
+from .drift_codes import DriftCode
 from .results import (
     CoverageResult,
     DriftResult,
@@ -74,8 +84,11 @@ from .results import (
 
 if TYPE_CHECKING:
     from ..adapters.project import ExploreProject, MaintainProject
+    from ..cache import DexCache
     from ..dbt_project import ProjectDefinitions
     from ..engine import DexEngine
+    from ..transform.plans import PlanEdit, TransformPlan
+    from .drift import DriftReport
     from .reconcile import Proposal
     from .snapshot import SemanticLayer, TransformLayer
 
@@ -428,6 +441,54 @@ _REPLACEMENT_ABSORBS_DRIFT = (
 )
 
 
+#: Said in values-free mode in place of text dex did not write (a project
+#: reader's error, a layer's note), which can quote the file it describes.
+_DETAIL_WITHHELD = "detail withheld in values-free mode"
+
+
+def _baseline_in(
+    store: MaintainStore, values_free: bool
+) -> tuple[snapshot_mod.Snapshot, Literal["none", "withheld"] | None, list[str]]:
+    """The baseline a drift axis reads, what it says about values, and the
+    warning where the stored one holds some (#2047).
+
+    In values-free mode a baseline pinned outside it is read with its values
+    left out, never as it is and never silently. The stored document is not
+    rewritten: that is the user's baseline, and replacing it is their command.
+    """
+
+    snap = _require_baseline(store)
+    if not values_free:
+        return snap, None, []
+    if not snap.warehouse.holds_values():
+        return snap.without_values(), "none", []
+    return (
+        snap.without_values(),
+        "withheld",
+        [
+            "the stored baseline holds column values, pinned outside values-free "
+            "mode; they were left out of this run, and the stored baseline still "
+            "holds them. `maintain snapshot --project-only --values-free` rewrites "
+            "it without them and keeps the warehouse baseline drift is measured "
+            "against (it re-pins the project's own files as they are now)"
+        ],
+    )
+
+
+def _live_datasets(adapter: Any, values_free: bool) -> tuple[list, list]:
+    """The warehouse's metadata as the axes compare it, and as it was read.
+
+    In values-free mode a type that spells values out is compared and reported
+    by its digest. A semantic vendor holds its declarations to the types as
+    read, and its findings are reduced afterwards.
+    """
+
+    live = snapshot_mod.warehouse_from_metadata(adapter).datasets
+    if not values_free:
+        return live, live
+    return [snapshot_mod.without_values(d) for d in live], live
+
+
 def _require_baseline(store: MaintainStore) -> snapshot_mod.Snapshot:
     """The stored baseline, or a refusal that names the command producing one.
 
@@ -474,13 +535,20 @@ def _require_baseline(store: MaintainStore) -> snapshot_mod.Snapshot:
             if isinstance(exc, ValidationError)
             else str(exc)
         )
-        raise BaselineUnreadableError(
-            f"the stored drift baseline could not be read ({detail}). It is "
-            "either corrupt or written by a newer dex whose shape this engine "
-            "does not know. Re-run `maintain snapshot` to replace it, or move to "
-            "the dex that wrote it if that is what happened; "
-            f"{_REPLACEMENT_ABSORBS_DRIFT}"
-        ) from exc
+
+        def message(why: str) -> str:
+            return (
+                f"the stored drift baseline could not be read ({why}). It is "
+                "either corrupt or written by a newer dex whose shape this engine "
+                "does not know. Re-run `maintain snapshot` to replace it, or move "
+                "to the dex that wrote it if that is what happened; "
+                f"{_REPLACEMENT_ABSORBS_DRIFT}"
+            )
+
+        refusal = BaselineUnreadableError(message(detail))
+        # The backend's words can quote the document they failed on.
+        refusal.values_free_message = message(_DETAIL_WITHHELD)
+        raise refusal from exc
 
     if snap is None:
         raise NoBaselineError(_NO_SNAPSHOT_ERROR)
@@ -573,6 +641,27 @@ def _check_pinned_profiles(
         else:
             check.schema_status = "checked"
 
+    builds = _last_builds(engine, connector, check)
+    warehouse.datasets = stale_mod.check_pinned(
+        warehouse.datasets,
+        adapter=adapter,
+        builds=builds,
+        connector=connector,
+        check=check,
+    )
+    if any(entry.reason == "schema_changed" for entry in check.stale):
+        warehouse.relationships = stale_mod.prune_relationships(
+            warehouse.relationships, warehouse.datasets
+        )
+    return check
+
+
+def _last_builds(
+    engine: DexEngine, connector: str | None, check: stale_mod.ProfileCheck
+) -> dict[str, str] | None:
+    """Each relation's last successful dbt build, with ``check`` told whether it
+    could be read."""
+
     builds: dict[str, str] | None = None
     try:
         project = engine.maintain_project()
@@ -594,22 +683,17 @@ def _check_pinned_profiles(
             if builds is not None:
                 check.builds_status = "checked"
                 check.built_relations = len(builds)
-
-    warehouse.datasets = stale_mod.check_pinned(
-        warehouse.datasets,
-        adapter=adapter,
-        builds=builds,
-        connector=connector,
-        check=check,
-    )
-    if any(entry.reason == "schema_changed" for entry in check.stale):
-        warehouse.relationships = stale_mod.prune_relationships(
-            warehouse.relationships, warehouse.datasets
-        )
-    return check
+    return builds
 
 
-def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult:
+def snapshot(
+    engine: DexEngine,
+    *,
+    project_only: bool = False,
+    findings: list[str] | None = None,
+    relations: list[str] | None = None,
+    result_mode: ResultMode | None = None,
+) -> SnapshotResult:
     """Capture the known-good baseline every drift axis is measured against.
 
     Prefers the exploration cache, which carries the grain and cardinality
@@ -618,12 +702,30 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
     metadata-only capture
     (free on every connector, so no handshake) and says so, because a
     metadata-only baseline silently disarms two of the four axes.
+
+    In values-free mode the baseline is stored with no value read from a table,
+    whatever the cache or the carried-forward baseline held (#2047).
+
+    ``findings`` (ids) and ``relations`` advance only the parts of the baseline they
+    name and carry the rest forward (#2049, :func:`_advance`).
     """
 
+    if findings is not None or relations is not None:
+        if project_only:
+            raise RequestError(
+                "`--project-only` re-pins every project layer and no relation, so it "
+                "cannot be combined with `--finding` or `--relation`"
+            )
+        return _advance(engine, findings, relations, result_mode)
+
+    mode = engine.resolve_result_mode(result_mode)
+    values_free = mode is ResultMode.VALUES_FREE
     store = _maintain_store(engine)
     config = engine.config
     warnings: list[str] = []
     profile_check: stale_mod.ProfileCheck | None = None
+    warehouse_pinned_at: str | None = None
+    advanced: dict[str, str] = {}
 
     if project_only:
         previous = _require_baseline(store)
@@ -635,6 +737,8 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
         connector = previous.connector
         warehouse_from = previous.warehouse_from
         cache_updated_at = previous.cache_updated_at
+        warehouse_pinned_at = previous.warehouse_time()
+        advanced = dict(previous.advanced)
         warnings.append(
             "warehouse baseline was carried forward without re-measuring it; no "
             "warehouse connection was opened and zero warehouse bytes were billed"
@@ -681,13 +785,20 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
                     "to give the grain and cardinality axes a baseline"
                 )
 
+    before = provenance_mod.read_revision(engine)
     transform_layer, semantic_layer, no_project = _read_layers(engine)
     if no_project is not None:
         warnings.append(
-            f"no project fingerprinted ({no_project}); the semantic axis and "
-            "reconcile need one"
+            "no project fingerprinted "
+            f"({_DETAIL_WITHHELD if values_free else no_project}); the semantic "
+            "axis and reconcile need one"
         )
 
+    # Read after the adapter could have opened, which is what names the target where
+    # nothing configured one.
+    configuration = provenance_mod.configuration_stamp(engine)
+    if project_only:
+        configuration = configuration.carrying(previous.configuration)
     now = datetime.now(UTC)
     snap = snapshot_mod.Snapshot(
         created_at=now.isoformat(),
@@ -702,7 +813,13 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
             if engine.repo_root is not None
             else None
         ),
+        warehouse_pinned_at=warehouse_pinned_at,
+        advanced=advanced,
+        revision=provenance_mod.read_revision(engine, transform_layer, since=before),
+        configuration=configuration,
     )
+    if values_free:
+        snap = snap.without_values()
     # Said at the moment of pinning, not only at detection: this is the command a
     # host wires to "accept current state", and a thin or aging cache makes that
     # accept partial in a way nothing else surfaces. Both checks read the
@@ -711,20 +828,46 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
     warnings.extend(
         _cache_age_warnings(snap, config.profile_freshness_hours, now),
     )
-    warnings.extend(_layer_notes(transform_layer, semantic_layer))
+    warnings.extend(
+        _layer_notes(transform_layer, semantic_layer, values_free=values_free)
+    )
     locator = store.save_snapshot(snap)
 
+    return _snapshot_result(
+        snap,
+        locator,
+        warnings=warnings,
+        mode=mode,
+        carried_forward=project_only,
+        profile_check=profile_check,
+    )
+
+
+def _snapshot_result(
+    snap: snapshot_mod.Snapshot,
+    locator: str,
+    *,
+    warnings: list[str],
+    mode: ResultMode,
+    carried_forward: bool = False,
+    profile_check: stale_mod.ProfileCheck | None = None,
+    advance: advance_mod.Advance | None = None,
+) -> SnapshotResult:
+    """What was written, counted off the baseline itself."""
+
+    warehouse = snap.warehouse
+    transform_layer, semantic_layer = snap.transform_layer, snap.semantic_layer
     return SnapshotResult(
         snapshot=snap,
         snapshot_path=locator,
-        warehouse_from=warehouse_from,
+        warehouse_from=snap.warehouse_from,
         dataset_count=len(warehouse.datasets),
         relationship_count=len(warehouse.relationships),
         grain_baseline_count=sum(1 for d in warehouse.datasets if d.candidate_keys),
         column_detail_count=len(warehouse.datasets)
         - len(warehouse.without_column_detail()),
-        cache_updated_at=cache_updated_at,
-        warehouse_carried_forward=project_only,
+        cache_updated_at=snap.cache_updated_at,
+        warehouse_carried_forward=carried_forward,
         profile_check=profile_check.data() if profile_check is not None else None,
         transform_layer=(
             LayerFingerprint(
@@ -754,6 +897,452 @@ def snapshot(engine: DexEngine, *, project_only: bool = False) -> SnapshotResult
             else None
         ),
         warnings=warnings,
+        baseline_values="none" if mode is ResultMode.VALUES_FREE else None,
+        advance=advance,
+        result_mode=mode,
+    )
+
+
+def _advance(
+    engine: DexEngine,
+    findings: list[str] | None,
+    relations: list[str] | None,
+    result_mode: ResultMode | None,
+) -> SnapshotResult:
+    """Advance the parts of the baseline a selection names, and nothing else (#2049).
+
+    Reads free table metadata and the project's files, as ``maintain schema`` does,
+    and scans nothing: keys and distinct counts come from the newest cached profile.
+    Refuses, before writing, where a part would take a finding with it that nobody
+    named, or where no selected finding would be cleared.
+
+    The baseline is saved before the drift report. Interrupted between the two, the
+    report names the earlier baseline, which every reader already treats as outdated.
+    """
+
+    wanted_ids = selection_mod.terms(findings, "finding")
+    wanted_relations = selection_mod.terms(relations, "relation")
+    mode = engine.resolve_result_mode(result_mode)
+    values_free = mode is ResultMode.VALUES_FREE
+    store = _maintain_store(engine)
+    previous = _require_baseline(store)
+    report = _stored_drift(store)
+    if report is not None and report.snapshot_created_at != previous.created_at:
+        report = None
+    reported = (
+        [f for axis in report.axes.values() for f in axis.findings] if report else []
+    )
+    parts = advance_mod.Parts()
+    chosen: dict[str, drift_mod.DriftFinding] = {}
+    if wanted_ids is not None:
+        if report is None:
+            raise NoBaselineError(
+                "no drift report measured against the current baseline, so a finding "
+                "id names nothing; run `maintain check` first"
+            )
+        known = {f.finding_id: f for f in reported}
+        missing = [i for i in wanted_ids if i not in known]
+        if missing:
+            raise RequestError(
+                "no finding "
+                + ", ".join(f"'{i}'" for i in missing)
+                + " in the drift report. Nothing was written. Re-run `maintain check` "
+                "if the report is out of date"
+            )
+        chosen = {i: known[i] for i in wanted_ids}
+        for finding in chosen.values():
+            parts.add(finding)
+
+    adapter = engine._adapter("maintain snapshot")
+    connector = adapter.name
+    if previous.connector is not None and previous.connector != connector:
+        raise RequestError(
+            f"the baseline was pinned on '{previous.connector}' and the active "
+            f"connector is '{connector}', so no part of it can advance from this "
+            "connection"
+        )
+    shown, live = _live_datasets(adapter, values_free)
+    named: set[str] = set()
+    if wanted_relations is not None:
+        named = _resolve_scope(wanted_relations, live, previous) or set()
+        parts.relations |= named
+    named_relations = advance_mod.Parts(relations=named)
+
+    transform, semantic, no_project = _read_layers(engine)
+    orchestration = (
+        snapshot_mod.orchestration_layer(engine.config, engine.repo_root)
+        if engine.repo_root is not None
+        else None
+    )
+    unread = [
+        what
+        for what, wanted, layer in (
+            ("the dbt project", parts.models, transform),
+            ("the semantic layer", parts.definitions, semantic),
+            ("the orchestration project", parts.files, orchestration),
+        )
+        if wanted and layer is None
+    ]
+    if unread:
+        # A part that cannot be read did not lose its finding: it was not looked at.
+        why = f": {_DETAIL_WITHHELD if values_free else no_project}"
+        raise ProjectError(
+            f"{' and '.join(unread)} could not be read, so the selected findings on it "
+            f"cannot advance and nothing was written{why if no_project else ''}"
+        )
+    if orchestration is not None and (
+        unseen := sorted(
+            path
+            for path in parts.files - orchestration.definitions.keys()
+            if path in orchestration.definitions_unread
+            or not orchestration.definitions_complete
+        )
+    ):
+        raise ProjectError(
+            f"{name_list(unseen)} could not be read, so whether it changed or was "
+            "removed is not known and nothing was written"
+        )
+    comparable = advance_mod.layers_comparable(previous.semantic_layer, semantic)
+    now = datetime.now(UTC)
+    cache = readable_cache(store)
+    if cache is not None and cache.provenance.connector not in (None, connector):
+        cache = None
+    check = stale_mod.ProfileCheck(schema_status="checked")
+    snap = _advanced_snapshot(
+        engine,
+        previous,
+        parts,
+        live=live,
+        cache=cache,
+        layers=(transform, semantic, orchestration),
+        check=check,
+        now=now,
+        reported=reported,
+    )
+    if values_free:
+        snap = snap.without_values()
+
+    before_snap = previous.without_values() if values_free else previous
+
+    def detect(baseline: snapshot_mod.Snapshot) -> list[drift_mod.DriftFinding]:
+        return _free_findings(
+            engine, baseline, shown, live, transform, semantic, orchestration
+        )
+
+    after = detect(snap)
+    accepted = advance_mod.accepted_free(detect(before_snap), after)
+    accepted.update(
+        advance_mod.accepted_scanned(
+            before_snap, snap, parts.relations, semantic, reported
+        )
+    )
+    # A reported finding the warehouse or the project no longer shows is answered
+    # too: it was undone since the check.
+    standing = {f.finding_id for f in after}
+    touched = [f for f in reported if f.finding_id in chosen or parts.holds(f)]
+    for finding in touched:
+        part = advance_mod.part_of(finding)
+        if (
+            part is not None
+            and (part[0] != "definition" or comparable)
+            and finding.code not in advance_mod._SCANNED_CODES
+            and finding.finding_id not in standing
+        ):
+            accepted.setdefault(finding.finding_id, finding)
+
+    if chosen:
+        unselected = [
+            f
+            for i, f in accepted.items()
+            if i not in chosen and not named_relations.holds(f)
+        ]
+        advance_mod.refuse_unselected(
+            withheld_mod.withhold_findings(unselected) if values_free else unselected,
+            {f.finding_id for f in reported},
+        )
+    still = [
+        advance_mod.StillReported(
+            finding_id=f.finding_id,
+            code=f.code,
+            reason=advance_mod.still_reason(f, comparable),
+        )
+        for f in reported
+        if f.finding_id not in accepted
+        and (
+            f.finding_id in chosen
+            or named_relations.holds(f)
+            or (advance_mod.part_of(f) is None and f.identifier in named)
+        )
+    ]
+    remedies = _still_reported_warnings(still, {f.finding_id: f for f in reported})
+    if chosen and not named and not accepted.keys() & chosen.keys():
+        raise RequestError(
+            "advancing the baseline would clear none of the selected findings, so "
+            "nothing was written: " + "; ".join(remedies)
+        )
+
+    warnings = check.warnings(advancing=True)
+    if no_project is not None:
+        warnings.append(
+            "no project was read "
+            f"({_DETAIL_WITHHELD if values_free else no_project}), so only warehouse "
+            "relations could advance"
+        )
+    if gone := sorted(parts.relations - {d.identifier for d in live}):
+        warnings.append(
+            f"{name_list(gone)}: not in the warehouse read, so the baseline now holds "
+            "none. If the connection's scope left it out rather than the warehouse, "
+            "advance it again from a connection that lists it"
+        )
+    warnings.extend(remedies)
+    kept: int | None = None
+    locator = store.save_snapshot(snap)
+    if report is not None:
+        report.snapshot_created_at = snap.created_at
+        for axis in report.axes.values():
+            axis.findings = [f for f in axis.findings if f.finding_id not in accepted]
+        kept = sum(len(axis.findings) for axis in report.axes.values())
+        store.save_drift(report)
+    else:
+        warnings.append(
+            "there was no drift report measured against the earlier baseline, so what "
+            "is still outstanding is not known; run `maintain check`"
+        )
+    return _snapshot_result(
+        snap,
+        locator,
+        warnings=warnings,
+        mode=mode,
+        profile_check=check if parts.relations else None,
+        advance=advance_mod.Advance(
+            advanced=_advanced_parts(snap, parts),
+            carried_forward=_carried(snap, parts, report),
+            accepted_findings=sorted(accepted),
+            still_reported=still,
+            findings_kept=kept,
+        ),
+    )
+
+
+def _advanced_snapshot(
+    engine: DexEngine,
+    previous: snapshot_mod.Snapshot,
+    parts: advance_mod.Parts,
+    *,
+    live: list,
+    cache: DexCache | None,
+    layers: tuple[Any, Any, Any],
+    check: stale_mod.ProfileCheck,
+    now: datetime,
+    reported: list[drift_mod.DriftFinding],
+) -> snapshot_mod.Snapshot:
+    """``previous`` with ``parts`` as they are now."""
+
+    transform, semantic, orchestration = layers
+    current = {d.identifier: d for d in live}
+    cached = {d.identifier: d for d in cache.datasets} if cache is not None else {}
+    held = {d.identifier: d for d in previous.warehouse.datasets}
+    builds = (
+        _last_builds(engine, previous.connector, check) if parts.relations else None
+    )
+    entries = {
+        identifier: advance_mod.current_entry(
+            identifier,
+            current.get(identifier),
+            cached.get(identifier),
+            held.get(identifier),
+            builds=builds,
+            connector=previous.connector,
+            check=check,
+            lost={
+                frozenset(f.data.get("columns") or [f.column])
+                for f in reported
+                if f.code == DriftCode.KEY_LOST_UNIQUENESS
+                and f.identifier == identifier
+            },
+        )
+        for identifier in sorted(parts.relations)
+    }
+    project = {
+        "transform_layer": advance_mod.advance_models(
+            advance_mod.release_orphans(
+                previous.transform_layer,
+                transform,
+                parts.relations & current.keys() & held.keys(),
+            ),
+            transform,
+            parts.models,
+        ),
+        "semantic_layer": advance_mod.advance_definitions(
+            previous.semantic_layer, semantic, parts.definitions
+        ),
+        "orchestration_layer": advance_mod.advance_files(
+            previous.orchestration_layer, orchestration, parts.files
+        ),
+    }
+    # The configuration stays the carried part's: a check under another one still says
+    # so. The revision does too, unless part of the project moved past its commit.
+    revision = previous.revision
+    if revision is not None and any(
+        layer != getattr(previous, name) for name, layer in project.items()
+    ):
+        revision = revision.partly_advanced()
+    return previous.model_copy(
+        update={
+            "created_at": now.isoformat(),
+            "warehouse_pinned_at": previous.warehouse_time(),
+            # Now, not the profile's time: columns and counts were read just now, and
+            # dating them earlier would place them before a break they came after.
+            "advanced": {
+                **previous.advanced,
+                **dict.fromkeys(entries, now.isoformat()),
+            },
+            "warehouse": advance_mod.advance_warehouse(
+                previous.warehouse, parts.relations, entries, cache
+            ),
+            **project,
+            "revision": revision,
+        }
+    )
+
+
+def _free_findings(
+    engine: DexEngine,
+    baseline: snapshot_mod.Snapshot,
+    current: list,
+    live: list,
+    transform: TransformLayer | None,
+    semantic: SemanticLayer | None,
+    orchestration: snapshot_mod.OrchestrationLayer | None,
+) -> list[drift_mod.DriftFinding]:
+    """Every finding the free axes make against ``baseline`` over one read of the
+    warehouse and the project, so two baselines can be held to the same state."""
+
+    from .orchestration_drift import definition_drift
+
+    found = drift_mod.schema_drift(current, baseline, None, transform)
+    found += _declared_schema_drift(engine, live, baseline, None)[0]
+    found += drift_mod.transform_drift(transform, baseline)
+    found += drift_mod.volume_drift(current, baseline)
+    if semantic is not None:
+        found += drift_mod.semantic_free_drift(transform, semantic, current, baseline)
+    found += drift_mod.declaration_drift(transform, baseline, semantic)
+    if baseline.orchestration_layer is not None and orchestration is not None:
+        found += definition_drift(baseline.orchestration_layer, orchestration)
+    return finding_identity.distinct(found)
+
+
+def _still_reported_warnings(
+    still: list[advance_mod.StillReported],
+    findings: Mapping[str, drift_mod.DriftFinding],
+) -> list[str]:
+    """Why each finding outlives the advance, one sentence per reason."""
+
+    by_reason: dict[str, list[advance_mod.StillReported]] = {}
+    for entry in still:
+        by_reason.setdefault(entry.reason, []).append(entry)
+
+    def listed(entries: list[advance_mod.StillReported]) -> str:
+        return name_list([f"{e.finding_id} ({e.code})" for e in entries])
+
+    said: list[str] = []
+    if held := by_reason.get("evidence_not_refreshed"):
+        relations = sorted(
+            {i for e in held if (i := findings[e.finding_id].identifier) is not None}
+        )
+        joins = any(e.code == DriftCode.JOIN_ORPHANS_INCREASED for e in held)
+        said.append(
+            f"{listed(held)} would still be reported: the profile to pin was measured "
+            f"before the change. Run `explore profile {' '.join(relations)} --refresh`"
+            + (" and `explore relationships --verify`" if joins else "")
+            + ", then advance again"
+        )
+    if held := by_reason.get("not_measured_against_baseline"):
+        said.append(
+            f"{listed(held)} would still be reported: not measured against the "
+            "baseline, so only a repair clears it"
+        )
+    if held := by_reason.get("whole_layer"):
+        said.append(
+            f"{listed(held)} would still be reported: the semantic layer changed "
+            "vendor or format, which no single definition can advance across; "
+            "`maintain snapshot --project-only` re-pins the project's layers whole"
+        )
+    return said
+
+
+def _advanced_parts(
+    snap: snapshot_mod.Snapshot, parts: advance_mod.Parts
+) -> list[advance_mod.AdvancedPart]:
+    """Each part advanced, and whether the baseline still holds one."""
+
+    transform, semantic = snap.transform_layer, snap.semantic_layer
+    orchestration = snap.orchestration_layer
+    relations = {d.identifier for d in snap.warehouse.datasets}
+    models = (
+        set(transform.models) | set(transform.versions or ())
+        if transform is not None
+        else set()
+    )
+    definitions = {
+        (kind, d.name)
+        for kind, attribute in advance_mod._DEFINITION_LISTS.items()
+        for d in (getattr(semantic, attribute) if semantic is not None else ())
+    }
+    files = set(orchestration.definitions) if orchestration is not None else set()
+
+    def part(kind: Any, name: str, held: bool, at: str) -> advance_mod.AdvancedPart:
+        return advance_mod.AdvancedPart(
+            kind=kind, name=name, state="pinned" if held else "removed", pinned_at=at
+        )
+
+    at = snap.created_at
+    return [
+        *(
+            part("relation", n, n in relations, snap.pinned_at(n))
+            for n in sorted(parts.relations)
+        ),
+        *(part("model", n, n in models, at) for n in sorted(parts.models)),
+        *(
+            part("definition", n, (kind, n) in definitions, at)
+            for kind, n in sorted(parts.definitions)
+        ),
+        *(
+            part("orchestration_definition", n, n in files, at)
+            for n in sorted(parts.files)
+        ),
+    ]
+
+
+def _carried(
+    snap: snapshot_mod.Snapshot,
+    parts: advance_mod.Parts,
+    report: drift_mod.DriftReport | None,
+) -> list[advance_mod.CarriedRelation]:
+    """The relations left as they were, those with open findings first."""
+
+    findings = (
+        [f for axis in report.axes.values() for f in axis.findings] if report else []
+    )
+    open_on = Counter(f.identifier for f in findings)
+    # A relation the baseline has never held, and that nobody advanced, is carried
+    # forward as absent: listed only where a finding says so.
+    absent = {
+        f.identifier
+        for f in findings
+        if f.code == DriftCode.TABLE_ADDED and f.identifier
+    }
+    return sorted(
+        (
+            advance_mod.CarriedRelation(
+                relation=identifier,
+                pinned_at=snap.pinned_at(identifier),
+                open_findings=open_on[identifier],
+            )
+            for identifier in {d.identifier for d in snap.warehouse.datasets} | absent
+            if identifier not in parts.relations
+        ),
+        key=lambda entry: (not entry.open_findings, entry.relation),
     )
 
 
@@ -781,9 +1370,22 @@ def cmd_snapshot(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     # real location either way.
     reviewable = isinstance(engine.store, FilesystemStore)
     hint = (_REVIEWABLE_SNAPSHOT_HINT if reviewable else "") + _SNAPSHOT_HINT
-    return to_envelope(
-        snapshot(engine, project_only=project_only), hints={"hint": hint}
+    result = snapshot(
+        engine,
+        project_only=project_only,
+        findings=getattr(args, "findings", None),
+        relations=getattr(args, "relations", None),
     )
+    if result.advance is not None:
+        # The usual hint says to re-pin after each good build, which would accept
+        # what this one left outstanding.
+        hint = (
+            "the findings left in the drift report are still measured against the "
+            "parts carried forward"
+        )
+        if reviewable:
+            hint = f"commit .dex/snapshot.json with the change it accepts; {hint}"
+    return to_envelope(result, hints={"hint": hint})
 
 
 def schema_drift(
@@ -791,6 +1393,7 @@ def schema_drift(
     objects: list[str] | None = None,
     *,
     include_elementary: bool = False,
+    result_mode: ResultMode | None = None,
 ) -> DriftResult:
     """Source columns and tables added, dropped, retyped, or renamed.
 
@@ -801,18 +1404,20 @@ def schema_drift(
     ``_detect_free_axis``.
     """
 
+    mode = engine.resolve_result_mode(result_mode)
+    values_free = mode is ResultMode.VALUES_FREE
     store = _maintain_store(engine)
-    snap = _require_baseline(store)
+    snap, baseline_values, warnings = _baseline_in(store, values_free)
 
-    warnings: list[str] = []
     current_transform, _, no_project = _read_layers(engine, semantic=False)
     if no_project is not None:
         warnings.append(
-            f"orphan-relation classification skipped (no project: {no_project})"
+            "orphan-relation classification skipped (no project: "
+            f"{_DETAIL_WITHHELD if values_free else no_project})"
         )
 
     adapter = engine._adapter("maintain schema")
-    current = snapshot_mod.warehouse_from_metadata(adapter).datasets
+    current, live = _live_datasets(adapter, values_free)
     cost = command_args.preflight_cost(adapter)
     connector = adapter.name
 
@@ -830,9 +1435,11 @@ def schema_drift(
     current = left.datasets(current)
     checked = left.snapshot(snap)
     findings = drift_mod.schema_drift(current, checked, scope, current_transform)
-    declared, declared_notes = _declared_schema_drift(engine, current, checked, scope)
+    declared, declared_notes = _declared_schema_drift(
+        engine, left.datasets(live), checked, scope
+    )
     findings.extend(declared)
-    warnings.extend(declared_notes)
+    warnings.extend(_authored_notes(declared_notes, values_free))
     # A dataset only one side covers is a block of table_added or table_dropped
     # findings that says nothing about the warehouse moving (#543): named here,
     # beside the findings it accounts for, so the report carries both.
@@ -844,6 +1451,8 @@ def schema_drift(
     # warehouse identifier, and `scope` above is resolved against the latter.
     findings.extend(drift_mod.transform_drift(current_transform, checked))
     findings = left.findings(findings)
+    if values_free:
+        findings = withheld_mod.withhold_findings(findings)
     drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
 
@@ -851,15 +1460,21 @@ def schema_drift(
         store, snap, connector, {"schema": (ranked, scope_names)}, left=left
     )
     result = _drift_result(
+        engine,
         by_axis,
         checked,
         store,
+        transform=current_transform,
         warnings=warnings
         + _column_detail_warnings(checked)
         + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
-        + _layer_notes(snap.transform_layer, current_transform),
+        + _layer_notes(
+            snap.transform_layer, current_transform, values_free=values_free
+        ),
     )
     result.cost = cost
+    result.baseline_values = baseline_values
+    result.result_mode = mode
     return _left_out(result, left, "maintain schema")
 
 
@@ -868,6 +1483,7 @@ def volume_drift(
     objects: list[str] | None = None,
     *,
     include_elementary: bool = False,
+    result_mode: ResultMode | None = None,
 ) -> DriftResult:
     """A row count that collapsed, a table that emptied, a load that half-failed."""
 
@@ -878,6 +1494,7 @@ def volume_drift(
         objects,
         noter=drift_mod.uncomparable_volume,
         include_elementary=include_elementary,
+        result_mode=result_mode,
     )
 
 
@@ -952,9 +1569,16 @@ def grain_drift(
     batched = drift_mod.batched_probes(adapter, plan)
     if plan.scans():
         estimate, per_table = drift_mod.grain_estimate(adapter, plan, batched)
-        command_args.billed_handshake(
-            "maintain grain", adapter, estimate, per_table=per_table
-        )
+        try:
+            command_args.billed_handshake(
+                "maintain grain", adapter, estimate, per_table=per_table
+            )
+        except ConfirmationRequiredError as exc:
+            # The ask is the answer an unconfirmed run gives, so it carries what
+            # the run leaves out as the result below does (#1690).
+            if exc.request is not None:
+                _left_out_of_ask(exc.request, left, "maintain grain")
+            raise
     findings = drift_mod.grain_drift(
         adapter,
         plan,
@@ -982,6 +1606,7 @@ def grain_drift(
         store, snap, connector, {"grain": (ranked, scope_names)}, left=left
     )
     result = _drift_result(
+        engine,
         by_axis,
         checked,
         store,
@@ -990,6 +1615,7 @@ def grain_drift(
         + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
         + plan.notes
         + notes,
+        looked=_grain_looked(plan, scope_names),
     )
     return command_args.stamp_spend(_left_out(result, left, "maintain grain"), adapter)
 
@@ -1004,12 +1630,16 @@ def cmd_grain(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     )
 
 
-def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
-    """Four handshakes, ``(row_ask, join_ask, facts_ask, fk_ask)``, sharing one
+def _combined_scan_handshake(
+    adapter, join_cost, facts_cost=None, fk_cost=None, limits_cost=None
+):
+    """Five handshakes, ``(row_ask, join_ask, facts_ask, fk_ask, limits_ask)``,
+    sharing one
     cached decision for the paid scans `maintain verify` can run: row
     population's row counts, join contract's overlap probe (#228), the
-    declared-fact checks (#496), and a project format's declared foreign keys
-    (#1197).
+    declared-fact checks (#496), a project format's declared foreign keys
+    (#1197), and the queries that compute a metric held to a limit
+    (#2055).
 
     ``VerifyResult.pending_offer`` holds exactly one offer. Without this,
     whichever axis asked last would silently discard the others' price the
@@ -1025,20 +1655,28 @@ def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
     axis again double-counted it (#228's own review).
 
     `verify()` calls the axes in this order: row population, join contract,
-    declared facts, foreign keys. Whichever asks first prices every axis after
-    it lazily (``join_cost``, ``facts_cost``, ``fk_cost``: zero-argument
-    callables) and caches the combined decision, which every later ask reads
-    rather than asking again. An axis before it never asked at all, which only
-    happens when it had nothing to scan -- a real, legitimate zero
-    contribution, not a number this needs to compute a second time.
+    declared facts, foreign keys, metric limits. Whichever asks first prices
+    every axis after it lazily (``join_cost``, ``facts_cost``, ``fk_cost``,
+    ``limits_cost``: zero-argument callables) and caches the combined decision,
+    which every later ask reads rather than asking again. An axis before it
+    never asked at all, which only happens when it had nothing to scan -- a
+    real, legitimate zero contribution, not a number this needs to compute a
+    second time.
     """
 
-    order = ("row_population", "join_contract", "declared_facts", fk_mod.CLASS)
+    order = (
+        "row_population",
+        "join_contract",
+        "declared_facts",
+        fk_mod.CLASS,
+        limits_mod.CLASS,
+    )
     keys = {
         "row_population": "(row counts)",
         "join_contract": "(join overlap probes)",
         "declared_facts": "(declared facts)",
         fk_mod.CLASS: "(foreign key probes)",
+        limits_mod.CLASS: "(metric limits)",
     }
 
     def nothing() -> tuple[float, int]:
@@ -1048,6 +1686,7 @@ def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
         "join_contract": join_cost,
         "declared_facts": facts_cost if facts_cost is not None else nothing,
         fk_mod.CLASS: fk_cost if fk_cost is not None else nothing,
+        limits_mod.CLASS: limits_cost if limits_cost is not None else nothing,
     }
     cache: dict[str, object] = {}
 
@@ -1099,6 +1738,13 @@ def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
                 if len(parts) > 1
                 else "a declared foreign key with values its parent lacks"
             )
+        if limit_count := numbers.get(limits_mod.CLASS, (0.0, 0))[1]:
+            bought = f"{bought}, and {limit_count} metric limit(s)"
+            judged = f"{judged}, and a metric outside its declared limit"
+            if not (row_count or join_count or facts_count or fk_count):
+                final = "the free findings"
+                bought = f"{limit_count} metric limit(s)"
+                judged = "a metric outside its declared limit"
         offer = command_args.confirmation_request(
             "maintain verify",
             adapter,
@@ -1129,7 +1775,44 @@ def _combined_scan_handshake(adapter, join_cost, facts_cost=None, fk_cost=None):
         asker("join_contract"),
         asker("declared_facts"),
         asker(fk_mod.CLASS),
+        asker(limits_mod.CLASS),
     )
+
+
+def _settle_limits(
+    engine: DexEngine,
+    limits: limits_mod.LimitCheck,
+    adapter: Any,
+    *,
+    unreachable: str | None = None,
+    reads_dev_target: bool = False,
+) -> tuple[limits_mod.LimitResult, Any]:
+    """The metric limits' result, and the adapter they ran on (#2055).
+
+    Where verify's own scans already carried them through the combined offer this
+    only hands the result back. Otherwise nothing priced them: a repository whose
+    semantic layer stands with no transformation project, or one whose project has
+    no artifacts to check. A connection opens only where one is needed, so an
+    undeclared limit costs nothing.
+    """
+
+    if limits.done:
+        return limits.result, adapter
+    if not limits.needs_connection:
+        return limits.run(adapter, lambda _estimate, _count: None), adapter
+    if adapter is None and unreachable is None:
+        try:
+            adapter = engine._adapter(
+                "maintain verify", reads_dev_target=reads_dev_target
+            )
+        except DexError as exc:
+            unreachable = f"warehouse unreachable: {exc}"
+    if unreachable is not None:
+        return limits.unreachable(unreachable), adapter
+    ask = _combined_scan_handshake(
+        adapter, lambda: (0.0, 0), limits_cost=lambda: limits.cost(adapter)
+    )[4]
+    return limits.run(adapter, ask), adapter
 
 
 def _dev_relations(model_relations: Mapping[str, str], project_dir: Any) -> list[str]:
@@ -1165,6 +1848,8 @@ def verify(
     objects: list[str] | None = None,
     *,
     target: str | None = None,
+    api: bool = False,
+    local: bool = False,
     classes: frozenset[str] | None = None,
     evidence: dict[str, Any] | None = None,
     decline_paid: bool = False,
@@ -1220,6 +1905,14 @@ def verify(
     namespace for the length of the command, judging models built into dev
     without editing the source allowlist. Prod-looking targets are refused.
 
+    Metric limits (#2055) hold each metric that declares a limit to the value the
+    semantic layer gives it over the declared period
+    (:mod:`~.metric_limits`), in every layer, with or without a transformation
+    project. Dex executes and prices those queries itself. ``api`` sends them to
+    the vendor instead, which no ceiling can bound, and ``local`` has Dex run them
+    from the repository's own project where the configured deployment is hosted:
+    the two spellings ``explore semantic`` takes. Each holds for one call.
+
     ``classes``, ``evidence`` and ``decline_paid`` are for a library caller
     holding one claim per check (the Dagster asset checks, #1728), never the
     CLI. ``classes`` runs only the named classes (:data:`SELECTABLE_CLASSES`),
@@ -1256,6 +1949,50 @@ def verify(
         )
         reads_dev_target = True
 
+    if api and local:
+        raise RequestError("choose one of --local or --api, not both")
+    limits = (
+        limits_mod.LimitCheck(
+            engine,
+            scope={name.lower() for name in model_scope.model_names(objects)}
+            if objects
+            else None,
+            api=api,
+            local=local,
+        )
+        if classes is None
+        else None
+    )
+
+    def with_limits(
+        result: VerifyResult, adapter: Any = None, unreachable: str | None = None
+    ) -> VerifyResult:
+        """``result`` with the metric limits, stamped with what the command spent."""
+
+        if limits is None:
+            result.suppressed[limits_mod.CLASS] = "not_selected"
+        else:
+            settled, adapter = _settle_limits(
+                engine,
+                limits,
+                adapter,
+                unreachable=unreachable,
+                reads_dev_target=reads_dev_target,
+            )
+            result.metric_limits = settled.records
+            result.findings = drift_mod.rank_findings(
+                [*result.findings, *settled.findings]
+            )
+            result.notes.extend(settled.notes)
+            result.warnings.extend(settled.warnings)
+            if settled.suppressed is not None:
+                result.suppressed[limits_mod.CLASS] = settled.suppressed
+            if settled.offer is not None:
+                result.pending_offer = settled.offer
+        if adapter is None or result.pending_offer is not None:
+            return result
+        return command_args.stamp_spend(result, adapter)
+
     manifest_target: str | None = None
     judged_namespace: str | None = None
     build_status_runs: dict | None = None
@@ -1263,7 +2000,7 @@ def verify(
     project, project_reason = _read_project(engine)
     if project is None:
         reason = project_reason or "no readable project format found"
-        return VerifyResult(
+        absent = VerifyResult(
             suppressed={
                 "build_status": reason,
                 "no_relation": reason,
@@ -1278,6 +2015,7 @@ def verify(
             warnings=[f"maintain verify could not read the project format: {reason}"],
             target=effective_target,
         )
+        return with_limits(absent)
 
     definitions = project.definitions()
     suppressed: dict[str, str] = {}
@@ -1350,6 +2088,11 @@ def verify(
                 target=effective_target,
                 manifest_target=manifest_target,
             )
+            if limits is not None and engine.config.semantic.vendor != "dbt":
+                # A native layer reads its own files, which still say what they
+                # said; dbt's metrics are part of the project that broke.
+                return with_limits(result)
+            result.suppressed[limits_mod.CLASS] = reason
             return result
 
         warnings.extend(compile_notes)
@@ -1380,9 +2123,11 @@ def verify(
     parent_population: list[dict] | None = None
     temporal_contracts: list[dict] | None = None
     freshness: list[dict] | None = None
+    not_future: list[dict] | None = None
     grain_coverage: list[dict] | None = None
     foreign_key_coverage: list[dict] | None = None
     fk_offer: ConfirmationRequest | None = None
+    unreachable: str | None = None
     if not definitions.present:
         reason = "the project format returned no readable project declarations"
         suppressed["no_relation"] = reason
@@ -1396,6 +2141,8 @@ def verify(
             suppressed.update(dict.fromkeys(facts_mod.CLASSES, reason))
     else:
         model_relations = dict(definitions.model_relations)
+        if limits is not None:
+            limits.model_relations = model_relations
         if wanted:
             # A bare model name selects every version of it, the way dbt's own
             # `--select dim_customers` does; `dim_customers.v2` selects one
@@ -1431,6 +2178,7 @@ def verify(
             else:
                 adapter = engine._adapter("maintain verify")
         except DexError as exc:
+            unreachable = f"warehouse unreachable: {exc}"
             suppressed["no_relation"] = f"warehouse unreachable: {exc}"
             suppressed["grain"] = f"warehouse unreachable: {exc}"
             if judges_foreign_keys:
@@ -1475,8 +2223,21 @@ def verify(
                     )
                 ) or None
 
-            found["live"] = [o.identifier for o in live]
-            found["model_relations"] = dict(model_relations)
+            from ..cache import match_identifier
+
+            # Attribute only models in this verification, never their inputs.
+            identifiers = [o.identifier for o in live]
+            resolved: dict[str, str | None] = {}
+            ambiguous: set[str] = set()
+            for label, relation in model_relations.items():
+                if wanted and label.lower() not in wanted:
+                    continue
+                matches = match_identifier(relation, identifiers)
+                resolved[label] = matches[0] if len(matches) == 1 else None
+                if len(matches) > 1:
+                    ambiguous.add(label.lower())
+            found["resolved"] = resolved
+            found["ambiguous"] = ambiguous
             relation_findings, relation_notes = (
                 verify_mod.missing_relation_findings(
                     model_relations,
@@ -1566,11 +2327,12 @@ def verify(
                 else:
                     # The only paid axis such a format runs, asked through the
                     # same combined handshake as the rest so one offer names it.
-                    fk_ask = _combined_scan_handshake(
+                    fk_ask, limits_ask = _combined_scan_handshake(
                         adapter,
                         lambda: (0.0, 0),
                         fk_cost=lambda: fk_mod.cost(adapter, fk_plan),
-                    )[3]
+                        limits_cost=(lambda: limits.cost(adapter)) if limits else None,
+                    )[3:]
                     keys = fk_mod.coverage(
                         adapter,
                         fk_plan,
@@ -1581,6 +2343,8 @@ def verify(
                     warnings.extend(keys.notes)
                     foreign_key_coverage = keys.records
                     fk_offer = keys.offer
+                    if limits is not None:
+                        limits.run(adapter, limits_ask)
 
             if project_dir is not None:
                 if selected("column_contract"):
@@ -1620,7 +2384,7 @@ def verify(
                     tested_grain=True,
                     pii_overrides=pii_override_paths(engine.config.pii_overrides),
                 )
-                row_ask, join_ask, facts_ask, _fk_ask = _combined_scan_handshake(
+                asks = _combined_scan_handshake(
                     adapter,
                     (
                         lambda: verify_mod.join_contract_cost(
@@ -1634,7 +2398,9 @@ def verify(
                     if selected("join_contract")
                     else (lambda: (0.0, 0)),
                     lambda: facts_mod.cost(adapter, prepared),
+                    limits_cost=(lambda: limits.cost(adapter)) if limits else None,
                 )
+                row_ask, join_ask, facts_ask, _fk_ask, limits_ask = asks
                 if decline_paid and engine.paradigm not in (
                     None,
                     env.Paradigm.FREE_LOCAL,
@@ -1700,7 +2466,10 @@ def verify(
                 parent_population = facts.parent_coverage
                 temporal_contracts = facts.temporal_contracts
                 freshness = facts.freshness
+                not_future = facts.not_future
                 grain_coverage.extend(facts.grain_coverage)
+                if limits is not None:
+                    limits.run(adapter, limits_ask)
                 # Every grain is judged by now, so a fan-out on a model whose
                 # declared grain held is ranked as the expansion it is (#841).
                 findings = verify_mod.damp_fanout(
@@ -1745,8 +2514,22 @@ def verify(
         )
         suppressed.update(contract.suppressed)
         warnings.extend(contract.warnings)
+    settings = engine.config.maintain
+    applied = ack_mod.apply(drift_mod.rank_findings(findings), settings)
+    ack_mod.mark_records(join_coverage, applied)
+    warnings.extend(applied.warnings())
+    if not wanted and classes is None:
+        notes.extend(
+            ack_mod.unmatched_notes(
+                applied,
+                settings,
+                looked=_verify_looked(join_coverage, found.get("rows_status") or {}),
+            )
+        )
     result = VerifyResult(
-        findings=drift_mod.rank_findings(findings),
+        findings=applied.findings,
+        acknowledged=applied.acknowledged,
+        acknowledgements_not_applied=applied.not_applied,
         suppressed=suppressed,
         notes=notes,
         warnings=warnings,
@@ -1757,8 +2540,10 @@ def verify(
         parent_population=parent_population,
         temporal_contracts=temporal_contracts,
         freshness=freshness,
+        not_future=not_future,
         grain_coverage=grain_coverage,
         foreign_key_coverage=foreign_key_coverage,
+        model_relations=found.get("resolved", {}),
         build_status_runs=build_status_runs,
     )
     if cost is not None:
@@ -1767,8 +2552,7 @@ def verify(
         # The free half is complete and real, so it returns as the answer it
         # is, with the counts offered on top rather than gating it.
         result.pending_offer = offer
-        return result
-    return result if adapter is None else command_args.stamp_spend(result, adapter)
+    return with_limits(result, adapter, unreachable)
 
 
 def _only_selected(model: Any, chosen: frozenset[str]) -> Any:
@@ -1798,12 +2582,15 @@ _DECLINED = object()
 #: Each declared-fact class a :class:`~.declared_facts.DeclaredModel` carries,
 #: its attribute, and what leaves the class unselected (#1728).
 _FACT_FIELDS = (
+    ("range", "ranges", ()),
     ("unit", "units", ()),
+    ("date_format", "date_formats", ()),
     ("additivity", "additive", ()),
     ("population", "filters", ()),
     ("parent_population", "parent", None),
     ("temporal", "history", None),
     ("freshness", "freshness", ()),
+    ("not_future", "not_future", ()),
 )
 
 
@@ -2071,6 +2858,8 @@ def cmd_verify(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             engine,
             getattr(args, "objects", None),
             target=getattr(args, "target", None),
+            api=bool(getattr(args, "api", False)),
+            local=bool(getattr(args, "local", False)),
         )
     )
 
@@ -2536,11 +3325,15 @@ def semantic_drift(engine: DexEngine, objects: list[str] | None = None) -> Drift
     if offer is not None:
         # The free half is complete and real, so it returns as the answer it is,
         # with the scanning half offered on top rather than gating it.
-        result = _drift_result(by_axis, snap, store, warnings=warnings)
+        result = _drift_result(
+            engine, by_axis, snap, store, warnings=warnings, transform=current_transform
+        )
         result.declaration_drift = declaration_status
         result.pending_offer = offer
         return result
-    result = _drift_result(by_axis, snap, store, warnings=warnings)
+    result = _drift_result(
+        engine, by_axis, snap, store, warnings=warnings, transform=current_transform
+    )
     result.declaration_drift = declaration_status
     return command_args.stamp_spend(result, adapter)
 
@@ -2750,7 +3543,14 @@ def check(
             {a: (f, scope_names) for a, f in by_axis.items()},
             left=left,
         )
-        result = _drift_result(axis_results, checked, store, warnings=warnings)
+        result = _drift_result(
+            engine,
+            axis_results,
+            checked,
+            store,
+            warnings=warnings,
+            transform=current_transform,
+        )
         result.declaration_drift = declaration_status
         result.pending_offer = offer
         return _left_out(result, left, "maintain check")
@@ -2792,7 +3592,15 @@ def check(
         {a: (f, scope_names) for a, f in by_axis.items()},
         left=left,
     )
-    result = _drift_result(axis_results, checked, store, warnings=warnings)
+    result = _drift_result(
+        engine,
+        axis_results,
+        checked,
+        store,
+        warnings=warnings,
+        transform=current_transform,
+        looked=_grain_looked(plan, scope_names),
+    )
     result.declaration_drift = declaration_status
     return command_args.stamp_spend(_left_out(result, left, "maintain check"), adapter)
 
@@ -2807,8 +3615,23 @@ def cmd_check(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     )
 
 
-def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileResult:
+def reconcile(
+    engine: DexEngine,
+    drift_class: str | None = None,
+    *,
+    findings: list[str] | None = None,
+    relations: list[str] | None = None,
+    renames: list[str] | None = None,
+) -> ReconcileResult:
     """Propose the edits that reconcile detected drift.
+
+    ``findings`` (ids) and ``relations`` select part of the report (#2048): the
+    plans then hold those findings' edits, and ``selection`` says what they mean
+    for the rest. The drift report itself is never changed.
+
+    ``renames`` (``relation.old=new``) are possible renames a person confirmed
+    (#2054). Each is planned as the rename, in place of its drop and its add, beside
+    whatever else is planned. One the report does not hold is refused.
 
     Reads the last drift report, never re-scans, and writes nothing to the
     project: applying is ``transform apply <plan-id>``, so the human-edit
@@ -2830,7 +3653,11 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
     from ..adapters.project import EditableProject, PlacingProject, placement_gap
     from ..transform import plans as plans_mod
     from . import reconcile as reconcile_mod
+    from . import renames as renames_mod
 
+    given_renames = selection_mod.terms(renames, "rename")
+    wanted_ids = selection_mod.terms(findings, "finding")
+    wanted_relations = selection_mod.terms(relations, "relation")
     store = _maintain_store(engine)
     snap = _require_baseline(store)
     report = _stored_drift(store)
@@ -2842,31 +3669,80 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
 
     warnings: list[str] = []
     if report.snapshot_created_at != snap.created_at:
+        if given_renames:
+            raise RequestError(
+                "the drift report was measured against another baseline, so it cannot "
+                "say the rename still holds. Nothing was planned; re-run `maintain "
+                "check`, then reconcile again"
+            )
         warnings.append(
             "the drift report was computed against an older snapshot; re-run "
             "`maintain check` before reconciling so the proposals match the "
             "current baseline"
         )
 
-    findings = drift_mod.rank_findings(
-        [
-            finding
-            for axis, result in report.axes.items()
-            if drift_class is None or axis == drift_class
-            for finding in result.findings
-        ]
+    reported = drift_mod.rank_findings(
+        [finding for result in report.axes.values() for finding in result.findings]
     )
+    intent = (
+        f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
+    )
+    confirmed = (
+        renames_mod.confirm(given_renames, reported, drift_class)
+        if given_renames
+        else []
+    )
+    if wanted_ids is None and wanted_relations is None:
+        chosen = [f for f in reported if drift_class in (None, f.axis)]
+        left_out = None
+    else:
+        chosen = selection_mod.select(
+            reported,
+            drift_class=drift_class,
+            finding_ids=wanted_ids,
+            relations=wanted_relations,
+        )
+        kept = {f.finding_id for f in chosen}
+        # A confirmed rename is asked for by name, so it joins the selection.
+        kept.update(i for rename in confirmed for i in rename.finding_ids)
+        chosen = [f for f in reported if f.finding_id in kept]
+        left_out = [f for f in reported if f.finding_id not in kept]
+        intent += "".join(
+            f" {flag} {','.join(names)}"
+            for flag, names in (
+                ("--finding", wanted_ids),
+                ("--relation", wanted_relations),
+            )
+            if names
+        )
+        warnings.extend(selection_mod.rename_cautions(chosen, left_out))
+    intent += "".join(f" --rename {rename.change}" for rename in confirmed)
+    # An acknowledged finding is intended, so nothing is proposed for it unless
+    # it is asked for by id (#646).
+    accepted = ack_mod.apply(reported, engine.config.maintain).ids - set(
+        wanted_ids or ()
+    )
+    skipped = [f for f in chosen if f.finding_id in accepted]
+    chosen = [f for f in chosen if f.finding_id not in accepted]
+    if left_out is not None:
+        left_out = [f for f in left_out if f.finding_id not in accepted]
+    if skipped:
+        warnings.append(
+            f"{len(skipped)} acknowledged finding(s) got no proposal; name one with "
+            "--finding to plan it anyway"
+        )
     # The orchestration layer's findings take their own route (#1736): its
     # stale entries re-derived into a plan of their own, hand edits advisory.
-    orchestration_findings = [f for f in findings if f.axis == "orchestration"]
-    findings = [f for f in findings if f.axis != "orchestration"]
-    if not findings:
+    orchestration_findings = [f for f in chosen if f.axis == "orchestration"]
+    pending = [f for f in chosen if f.axis != "orchestration"]
+    if not pending:
         result = ReconcileResult(warnings=warnings)
+        repaired: dict[str, str] = {}
         if orchestration_findings:
-            _reconcile_orchestration(
-                engine, snap, orchestration_findings, drift_class, result
+            repaired = _reconcile_orchestration(
+                engine, snap, orchestration_findings, intent, result, left_out
             )
-        return result
+        return _answered(engine, store, snap, result, chosen, left_out, [], repaired)
 
     # One construction for the whole command, reused for the write tier and the
     # declarations below. Three separate reads is three loads of the same
@@ -2950,21 +3826,60 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
     # Ossie already covers via a declared composite is not suggested as if
     # nothing declared it.
     definitions = _composed_definitions(engine, project)
+    # A finding recorded in values-free mode names what it left out (#2047), and
+    # an edit is never built from what is not there.
+    reduced = [f for f in pending if f.data.get(withheld_mod.WITHHELD_FIELDS)]
+    pending = [f for f in pending if f not in reduced]
     semantic_findings = [
         f
-        for f in findings
+        for f in pending
         if semantic_source is not None and semantic_source.handles_finding(f)
     ]
-    findings = [f for f in findings if f not in semantic_findings]
-    proposals, edits, build_warnings = reconcile_mod.build(
-        findings,
-        snap,
-        cache,
-        view,
-        pii_overrides=pii_override_paths(engine.config.pii_overrides),
-        placement=editable if isinstance(editable, PlacingProject) else None,
-        definitions=definitions,
+    pending = [f for f in pending if f not in semantic_findings]
+    # A confirmed rename comes first, and the rest of the drift is planned over the
+    # project as it leaves it, so one file two of them edit is one edit (#2054).
+    renamed = renames_mod.plan_renames(confirmed, view, snap, reported)
+    warnings.extend(renamed.warnings)
+    settled = {i for rename in confirmed for i in rename.finding_ids}
+    in_layer = renames_mod.held_in_layer(semantic_findings, confirmed)
+    semantic_findings = [f for f in semantic_findings if f not in in_layer]
+
+    def build(
+        wanted: list[drift_mod.DriftFinding],
+    ) -> tuple[list[Proposal], list[PlanEdit], list[str]]:
+        return reconcile_mod.build(
+            wanted,
+            snap,
+            cache,
+            renamed.view,
+            pii_overrides=pii_override_paths(engine.config.pii_overrides),
+            placement=editable if isinstance(editable, PlacingProject) else None,
+            definitions=definitions,
+            applied_plans=(
+                None
+                if view is None
+                else lambda: _applied_plans(engine, view.root, warnings)
+            ),
+            reported=reported if left_out is not None else None,
+        )
+
+    proposals, edits, build_warnings = build(
+        [f for f in pending if f.finding_id not in settled]
     )
+    for rename in renamed.absorbed:
+        # Where an applied plan or a hand edit made the rename, the covering says so.
+        found = build([rename.finding, *rename.halves])[0]
+        proposals.extend(
+            found
+            if found and all(p.covered is not None for p in found)
+            else [renames_mod.without_edits(rename, renamed.view, snap)]
+        )
+    proposals = [
+        *renamed.proposals,
+        *proposals,
+        *(renames_mod.layer_advisory(f) for f in in_layer),
+    ]
+    edits = list({edit.path: edit for edit in [*renamed.edits, *edits]}.values())
     warnings.extend(build_warnings)
     # Reconcile was the one project-reading command that dropped these, and the
     # declarations channel is one no command read at all: a format that says it
@@ -2973,6 +3888,7 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
         _layer_notes(definitions, snap.transform_layer, snap.semantic_layer)
     )
 
+    proposals = [*proposals, *(reconcile_mod.withheld_advisory(f) for f in reduced)]
     result = ReconcileResult(proposals=proposals, warnings=warnings)
     # A plan is pinned to the directory its edits were planned against, so there is
     # no plan without a project to pin to. `build` returns no edits without one,
@@ -2981,9 +3897,6 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
         # Only the plan store needs the repo root, so asking for it here keeps the
         # advisory-only path reachable for an engine that has none.
         repo_root = engine.require_repo_root("storing a reconcile plan")
-        intent = (
-            f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
-        )
         plan, diffs, plan_warnings = plans_mod.plan(
             intent,
             edits,
@@ -3004,23 +3917,289 @@ def reconcile(engine: DexEngine, drift_class: str | None = None) -> ReconcileRes
             if p.kind == "mechanical":
                 p.plan_id = plan.plan_id
     if semantic_findings:
-        _reconcile_semantic(
-            engine, semantic_source, semantic_findings, drift_class, result
-        )
+        _reconcile_semantic(engine, semantic_source, semantic_findings, intent, result)
+    repaired = {}
     if orchestration_findings:
-        _reconcile_orchestration(
-            engine, snap, orchestration_findings, drift_class, result
+        repaired = _reconcile_orchestration(
+            engine, snap, orchestration_findings, intent, result, left_out
+        )
+    if any(p.covered is not None for p in result.proposals) and (
+        any(p.covered is None for p in result.proposals)
+        # What a selection left out has its own warning in `_answered`.
+        or (left_out is None and _drift_elsewhere(report, drift_class))
+    ):
+        result.warnings.append(
+            "`maintain snapshot` re-pins the whole baseline, so re-baselining the "
+            "drift the project already reflects also accepts every other finding in "
+            "the report: settle those first"
+        )
+    return _answered(engine, store, snap, result, chosen, left_out, edits, repaired)
+
+
+def _answered(
+    engine: DexEngine,
+    store: MaintainStore,
+    snap: snapshot_mod.Snapshot,
+    result: ReconcileResult,
+    chosen: list[drift_mod.DriftFinding],
+    left_out: list[drift_mod.DriftFinding] | None,
+    edits: list[PlanEdit],
+    repaired: dict[str, str],
+) -> ReconcileResult:
+    """``result`` with the findings each plan answers and, for a selection, what
+    the plans mean for the findings it left out (#2048).
+
+    ``edits`` are the project plan's, and ``repaired`` the unselected schedule
+    entries a plan re-derives, each with that plan.
+    """
+
+    answers: list[selection_mod.PlanAnswer] = []
+    for plan_id in (
+        result.plan_id,
+        result.semantic_plan_id,
+        result.orchestration_plan_id,
+        result.deadline_plan_id,
+    ):
+        if plan_id is None:
+            continue
+        if plan_id == result.plan_id:
+            # Read off the edits: a test edit backs a proposal that is advisory.
+            ids = selection_mod.edited_paths(result.proposals, edits)
+            paths = [edit.path for edit in edits]
+        else:
+            behind = [
+                p
+                for p in result.proposals
+                if p.plan_id == plan_id
+                or (
+                    plan_id == result.deadline_plan_id
+                    and p.finding_code == "deadline_at_risk"
+                    and p.edited
+                )
+            ]
+            ids = {i: set() for p in behind for i in p.finding_ids}
+            paths = [path for p in behind for path in p.edited or p.paths]
+        answers.append(
+            selection_mod.PlanAnswer(
+                plan_id=plan_id, paths=sorted(set(paths)), finding_ids=sorted(ids)
+            )
+        )
+    result.answers = answers
+    if left_out is None:
+        return result
+
+    selection = selection_mod.Selection(
+        finding_ids=[f.finding_id for f in chosen], left_out=len(left_out)
+    )
+    result.selection = selection
+    if answers and left_out:
+        would_edit, also = _overlap(
+            engine, store, snap, result, chosen, left_out, edits
+        )
+        also.update(repaired)
+        for answer in answers:
+            answer.finding_ids.extend(
+                sorted(i for i, plan_id in also.items() if plan_id == answer.plan_id)
+            )
+        selection.also_answered = sorted(also)
+        selection.shared_files = selection_mod.shared_files(
+            answers, would_edit, set(also)
+        )
+        if also:
+            result.warnings.append(
+                f"{len(also)} finding(s) outside the selection need the same edit, so "
+                "the plan answers them too: `selection.also_answered` names them"
+            )
+        for shared in selection.shared_files:
+            result.warnings.append(
+                f"{len(shared.finding_ids)} finding(s) outside the selection also "
+                f"need {shared.path} edited: a plan is pinned to the file as it was, "
+                f"so after {shared.plan_id} is applied, reconcile them again rather "
+                "than apply a plan made before it"
+            )
+    if left_out and any(
+        "maintain snapshot" in text
+        for text in [*(p.action for p in result.proposals), *result.warnings]
+    ):
+        result.warnings.append(
+            "a whole `maintain snapshot` also accepts the "
+            f"{len(left_out)} finding(s) outside the selection; once the repair is "
+            "in, `maintain snapshot --finding <id>` accepts only the ones it names"
         )
     return result
+
+
+def _drift_elsewhere(report: DriftReport, drift_class: str | None) -> bool:
+    """Whether an axis this run was not asked about holds findings, which nothing
+    else in the result mentions."""
+
+    return drift_class is not None and any(
+        result.findings for axis, result in report.axes.items() if axis != drift_class
+    )
+
+
+def _applied_plans(
+    engine: DexEngine, project_root: str, warnings: list[str]
+) -> list[TransformPlan]:
+    """The plans applied to the project at ``project_root``.
+
+    They only name what absorbed a drift, so a store that holds no plans or cannot
+    read them costs the name and never the reconcile.
+    """
+
+    if engine.repo_root is None or not isinstance(engine.store, Store):
+        return []
+    try:
+        stored = engine.store.list_plans()
+    except Exception as exc:  # a host's own store may raise anything here
+        warnings.append(
+            f"the stored plans could not be read ({type(exc).__name__}), so drift "
+            "the project already reflects names no plan"
+        )
+        return []
+    project = Path(project_root).resolve()
+    return [
+        plan
+        for plan in stored
+        if plan.applied_at is not None
+        and plan.edit_target == "project"
+        and (Path(engine.repo_root) / plan.project_dir).resolve() == project
+    ]
+
+
+def _overlap(
+    engine: DexEngine,
+    store: MaintainStore,
+    snap: snapshot_mod.Snapshot,
+    result: ReconcileResult,
+    chosen: list[drift_mod.DriftFinding],
+    left_out: list[drift_mod.DriftFinding],
+    edits: list[PlanEdit],
+) -> tuple[dict[str, set[str]], dict[str, str]]:
+    """Per finding outside the selection, the files it would edit, and the plan
+    that already answers it where one does. Plans nothing."""
+
+    from ..adapters.project import EditableProject, PlacingProject
+    from ..storage.base import CacheUnreadableError
+    from . import reconcile as reconcile_mod
+    from .declare import DeclarationEdits, Placed
+
+    would_edit: dict[str, set[str]] = {}
+    also: dict[str, str] = {}
+    source, _ = _semantic_schema_source(engine)
+    in_layer = [f for f in left_out if source is not None and source.handles_finding(f)]
+    in_project = [
+        f
+        for f in left_out
+        if f.axis != "orchestration"
+        and f not in in_layer
+        and not f.data.get(withheld_mod.WITHHELD_FIELDS)
+    ]
+    leads = [f for f in left_out if f.data.get("proposed_lead")]
+    # The schedule is one derivation, so each entry is an edit of its one file.
+    for finding in left_out:
+        if finding.code == "orchestration_stale" or finding in leads:
+            would_edit[finding.finding_id] = {str(finding.data.get("schedule"))}
+
+    project, _ = _read_project(engine)
+    if isinstance(project, EditableProject) and isinstance(project, PlacingProject):
+        try:
+            view = project.load()
+        except (ProjectError, ValueError) as exc:
+            view = None
+            if in_project and source is None:
+                result.warnings.append(
+                    f"the project does not read ({exc}), so whether the findings "
+                    "outside the selection need the same files was not checked"
+                )
+        if view is not None:
+            try:
+                cache = readable_cache(store)
+            except CacheUnreadableError as exc:
+                # The plan is stored by now, so the result has to reach the caller.
+                cache = None
+                result.warnings.append(
+                    "what the selection leaves was worked out without the "
+                    f"exploration cache, which does not read: {exc}"
+                )
+            definitions = _composed_definitions(engine, project)
+            declarations = DeclarationEdits(cast(Any, view), project)
+            held = selection_mod.edited_paths(result.proposals, edits)
+
+            def model_of(finding: drift_mod.DriftFinding) -> str:
+                table = (finding.identifier or "").rsplit(".", 1)[-1]
+                placed = declarations.resolve(table)
+                return placed.model if isinstance(placed, Placed) else table.lower()
+
+            before, answered = selection_mod.project_overlap(
+                lambda findings, at: reconcile_mod.build(
+                    findings,
+                    snap,
+                    cache,
+                    at,
+                    pii_overrides=pii_override_paths(engine.config.pii_overrides),
+                    placement=project,
+                    definitions=definitions,
+                )[:2],
+                view,
+                edits if result.plan_id is not None else [],
+                [f for f in chosen if f.finding_id in held],
+                in_project,
+                model_of,
+            )
+            would_edit.update(before)
+            also.update({i: str(result.plan_id) for i in answered})
+            for finding in leads:
+                would_edit[finding.finding_id].update(
+                    declarations.declared_in(str(finding.identifier))
+                )
+
+    if source is not None and result.semantic_plan_id is not None:
+        selected = [f for f in chosen if source.handles_finding(f)]
+        try:
+            before, answered = selection_mod.layer_overlap(
+                lambda wanted: source.schema_reconcile(wanted)[:2],
+                selected,
+                in_layer,
+                source.schema_reconcile(selected)[1],
+            )
+        except (DexError, OSError, ValueError) as exc:
+            result.warnings.append(
+                "whether the semantic findings outside the selection need the same "
+                f"edits was not checked: {exc}"
+            )
+        else:
+            would_edit.update(before)
+            also.update(dict.fromkeys(answered, result.semantic_plan_id))
+        # A reference the layer's plan removes is a finding of its own.
+        references = [
+            reconcile_mod._advisory(f) for f in in_project if f.axis == "semantic"
+        ]
+        _link_covered_advisories(
+            references,
+            [p for p in result.proposals if p.plan_id == result.semantic_plan_id],
+            result.semantic_plan_id,
+            "semantic",
+        )
+        also.update(
+            {
+                i: result.semantic_plan_id
+                for p in references
+                if p.plan_id is not None
+                for i in p.finding_ids
+            }
+        )
+    return would_edit, also
 
 
 def _reconcile_orchestration(
     engine: DexEngine,
     snap: snapshot_mod.Snapshot,
     findings: list[drift_mod.DriftFinding],
-    drift_class: str | None,
+    intent: str,
     result: ReconcileResult,
-) -> None:
+    left_out: list[drift_mod.DriftFinding] | None = None,
+) -> dict[str, str]:
     """The schedule's stale entries re-derived as a plan of their own (#1736).
 
     The derivation is read again rather than taken from the report, since a
@@ -3028,16 +4207,23 @@ def _reconcile_orchestration(
     partitioning is metadata). Only the entries Dex wrote move: every hand
     edit is kept as written and proposed as advisory, as is a ``defs.yaml``
     change, which the derivation does not write.
+
+    The schedule is derived as a whole, so a plan for one stale entry re-derives
+    them all: returned are the ``left_out`` findings a plan here answers anyway,
+    each with that plan (#2048).
     """
 
     from ..transform.commands import _make_plan
     from ..transform.plans import EditKind, EditOp, PlanEdit
+    from .advisory_codes import AdvisoryCode
     from .orchestration_drift import orchestration_drift
     from .reconcile import Proposal
 
     proposals: list[Proposal] = []
     for finding in findings:
+        code = AdvisoryCode.SCHEDULE_UNDECIDED
         if finding.code == "orchestration_stale":
+            code = AdvisoryCode.SCHEDULE_NOT_DERIVED
             action = (
                 f"re-derive the schedule entry for {finding.identifier} from the "
                 "declarations and the catalog"
@@ -3050,11 +4236,13 @@ def _reconcile_orchestration(
                 "differ), never remove it, which reads as a hand removal"
             )
         elif finding.code == "deadline_at_risk" and finding.data.get("proposed_lead"):
+            code = AdvisoryCode.SCHEDULE_NOT_DERIVED
             action = (
                 f"give model {finding.identifier}'s deadline its own lead, "
                 f"{finding.data['proposed_lead']}, so its trigger moves earlier"
             )
         elif finding.code == "deadline_at_risk":
+            code = AdvisoryCode.DEADLINE_UNDECIDED
             action = (
                 f"model {finding.identifier}'s deadline cannot be met by moving its "
                 f"trigger: revisit "
@@ -3062,6 +4250,7 @@ def _reconcile_orchestration(
                 "or make its run faster"
             )
         elif finding.code == "deadline_unchecked":
+            code = AdvisoryCode.MEASUREMENT_MISSING
             action = (
                 f"hold model {finding.identifier}'s deadline to its runs once "
                 "Dagster's run history can be read and holds five or more of them"
@@ -3069,19 +4258,28 @@ def _reconcile_orchestration(
         else:
             action = f"review {finding.identifier}, which changed since the snapshot"
         proposals.append(
-            Proposal(
+            Proposal.advisory(
+                code=code,
                 axis=finding.axis,
-                kind="advisory",
                 finding_code=finding.code,
                 identifier=finding.identifier,
                 action=action,
                 finding=finding,
             )
         )
-    lead_plan = _reconcile_leads(engine, proposals, drift_class, result)
+    lead_plan = _reconcile_leads(engine, proposals, intent, result)
     stale = [p for p in proposals if p.finding_code == "orchestration_stale"]
-    drift = orchestration_drift(engine, snap) if stale else None
+    others = [f for f in left_out or () if f.code == "orchestration_stale"]
+    also: dict[str, str] = {}
+    drift = (
+        orchestration_drift(engine, snap)
+        if stale or (others and lead_plan is not None)
+        else None
+    )
     comparison = drift.comparison if drift is not None else None
+    if lead_plan is not None and others:
+        written = _repaired_by(engine, lead_plan, comparison)
+        also = {f.finding_id: lead_plan for f in others if f.identifier in written}
     if lead_plan is not None and stale:
         # The lead plan derives the whole schedule again, and a second plan on
         # the same file would conflict with it. It reads what Dex wrote from
@@ -3091,9 +4289,7 @@ def _reconcile_orchestration(
         repaired = _repaired_by(engine, lead_plan, comparison)
         for proposal in stale:
             if proposal.identifier in repaired:
-                proposal.kind = "mechanical"
-                proposal.plan_id = lead_plan
-                proposal.paths = [comparison.path]  # type: ignore[union-attr]
+                proposal.planned(lead_plan, [comparison.path])  # type: ignore[union-attr]
             else:
                 result.warnings.append(
                     f"the schedule entry for {proposal.identifier} is stale, and "
@@ -3114,9 +4310,6 @@ def _reconcile_orchestration(
             f"{comparison.unwritten}"
         )
     elif stale and comparison is not None and comparison.text is not None:
-        intent = (
-            f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
-        )
         edit = PlanEdit(
             path=comparison.path,
             kind=EditKind.ORCHESTRATION_YML,
@@ -3157,10 +4350,14 @@ def _reconcile_orchestration(
                 still = {row["name"] for row in comparison.stale}
                 for proposal in stale:
                     if proposal.identifier in still:
-                        proposal.kind = "mechanical"
-                        proposal.paths = [comparison.path]
-                        proposal.plan_id = planned.plan_id
+                        proposal.planned(planned.plan_id, [comparison.path])
+                also = {
+                    f.finding_id: planned.plan_id
+                    for f in others
+                    if f.identifier in still
+                }
     result.proposals = _mechanical_first([*result.proposals, *proposals])
+    return also
 
 
 def _pin_compared(
@@ -3270,7 +4467,7 @@ def _lead_columns(
 def _reconcile_leads(
     engine: DexEngine,
     proposals: list[Any],
-    drift_class: str | None,
+    intent: str,
     result: ReconcileResult,
 ) -> str | None:
     """Each proposed lead (#1734) as the deadline's own ``lead``, declared on
@@ -3280,6 +4477,7 @@ def _reconcile_leads(
     from ..semantic_declarations import ColumnDeclaration
     from ..transform import commands as transform_commands
     from ..transform.drafting import read_declared
+    from .advisory_codes import AdvisoryCode
     from .orchestration_drift import deadline_columns
 
     wanted = [
@@ -3339,13 +4537,10 @@ def _reconcile_leads(
         planned.append(proposal)
     if not declarations:
         return None
-    intent = (
-        f"maintain reconcile {drift_class}: deadline leads"
-        if drift_class
-        else "maintain reconcile: deadline leads"
-    )
     try:
-        plan = transform_commands.plan(engine, intent, declarations=declarations)
+        plan = transform_commands.plan(
+            engine, f"{intent}: deadline leads", declarations=declarations
+        )
     except (DexError, ValueError) as exc:
         result.warnings.append(
             f"the proposed deadline leads were refused, so no plan is stored: {exc}"
@@ -3381,6 +4576,8 @@ def _reconcile_leads(
         if row.get("model") is not None
     }
     for proposal in planned:
+        # The plan declares the lead whether or not the trigger moves with it.
+        proposal.edited = {path: list(proposal.finding_ids) for path in paths}
         row = entries.get(proposal.identifier) or {}
         moved = row.get("status") in ("changed", "added") and row.get(
             "cron"
@@ -3395,10 +4592,9 @@ def _reconcile_leads(
                 f"; plan {plan.plan_id} declares the lead, but {why}: write the "
                 "entry's cron by hand, or hand the entry back to Dex"
             )
+            proposal.recode(AdvisoryCode.SCHEDULE_UNDECIDED)
             continue
-        proposal.kind = "mechanical"
-        proposal.plan_id = plan.plan_id
-        proposal.paths = paths
+        proposal.planned(plan.plan_id, paths)
     return plan.plan_id
 
 
@@ -3406,7 +4602,7 @@ def _reconcile_semantic(
     engine: DexEngine,
     source,
     findings: list[drift_mod.DriftFinding],
-    drift_class: str | None,
+    intent: str,
     result: ReconcileResult,
 ) -> None:
     """The vendor's own proposals, its edits planned through its authoring route.
@@ -3419,6 +4615,7 @@ def _reconcile_semantic(
     """
 
     from ..transform import native_semantic
+    from .advisory_codes import AdvisoryCode
 
     try:
         proposals, edits, warnings = source.schema_reconcile(findings)
@@ -3430,9 +4627,6 @@ def _reconcile_semantic(
     result.warnings.extend(warnings)
     if edits:
         vendor = native_semantic.configured_vendor(engine)
-        intent = (
-            f"maintain reconcile {drift_class}" if drift_class else "maintain reconcile"
-        )
         try:
             planned = native_semantic.semantic_native(
                 engine, vendor, intent, edits, mode="update"
@@ -3444,8 +4638,7 @@ def _reconcile_semantic(
             )
             for proposal in proposals:
                 if proposal.kind == "mechanical":
-                    proposal.kind = "advisory"
-                    proposal.paths = []
+                    proposal.demote(AdvisoryCode.SEMANTIC_PLAN_REFUSED)
         else:
             result.diffs = [*result.diffs, *planned.diffs]
             # The plan re-reads the layer, so its notes repeat what the report
@@ -3479,6 +4672,8 @@ def _link_covered_advisories(
     manual action. Uncovered advisories, including those held back by guards or
     refused plans, keep their original advice.
     """
+
+    from .advisory_codes import AdvisoryCode
 
     mechanical_proposals = [p for p in semantic_proposals if p.kind == "mechanical"]
     if not mechanical_proposals:
@@ -3643,6 +4838,7 @@ def _link_covered_advisories(
 
         if matched_file is not None:
             proposal.plan_id = plan_id
+            proposal.recode(AdvisoryCode.COVERED_BY_PLAN)
             if matched_file not in proposal.paths:
                 proposal.paths.append(matched_file)
             proposal.action = (
@@ -3660,10 +4856,19 @@ def _mechanical_first(proposals):
 def cmd_reconcile(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     drift_class = getattr(args, "drift_class", None)
     try:
-        result = reconcile(engine, drift_class)
+        result = reconcile(
+            engine,
+            drift_class,
+            findings=getattr(args, "findings", None),
+            relations=getattr(args, "relations", None),
+            renames=getattr(args, "renames", None),
+        )
     except (NoBaselineError, BaselineUnreadableError, ProjectError) as exc:
         return env.error_for(exc)
     if not result.proposals:
+        if result.selection is not None:
+            hint = "the selected findings call for no edit and no decision of their own"
+            return to_envelope(result, hints={"hint": hint})
         scope = f" for the '{drift_class}' axis" if drift_class else ""
         return to_envelope(result, hints={"hint": f"no drift{scope} to reconcile"})
     plan_ids = [
@@ -3699,6 +4904,7 @@ def _detect_free_axis(
     noter=None,
     *,
     include_elementary: bool = False,
+    result_mode: ResultMode | None = None,
 ) -> DriftResult:
     """One metadata-only detector: free on every connector, so no handshake.
     The cost stamp still reflects the connector's paradigm for the caller.
@@ -3708,11 +4914,13 @@ def _detect_free_axis(
     one that checked and found nothing, and the two mean opposite things.
     """
 
+    mode = engine.resolve_result_mode(result_mode)
+    values_free = mode is ResultMode.VALUES_FREE
     store = _maintain_store(engine)
-    snap = _require_baseline(store)
+    snap, baseline_values, warnings = _baseline_in(store, values_free)
 
     adapter = engine._adapter(f"maintain {axis}")
-    current = snapshot_mod.warehouse_from_metadata(adapter).datasets
+    current, _ = _live_datasets(adapter, values_free)
     cost = command_args.preflight_cost(adapter)
     connector = adapter.name
 
@@ -3728,6 +4936,8 @@ def _detect_free_axis(
     current = left.datasets(current)
     checked = left.snapshot(snap)
     findings = left.findings(detector(current, checked, scope))
+    if values_free:
+        findings = withheld_mod.withhold_findings(findings)
     drift_mod.annotate_impacts(findings, checked)
     ranked = drift_mod.rank_findings(findings)
 
@@ -3735,15 +4945,17 @@ def _detect_free_axis(
         store, snap, connector, {axis: (ranked, scope_names)}, left=left
     )
     result = _drift_result(
+        engine,
         by_axis,
         checked,
         store,
-        warnings=_baseline_warnings(
-            store, checked, engine.config.profile_freshness_hours
-        )
+        warnings=warnings
+        + _baseline_warnings(store, checked, engine.config.profile_freshness_hours)
         + (noter(current, checked, scope) if noter is not None else []),
     )
     result.cost = cost
+    result.baseline_values = baseline_values
+    result.result_mode = mode
     return _left_out(result, left, f"maintain {axis}")
 
 
@@ -3763,6 +4975,17 @@ def _left_out(
     if left:
         result.notes.append(left.note(command))
     return result
+
+
+def _left_out_of_ask(
+    request: ConfirmationRequest, left: package_mod.LeftOut, command: str
+) -> None:
+    """The cost ask's copy of :func:`_left_out`: the ``excluded`` block in the
+    shape the result reports it, and the note where something was left out."""
+
+    request.data["excluded"] = left.excluded().model_dump(mode="json")
+    if left:
+        request.data["notes"] = [*request.data.get("notes", []), left.note(command)]
 
 
 def _drift_envelope(result: DriftResult) -> env.Envelope:
@@ -3839,27 +5062,115 @@ def _record_axes(
     return current
 
 
+def _grain_looked(
+    plan: drift_mod.GrainPlan, scope_names: list[str]
+) -> set[tuple[str, str]]:
+    """What an unscoped grain run judged in full, as the ``(code, identifier)``
+    pairs an acknowledgement can name (#646)."""
+
+    if scope_names:
+        return set()
+    looked = {
+        (DriftCode.MOSTLY_NULL_COLUMN.value, dataset.identifier.lower())
+        for dataset, _columns, _rows in plan.null_checks or []
+    }
+    measured: dict[str, bool] = {}
+    for check in plan.declared_join_checks or []:
+        source = check.relationship.from_dataset.lower()
+        fraction = (check.measured_by or check.relationship).orphan_fraction
+        measured[source] = measured.get(source, True) and fraction is not None
+    looked.update(
+        (DriftCode.DECLARED_JOIN_ORPHANS.value, source)
+        for source, complete in measured.items()
+        if complete
+    )
+    return looked
+
+
+def _verify_looked(
+    join_coverage: list[dict] | None, rows_status: Mapping[str, Any]
+) -> set[tuple[str, str]]:
+    """The same for an unscoped ``maintain verify``: the models with every join
+    judged, and those whose rows were compared."""
+
+    looked = {
+        (code.value, model.lower())
+        for model, (status, _reason) in rows_status.items()
+        if status == "measured"
+        for code in (DriftCode.ROW_LOSS, DriftCode.ROW_FANOUT)
+    }
+    judged: dict[str, bool] = {}
+    for record in join_coverage or []:
+        model = str(record["model"]).lower()
+        judged[model] = judged.get(model, True) and record["status"] != "unchecked"
+    looked.update(
+        (code.value, model)
+        for model, complete in judged.items()
+        if complete
+        for code in (DriftCode.JOIN_ZERO_OVERLAP, DriftCode.JOIN_ORPHANS)
+    )
+    return looked
+
+
 def _drift_result(
+    engine: DexEngine,
     by_axis: dict[str, drift_mod.AxisResult],
     snap: snapshot_mod.Snapshot,
     store: MaintainStore,
     *,
     warnings: list[str],
+    transform: TransformLayer | None = None,
+    looked: Collection[tuple[str, str]] = (),
 ) -> DriftResult:
-    return DriftResult(
-        findings=drift_mod.rank_findings(
+    """The report, with acknowledged findings taken out of it (#646).
+
+    ``.dex/drift.json`` keeps them: it holds what was detected, and which of it
+    is acknowledged is read from the config each time."""
+
+    settings = engine.config.maintain
+    applied = ack_mod.apply(
+        drift_mod.rank_findings(
             [finding for result in by_axis.values() for finding in result.findings]
         ),
-        by_axis=by_axis,
+        settings,
+    )
+    reported = {
+        axis: result.model_copy(
+            update={
+                "findings": [
+                    f for f in result.findings if f.finding_id not in applied.ids
+                ]
+            }
+        )
+        for axis, result in by_axis.items()
+    }
+    configuration = provenance_mod.compare_configuration(
+        snap.configuration, provenance_mod.configuration_stamp(engine)
+    )
+    return DriftResult(
+        findings=applied.findings,
+        by_axis=reported,
+        acknowledged=applied.acknowledged,
+        acknowledgements_not_applied=applied.not_applied,
+        notes=ack_mod.unmatched_notes(applied, settings, looked=looked),
         snapshot_created_at=snap.created_at,
         warehouse_from=snap.warehouse_from,
         drift_path=store.locator(Document.DRIFT),
-        warnings=warnings,
+        revision=provenance_mod.compare_revision(
+            snap.revision, provenance_mod.read_revision(engine, transform)
+        ),
+        configuration=configuration,
+        warnings=applied.warnings()
+        + warnings
+        + provenance_mod.configuration_warnings(configuration),
     )
 
 
 def _grain_baseline_warnings(snap: snapshot_mod.Snapshot) -> list[str]:
-    if snap.warehouse_from != "metadata":
+    if snap.warehouse_from != "metadata" or any(
+        d.candidate_keys or d.grain for d in snap.warehouse.datasets
+    ):
+        # A relation advanced from a profile has keys on a baseline pinned without.
         return []
     return [
         "the baseline is metadata-only, so the grain and cardinality axes have "
@@ -3917,7 +5228,13 @@ def _cache_age_warnings(
     if age_hours <= freshness_hours:
         return []
     return [
-        "this baseline's warehouse side was pinned from an exploration cache "
+        "this baseline's warehouse side"
+        + (
+            f", but for {len(snap.advanced)} relation(s) advanced on their own,"
+            if snap.advanced
+            else ""
+        )
+        + " was pinned from an exploration cache "
         f"captured {age_hours:.0f}h ago ({snap.cache_updated_at}), beyond the "
         f"{freshness_hours:g}h freshness window; anything created or changed in "
         "the warehouse since then is not in it and will report as drift. Run "
@@ -3925,7 +5242,20 @@ def _cache_age_warnings(
     ]
 
 
-def _layer_notes(*layers: object) -> list[str]:
+def _authored_notes(notes: list[str], values_free: bool) -> list[str]:
+    """``notes`` a project or semantic reader wrote, or in values-free mode the
+    count of them: a note can quote the file it is about, and leaving it out in
+    silence would read as everything having been checked."""
+
+    if not values_free or not notes:
+        return notes
+    return [
+        f"{len(notes)} note(s) from the project's own readers, which can say what "
+        f"was not checked: {_DETAIL_WITHHELD}"
+    ]
+
+
+def _layer_notes(*layers: object, values_free: bool = False) -> list[str]:
     """What the project format said it could not supply, from every layer read.
 
     Both sides are collected, baseline and freshly read, because the two payload
@@ -3947,7 +5277,7 @@ def _layer_notes(*layers: object) -> list[str]:
         for note in getattr(layer, "notes", None) or []:
             if note not in seen:
                 seen.append(note)
-    return seen
+    return _authored_notes(seen, values_free)
 
 
 def _adapter_notes(adapter, identifiers: list[str]) -> list[str]:

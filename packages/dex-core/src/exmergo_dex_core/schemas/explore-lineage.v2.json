@@ -155,6 +155,45 @@
     "full": {
       "type": "boolean"
     },
+    "warning_codes": {
+      "type": "array",
+      "description": "One record per lineage warning in order. CLI notices may precede these warnings. Older producers may omit the field.",
+      "items": {
+        "type": "object",
+        "required": [
+          "code",
+          "leaves_out"
+        ],
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "enum": [
+                  "selector_unmatched",
+                  "plan_files_unplaced",
+                  "manifest_stale",
+                  "column_entries_unreadable",
+                  "semantic_model_entries_unreadable",
+                  "metric_inputs_unplaced"
+                ]
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Present when the warning states a count."
+          },
+          "leaves_out": {
+            "type": "boolean",
+            "description": "True when the graph may lack current project information. Check cap counters separately."
+          }
+        }
+      }
+    },
     "notes": {
       "type": "array",
       "items": {
@@ -437,6 +476,27 @@
                         ]
                       }
                     ]
+                  },
+                  "thresholds": {
+                    "description": "Applicable non-default dbt settings in warn_if, error_if order. Warning tests ignore error_if. Defaults give an empty array. Unit and freshness checks use null. Expressions are never included.",
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "uniqueItems": true,
+                    "items": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "warn_if",
+                            "error_if"
+                          ]
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ]
+                    }
                   }
                 },
                 "allOf": [
@@ -473,6 +533,44 @@
                     "then": {
                       "properties": {
                         "severity": {
+                          "type": "null"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "generic",
+                            "singular"
+                          ]
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "thresholds": {
+                          "type": "array"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "unit",
+                            "freshness"
+                          ]
+                        }
+                      }
+                    },
+                    "then": {
+                      "properties": {
+                        "thresholds": {
                           "type": "null"
                         }
                       }
