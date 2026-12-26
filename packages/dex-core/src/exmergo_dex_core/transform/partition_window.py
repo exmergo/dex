@@ -1912,20 +1912,18 @@ def time_column_type(
     if yaml_type:
         return yaml_type, "its YAML data_type"
     sql = files.get(path) or ""
-    projection = _projection(sql, column)
-    if projection is not None:
-        from sqlglot import exp
-
-        inner = projection.this if isinstance(projection, exp.Alias) else projection
-        if isinstance(inner, (exp.Cast, exp.TryCast)) and inner.to is not None:
-            return inner.to.sql(dialect="duckdb"), "the cast in its SQL"
+    traced = _trace_column_origin(sql, column)
+    if traced is not None and traced[0] == "cast":
+        return traced[1], "the cast in its SQL"
     if cache is not None:
-        found = _cached_type(cache, base, column)
+        model_paths = _model_paths(files)
+        # A model with config(alias=...) is profiled under its alias, not
+        # the name the model writes (#2017).
+        own_relation = _alias_of_model(files, model_paths, base) or base
+        found = _cached_type(cache, own_relation, column)
         if found:
             return found, "the exploration cache's profile of the model"
-        if projection is not None:
-            from sqlglot import exp
-
+        if traced is not None and traced[0] == "input":
             from .test_scaffold import (
                 _cached_relation,
                 _declared_source_relations,
@@ -1933,30 +1931,221 @@ def time_column_type(
                 _source_key,
             )
 
-            inner = projection.this if isinstance(projection, exp.Alias) else projection
+            _, origin_name, input_column = traced
             inputs = _find_inputs(sql)
-            if isinstance(inner, exp.Column) and len(inputs) == 1:
+            matched = next(
+                (
+                    i
+                    for i in inputs
+                    if i.name.lower()
+                    in (origin_name.lower(), origin_name.rsplit(".", 1)[-1].lower())
+                ),
+                None,
+            )
+            if matched is not None:
                 # A source() is profiled under the relation its YAML
                 # declares (schema, identifier), which can differ from the
                 # table name the model writes (#1908). Resolve it the way
                 # the unit test scaffold does, keeping the bare-name lookup
                 # where the declared relation was never cached.
-                relation = inputs[0].name
-                if inputs[0].literal.startswith("source("):
+                relation = matched.name
+                if matched.literal.startswith("source("):
                     declared = _declared_source_relations(files)
                     known = [
                         d.identifier for d in getattr(cache, "datasets", None) or []
                     ]
                     relation = (
-                        _cached_relation(
-                            declared.get(_source_key(inputs[0]), ""), known
-                        )
+                        _cached_relation(declared.get(_source_key(matched), ""), known)
                         or relation
                     )
-                found = _cached_type(cache, relation, inner.name)
+                elif matched.literal.startswith("ref("):
+                    relation = (
+                        _alias_of_model(files, model_paths, matched.name)
+                        or matched.name
+                    )
+                found = _cached_type(cache, relation, input_column)
                 if found:
                     return found, f"the exploration cache's profile of {relation}"
     return None, ""
+
+
+def _model_paths(files: Mapping[str, str]) -> list[str]:
+    """The directories holding the model's SQL files, as ``drafting``'s
+    alias lookup expects its model roots."""
+
+    return sorted(
+        {
+            PurePosixPath(p).parent.as_posix()
+            for p in files
+            if isinstance(p, str) and p.endswith(".sql")
+        }
+    )
+
+
+def _alias_of_model(
+    files: Mapping[str, str], model_paths: list[str], name: str
+) -> str | None:
+    """The ``config(alias=...)``/YAML alias of ``name``, or ``None``."""
+
+    from .drafting import _alias_of_model as resolve
+
+    return resolve(files, model_paths, name)
+
+
+def _trace_column_origin(
+    sql: str, column: str
+) -> tuple[str, str, str] | tuple[str, str] | tuple[str] | None:
+    """Where ``column`` comes from in the model's full build, traced through
+    CTEs and subqueries the way :func:`_output_origin` traces an output
+    column: ``("cast", type)`` for a cast anywhere on the path,
+    ``("input", relation, input_column)`` for a bare column read from one
+    input, ``("computed",)`` for a column whose value the model computes,
+    and ``None`` when the shape cannot be placed."""
+
+    import sqlglot
+    from sqlglot import exp
+
+    from .row_attribution import naming_resolver, render_model_sql
+    from .test_scaffold import _incremental_variants
+
+    variants = _incremental_variants(sql)
+    program = variants.full if variants is not None else sql
+    try:
+        parsed = sqlglot.parse_one(
+            render_model_sql(program, naming_resolver), read="duckdb"
+        )
+    except Exception:
+        return None
+    while isinstance(parsed, exp.Subquery):
+        parsed = parsed.this
+    if not isinstance(parsed, exp.Select):
+        return None
+    try:
+        return _trace_column_in(parsed, {}, column)
+    except Exception:
+        return None
+
+
+def _trace_column_in(
+    query: Any,
+    env: dict[str, Any],
+    name: str,
+    position: int | None = None,
+    *,
+    after: int | None = None,
+) -> tuple[str, str, str] | tuple[str, str] | tuple[str] | None:
+    """Trace one output column of ``query``: a cast wins wherever it sits
+    on the path, a bare column traces to the input it was read from."""
+
+    from sqlglot import exp
+
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if not isinstance(query, exp.Select):
+        return None
+    # A cast names its type whatever the FROM holds, so sources that cannot be
+    # placed only stop a bare column or a ``*`` from being traced on.
+    scope = _scope_sources(query, env)
+    sources = scope[1] if scope is not None else None
+    target = name.lower()
+
+    def trace_projection(projection: Any):
+        inner = projection.this if isinstance(projection, exp.Alias) else projection
+        while isinstance(inner, exp.Paren):
+            inner = inner.this
+        if isinstance(inner, (exp.Cast, exp.TryCast)) and inner.to is not None:
+            return ("cast", inner.to.sql(dialect="duckdb"))
+        if not isinstance(inner, exp.Column):
+            return ("computed",)
+        if sources is None:
+            return None
+        qualifier = (inner.table or "").lower()
+        if qualifier:
+            if qualifier not in sources:
+                return None
+            source = sources[qualifier]
+        elif len(sources) == 1:
+            source = next(iter(sources.values()))
+        else:
+            return None
+        return _trace_column_from_source(source, inner.name)
+
+    if position is not None or after is not None:
+        projections = list(query.expressions)
+        if any(
+            isinstance(p, exp.Star)
+            or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+            for p in projections
+        ):
+            return None
+        if position is None:
+            # ``after``: the projections before it were renamed by a column
+            # list, so only the rest can still output this name.
+            named = [
+                p
+                for p in (projections[after:] if after is not None else projections)
+                if (p.alias_or_name or "").lower() == target
+            ]
+            if len(named) != 1:
+                return ("computed",) if not named else None
+            return trace_projection(named[0])
+        if position >= len(projections):
+            return None
+        return trace_projection(projections[position])
+
+    for projection in query.expressions:
+        if isinstance(projection, exp.Star) or (
+            isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star)
+        ):
+            continue
+        if (projection.alias_or_name or "").lower() == target:
+            return trace_projection(projection)
+    if sources is None:
+        return None
+    passing: list[Any] = []
+    for projection in query.expressions:
+        if isinstance(projection, exp.Star):
+            star, modifiers = projection, projection
+        elif isinstance(projection, exp.Column) and isinstance(
+            projection.this, exp.Star
+        ):
+            star, modifiers = projection, projection.this
+        else:
+            continue
+        if not _star_keeps(modifiers, target):
+            excluded = modifiers.args.get("except_") or modifiers.args.get("except")
+            if any(
+                (getattr(e, "name", "") or "").lower() == target for e in excluded or []
+            ):
+                continue  # excluded: this star does not output it
+            return ("computed",)  # replaced or renamed onto the column
+        qualifier = (star.table or "").lower() if isinstance(star, exp.Column) else ""
+        if qualifier and qualifier not in sources:
+            return None
+        over = [sources[qualifier]] if qualifier else list(sources.values())
+        if len(over) != 1:
+            return None  # which of the joined sources holds it is the warehouse's
+        passing.append(over[0])
+    if len(passing) == 1:
+        return _trace_column_from_source(passing[0], target)
+    return ("computed",) if not passing else None
+
+
+def _trace_column_from_source(
+    source: Any, name: str
+) -> tuple[str, str, str] | tuple[str, str] | tuple[str] | None:
+    """Trace ``name`` from a source of a SELECT: an input relation by its
+    name, or a CTE/subquery by its own outputs, honouring a renamed
+    column list."""
+
+    if isinstance(source, str):
+        return ("input", source, name)
+    query, env, renamed = source
+    if not renamed:
+        return _trace_column_in(query, env, name)
+    if name.lower() in renamed:
+        return _trace_column_in(query, env, name, renamed.index(name.lower()))
+    return _trace_column_in(query, env, name, after=len(renamed))
 
 
 def _yaml_data_type(
