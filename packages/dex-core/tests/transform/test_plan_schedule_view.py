@@ -1203,6 +1203,50 @@ def test_a_source_outside_the_allowlist_is_never_read_and_one_inside_is():
     assert adapter.asked == ["proj.raw.orders"]
 
 
+def test_a_bare_allowlist_dataset_takes_the_environment_project(monkeypatch):
+    # datasets: [raw] with no bigquery.project: the bare entry is qualified
+    # with the project in the environment, read without opening a connection,
+    # so the probe in raw is priced and the one in another dataset is not
+    # (#1849).
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "proj")
+    monkeypatch.delenv("GCLOUD_PROJECT", raising=False)
+    adapter = _Adapter(
+        {"proj.raw.orders": (1, "table"), "proj.other.items": (1, "table")}
+    )
+    report, _ = _price(
+        _engine("bigquery", prod="analytics", datasets=["raw"]),
+        _observed(**{"shop.orders": "scan", "shop.items": "scan"}),
+        adapter,
+        {"shop.orders": "proj.raw.orders", "shop.items": "proj.other.items"},
+    )
+    costs = _costs(report)
+    assert costs["shop.orders"]["status"] == "estimated"
+    assert costs["shop.items"]["reason"] == "outside_allowlist"
+    assert adapter.asked == ["proj.raw.orders"]
+
+
+def test_a_bare_allowlist_dataset_is_not_priced_where_no_project_resolves(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core import connect
+
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GCLOUD_PROJECT", raising=False)
+
+    def no_credentials():
+        raise RuntimeError("no ADC")
+
+    monkeypatch.setattr(connect, "_default_credentials", no_credentials)
+    engine = _engine("bigquery", prod="analytics", datasets=["raw"])
+    engine.repo_root = str(tmp_path)
+    # No adapter: the factory _price installs fails the test if a connection
+    # opens, and nothing is read for a dataset that matches no project.
+    report, _ = _price(engine, _observed(**{"shop.orders": "scan"}))
+    cost = _costs(report)["shop.orders"]
+    assert cost["reason"] == "outside_allowlist"
+    assert "no BigQuery project resolves" in cost["detail"]
+
+
 def test_a_catalog_read_that_bills_is_not_made_and_one_that_does_not_is():
     billed = _Adapter({"proj.raw.orders": (1, "table")}, billed=True)
     report, _ = _price(

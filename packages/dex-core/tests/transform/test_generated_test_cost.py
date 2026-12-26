@@ -424,6 +424,108 @@ def test_a_source_is_read_only_inside_the_allowlist(tmp_path: Path):
     assert outside["cost"]["reason"] == test_cost.OUTSIDE_ALLOWLIST
 
 
+def test_a_bare_allowlist_dataset_takes_the_environment_project(
+    tmp_path: Path, monkeypatch
+):
+    # datasets: [raw] with no bigquery.project: the bare entry is qualified
+    # with the project the connection resolves from the environment, so a
+    # source in raw is priced and the same source in another dataset is not
+    # (#1849).
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "proj")
+    monkeypatch.delenv("GCLOUD_PROJECT", raising=False)
+    bare = SimpleNamespace(project=None, datasets=["raw"])
+    assert test_cost.in_allowlist(
+        "bigquery", bare, "proj.raw.orders", repo_root=tmp_path
+    )
+    assert not test_cost.in_allowlist(
+        "bigquery", bare, "proj.other.orders", repo_root=tmp_path
+    )
+    assert not test_cost.in_allowlist(
+        "bigquery", bare, "other.raw.orders", repo_root=tmp_path
+    )
+    sources = {
+        "source.p.raw.orders": {
+            "source_name": "raw",
+            "name": "orders",
+            "database": "proj",
+            "schema": "raw",
+            "identifier": "orders",
+        },
+        "source.p.other.items": {
+            "source_name": "other",
+            "name": "items",
+            "database": "proj",
+            "schema": "other",
+            "identifier": "items",
+        },
+    }
+    adapter = _Adapter(
+        {"proj.raw.orders": (1, 50, "table"), "proj.other.items": (1, 50, "table")}
+    )
+    view = _view(tmp_path, {}, sources)
+    engine = _engine(prod="analytics", datasets=["raw"])
+
+    _price(
+        engine,
+        [inside := _row(reads=[{"relation": "source('raw', 'orders')"}])],
+        adapter,
+        view,
+    )
+    _price(
+        engine,
+        [outside := _row(reads=[{"relation": "source('other', 'items')"}])],
+        adapter,
+        view,
+    )
+
+    assert inside["cost"]["status"] == "estimated"
+    assert outside["cost"]["reason"] == test_cost.OUTSIDE_ALLOWLIST
+    assert adapter.asked == ["proj.raw.orders"]
+
+
+def test_a_bare_allowlist_dataset_matches_no_project_where_none_resolves(
+    tmp_path: Path, monkeypatch
+):
+    from exmergo_dex_core import connect
+
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GCLOUD_PROJECT", raising=False)
+
+    lookups = []
+
+    def no_credentials():
+        lookups.append(1)
+        raise RuntimeError("no ADC")
+
+    monkeypatch.setattr(connect, "_default_credentials", no_credentials)
+    target = SimpleNamespace(project=None, datasets=["raw"])
+
+    inside, refusal = test_cost._allowlist_check(
+        "bigquery", target, "proj.raw.orders", repo_root=tmp_path
+    )
+    # One price resolves the project at most once, however many relations it
+    # checks against the bare entry.
+    checker = test_cost._Allowlist("bigquery", target, repo_root=tmp_path)
+    checker.check("proj.raw.orders")
+    checker.check("proj.raw.items")
+    assert len(lookups) == 2
+
+    assert not inside
+    assert refusal is not None and "no BigQuery project resolves" in refusal
+    # Never an arbitrary project, and never a relation naming no project.
+    assert not test_cost.in_allowlist(
+        "bigquery", target, "other.raw.orders", repo_root=tmp_path
+    )
+    assert not test_cost.in_allowlist(
+        "bigquery", target, "raw.orders", repo_root=tmp_path
+    )
+    # An entry that names its project still reaches its dataset.
+    qualified = SimpleNamespace(project=None, datasets=["proj.raw"])
+    assert test_cost.in_allowlist(
+        "bigquery", qualified, "proj.raw.orders", repo_root=tmp_path
+    )
+
+
 def test_a_view_has_no_size_and_the_test_is_unknown(tmp_path: Path):
     adapter = _Adapter({"proj.analytics.fct_orders": (None, None, "view")})
     _price(
