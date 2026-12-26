@@ -2108,8 +2108,12 @@ def test_a_taskkill_that_returns_kills_and_reaps_too(monkeypatch):
             return 0
 
     monkeypatch.setattr(olc, "WINDOWS", True)
-    monkeypatch.setattr(olc.subprocess, "run", lambda *a, **k: None)
-    olc._kill_tree(Process())
+    monkeypatch.setattr(
+        olc.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0),
+    )
+    assert olc._kill_tree(Process()) is True
     assert calls == ["kill", "wait"]
 
 
@@ -2526,3 +2530,132 @@ def test_a_component_in_defs_yaml_is_found_as_before(tmp_path):
         f"src/{ROOT_MODULE}/defs/analytics/defs.yaml"
     ]
     assert olc._holds_component(location, DEX_COMPONENT_TYPE)
+
+
+# --- a graph file's deps, and a cleanup that could not confirm its end (#1840) -------
+
+
+def test_a_deps_field_that_is_not_a_list_makes_the_graph_file_unreadable(
+    tmp_path, monkeypatch, load
+):
+    """`deps: false` read as `or []` today, so an asset with no dependencies
+    agreed with an index that has none either, and a file the component did
+    not write was compared as a good one."""
+
+    models = {**MODELS, "plain": "select 1 as id\n"}
+    root = _repo(tmp_path, monkeypatch, models)
+    load.graph = _graph(
+        [
+            _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+            _asset("mart", f"model.{PROJECT}.mart", ["stg_a"]),
+            {**_asset("plain", f"model.{PROJECT}.plain", []), "deps": False},
+        ]
+    )
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"] == {
+        "status": "not_checked",
+        "reason_code": "graph_unreadable",
+    }
+
+
+def test_a_missing_or_empty_deps_field_still_reads(tmp_path, monkeypatch, load):
+    models = {**MODELS, "plain": "select 1 as id\n", "other": "select 2 as id\n"}
+    root = _repo(tmp_path, monkeypatch, models)
+    without_deps = {
+        key: value
+        for key, value in _asset("plain", f"model.{PROJECT}.plain", []).items()
+        if key != "deps"
+    }
+    load.graph = _graph(
+        [
+            _asset("stg_a", f"model.{PROJECT}.stg_a", ["shop/orders"]),
+            _asset("mart", f"model.{PROJECT}.mart", ["stg_a"]),
+            without_deps,
+            _asset("other", f"model.{PROJECT}.other", []),
+        ]
+    )
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["graph_check"]["status"] == "agree"
+
+
+class _Child:
+    """The loader process `_kill_tree` stops, as far as it reads one."""
+
+    pid = 4242
+
+
+def test_a_taskkill_that_fails_reports_the_tree_unconfirmed(monkeypatch):
+    monkeypatch.setattr(olc, "WINDOWS", True)
+    monkeypatch.setattr(olc, "_kill_and_reap", lambda process: None)
+    monkeypatch.setattr(
+        olc.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1),
+    )
+    assert olc._kill_tree(_Child()) is False
+
+
+def test_a_taskkill_that_succeeds_reports_the_tree_confirmed(monkeypatch):
+    monkeypatch.setattr(olc, "WINDOWS", True)
+    monkeypatch.setattr(olc, "_kill_and_reap", lambda process: None)
+    monkeypatch.setattr(
+        olc.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0),
+    )
+    assert olc._kill_tree(_Child()) is True
+
+
+def test_a_cap_run_past_whose_cleanup_is_unconfirmed_is_refused_before_a_moved_file(
+    tmp_path, monkeypatch, load
+):
+    """A file the plan edits changing during a load that ran past its cap used
+    to hide the cleanup: the moved-file refusal came first, and nothing said
+    processes may still be running."""
+
+    root = _repo(tmp_path, monkeypatch)
+    model = root / "analytics" / "models" / "mart.sql"
+
+    def timed_out(location, scratch, *, timeout):
+        model.write_text("select 2 as id\n", "utf-8")
+        output = scratch / "load.out"
+        output.write_bytes(b"")
+        return olc.LoadOutcome(
+            returncode=None,
+            timed_out=True,
+            output=output,
+            cleanup_confirmed=False,
+        )
+
+    monkeypatch.setattr(olc, "run_load", timed_out)
+    monkeypatch.setattr(olc, "LOAD_TIMEOUT_SECONDS", 7)
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, MART_EDIT)
+    message = str(raised.value)
+    assert "may still be running" in message
+    assert "changed while the code location was loading" not in message
+
+
+def test_a_cap_run_past_whose_cleanup_is_unconfirmed_says_so(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch)
+
+    def timed_out(location, scratch, *, timeout):
+        output = scratch / "load.out"
+        output.write_bytes(b"")
+        return olc.LoadOutcome(
+            returncode=None,
+            timed_out=True,
+            output=output,
+            cleanup_confirmed=False,
+        )
+
+    monkeypatch.setattr(olc, "run_load", timed_out)
+    monkeypatch.setattr(olc, "LOAD_TIMEOUT_SECONDS", 7)
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(root, MART_EDIT)
+    message = str(raised.value)
+    assert "within the 7s cap" in message
+    assert "may still be running" in message
+    assert "was stopped" not in message

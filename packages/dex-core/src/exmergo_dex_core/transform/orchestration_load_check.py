@@ -228,6 +228,9 @@ class LoadOutcome:
     returncode: int | None
     timed_out: bool
     output: Path
+    #: False where the load ran past its cap and the cleanup could not confirm
+    #: the tree's end, so processes it started may still be running (#1840).
+    cleanup_confirmed: bool = True
 
 
 @dataclass
@@ -692,31 +695,39 @@ def _environment(location: Path, home: Path) -> dict[str, str]:
     return env
 
 
-def _kill_tree(process: subprocess.Popen[bytes]) -> None:
+def _kill_tree(process: subprocess.Popen[bytes]) -> bool:
+    """Stop the loader's process tree. True where its end is confirmed; False
+    where the platform's own killer failed or timed out, so only the direct
+    child was stopped and its descendants may still run (#1840)."""
+
     if WINDOWS:
         system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+        confirmed = True
         try:
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
-                    [
-                        str(system / "taskkill.exe"),
-                        "/F",
-                        "/T",
-                        "/PID",
-                        str(process.pid),
-                    ],
-                    capture_output=True,
-                    timeout=30,
-                    check=False,
-                )
+            completed = subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
+                [
+                    str(system / "taskkill.exe"),
+                    "/F",
+                    "/T",
+                    "/PID",
+                    str(process.pid),
+                ],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            confirmed = completed.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            confirmed = False
         finally:
             _kill_and_reap(process)
-        return
+        return confirmed
     try:
         with contextlib.suppress(OSError):
             os.killpg(process.pid, signal.SIGKILL)
     finally:
         _kill_and_reap(process)
+    return True
 
 
 def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
@@ -757,8 +768,13 @@ def run_load(location: Path, scratch: Path, *, timeout: float) -> LoadOutcome:
         try:
             returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            _kill_tree(process)
-            return LoadOutcome(returncode=None, timed_out=True, output=output)
+            confirmed = _kill_tree(process)
+            return LoadOutcome(
+                returncode=None,
+                timed_out=True,
+                output=output,
+                cleanup_confirmed=confirmed,
+            )
         except BaseException:
             # Interrupted (Ctrl-C, a signal): on POSIX the load sits in a
             # session of its own, so nothing else stops it before the copy
@@ -942,9 +958,17 @@ def component_graph(document: Mapping[str, Any]) -> Any:
         kind = _DBT_KINDS.get(unique_id.split(".", 1)[0])
         if kind is None:
             continue
-        deps = item.get("deps") or []
-        if not isinstance(deps, list):
-            raise GraphFileError("an asset's 'deps' in the graph file is not a list")
+        # Absent reads as no dependencies; present must be a list. `deps: false`
+        # or `deps: 0` is a file the component did not write, and reading it as
+        # an empty list would compare a broken file as a good one (#1840).
+        if "deps" in item:
+            deps = item["deps"]
+            if not isinstance(deps, list):
+                raise GraphFileError(
+                    "an asset's 'deps' in the graph file is not a list"
+                )
+        else:
+            deps = []
         nodes.append(
             GraphNode(
                 unique_id,
@@ -1272,6 +1296,13 @@ _BEFORE_WHY = {
         "(no Dagster project, no Dex component, or an ejected location)"
     ),
     "pre_plan_load_failed": "the code location before the plan does not load",
+    "pre_plan_timed_out": (
+        "the code location before the plan did not load within its cap"
+    ),
+    "pre_plan_timed_out_unconfirmed": (
+        "the code location before the plan did not load within its cap, and "
+        "processes it started may still be running"
+    ),
     "pre_plan_graph_unread": (
         "the load of the code location before the plan wrote no graph file "
         "recording held-out cases"
@@ -1302,7 +1333,16 @@ def pre_plan_cases(
         scratch = copy.root.parent / "s"
         scratch.mkdir()
         outcome = run_load(location, scratch, timeout=LOAD_TIMEOUT_SECONDS)
-        if outcome.timed_out or outcome.returncode != 0:
+        if outcome.timed_out:
+            # The baseline load is not refused on, only noted, so what it left
+            # running has to reach the note: an unconfirmed cleanup is said in
+            # the warning rather than dropped with the timeout (#1840).
+            return None, (
+                "pre_plan_timed_out"
+                if outcome.cleanup_confirmed
+                else "pre_plan_timed_out_unconfirmed"
+            )
+        if outcome.returncode != 0:
             return None, "pre_plan_load_failed"
         graph_path = copy.root / PurePosixPath(schedule_path).parent / GRAPH_FILE
         try:
@@ -1838,13 +1878,23 @@ def check_code_location(
             copy.orchestration_dir, scratch, timeout=LOAD_TIMEOUT_SECONDS
         )
         after = _edited_digests(repo_root, dbt_dir, dbt_edits, orchestration_edits)
-        _refuse_moved(before, after)
+        # A load that ran past its cap is refused before the moved-file check:
+        # the load did not finish, so what it read is not the question, and a
+        # cleanup it could not confirm is the thing the operator has to know.
         if outcome.timed_out:
-            raise CodeLocationLoadError(
+            capped = (
                 f"the code location at {path} did not load within the "
-                f"{LOAD_TIMEOUT_SECONDS:g}s cap `dg check defs` runs under, and was "
-                "stopped; the plan is not stored"
+                f"{LOAD_TIMEOUT_SECONDS:g}s cap `dg check defs` runs under, and "
             )
+            if outcome.cleanup_confirmed:
+                raise CodeLocationLoadError(
+                    f"{capped}was stopped; the plan is not stored"
+                )
+            raise CodeLocationLoadError(
+                f"{capped}the cleanup could not confirm it stopped: processes it "
+                "started may still be running; the plan is not stored"
+            )
+        _refuse_moved(before, after)
         if outcome.returncode != 0:
             reason = read_reason(outcome.output, copy.root)
             raise CodeLocationLoadError(
