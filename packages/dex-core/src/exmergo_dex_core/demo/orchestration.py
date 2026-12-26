@@ -72,8 +72,10 @@ from .project import (
     PROJECT_DIR,
     PROJECT_NAME,
     SHIPMENTS_LAG_SECONDS,
+    name_left,
     project_models,
     project_sources,
+    rollback_paths,
 )
 
 #: The orchestration project, beside the dbt project under the demo's folder.
@@ -331,8 +333,8 @@ def write_orchestration(
     demo's folder, are each claimed with an exclusive ``mkdir`` before anything
     is written: one that already exists (another run made it since the demo
     checked) is refused, never written into. Every folder below them is created
-    exclusively too. A path the rollback could not remove is named in a note
-    on the error raised, which stays the original one."""
+    exclusively too. A path the rollback could not remove is named in the
+    error raised, which stays the original one."""
 
     from .warehouse import DemoTargetExistsError
 
@@ -375,30 +377,15 @@ def write_orchestration(
                 "dex demo could not remove what it had written: "
                 + ", ".join(path.as_posix() for path in left)
             )
+            # In the message too: the envelope reads ``str(exc)`` alone, so
+            # the note on its own never reaches the caller (#1898).
+            name_left(error, left)
         raise
     return made_files, made_dirs
 
 
-def rollback(files: list[Path], directories: list[Path]) -> list[Path]:
-    """Remove what a write made, newest first, and return each path that could
-    not be removed: every other path is still tried."""
-
-    left: list[Path] = []
-    for path in reversed(files):
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            left.append(path)
-    for path in reversed(directories):
-        try:
-            path.rmdir()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            left.append(path)
-    return left
+#: The tracked rollback both demo writers share, in :mod:`.project`.
+rollback = rollback_paths
 
 
 def _dg(install_pending: bool = False) -> Path:

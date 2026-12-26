@@ -502,20 +502,25 @@ def test_a_project_folder_the_rollback_could_not_remove_stays_the_caller_s(
         return real_open(self, mode, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", failing_open)
+    real_unlink = Path.unlink
     for removal_works, expected in ((False, [tmp_path / DEMO_DIR]), (True, [])):
-        real_rmtree = project_module.shutil.rmtree
 
-        def rmtree(path, ignore_errors=False, _works=removal_works, _real=real_rmtree):
-            if _works:
-                _real(path, ignore_errors=ignore_errors)
+        def stuck_unlink(self: Path, *args, _works=removal_works, **kwargs):
+            if not _works and self.name == "dbt_project.yml":
+                raise PermissionError("held open")
+            return real_unlink(self, *args, **kwargs)
 
-        monkeypatch.setattr(project_module.shutil, "rmtree", rmtree)
+        monkeypatch.setattr(Path, "unlink", stuck_unlink)
         made: list[Path] = []
-        with pytest.raises(OSError, match="disk full"):
+        with pytest.raises(OSError, match="disk full") as raised:
             project_module.write_project(tmp_path, project, made)
         assert made == expected
-        monkeypatch.setattr(project_module.shutil, "rmtree", real_rmtree)
-        real_rmtree(tmp_path / DEMO_DIR, ignore_errors=True)
+        if not removal_works:
+            # The path left is named in the error itself (#1898).
+            assert "dbt_project.yml" in str(raised.value)
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        for path in sorted(tmp_path.rglob("*"), reverse=True):
+            path.unlink() if path.is_file() else path.rmdir()
 
 
 @pytest.mark.parametrize("failing", ["defs.yaml", "dagster.yaml"])
@@ -560,16 +565,70 @@ def test_a_folder_another_run_made_inside_the_demo_s_own_is_not_where_it_stops(
 
     real_write = demo_commands.write_project
 
-    def raced(root: Path, project, made=None):
+    def raced(root: Path, project, *args, **kwargs):
         (root / DEMO_DIR).mkdir()
         (root / DEMO_DIR / "theirs.txt").write_text("theirs", encoding="utf-8")
-        return real_write(root, project, made)
+        return real_write(root, project, *args, **kwargs)
 
     monkeypatch.setattr(demo_commands, "write_project", raced)
     payload = _run(["--repo-root", str(tmp_path), "demo"], capsys)
 
     assert payload["status"] == "error"
     assert _tree(tmp_path) == {f"{DEMO_DIR}/theirs.txt": b"theirs"}
+
+
+def test_a_foreign_orchestration_folder_survives_the_demo_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """#1898: another process writes ``demo_project/orchestration/theirs.txt``
+    after this run claimed ``demo_project/``. The orchestration writer refuses
+    that folder, and the outer rollback leaves it and its file, removes
+    everything this run made, and names the folder left in the error. Its
+    pair, the same failure with no foreign folder removing ``demo_project``
+    entirely, is the failure tests above."""
+
+    real_write = demo_commands.write_orchestration
+
+    def raced(root: Path, orchestration):
+        theirs = root / ORCHESTRATION_DIR
+        theirs.mkdir()
+        (theirs / "theirs.txt").write_text("theirs", encoding="utf-8")
+        return real_write(root, orchestration)
+
+    monkeypatch.setattr(demo_commands, "write_orchestration", raced)
+    payload = _run(["--repo-root", str(tmp_path), "demo"], capsys)
+
+    assert payload["status"] == "error"
+    assert _tree(tmp_path) == {f"{ORCHESTRATION_DIR}/theirs.txt": b"theirs"}
+    assert sorted(p.name for p in (tmp_path / DEMO_DIR).iterdir()) == ["orchestration"]
+    assert ORCHESTRATION_DIR in payload["errors"][0]
+
+
+def test_a_file_the_demo_rollback_cannot_remove_is_named_in_the_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """#1898: the rollback cannot remove a file this run made. The CLI returns
+    the original error with that path named in it, and everything else this
+    run made is still removed."""
+
+    def broken():
+        raise RuntimeError("planted: the installed metadata does not read")
+
+    monkeypatch.setattr(demo_commands, "extra_missing", broken)
+    real_unlink = Path.unlink
+
+    def stuck_unlink(self: Path, *args, **kwargs):
+        if self.name == "dex_schedule.yml":
+            raise PermissionError("held open")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", stuck_unlink)
+    payload = _run(["--repo-root", str(tmp_path), "demo"], capsys)
+
+    assert payload["status"] == "error"
+    assert "planted: the installed metadata does not read" in payload["errors"][0]
+    assert "dex_schedule.yml" in payload["errors"][0]
+    assert sorted(_tree(tmp_path)) == [SCHEDULE]
 
 
 # --- the network --------------------------------------------------------------------
