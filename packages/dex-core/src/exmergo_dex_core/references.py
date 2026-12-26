@@ -1999,7 +1999,9 @@ class ReferenceIndex:
                 )
             )
 
-        def columns(block: list[dict[str, Any]], versions: Any) -> None:
+        def columns(
+            block: list[dict[str, Any]], versions: Any, test_versions: Any = None
+        ) -> None:
             for column in block:
                 column_name = column.get("name")
                 if not isinstance(column_name, str):
@@ -2014,10 +2016,16 @@ class ReferenceIndex:
                         node_kinds,
                         package=package,
                         owner=name,
-                        versions=reached,
+                        versions=test_versions(column_name)
+                        if test_versions is not None
+                        else reached,
                     )
 
-        columns(_dicts(entry.get("columns")), lambda c: mv.column_versions(entry, c))
+        columns(
+            _dicts(entry.get("columns")),
+            lambda c: mv.column_versions(entry, c),
+            lambda c: mv.column_versions(entry, c, tests=True),
+        )
         shared = mv.versions_inheriting_tests(entry)
         for test in _tests_of(entry):
             self._scan_test(

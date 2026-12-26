@@ -18,12 +18,13 @@ not read versions at all:
 - A version's columns are the top-level ``columns`` its single
   ``include``/``exclude`` element admits (``include`` defaults to all), followed
   by the version's own column entries. Columns are keyed by name, so a version's
-  entry replaces an inherited one of the same name wholesale.
+  entry replaces an inherited one's properties, but keeps its tests first.
 - ``config`` is dbt's ``deep_merge`` of the top-level and the version's: mappings
   merge key by key, and a *list* written at both levels is concatenated, the
   version's items first.
 - ``description`` is the version's, else the top-level one; tests are the
   version's ``data_tests``/``tests`` when it states any, else the top-level ones.
+  Empty ``tests: []`` inherits; empty ``data_tests: []`` states no tests.
 - Each version is the node ``model.<package>.<name>.v<v>``, labelled
   ``<name>.v<v>`` (:func:`~.dbt_project.manifest_node_label`).
 """
@@ -493,11 +494,18 @@ def effective_entry(
         out["config"] = config
     columns: dict[str, dict[str, Any]] = {}
     for column in inherited_columns(entry, item) + own_columns(item):
-        columns[column["name"]] = copy.deepcopy(column)
+        previous = columns.get(column["name"], {})
+        resolved = copy.deepcopy(column)
+        inherited_tests = previous.get("data_tests", previous.get("tests")) or []
+        if inherited_tests:
+            own_tests = resolved.get("data_tests", resolved.get("tests")) or []
+            resolved.pop("tests", None)
+            resolved["data_tests"] = copy.deepcopy(inherited_tests) + own_tests
+        columns[column["name"]] = resolved
     if columns:
         out["columns"] = list(columns.values())
     for key in ("data_tests", "tests"):
-        if item.get(key) is not None:
+        if item.get(key) is not None and (key == "data_tests" or item[key]):
             out[key] = copy.deepcopy(item[key])
             break
     else:
@@ -522,12 +530,15 @@ def version_items(entry: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     ]
 
 
-def column_versions(entry: Mapping[str, Any], column: str) -> list[str]:
+def column_versions(
+    entry: Mapping[str, Any], column: str, *, tests: bool = False
+) -> list[str]:
     """The versions that take the top-level column entry ``column`` as their own.
 
     A version admits it through its ``include``/``exclude`` element, and loses it
     again where it writes its own entry of that name, which replaces the
-    inherited one wholesale.
+    inherited one's properties. With ``tests=True``, include those versions
+    too, since dbt parses the inherited entry's tests before the own entry's.
     """
 
     out = []
@@ -535,7 +546,7 @@ def column_versions(entry: Mapping[str, Any], column: str) -> list[str]:
         include, exclude, _ = include_exclude(item)
         if not includes(include, exclude, column):
             continue
-        if any(own["name"] == column for own in own_columns(item)):
+        if not tests and any(own["name"] == column for own in own_columns(item)):
             continue
         out.append(label)
     return out
@@ -548,7 +559,7 @@ def versions_inheriting_tests(entry: Mapping[str, Any]) -> list[str]:
     return [
         label
         for label, item in version_items(entry)
-        if item.get("data_tests") is None and item.get("tests") is None
+        if item.get("data_tests") is None and not item.get("tests")
     ]
 
 

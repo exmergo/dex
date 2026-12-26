@@ -110,6 +110,12 @@ node id, its manifest unique id, its file stem (a `defined_in` stem included) an
 its warehouse relation live in one module, `node_ids`; see "Naming a node" in
 [`project.md`](project.md).
 
+A version keeps the tests of every top-level column its include/exclude admits,
+even when it declares its own column of the same name. The inherited tests run
+before its own tests; its own column still supplies the other properties.
+At model level, an empty `tests: []` inherits the model's tests, while an empty
+`data_tests: []` explicitly states no tests, matching dbt's parser.
+
 A seed contributes its header row and never a data row: the header names columns,
 which is what an index is for, and the rows are project data, which never enters
 agent context.
