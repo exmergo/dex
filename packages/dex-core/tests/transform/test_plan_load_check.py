@@ -2408,6 +2408,29 @@ def test_anything_else_is_left_as_it_is(tmp_path):
     assert {p: p.read_text("utf-8") for p in before} == before
 
 
+def test_a_non_boolean_install_deps_is_left_for_the_load_to_refuse(tmp_path):
+    location = tmp_path / "loc"
+    invalid = _defs(
+        location,
+        "invalid",
+        [
+            {
+                "type": DEX_COMPONENT_TYPE,
+                "attributes": {
+                    "project": {"project_dir": "../dbt", "install_deps": 42}
+                },
+            }
+        ],
+    )
+    before = invalid.read_text("utf-8")
+
+    assert olc.skip_package_install(location) == []
+    assert invalid.read_text("utf-8") == before
+    assert yaml.safe_load(invalid.read_text("utf-8"))["attributes"]["project"][
+        "install_deps"
+    ] == 42
+
+
 def test_the_copys_component_installs_no_package_and_the_tree_keeps_its_own(
     tmp_path, monkeypatch, load
 ):
