@@ -212,17 +212,17 @@ class OrchestrationSurface:
         # backstop now: Windows' resolve() still spells an existing folder as
         # it is on disk, should one appear between the listing and here.
         lexical = self.base.joinpath(*parts[len(prefix) :])
+        unresolved = (
+            f"'{rel_path}' cannot be resolved: a symbolic link or a junction "
+            "on the way loops or cannot be read. An orchestration_yml edit "
+            "writes through no link"
+        )
         try:
             base = self.base.resolve()
             repo = self.repo_root.resolve()
-            resolved = lexical.resolve()
         except (OSError, RuntimeError):
             # A link loop: RuntimeError on Python 3.11, OSError after it.
-            raise PlanError(
-                f"'{rel_path}' cannot be resolved: a symbolic link or a junction "
-                "on the way loops or cannot be read. An orchestration_yml edit "
-                "writes through no link"
-            ) from None
+            raise PlanError(unresolved) from None
         spelled = repo.joinpath(*PurePosixPath(self.path).parts)
         # Compared by parts, which compare case-sensitively everywhere: a
         # Windows `Path` compares without case, and there `resolve()` spells
@@ -240,6 +240,12 @@ class OrchestrationSurface:
                 "repository, through a symbolic link or a junction; an "
                 "orchestration_yml edit writes inside the repository only"
             )
+        try:
+            # Below the root checks: a root that links out is refused as one,
+            # whatever the folder there holds.
+            resolved = lexical.resolve()
+        except (OSError, RuntimeError):
+            raise PlanError(unresolved) from None
         try:
             reached = resolved.relative_to(base).as_posix()
         except ValueError:

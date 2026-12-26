@@ -596,16 +596,47 @@ def test_a_link_that_loops_on_the_way_is_refused(tmp_path, at, path):
         surface.contained(path)
 
 
-def test_a_path_that_cannot_be_resolved_is_refused(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fails", ["every_path", "the_edit_only"])
+def test_a_path_that_cannot_be_resolved_is_refused(tmp_path, monkeypatch, fails):
     """Python 3.11's resolve() raises RuntimeError on a link loop, where
     later ones raise OSError: either is a refusal, never raised."""
 
     (tmp_path / DEFS).parent.mkdir(parents=True)
     surface = OrchestrationSurface(repo_root=tmp_path, path=ORCH)
 
+    real = Path.resolve
+
     def loops(self, strict=False):
+        if fails == "the_edit_only" and self != tmp_path / DEFS:
+            return real(self, strict)
         raise RuntimeError(f"Symlink loop from '{self}'")
 
     monkeypatch.setattr(Path, "resolve", loops)
     with pytest.raises(PlanError, match=f"^'{DEFS}' cannot be resolved"):
         surface.contained(DEFS)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_a_root_that_links_out_is_refused_as_one_with_a_loop_behind_it(
+    tmp_path, monkeypatch, kind
+):
+    """The edit's own path is resolved after the root checks, so a file that
+    resolves to a loop in the folder outside does not change the refusal.
+    resolve() raises for that file here on every version, as 3.11's does."""
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _link_out(repo / ORCH, outside, kind)
+    surface = OrchestrationSurface(repo_root=repo, path=ORCH)
+    real = Path.resolve
+
+    def resolve(self, strict=False):
+        if self.name == Path(SCHEDULE).name:
+            raise RuntimeError(f"Symlink loop from '{self}'")
+        return real(self, strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    with pytest.raises(PlanError, match=LINKS["orchestration_root"][1]):
+        surface.contained(SCHEDULE)
