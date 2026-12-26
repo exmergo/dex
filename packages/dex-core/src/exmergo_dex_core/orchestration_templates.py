@@ -388,7 +388,12 @@ def store_backend_problem(backend: str) -> str | None:
     it, or None. What is written there may be a connection string, and with
     it a credential."""
 
-    if _BACKEND_NAME.fullmatch(backend.strip()):
+    selected = backend.strip()
+    if (
+        selected
+        and not _CONNECTION_TEXT.search(selected)
+        and (":" not in selected or _BACKEND_NAME.fullmatch(selected))
+    ):
         return None
     return render_refusal("store_backend_not_a_name")
 
