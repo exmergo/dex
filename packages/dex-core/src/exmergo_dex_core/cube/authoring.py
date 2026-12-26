@@ -410,7 +410,7 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
             # mkstemp creates the file owner-only; the written file keeps the
             # target's mode, or a new file's usual mode under the umask. chmod
             # by path because os.fchmod is missing on Windows before 3.13.
-            os.chmod(temporary, _mode_for(target))
+            temporary.chmod(_mode_for(target))
     except OSError:
         for temporary, _, _ in temporaries:
             with contextlib.suppress(OSError):
