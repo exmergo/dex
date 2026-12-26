@@ -853,7 +853,8 @@ one coverage number.
   names no fact the declaration states (a stale render, or a test of a model or
   column renamed since, which keeps its claim) is listed apart under
   `data.declarations.stale_claims`, and still counts where its kind and column
-  match. Where the declared fact changed, remove the test and declare the fact
+  match. A test reaching an Elementary history test checks no declared fact,
+  whatever its name or claim (any stale claim on it is still listed). Where the declared fact changed, remove the test and declare the fact
   again to render it with a current claim. A test of a renamed model or
   column keeps its claim on purpose, so its history stays with it: leave it as
   it is.

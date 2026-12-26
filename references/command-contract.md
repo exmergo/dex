@@ -1100,7 +1100,9 @@ dex maintain coverage [<names>] [--full] [--mutate [--max-models N] [--target <t
                                      id (tests[].claim), an unclaimed one by kind and column
                                      (matched_by); a claim no declared fact states is listed in
                                      declarations.stale_claims and still counts where its kind
-                                     and column match, so a rename keeps its coverage (#1498).
+                                     and column match, so a rename keeps its coverage (#1498). A
+                                     test reaching an Elementary history test checks no declared
+                                     fact, whatever its name or claim (#1777).
                                      Columns a singular test
                                      reads are columns.referenced_columns (roles: predicate, join,
                                      aggregation, grouping, projection; the tests that read them),
