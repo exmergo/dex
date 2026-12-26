@@ -487,11 +487,11 @@ def _clause_changes(
     """
 
     before = {
-        sql_shape.match_key(p): sql_shape.text(p)
+        sql_shape.match_key(p): sql_shape.text(p, dialect)
         for p in sql_shape.predicates(prior, clause)
     }
     after = {
-        sql_shape.match_key(p): sql_shape.text(p)
+        sql_shape.match_key(p): sql_shape.text(p, dialect)
         for p in sql_shape.predicates(authored, clause)
     }
     removed = [k for k in before if k not in after]
@@ -551,6 +551,7 @@ def _join_changes(
     authored: exp.Select,
     prior_ctes: set[str],
     authored_ctes: set[str],
+    dialect: str,
 ) -> list[_Change]:
     """Join-level changes, matched on the relation rather than on position.
 
@@ -565,12 +566,12 @@ def _join_changes(
     renamed_authored = authored_ctes - prior_ctes
     before = {
         j.key: j
-        for j in sql_shape.joins(prior)
+        for j in sql_shape.joins(prior, dialect)
         if not sql_shape.names_a_cte(j.relation, renamed_prior)
     }
     after = {
         j.key: j
-        for j in sql_shape.joins(authored)
+        for j in sql_shape.joins(authored, dialect)
         if not sql_shape.names_a_cte(j.relation, renamed_authored)
     }
     changes: list[_Change] = []
@@ -680,7 +681,8 @@ def _grain_changes(
             )
         )
 
-    before, after = sql_shape.group_by(prior), sql_shape.group_by(authored)
+    before = sql_shape.group_by(prior, dialect)
+    after = sql_shape.group_by(authored, dialect)
     if sql_shape.group_by_key(prior, dialect) != sql_shape.group_by_key(
         authored, dialect
     ):
@@ -709,6 +711,7 @@ def _source_changes(
     authored: exp.Select,
     prior_ctes: set[str],
     authored_ctes: set[str],
+    dialect: str,
 ) -> list[_Change]:
     """The driving relation swapped for another one.
 
@@ -729,6 +732,7 @@ def _source_changes(
         return []
 
     replacement = after.copy()
+    was, now = sql_shape.text(before, dialect), sql_shape.text(after, dialect)
 
     def mutate(select: exp.Select) -> None:
         clause = select.args.get("from_") or select.args.get("from")
@@ -739,12 +743,9 @@ def _source_changes(
         _Change(
             kind="source_changed",
             scope=scope,
-            detail=(
-                f"the driving relation changed from `{sql_shape.text(before)}` to "
-                f"`{sql_shape.text(after)}`"
-            ),
-            prior=sql_shape.text(before),
-            authored=sql_shape.text(after),
+            detail=f"the driving relation changed from `{was}` to `{now}`",
+            prior=was,
+            authored=now,
             mutate=mutate,
         )
     ]
@@ -857,10 +858,14 @@ def classify(
         before, after = prior_scopes[name], authored_scopes[name]
         if not isinstance(before, exp.Select) or not isinstance(after, exp.Select):
             continue
-        changes.extend(_source_changes(name, before, after, prior_ctes, authored_ctes))
+        changes.extend(
+            _source_changes(name, before, after, prior_ctes, authored_ctes, dialect)
+        )
         for clause in ("where", "having", "qualify"):
             changes.extend(_clause_changes(name, before, after, clause, dialect))
-        changes.extend(_join_changes(name, before, after, prior_ctes, authored_ctes))
+        changes.extend(
+            _join_changes(name, before, after, prior_ctes, authored_ctes, dialect)
+        )
         changes.extend(_grain_changes(name, before, after, dialect))
 
     # A stable order so a re-plan of the same edit reports the same sequence:

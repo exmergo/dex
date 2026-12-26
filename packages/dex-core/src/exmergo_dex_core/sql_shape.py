@@ -170,16 +170,21 @@ def set_predicates(select: exp.Select, key: str, preds: list[exp.Expression]) ->
     select.set(key, wrapper(this=condition))
 
 
-def text(node: exp.Expression | None) -> str:
+def text(node: exp.Expression | None, dialect: str = "") -> str:
     """What a fragment says, normalized by sqlglot's own generator and no further.
 
     This is the display form, so it keeps the case the author wrote. Lowercasing
     it would rewrite string literals, and a finding that reports
     ``status <> 'cancelled'`` for an edit to ``'CANCELLED'`` names a predicate
     the model does not contain.
+
+    A fragment shown to a reader is printed in the model's ``dialect``. The
+    default is sqlglot's generic dialect, which spells DuckDB's ``strptime`` as
+    ``STR_TO_TIME``: SQL the model never had and DuckDB cannot run (#1667).
+    :func:`match_key` keeps the default: a key is compared, never shown.
     """
 
-    return "" if node is None else node.sql(comments=False).strip()
+    return "" if node is None else node.sql(dialect=dialect, comments=False).strip()
 
 
 def match_key(node: exp.Expression | None) -> str:
@@ -347,6 +352,8 @@ class Join:
     on: exp.Expression | None
     node: exp.Join
     using: tuple[str, ...] = ()
+    #: The dialect :attr:`name` and :attr:`label` are printed in.
+    dialect: str = ""
 
     @property
     def key(self) -> str:
@@ -358,18 +365,19 @@ class Join:
     def name(self) -> str:
         """The SQL text of this join's relation."""
 
-        return text(self.relation)
+        return text(self.relation, self.dialect)
 
     @property
     def label(self) -> str:
         """A readable summary of the joined relation and its ON condition."""
 
-        on = f" on {text(self.on)}" if self.on is not None else ""
+        on = f" on {text(self.on, self.dialect)}" if self.on is not None else ""
         return f"{self.side} join {self.name}{on}"
 
 
-def joins(select: exp.Select) -> list[Join]:
-    """Return the SELECT's joins with their type, relation, and condition."""
+def joins(select: exp.Select, dialect: str = "") -> list[Join]:
+    """Return the SELECT's joins with their type, relation, and condition,
+    printed in ``dialect`` where they are shown."""
 
     out = []
     for node in select.args.get("joins") or []:
@@ -384,16 +392,17 @@ def joins(select: exp.Select) -> list[Join]:
                 on=node.args.get("on"),
                 node=node,
                 using=tuple(u.name for u in using),
+                dialect=dialect,
             )
         )
     return out
 
 
-def group_by(select: exp.Select) -> list[str]:
-    """Return the SELECT's GROUP BY expressions as readable SQL text."""
+def group_by(select: exp.Select, dialect: str = "") -> list[str]:
+    """Return the SELECT's GROUP BY expressions as readable SQL in ``dialect``."""
 
     group = select.args.get("group")
-    return [] if group is None else [text(e) for e in group.expressions]
+    return [] if group is None else [text(e, dialect) for e in group.expressions]
 
 
 def group_by_key(select: exp.Select, dialect: str = "") -> list[str]:
