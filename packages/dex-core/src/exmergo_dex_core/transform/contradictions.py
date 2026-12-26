@@ -440,7 +440,7 @@ def _read_by(
     plan leaves (#2024). ``None`` where this side's ref() pins an expression,
     or a version the model does not declare."""
 
-    from ..model_versions import lookup, ref_target
+    from ..model_versions import lookup, ref_target, written_ref_version
     from .model_versions import model_refs
 
     if lookup(graph.versions, driver) is None:
@@ -450,8 +450,8 @@ def _read_by(
     if text is None:
         return graph.read_by(model, driver)
     labels = {
-        ref_target(driver, version, graph.versions)
-        for name, version, _written in model_refs(text)
+        ref_target(driver, written_ref_version(written), graph.versions)
+        for name, _version, written in model_refs(text)
         if name.lower() == driver.lower()
     }
     if not labels:

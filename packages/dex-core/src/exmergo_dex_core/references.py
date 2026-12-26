@@ -93,6 +93,7 @@ from .results import Result, to_envelope
 
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Iterable
 
     from . import envelope as env
     from .engine import DexEngine
@@ -214,8 +215,11 @@ class ReferenceIndex:
         self._indeterminate: list[Reference] = []
         self._model_refs: dict[str, set[str]] = defaultdict(set)
         #: The same for a file that builds no node (a singular test, an analysis,
-        #: a macro). Never edges of the graph; :meth:`files_reading` answers them.
+        #: a macro), by path, since one may share a model's stem. Never edges of
+        #: the graph; :meth:`files_reading` answers them.
         self._file_refs: dict[str, set[str]] = defaultdict(set)
+        #: The version labels each of those files reaches, by path.
+        self._file_version_refs: dict[str, set[str]] = defaultdict(set)
         #: The graph's other edges (#1711), child -> parents: each ``source()``,
         #: each semantic model's ``model:``, each metric's inputs. Kept apart
         #: from ``_model_refs``, which every ``ref()`` question reads as is.
@@ -446,7 +450,11 @@ class ReferenceIndex:
                 attributed = [label for label in hit.versions if label in reached]
                 inside = bool(attributed)
             else:
-                owner = hit.owner or node_name(hit.path)
+                owner = (
+                    self.reader_of(hit.path)
+                    if hit.form in ("select_column", "macro_arg_column")
+                    else hit.owner or node_name(hit.path)
+                )
                 inside = owner in lineage
                 attributed = sorted(
                     label for label, nodes in reached.items() if owner in nodes
@@ -461,7 +469,7 @@ class ReferenceIndex:
 
     def _files_below(self, roots: set[str]) -> set[str]:
         """``roots``, every node below them and the files that read one, a version
-        by the file stem that builds it, as a column hit's owner names it."""
+        by the file stem that builds it, each as :meth:`reader_of` names it."""
 
         found = set(roots)
         for root in roots:
@@ -684,7 +692,7 @@ class ReferenceIndex:
             return self.node_id(name)
         stem = self.stem_of(self.node_id(reader))
         if any(
-            self._unread_pin_owners.get(site, node_name(site.rpartition(":")[0]))
+            self._unread_pin_owners.get(site, self.reader_of(site.rpartition(":")[0]))
             == stem
             for site in self._unread_pins.get(model.base, ())
         ):
@@ -704,20 +712,31 @@ class ReferenceIndex:
             return model.default_label
         return self.node_id(name)
 
+    def reader_of(self, path: str) -> str:
+        """What the file at ``path`` is called among those that read a column:
+        its stem where it builds a node, else the path itself, so a test, an
+        analysis or a macro is never taken for a model of the same name."""
+
+        if path in self._node_paths or path.endswith(".py"):
+            return node_name(path)
+        return path
+
     def files_reading(self, stems: set[str]) -> set[str]:
         """The files that ``ref()`` one of the nodes ``stems`` name and build no
-        node themselves: singular tests, analyses and macros, by file stem.
+        node themselves: singular tests, analyses and macros, by path.
 
         They are not in :meth:`below`, since nothing dbt builds reads through
         them, but a change to a column they read breaks them all the same.
         """
 
         return {
-            reader
-            for reader, reads in self._file_refs.items()
+            path
+            for path, reads in self._file_refs.items()
             for parent in reads
             for target in self._edge_targets(
-                reader, parent, mv.lookup(self.versions, parent)
+                self._file_version_refs.get(path, ()),
+                parent,
+                mv.lookup(self.versions, parent),
             )
             if self.stem_of(target) in stems
         }
@@ -752,7 +771,9 @@ class ReferenceIndex:
                     kind = self._graph_edge_kinds.get((parent, child), "ref")
                     edges.extend(
                         GraphEdge(target, node, kind)
-                        for target in self._edge_targets(child, parent, model)
+                        for target in self._edge_targets(
+                            self._version_refs.get(child, ()), parent, model
+                        )
                         if target != node
                     )
         names = (
@@ -816,7 +837,11 @@ class ReferenceIndex:
             for base, where in sorted(self._unread_pins.items())
             for site in where
         ]
-        pins.extend((base, site, None) for base, site, _ in self._package_unread_pins)
+        # Recorded only for a file that builds a node, so its reader is one.
+        pins.extend(
+            (base, site, self.node_id(reader))
+            for base, site, reader in self._package_unread_pins
+        )
         for base, site, owner in pins:
             model = mv.lookup(self.versions, base)
             among = frozenset(model.labels) if model is not None else frozenset()
@@ -847,14 +872,18 @@ class ReferenceIndex:
         return out
 
     def _edge_targets(
-        self, child: str, parent: str, model: mv.VersionedModel | None
+        self,
+        reached: Iterable[str],
+        parent: str,
+        model: mv.VersionedModel | None,
     ) -> list[str]:
+        """The nodes a ``ref()`` to ``parent`` reaches, for a reader whose own
+        calls reach the version labels ``reached``."""
+
         if model is None:
             return [self.node_id(parent)]
         labels = set(model.labels)
-        return sorted(
-            label for label in self._version_refs.get(child, ()) if label in labels
-        )
+        return sorted(label for label in reached if label in labels)
 
     def graph_kind(self, node: str) -> str | None:
         """The kind of graph node ``node`` is, one of :data:`GRAPH_KINDS`, or
@@ -1425,8 +1454,8 @@ class ReferenceIndex:
             # named after that file, as a source() is not (#2024).
             if target and path in self._node_paths:
                 self._add_edge(path, target, package=package)
-            elif target and not (package and self._project_defines(node_name(path))):
-                self._file_refs[node_name(path)].add(target)
+            elif target:
+                self._file_refs[path].add(target)
             return
         if call.callee == "source":
             resolved = len(call.args) >= 2 and None not in call.args[-2:]
@@ -1495,11 +1524,19 @@ class ReferenceIndex:
 
         A version pinned by an expression is no edge to any version, and it is
         not the latest either: it is recorded so every question about that
-        model's versions names it as a limit.
+        model's versions names it as a limit. A file that builds no node keeps
+        its versions apart, by path: they are no edge of a model it is named
+        after (#2024).
         """
 
         if not target:
             return None
+        if self.reader_of(path) == path and version != mv.UNREAD_VERSION:
+            label = mv.ref_target(target, version, self.versions)
+            if label is None:
+                return None
+            self._file_version_refs[path].add(label)
+            return [label] if package is None else None
         if package is not None:
             # A package model reading this project's versioned model reaches a
             # version too (#1712): the edge, never the reported occurrence, and
@@ -1510,7 +1547,7 @@ class ReferenceIndex:
                 return None
             if version == mv.UNREAD_VERSION:
                 model = mv.lookup(self.versions, target)
-                if model is not None:
+                if model is not None and self.reader_of(path) == reader:
                     self._package_unread_pins.append(
                         (model.base, f"{path}:{line}", reader)
                     )

@@ -637,3 +637,75 @@ def test_the_prior_side_reads_its_driver_from_its_own_sql(tmp_path):
         contradictions._read_by(after, side, ["models"], "rpt_legacy", "dim_customers")
         == "dim_customers.v1"
     )
+
+
+@pytest.mark.parametrize("folder", ["tests", "analyses", "macros"])
+@pytest.mark.parametrize("pin", ["1", "var('which', 1)"])
+def test_a_file_named_after_a_model_leaves_the_version_it_reads(tmp_path, folder, pin):
+    root = _project(tmp_path, dynamic=False)
+    (root / folder).mkdir()
+    (root / folder / "fct_orders.sql").write_text(
+        "select region from {{ ref('dim_customers', v=PIN) }}\n".replace("PIN", pin),
+        encoding="utf-8",
+    )
+    index = _index(root)
+
+    assert index.below("dim_customers.v1").nodes == {"rpt_legacy_customers"}
+    assert index.read_by("fct_orders", "dim_customers") == "dim_customers.v2"
+    read = {f"{folder}/fct_orders.sql"} if pin == "1" else set()
+    assert index.files_reading({"dim_customers_v1"}) == read
+    assert index.files_reading({"dim_customers_v2"}) == set()
+    notes = {
+        hit.path: hit.note
+        for hit in index.references_to("dim_customers.v1.region", "column")[0]
+    }
+    assert notes["models/marts/fct_orders.sql"] == "same_name_elsewhere"
+
+
+def test_a_package_python_model_pinning_by_an_expression_is_a_limit(tmp_path):
+    root = _project(tmp_path, dynamic=False)
+    files = {
+        "dbt_packages/shared/dbt_project.yml": (
+            "name: shared\nversion: '1.0'\nconfig-version: 2\nmodel-paths: [models]\n"
+        ),
+        "dbt_packages/shared/models/pkg_customers.py": (
+            "def model(dbt, session):\n"
+            "    return dbt.ref('dim_customers', v=dbt.config.get('which'))\n"
+        ),
+    }
+    for relative, text in files.items():
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text(text, encoding="utf-8")
+
+    below = _index(root).below("dim_customers.v1")
+
+    assert below.completeness == INCOMPLETE
+    assert any("pkg_customers.py" in limit for limit in below.limits), below.limits
+
+
+@pytest.mark.parametrize(
+    ("pin", "read"),
+    [
+        ("v=1", "dim_customers.v1"),
+        ("version='1'", "dim_customers.v1"),
+        ("v=1 + var('offset', 1)", None),
+        ("v=var('which', 1)", None),
+    ],
+)
+def test_a_side_reads_only_a_version_its_sql_pins_literally(tmp_path, pin, read):
+    from exmergo_dex_core.transform import contradictions
+
+    sql = "select customer_id from {{ ref('dim_customers', PIN) }}\n".replace(
+        "PIN", pin
+    )
+    side = contradictions._Side(
+        reading=None,  # type: ignore[arg-type]
+        declared={},
+        files={"models/marts/rpt_legacy.sql": sql},
+    )
+
+    index = _index(_project(tmp_path, dynamic=False))
+    assert (
+        contradictions._read_by(index, side, ["models"], "rpt_legacy", "dim_customers")
+        == read
+    )

@@ -977,3 +977,56 @@ class TestFilesThatBuildNoNode:
         result = _propagate(project, "column", "stg_orders.order_id", "order_key")
 
         assert "tests/no_blank.sql" not in {edit.path for edit in result.edits}
+
+    @pytest.mark.parametrize(
+        ("path", "wrap"),
+        [
+            ("tests/both.sql", "%s"),
+            ("analyses/both.sql", "%s"),
+            ("macros/both.sql", "{%% macro both() %%}\n%s{%% endmacro %%}\n"),
+        ],
+    )
+    def test_one_reading_two_columns_of_the_name_refuses_the_rename(
+        self, project: Path, path: str, wrap: str
+    ):
+        """Renaming by name would rewrite `c.order_id`, another model's column."""
+
+        _write(
+            project / path,
+            wrap % "select o.order_id, c.order_id as other\n"
+            "from {{ ref('stg_orders') }} o\n"
+            "join {{ ref('stg_customers') }} c on o.customer_id = c.region\n",
+        )
+
+        with pytest.raises(PropagationRefusedError, match=f"{path}: 'c.order_id'"):
+            _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+    @pytest.mark.parametrize("folder", ["tests", "analyses", "macros"])
+    def test_one_named_after_a_model_is_not_that_model(
+        self, project: Path, folder: str
+    ):
+        """The model of the same name reads another lineage, and is left alone."""
+
+        _write(
+            project / folder / "stg_customers.sql",
+            "select order_id from {{ ref('stg_orders') }}\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        paths = {edit.path for edit in result.edits}
+        assert f"{folder}/stg_customers.sql" in paths
+        assert "models/staging/stg_customers.sql" not in paths
+
+    def test_a_removal_leaves_one_named_after_the_model_to_the_caller(
+        self, project: Path
+    ):
+        """It reads the model; it is not the model the column is removed from."""
+
+        _write(
+            project / "analyses/mart_a.sql",
+            "select order_id, amount from {{ ref('mart_a') }}\n",
+        )
+
+        with pytest.raises(PropagationRefusedError, match=r"analyses/mart_a\.sql"):
+            _propagate(project, "column", "mart_a.amount")

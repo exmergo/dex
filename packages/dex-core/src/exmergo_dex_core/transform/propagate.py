@@ -296,7 +296,7 @@ def _refuse_unread_in_scope(
     elsewhere = {
         column_parse_limit(path)
         for path in index.column_unread
-        if node_name(path) not in scope.nodes
+        if index.reader_of(path) not in scope.nodes
     }
     limits = [limit for limit in dict.fromkeys(index.limits) if limit not in elsewhere]
     unresolved = [
@@ -680,7 +680,7 @@ def _version_has(
 
     nodes = index.version_nodes([label])
     if any(
-        hit.form == "select_column" and hit.owner in nodes
+        hit.form == "select_column" and index.reader_of(hit.path) in nodes
         for hit in index.references_to(column, "column")[0]
     ):
         return True
@@ -811,7 +811,7 @@ class _Builder:
             for spelling in (sorted(self._spellings()) if self.sources else [self.old])
             for reference in self.index.references_to(spelling, "column")[0]
             if reference.form == "macro_arg_column"
-            and (reference.owner in reached or reference.owner is None)
+            and self.index.reader_of(reference.path) in reached
         ]
         if not hits:
             return
@@ -837,7 +837,9 @@ class _Builder:
         """Refuse while the column is named where a rename does not reach: a
         ``config()``, a model's YAML ``config:``, a computed semantic expression."""
 
-        where = _named_as_text(self.view, self.column or "", self.scope.nodes)
+        where = _named_as_text(
+            self.view, self.index, self.column or "", self.scope.nodes
+        )
         if where:
             raise PropagationRefusedError(
                 f"'{self.column}' is named as text at {', '.join(where)}, which dex "
@@ -869,8 +871,9 @@ class _Builder:
         rewritten = content
 
         if self.kind == "column":
-            if node in self.lineage:
-                rewritten = self._column_sql(path, rewritten, node)
+            reader = self.index.reader_of(path)
+            if reader in self.lineage:
+                rewritten = self._column_sql(path, rewritten, reader)
         else:
             for name in jinja_names(content, node=node):
                 if not self._matches(name.name, name.kind):
@@ -1123,12 +1126,14 @@ class _Builder:
         )
 
     def final_outputs(self) -> list[str]:
-        """The carriers no model of this project reads."""
+        """The carriers nothing in this project reads. A test, an analysis or a
+        macro is named by its path, and has no output of its own."""
 
         return sorted(
             node
             for node in self.scope.carriers - self.sources
-            if not self.index.below(
+            if not node.endswith(".sql")
+            and not self.index.below(
                 self.index.node_id(node), depth=1, kinds=BUILT_KINDS
             ).nodes
             and not self.index.files_reading({node})
@@ -1255,7 +1260,9 @@ _LABEL_ARGUMENT = re.compile(
 )
 
 
-def _named_as_text(view: DbtProjectView, column: str, nodes: set[str]) -> list[str]:
+def _named_as_text(
+    view: DbtProjectView, index: ReferenceIndex, column: str, nodes: set[str]
+) -> list[str]:
     """``path:line`` of every place in ``nodes`` that names ``column`` as text."""
 
     quoted = re.compile(
@@ -1275,7 +1282,7 @@ def _named_as_text(view: DbtProjectView, column: str, nodes: set[str]) -> list[s
         return [str(value)]
 
     for path, source in sorted(view.files.items()):
-        if path.endswith(".sql") and node_name(path) in nodes:
+        if path.endswith(".sql") and index.reader_of(path) in nodes:
             found.extend(
                 f"{path}:{region.line} (config)"
                 for region in jinja_regions(source.content)[0]
