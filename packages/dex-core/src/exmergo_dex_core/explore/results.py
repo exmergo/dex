@@ -484,6 +484,8 @@ class LineageResult(Result):
     schedule: dict[str, Any] = Field(default_factory=dict)
     #: The plan's summary; ``None`` (and absent from the payload) with no plan.
     plan: dict[str, Any] | None = None
+    #: What ``--compare`` found; ``None`` (and absent from the payload) without it.
+    comparison: dict[str, Any] | None = None
     full: bool = False
 
     def data(self) -> dict[str, Any]:
@@ -510,6 +512,8 @@ class LineageResult(Result):
         }
         if self.plan is not None:
             payload["plan"] = dict(self.plan)
+        if self.comparison is not None:
+            payload["comparison"] = dict(self.comparison)
         return payload
 
 

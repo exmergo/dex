@@ -277,7 +277,7 @@ write drops them), so a lone package table profiled by hand into it is drawn by
 `--full` until `explore map` writes the rest. `data.excluded` names them as on
 `map`, and a note says so. Pass `--include-elementary` to draw them.
 
-## `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--for-plan <id>|--for-plan-file <f>] [--full]`
+## `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>|--for-plan-file <f>] [--full]`
 
 Returns the project graph from the dbt manifest on disk: `data.nodes` (sources,
 models, seeds, snapshots, semantic models, metrics) and `data.edges`, each typed
@@ -338,6 +338,17 @@ method (`state:`, `config:`, `result:`, ...) is refused by name: only dbt
 evaluates it. `--upstream` and `--downstream` add ancestors or descendants of the
 selection, all of them or within N hops. `--select metric:revenue --upstream` is
 the metric's lineage alone.
+
+`--compare <selector> <selector>` answers where two nodes' lineage is the same
+and where it parts, for example two metrics that should agree and do not. It
+returns what either one reads, itself included, and marks each node `compare`:
+`both`, `first` or `second`. `data.comparison` holds the two selectors, `walks`
+and `both_count`, `first_count` and `second_count`, counted before any cap, so
+two nodes with nothing in common read `both_count: 0`. `--feeds` compares what
+each feeds instead. Where a selector matches several nodes, its side is the
+lineage of all of them; one that matches none is refused by name. It takes no
+`--select`, `--upstream` or `--downstream`. Sharing every node says the two read
+the same relations, never that they compute the same number.
 
 `--for-plan <id>` marks each node `edited`, `reached` or `outside`. Each edited
 and reached node lists one `evidence` entry per check that applies to it:
