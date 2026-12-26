@@ -25,7 +25,7 @@ projected, only compared and counted.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from ..adapters.base import Adapter, is_temporal_type
 from ..cache import ColumnProfile, Dataset
@@ -46,6 +46,36 @@ _DECREASE_FRACTION_CEILING = 0.05
 # floors (e.g. the temporal-alignment and heterogeneous-key checks).
 _MIN_OBSERVATIONS = 20
 MIN_OBSERVATIONS = _MIN_OBSERVATIONS
+# Barely-decreasing is not enough on its own (#1862). A flat per-row amount
+# whose price stepped up once (59 to 63, say) has only increases among its
+# within-entity changes -- one per entity that spans the step -- and a 0/1 flag
+# that flips 0 to 1 and stays there does the same. Neither accumulates: no
+# entity ever builds the value up step by step. So a measure also needs
+# accumulation evidence within at least one entity: several successive
+# increases, over several distinct values. Three of each is the smallest count
+# that cannot be one price step or one flag flip, and every genuine running
+# total in the fixtures clears it by an order of magnitude.
+_MIN_INCREASES_PER_ENTITY = 3
+MIN_INCREASES_PER_ENTITY = _MIN_INCREASES_PER_ENTITY
+_MIN_DISTINCT_PER_ENTITY = 3
+MIN_DISTINCT_PER_ENTITY = _MIN_DISTINCT_PER_ENTITY
+
+
+class CumulativeFraction(NamedTuple):
+    """One measure's probe result: the decrease fraction and how many
+    within-entity changes it was measured over, plus the accumulation
+    evidence :func:`reads_cumulative` judges beside them (#1862) -- how often
+    the value rose, and, within the entity where it rose most, over how many
+    distinct values and with how many increases. The evidence fields are
+    ``None`` where a caller supplied only a fraction and an observation count
+    (the shape this module returned before the accumulation check), so such
+    a result is judged on the fraction alone, as it always was."""
+
+    fraction: float
+    observations: int
+    increases: int | None = None
+    max_distinct_per_entity: int | None = None
+    max_increases_per_entity: int | None = None
 
 
 class CumulativeCandidate(NamedTuple):
@@ -176,15 +206,21 @@ def probe_sql(identifier: str, candidate: CumulativeCandidate) -> str:
     """Aggregate-only SQL (DuckDB-flavored; transpiled per dialect by
     :func:`probe_statements`) computing, for every measure in one pass, the
     fraction of within-entity consecutive observations where the value
-    decreased, ignoring ties. Never projects a measure's own value: each is
-    only compared, inside a ``CASE WHEN``, to its own lag."""
+    decreased, ignoring ties, beside the accumulation evidence (#1862): how
+    often it rose, and the most increases and distinct values any one entity
+    shows. The per-entity grouping is what separates a running total, which
+    builds up step by step inside an entity, from a flat amount that stepped
+    once or a 0/1 flag, which no entity ever accumulates. Never projects a
+    measure's own value: each is only compared, inside a ``CASE WHEN``, to
+    its own lag, or counted distinct."""
 
     table = _quote_identifier(identifier)
     entity = _quote_part(candidate.entity)
     temporal = _quote_part(candidate.temporal)
 
-    lag_cols = []
-    counts = []
+    lag_cols = [f"{entity} AS dex_entity"]
+    per_entity = []
+    totals = []
     for i, measure in enumerate(candidate.measures):
         m = _quote_part(measure)
         cur, prev = f"m_{i}", f"p_{i}"
@@ -192,19 +228,29 @@ def probe_sql(identifier: str, candidate: CumulativeCandidate) -> str:
             f"{m} AS {cur}, LAG({m}) OVER (PARTITION BY {entity} "
             f"ORDER BY {temporal}) AS {prev}"
         )
-        counts.append(
+        per_entity.append(
             f"COUNT(CASE WHEN {prev} IS NOT NULL AND {cur} IS NOT NULL "
             f"AND {cur} != {prev} THEN 1 END) AS obs_{i}, "
             f"COUNT(CASE WHEN {prev} IS NOT NULL AND {cur} IS NOT NULL "
-            f"AND {cur} < {prev} THEN 1 END) AS dec_{i}"
+            f"AND {cur} < {prev} THEN 1 END) AS dec_{i}, "
+            f"COUNT(CASE WHEN {prev} IS NOT NULL AND {cur} IS NOT NULL "
+            f"AND {cur} > {prev} THEN 1 END) AS inc_{i}, "
+            f"COUNT(DISTINCT {cur}) AS distinct_{i}"
+        )
+        totals.append(
+            f"SUM(obs_{i}) AS obs_{i}, SUM(dec_{i}) AS dec_{i}, "
+            f"SUM(inc_{i}) AS inc_{i}, MAX(inc_{i}) AS max_inc_{i}, "
+            f"MAX(distinct_{i}) AS max_distinct_{i}"
         )
 
     return (
         "WITH lagged AS (SELECT "  # noqa: S608
         + ", ".join(lag_cols)
-        + f" FROM {table}) SELECT "
-        + ", ".join(counts)
-        + " FROM lagged"
+        + f" FROM {table}), per_entity AS (SELECT dex_entity, "
+        + ", ".join(per_entity)
+        + " FROM lagged GROUP BY dex_entity) SELECT "
+        + ", ".join(totals)
+        + " FROM per_entity"
     )
 
 
@@ -221,28 +267,47 @@ def probe_statements(
     ]
 
 
+def _count_or_none(values: dict[str, Any], key: str) -> int | None:
+    value = values.get(key)
+    return int(value) if value is not None else None
+
+
 def measure_fractions(
     adapter: Adapter,
     identifier: str,
     candidate: CumulativeCandidate,
     *,
     timeout_seconds: float = 30.0,
-) -> dict[str, tuple[float, int]]:
-    """Run one probe and return, per measure, ``(decrease_fraction,
-    observations)``. A measure with zero within-entity observations (every
-    row is its entity's first, or every prior value was null) is omitted
-    rather than reported at a meaningless 0/0."""
+) -> dict[str, CumulativeFraction]:
+    """Run one probe and return, per measure, its decrease fraction, its
+    within-entity observation count and the accumulation evidence beside
+    them. A measure with zero within-entity observations (every row is its
+    entity's first, or every prior value was null) is omitted rather than
+    reported at a meaningless 0/0."""
 
     sql = _transpile_probe(probe_sql(identifier, candidate), adapter.dialect)
     result = adapter.run_query(sql, max_rows=1, timeout_seconds=timeout_seconds)
-    values = dict(zip(result.columns, result.cells[0], strict=True))
-    fractions: dict[str, tuple[float, int]] = {}
+    # The probe's aliases are authored lower case, but some connectors fold
+    # unquoted result columns to upper case. Normalize once here so both the
+    # counts and the #1862 accumulation evidence survive the round trip: a
+    # missing evidence field would silently restore the old verdict.
+    values = {
+        str(column).lower(): value
+        for column, value in zip(result.columns, result.cells[0], strict=True)
+    }
+    fractions: dict[str, CumulativeFraction] = {}
     for i, measure in enumerate(candidate.measures):
         obs = int(values[f"obs_{i}"] or 0)
         if obs <= 0:
             continue
         decreases = int(values[f"dec_{i}"] or 0)
-        fractions[measure] = (decreases / obs, obs)
+        fractions[measure] = CumulativeFraction(
+            decreases / obs,
+            obs,
+            increases=_count_or_none(values, f"inc_{i}"),
+            max_distinct_per_entity=_count_or_none(values, f"max_distinct_{i}"),
+            max_increases_per_entity=_count_or_none(values, f"max_inc_{i}"),
+        )
     return fractions
 
 
@@ -262,33 +327,100 @@ def cumulative_columns(data_quality: list[str]) -> set[str]:
     }
 
 
-def reads_cumulative(fraction: float, observations: int) -> bool | None:
+def reads_cumulative(
+    fraction: float,
+    observations: int,
+    increases: int | None = None,
+    max_distinct_per_entity: int | None = None,
+    max_increases_per_entity: int | None = None,
+) -> bool | None:
     """The detector's verdict on one measure's probe result: ``True`` for a
     running total or snapshot, ``False`` for a per-row increment, and ``None``
     when there are too few within-entity observations to say either. One
     function so the profile note and `maintain verify`'s additivity check
-    (#496) can never disagree about what the same fractions mean."""
+    (#496) can never disagree about what the same fractions mean.
+
+    Barely decreasing is necessary but no longer sufficient (#1862): where
+    the accumulation evidence was measured, no single entity may show fewer
+    than :data:`MIN_INCREASES_PER_ENTITY` increases or
+    :data:`MIN_DISTINCT_PER_ENTITY` distinct values, however many entities
+    each stepped once. A caller that measured only a fraction and a count
+    passes no evidence and is judged on the fraction alone, as before."""
 
     if observations < _MIN_OBSERVATIONS:
         return None
-    return fraction <= _DECREASE_FRACTION_CEILING
+    if fraction > _DECREASE_FRACTION_CEILING:
+        return False
+    return not (
+        (
+            max_increases_per_entity is not None
+            and max_increases_per_entity < _MIN_INCREASES_PER_ENTITY
+        )
+        or (
+            max_distinct_per_entity is not None
+            and max_distinct_per_entity < _MIN_DISTINCT_PER_ENTITY
+        )
+        or (increases is not None and increases < _MIN_INCREASES_PER_ENTITY)
+    )
+
+
+def _probe_parts(
+    result: CumulativeFraction | tuple[Any, ...],
+) -> CumulativeFraction:
+    """One probe result as a :class:`CumulativeFraction`: itself when it
+    already is one, else a legacy ``(fraction, observations)`` pair -- or a
+    longer tuple in the same field order -- with the remaining evidence
+    unknown."""
+
+    if isinstance(result, CumulativeFraction):
+        return result
+    values = tuple(result)
+    return CumulativeFraction(
+        float(values[0]),
+        int(values[1]),
+        increases=int(values[2]) if len(values) > 2 and values[2] is not None else None,
+        max_distinct_per_entity=(
+            int(values[3]) if len(values) > 3 and values[3] is not None else None
+        ),
+        max_increases_per_entity=(
+            int(values[4]) if len(values) > 4 and values[4] is not None else None
+        ),
+    )
+
+
+def cumulative_verdict(result: CumulativeFraction | tuple[Any, ...]) -> bool | None:
+    """The verdict on one already-probed measure, whether the caller holds
+    a :class:`CumulativeFraction` or a legacy fraction-and-count pair."""
+
+    parts = _probe_parts(result)
+    return reads_cumulative(
+        parts.fraction,
+        parts.observations,
+        increases=parts.increases,
+        max_distinct_per_entity=parts.max_distinct_per_entity,
+        max_increases_per_entity=parts.max_increases_per_entity,
+    )
 
 
 def cumulative_measure_notes(
-    candidate: CumulativeCandidate, fractions: dict[str, tuple[float, int]]
+    candidate: CumulativeCandidate,
+    fractions: dict[str, CumulativeFraction | tuple[Any, ...]],
 ) -> list[str]:
     """A data-quality observation per measure that never (or almost never)
     decreases within an entity over time: the consequence named, never a
-    value. Silent for a measure with too little evidence, or whose decreases
-    are too common to read as a running total."""
+    value. Silent for a measure with too little evidence, one whose
+    decreases are too common to read as a running total, or one that never
+    accumulates within an entity (#1862: a flat amount that stepped once, a
+    0/1 flag)."""
 
     notes = []
     for measure in candidate.measures:
         result = fractions.get(measure)
         if result is None:
             continue
-        fraction, observations = result
-        if not reads_cumulative(fraction, observations):
+        parts = _probe_parts(result)
+        fraction, observations = parts.fraction, parts.observations
+        if not cumulative_verdict(parts):
             continue
         notes.append(
             f"{measure}{CUMULATIVE_NOTE_MARKER} over "
