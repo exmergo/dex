@@ -649,3 +649,49 @@ def test_an_ephemeral_parent_is_not_a_relation_a_dev_build_makes():
     entry = _failed_with('relation "dev.stg" does not exist', manifest)
     assert "missing_parent" not in entry
     assert entry["next"] == "repair: transform plan on rpt"
+
+
+def test_clickhouse_unknown_table_expression_identifier_names_the_parent():
+    manifest = _manifest()
+    manifest["nodes"][OWN] = _node(OWN, schema="dev")
+    entry = _failed_with(
+        "Unknown table expression identifier 'dev.stg' "
+        "in scope SELECT * FROM dev.stg (UNKNOWN_TABLE)",
+        manifest,
+    )
+    assert entry["missing_parent"] == "stg"
+    other_schema = _failed_with(
+        "Unknown table expression identifier 'raw.stg' "
+        "in scope SELECT * FROM raw.stg (UNKNOWN_TABLE)",
+        manifest,
+    )
+    assert "missing_parent" not in other_schema
+
+
+def test_clickhouse_unknown_table_expression_identifier_ignores_in_scope_parent():
+    entry = _failed_with(
+        "Unknown table expression identifier 'dev.other' "
+        "in scope SELECT * FROM dev.stg (UNKNOWN_TABLE)"
+    )
+    assert "missing_parent" not in entry
+    assert entry["next"] == "repair: transform plan on rpt"
+
+
+def test_dbt_error_header_folder_claims_no_missing_parent():
+    message = (
+        "Database Error in model rpt (models/stg/rpt.sql)\n"
+        '  relation "raw.pay" does not exist'
+    )
+    entry = _failed_with(message)
+    assert "missing_parent" not in entry
+    assert "models/stg/rpt.sql" in entry["message"]
+    assert entry["next"] == "repair: transform plan on rpt"
+
+
+def test_dbt_error_header_still_names_the_missing_parent():
+    message = (
+        "Database Error in model rpt (models/stg/rpt.sql)\n"
+        '  relation "dev.stg" does not exist'
+    )
+    entry = _failed_with(message)
+    assert entry["missing_parent"] == "stg"
