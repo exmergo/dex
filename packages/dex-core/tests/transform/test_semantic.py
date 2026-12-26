@@ -2036,3 +2036,22 @@ def test_validate_semantic_yaml_falls_back_to_structural_check(monkeypatch):
         EditValidationError, match="needs at least name, type, and type_params"
     ):
         validate_semantic_yaml("models/semantic/customers.yml", bad_metric)
+
+
+def test_a_metrics_malformed_limit_is_refused_before_it_is_stored():
+    """`config.meta` is free-form to MetricFlow, so its schema accepts a limit
+    Dex could only ever report as unreadable (#2055)."""
+
+    metric = {
+        "name": "late",
+        "label": "Late",
+        "type": "simple",
+        "type_params": {"measure": "late"},
+        "config": {
+            "meta": {"dex": {"limit": {"max": 1, "period": {"grain": "month"}}}}
+        },
+    }
+    assert validate_semantic_yaml("m.yml", {"metrics": [metric]}) == []
+    metric["config"]["meta"]["dex"]["limit"].pop("period")
+    with pytest.raises(EditValidationError, match=r"metric 'late': limit\.period"):
+        validate_semantic_yaml("m.yml", {"metrics": [metric]})

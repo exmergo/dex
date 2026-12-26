@@ -48,10 +48,18 @@ def _test(
     enabled=True,
     namespace=None,
     claim=None,
+    macros=(),
 ) -> dict:
     config: dict[str, Any] = {"severity": "ERROR", "enabled": enabled}
     if claim is not None:
         config["meta"] = {"dex": {"claim": claim}}
+    depends: dict[str, Any] = {
+        # A name, or a full unique id (a package's or a seed's), as dbt
+        # resolves the test's `to` into its dependencies.
+        "nodes": [r if r.count(".") >= 2 else _uid(r) for r in (reads or [on])]
+    }
+    if macros:
+        depends["macros"] = list(macros)
     return {
         "resource_type": "test",
         "name": f"{test}_{on}_{column}",
@@ -64,19 +72,22 @@ def _test(
             "kwargs": kwargs or {},
         },
         "config": config,
-        # A name, or a full unique id (a package's or a seed's), as dbt
-        # resolves the test's `to` into its dependencies.
-        "depends_on": {
-            "nodes": [r if r.count(".") >= 2 else _uid(r) for r in (reads or [on])]
-        },
+        "depends_on": depends,
     }
 
 
-def _manifest(models: list[dict], tests: list[dict] = ()) -> dict:
+def _manifest(
+    models: list[dict],
+    tests: list[dict] = (),
+    macros: dict[str, dict] | None = None,
+) -> dict:
     nodes = {_uid(m["name"]): m for m in models}
     for i, test in enumerate(tests):
         nodes[f"test.{PROJECT}.t{i}"] = test
-    return {"metadata": {"project_name": PROJECT}, "nodes": nodes}
+    manifest: dict[str, Any] = {"metadata": {"project_name": PROJECT}, "nodes": nodes}
+    if macros is not None:
+        manifest["macros"] = macros
+    return manifest
 
 
 def _run(manifest: dict, **kw) -> dict:
@@ -298,6 +309,30 @@ def test_a_freshness_is_checked_by_verify_and_by_its_generated_test() -> None:
     assert _fact(out, "freshness", "loaded_at", model="untested")["checked_by"] == (
         "dex_verify"
     )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "checked_by"),
+    [
+        ({"timezone": "Europe/Rome", "tolerance_seconds": 300}, "both"),
+        # Each permits a value the declaration forbids, or the reverse.
+        ({"timezone": "UTC", "tolerance_seconds": 300}, "dex_verify"),
+        ({"timezone": "Europe/Rome", "tolerance_seconds": 600}, "dex_verify"),
+        ({}, "dex_verify"),
+    ],
+)
+def test_a_not_future_is_credited_only_to_a_test_of_the_same_rule(
+    kwargs: dict, checked_by: str
+) -> None:
+    rule = {"timezone": "Europe/Rome", "tolerance": "5m"}
+    out = _run(
+        _manifest(
+            [_model("m", columns={"at": {"role": "time", "not_future": rule}})],
+            [_test("dex_not_future", "m", "at", kwargs=kwargs)],
+        )
+    )
+    fact = _fact(out, "not_future", "at")
+    assert (fact["checked_by"], fact["verify"]) == (checked_by, ["future_values"])
 
 
 def test_a_deadline_is_checked_by_verify_and_by_its_elementary_test() -> None:
@@ -1408,6 +1443,157 @@ def test_a_grain_unique_with_a_stale_claim_still_checks_it_by_kind_and_column() 
     grain = _fact(out, "grain")
     assert (grain["checked_by"], grain["tests"]) == ("both", ["unique"])
     assert grain["matched_by"] == "kind_and_column"
+    assert out["stale_claims"] == [
+        {"model": "orders", "test": "unique", "column": "order_id", "claim": stale}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tested", "expected"), [("YYYY-MM-DD", "both"), ("DD/MM/YYYY", "dex_verify")]
+)
+def test_a_date_format_is_checked_by_a_test_at_that_format_only(tested, expected):
+    """#2052: a test left at another format checks another fact."""
+
+    model = _model("orders", columns={"day": {"date_format": "YYYY-MM-DD"}})
+    test = _test("dex_date_format", "orders", "day", kwargs={"format": tested})
+    fact = _fact(_run(_manifest([model], [test])), "date_format", "day")
+    assert fact["checked_by"] == expected
+    assert fact["verify"] == ["date_format_mismatch"]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ({"min": 0}, "both"),
+        ({"min": 1}, "dex_verify"),
+        ({"min": 0, "min_inclusive": False}, "dex_verify"),
+        ({"min": 0, "max": 5}, "dex_verify"),
+    ],
+)
+def test_range_requires_matching_arguments(args, expected):
+    model = _model("orders", columns={"x": {"range": {"min": 0}}})
+    test = _test("dex_range", "orders", "x", kwargs=args)
+    fact = _fact(_run(_manifest([model], [test])), "range", "x")
+    assert fact["checked_by"] == expected
+    assert fact["verify"] == ["range_out_of_bounds"]
+
+
+def _history_macros() -> dict[str, dict]:
+    return {
+        "macro.dbt.test_not_null": {"depends_on": {"macros": []}},
+        "macro.elementary.test_volume_anomalies": {
+            "depends_on": {"macros": ["macro.elementary.test_table_anomalies"]},
+        },
+        "macro.elementary.test_table_anomalies": {"depends_on": {"macros": []}},
+        "macro.shop.my_not_null_monitor": {
+            "depends_on": {"macros": ["macro.elementary.test_volume_anomalies"]},
+        },
+        "macro.shop.my_unique_monitor": {
+            "depends_on": {"macros": ["macro.elementary.test_volume_anomalies"]},
+        },
+        "macro.shop.my_fk_monitor": {
+            "depends_on": {"macros": ["macro.elementary.test_volume_anomalies"]},
+        },
+    }
+
+
+def test_wrapper_reaching_history_test_does_not_check_declared_facts() -> None:
+    # A project test named `not_null`, `unique`, or `relationships` (or carrying
+    # a claim) that reaches an Elementary history test must not count as
+    # checking a declared fact (#1777).
+    claim_never = claim_id("orders", "null_rule", ["amount"], {"null_rule": "never"})
+    manifest = _manifest(
+        [
+            _model("customers"),
+            _model(
+                "orders",
+                dex={"grain": ["order_id"]},
+                columns={
+                    "amount": {"null_rule": "never"},
+                    "account_key": {"role": "key"},
+                    "customer_id": {
+                        "role": "foreign_key",
+                        "references": "customers.id",
+                    },
+                    "loose_fk": {"role": "foreign_key"},
+                    "total": {"null_rule": "never"},
+                },
+            ),
+        ],
+        [
+            _test(
+                "not_null",
+                "orders",
+                "amount",
+                claim=claim_never,
+                macros=("macro.shop.my_not_null_monitor",),
+            ),
+            _test(
+                "unique",
+                "orders",
+                "order_id",
+                macros=("macro.shop.my_unique_monitor",),
+            ),
+            _test(
+                "unique",
+                "orders",
+                "account_key",
+                macros=("macro.shop.my_unique_monitor",),
+            ),
+            _test(
+                "relationships",
+                "orders",
+                "customer_id",
+                reads=["orders", "customers"],
+                kwargs={"to": "ref('customers')", "field": "id"},
+                macros=("macro.shop.my_fk_monitor",),
+            ),
+            _test(
+                "relationships",
+                "orders",
+                "loose_fk",
+                reads=["orders", "customers"],
+                kwargs={"to": "ref('customers')", "field": "id"},
+                macros=("macro.shop.my_fk_monitor",),
+            ),
+            _test("not_null", "orders", "total", macros=("macro.dbt.test_not_null",)),
+        ],
+        macros=_history_macros(),
+    )
+    out = _run(manifest)
+    never = _fact(out, "null_rule", "amount")
+    assert (never["checked_by"], never["tests"]) == ("none", [])
+    grain = _fact(out, "grain")
+    assert (grain["checked_by"], grain["tests"]) == ("dex_verify", [])
+    key = _fact(out, "key", "account_key")
+    assert (key["checked_by"], key["tests"]) == ("none", [])
+    ref = _fact(out, "references", "customer_id")
+    assert (ref["checked_by"], ref["tests"]) == ("none", [])
+    loose = _fact(out, "foreign_key", "loose_fk")
+    assert (loose["checked_by"], loose["tests"]) == ("none", [])
+    total = _fact(out, "null_rule", "total")
+    assert (total["checked_by"], total["tests"]) == ("dbt_test", ["not_null"])
+    assert out["stale_claims"] == []
+
+
+def test_wrapper_reaching_history_test_still_reports_stale_claims() -> None:
+    stale = _grain_claim("unique", ["legacy_id"])
+    manifest = _manifest(
+        [_model("orders", dex={"grain": ["order_id"]})],
+        [
+            _test(
+                "unique",
+                "orders",
+                "order_id",
+                claim=stale,
+                macros=("macro.shop.my_unique_monitor",),
+            ),
+        ],
+        macros=_history_macros(),
+    )
+    out = _run(manifest)
+    grain = _fact(out, "grain")
+    assert (grain["checked_by"], grain["tests"]) == ("dex_verify", [])
     assert out["stale_claims"] == [
         {"model": "orders", "test": "unique", "column": "order_id", "claim": stale}
     ]

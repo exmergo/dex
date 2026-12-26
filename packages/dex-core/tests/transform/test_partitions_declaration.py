@@ -41,6 +41,9 @@ INCREMENTAL = (
     'where loaded_at >= \'{{ var("min_date", "1900-01-01") }}\'\n'
     '  and loaded_at < \'{{ var("max_date", "9999-01-01") }}\'\n'
 )
+#: The same model with no materialization of its own, for the cases that set
+#: it elsewhere; its unique_key stays, so a re-run window replaces its rows.
+KEYED_ONLY = "{{ config(unique_key='order_id') }}\n" + INCREMENTAL.split("\n", 1)[1]
 TABLE = (
     "{{ config(materialized='table') }}\n"
     "select order_id, loaded_at, shipped_at from {{ source('shop', 'orders') }}\n"
@@ -114,7 +117,7 @@ def test_partitions_on_an_incremental_model_plan(tmp_path, monkeypatch):
 
 
 def test_an_incremental_set_by_the_folder_config_plans(tmp_path, monkeypatch):
-    root = _repo(tmp_path, monkeypatch, INCREMENTAL.split("\n", 1)[1])
+    root = _repo(tmp_path, monkeypatch, KEYED_ONLY)
     project = root / "analytics" / "dbt_project.yml"
     project.write_text(
         project.read_text(encoding="utf-8")
@@ -302,8 +305,7 @@ models:
 
 def _versioned(tmp_path, monkeypatch, *, shared="{}", v1="{}", v2="{}"):
     pin_clock(monkeypatch)
-    plain = INCREMENTAL.split("\n", 1)[1]
-    root = repo(tmp_path, {"fct_orders_v1": plain, "fct_orders_v2": plain})
+    root = repo(tmp_path, {"fct_orders_v1": KEYED_ONLY, "fct_orders_v2": KEYED_ONLY})
     (root / "analytics" / "models" / "fct_orders.yml").write_text(
         _VERSIONED_YML.format(config=shared, v1=v1, v2=v2), encoding="utf-8"
     )
@@ -356,8 +358,9 @@ models:
 
 def _per_version(tmp_path, monkeypatch, v2_columns: str = "", v2_sql: str = ""):
     pin_clock(monkeypatch)
-    plain = INCREMENTAL.split("\n", 1)[1]
-    root = repo(tmp_path, {"fct_orders_v1": plain, "fct_orders_v2": v2_sql or plain})
+    root = repo(
+        tmp_path, {"fct_orders_v1": KEYED_ONLY, "fct_orders_v2": v2_sql or KEYED_ONLY}
+    )
     (root / "analytics" / "models" / "fct_orders.yml").write_text(
         _PER_VERSION_YML % v2_columns, encoding="utf-8"
     )

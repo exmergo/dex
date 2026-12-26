@@ -579,7 +579,12 @@ def plan(
             engine, schedule, [], orchestration_edits, no_parse=no_parse
         )
         result = _make_plan(
-            engine, intent, [], no_parse=no_parse, orchestration=orchestration_edits
+            engine,
+            intent,
+            [],
+            no_parse=no_parse,
+            orchestration=orchestration_edits,
+            orchestration_record=_schedule_record(schedule),
         )
         result.warnings = (
             unchanged_notes + scaffold_notes + declaration_notes + result.warnings
@@ -733,7 +738,12 @@ def plan(
         engine, schedule, edits, orchestration_edits, no_parse=no_parse
     )
     result = _make_plan(
-        engine, intent, edits, no_parse=no_parse, orchestration=orchestration_edits
+        engine,
+        intent,
+        edits,
+        no_parse=no_parse,
+        orchestration=orchestration_edits,
+        orchestration_record=_schedule_record(schedule),
     )
     result.warnings.extend(unchanged_notes)
     result.warnings.extend(scaffold_notes)
@@ -761,6 +771,12 @@ def plan(
     return _with_load_check(
         _with_schedule(engine, result, schedule, load_check), load_check
     )
+
+
+def _schedule_record(schedule: Any) -> dict[str, Any] | None:
+    """The derivation the plan records, stored with the plan itself (#1825)."""
+
+    return None if schedule is None else schedule.record
 
 
 def _derive_schedule(
@@ -906,11 +922,10 @@ def _with_load_check(result: PlanResult, load_check: Any) -> PlanResult:
 def _with_schedule(
     engine: DexEngine, result: PlanResult, schedule: Any, load_check: Any = None
 ) -> PlanResult:
-    """``data.orchestration`` and its warnings on ``result``, and the
-    derivation recorded on the stored plan, so the next plan reads it as what
-    Dex last wrote (#1723). Recording is best-effort, as the refactor offer's
-    is: a plan the store cannot rewrite leaves the next plan to compare with
-    the tree as it stood before it.
+    """``data.orchestration`` and its warnings on ``result``. The derivation
+    the next plan reads as what Dex last wrote (#1723) is stored with the plan
+    itself (:func:`_schedule_record`), so a plan is never stored without it
+    (#1825).
 
     The jobs are priced here, after the load check: the derived job's price
     counts the other tests its dbt build runs, which only the component's
@@ -924,12 +939,6 @@ def _with_schedule(
     schedule.warnings.extend(price_jobs(engine, schedule.report, reach))
     result.orchestration = schedule.report
     result.warnings.extend(schedule.warnings)
-    if result.plan_id and schedule.record is not None:
-        with contextlib.suppress(Exception):
-            store = engine.require_full_store("recording the derived schedule")
-            stored = store.load_plan(result.plan_id)
-            stored.orchestration = schedule.record
-            store.save_plan(stored)
     return result
 
 
@@ -1327,7 +1336,9 @@ def _declare(
             and getattr(found.grain, "value", found.grain) == "hour"
             for d in parsed
         )
-        if filtered or hourly or monitor_gate is not None:
+        # A date_format holds on text only, so its column's type is read too (#2052).
+        formatted = any(declarations_mod.states_date_format(d, texts) for d in parsed)
+        if filtered or hourly or formatted or monitor_gate is not None:
             from ..storage import CacheUnreadableError
 
             # An unreadable cache narrows the filter check to column names, and
@@ -5561,7 +5572,11 @@ class _DownstreamTests:
 
 
 def _descendants(manifest: dict, unique_id: str) -> set[str]:
-    """Every node downstream of ``unique_id``, transitively, through ``child_map``."""
+    """Every node downstream of ``unique_id``, transitively, through ``child_map``.
+
+    The manifest's graph, not the project graph: the static graph answers for a
+    plan not yet applied and the manifest for what runs (#1714). This reads the
+    tests a mutant build would run, which only the manifest holds."""
 
     children = manifest.get("child_map") or {}
     found: set[str] = set()
@@ -6572,12 +6587,62 @@ def apply_document(
                 }
             ),
         )
+    unrecorded = _record_document(engine, plan, wrote=bool(outcome.written))
     return ApplyResult(
         plan_id=plan.plan_id,
         written=outcome.written,
         conflicts_overridden=[c.path for c in outcome.conflicts],
         diffs=outcome.diffs,
+        warnings=[unrecorded] if unrecorded else [],
     )
+
+
+def _record_document(engine: DexEngine, plan: Any, *, wrote: bool) -> str | None:
+    """The schedule derivation an applied document carries, recorded in this
+    checkout's plan store where it has one (#1825), so the next plan reads it
+    as what Dex last wrote rather than an older plan's. The plan the store
+    already holds is marked applied, again where the document wrote files (a
+    plan applied before, then reapplied over a later one, is the reference
+    once more); one it does not hold is stored from the document, its
+    contracts included, applied.
+
+    A checkout with no store records nothing and says nothing: the offline
+    path needs none. A store that cannot write the record is a warning, never
+    a failed apply, since the files are written: applying the document again
+    records it."""
+
+    if not isinstance(plan.orchestration, dict):
+        return None
+    try:
+        store = engine.require_full_store("recording the applied schedule")
+    except Exception:
+        return None
+    try:
+        try:
+            stored = store.load_plan(plan.plan_id)
+        except plans_mod.PlanNotFoundError:
+            stored = plans_mod.TransformPlan(
+                plan_id=plan.plan_id,
+                created_at=plan.created_at,
+                intent=plan.intent,
+                project_dir=plan.project_dir,
+                edit_target=plan.edit_target,
+                edits=[edit.as_edit() for edit in plan.edits],
+                retirement=plan.retirement,
+                toggle=plan.toggle,
+            )
+        stored.orchestration = plan.orchestration
+        if wrote or stored.applied_at is None:
+            stored.applied_at = datetime.now(UTC).isoformat()
+        store.save_plan(stored)
+    except Exception as exc:
+        return (
+            f"the plan document was applied, and the schedule derivation it "
+            f"carries could not be recorded in the plan store "
+            f"({type(exc).__name__}), so the next plan may read the entries it "
+            "wrote as hand edits; apply the document again to record it"
+        )
+    return None
 
 
 def cmd_apply_document(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
@@ -6912,7 +6977,12 @@ def build(
             None,
             {
                 **_completion_inputs(
-                    engine, for_plan, for_plan_document, None, project
+                    engine,
+                    for_plan,
+                    for_plan_document,
+                    None,
+                    project,
+                    build_target=target,
                 ),
                 "cold": exc.report,
                 # Nothing ran, so nothing here reads a manifest of this tree.
@@ -7050,6 +7120,14 @@ def _build_project(
         build as run_build,
     )
 
+    if getattr(engine.config.guards, "guarded_subset", False):
+        from ..guards.sql_guard import GuardedBuildError
+        from ..guards.subset import classification
+
+        connector = engine.connector or engine.config.connector
+        if not classification(connector, True)["covered"]:
+            raise GuardedBuildError("unsupported_connector", node=None)
+
     engine._last_spend = None
     store = engine.store
     config = engine.config
@@ -7110,6 +7188,11 @@ def _build_project(
         connection=engine.connection,
     )
 
+    binding = (
+        (lambda: _document_binding(engine, for_plan_document, checkout))
+        if for_plan_document is not None
+        else None
+    )
     # Free/local (DuckDB): nothing bills, so there is nothing to price and no
     # confirmation to ask for (issue #197); the engine runs the dev-target
     # check and gates the ceiling/ready-to-run checks that still apply.
@@ -7126,8 +7209,10 @@ def _build_project(
             connector=connector,
             run_cwd=project,
             seed_history_directory=seed_history_dir,
+            document_binding=binding,
             dev_target_check=dev_check,
             dependencies=dependencies,
+            guarded_subset=getattr(config.guards, "guarded_subset", False),
             approved_functions=frozenset(config.guards.approved_functions),
             relation_columns=dev_target.seed_relation_columns(
                 project, target, repo_root, effective, engine.connection
@@ -7139,6 +7224,7 @@ def _build_project(
             ),
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        bound_digest = summary.pop("bound_document_digest", None)
         _restore_selection(summary, select, run_select)
         # An interrupted run through Dagster stops here: no sweep, no priced
         # phase after it (#1726).
@@ -7162,6 +7248,7 @@ def _build_project(
                 ),
                 history=(seed_history_dir, target),
                 plan_id=for_plan,
+                document_digest=bound_digest,
                 impact=(
                     _impact_input(
                         engine,
@@ -7213,6 +7300,7 @@ def _build_project(
                 cold_report,
                 previous_run=previous_run,
                 orchestrated=orchestrated,
+                build_target=target,
             ),
         )
 
@@ -7233,32 +7321,38 @@ def _build_project(
         if verify
         else None
     )
-    estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
-        engine,
-        checkout,
-        target,
-        run_select,
-        verify=verify,
-        artifact_directory=artifacts_dir,
-        full_refresh=full_refresh,
-        focus=(
-            plan_models(_plan_edits(engine, for_plan, for_plan_document))
-            if verify
-            else None
-        ),
-        impact=impact,
-    )
-    unpriced = None
-    # Every code the estimate leaves out (#1099): the nodes and the --verify
-    # phases pricing could not reach, then the Elementary package's work.
-    unpriced_codes: list[str] = list(gaps)
-    if estimate is not None:
-        # The estimate prices compiled nodes, and the Elementary package runs
-        # work no node shows (#1309); read off the pricing compile's artifacts,
-        # so it answers for the build's own target and selection.
-        from .build import unpriced_elementary_work
+    from .build import compile_directory
 
-        unpriced = unpriced_elementary_work(checkout, artifacts_dir)
+    with compile_directory(
+        artifacts_dir, getattr(config.guards, "guarded_subset", False)
+    ) as pricing_dir:
+        estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
+            engine,
+            checkout,
+            target,
+            run_select,
+            verify=verify,
+            artifact_directory=pricing_dir,
+            full_refresh=full_refresh,
+            focus=(
+                plan_models(_plan_edits(engine, for_plan, for_plan_document))
+                if verify
+                else None
+            ),
+            impact=impact,
+        )
+        unpriced = None
+        # Every code the estimate leaves out (#1099): the nodes and the --verify
+        # phases pricing could not reach, then the Elementary package's work.
+        unpriced_codes: list[str] = list(gaps)
+        if estimate is not None:
+            # The estimate prices compiled nodes, and the Elementary package runs
+            # work no node shows (#1309); read off the pricing compile's artifacts,
+            # so it answers for the build's own target and selection.
+            from .build import unpriced_elementary_work
+
+            unpriced = unpriced_elementary_work(checkout, pricing_dir)
+    if estimate is not None:
         price_notes = [*price_notes, *unpriced.warnings()]
         unpriced_codes = [*unpriced_codes, *unpriced.codes]
         command_args.billed_handshake(
@@ -7294,6 +7388,7 @@ def _build_project(
             connector=connector,
             run_cwd=project,
             seed_history_directory=seed_history_dir,
+            document_binding=binding,
             estimate=estimate,
             estimate_quality=estimate_quality_of(
                 adapter, estimate, paradigm=paradigm, unpriced=unpriced_codes
@@ -7302,6 +7397,7 @@ def _build_project(
             # engine from opening its own connection a second time.
             dev_target_check=None,
             dependencies=dependencies,
+            guarded_subset=getattr(config.guards, "guarded_subset", False),
             approved_functions=frozenset(config.guards.approved_functions),
             artifact_directory=artifacts_dir,
             full_refresh=full_refresh,
@@ -7312,6 +7408,7 @@ def _build_project(
             on_deadline=deadline_hook,
         )
         logged_id = summary.pop("logged_invocation_id", None)
+        bound_digest = summary.pop("bound_document_digest", None)
         _restore_selection(summary, select, run_select)
         # What dbt ran stays counted against the budget, so a verification
         # phase after it sizes its statements from what is left (#1817).
@@ -7442,6 +7539,7 @@ def _build_project(
         ),
         history=(seed_history_dir, target),
         plan_id=for_plan,
+        document_digest=bound_digest,
         impact=impact,
     )
     decisions = _with_retirement(
@@ -7488,6 +7586,7 @@ def _build_project(
             cold_report,
             previous_run=previous_run,
             orchestrated=orchestrated,
+            build_target=target,
         ),
     )
 
@@ -7765,6 +7864,59 @@ def _plan_contract(
     return None
 
 
+def _document_binding(engine: DexEngine, raw: Any, checkout: Path) -> str | None:
+    """Identify a document whose final bytes match the checkout."""
+    from ..dbt_project import case_only_renames
+    from ..edits import EditOp, content_hash
+    from .portable import verify_plan_document
+
+    try:
+        document = verify_plan_document(raw)
+        project = engine.project_dir().resolve()
+        root = Path(engine.require_repo_root("checking the plan document"))
+        if (
+            (root / document.project_dir.replace("\\", "/")).resolve() != project
+            or document.edit_target != "project"
+            or not document.edits
+        ):
+            return None
+        pairs = case_only_renames([item.as_edit() for item in document.edits])
+        renames = {delete.path: create.path for delete, create in pairs.values()}
+        for edit in document.edits:
+            if edit.kind is EditKind.ORCHESTRATION_YML:
+                surface = _orchestration_surface(engine, root)
+                if surface is None:
+                    return None
+                path = surface.contained(edit.path)
+            else:
+                path = (checkout / edit.path.replace("\\", "/")).resolve()
+                if not path.is_relative_to(checkout.resolve()):
+                    return None
+            if edit.op is EditOp.DELETE:
+                if path.exists():
+                    # A case-insensitive filesystem resolves the old spelling
+                    # too. Require the exact new spelling in the directory.
+                    if edit.path not in renames:
+                        return None
+                    created = checkout / renames[edit.path].replace("\\", "/")
+                    if (
+                        not path.samefile(created)
+                        or created.name
+                        not in {p.name for p in created.parent.iterdir()}
+                        or PurePosixPath(edit.path).name
+                        in {p.name for p in path.parent.iterdir()}
+                    ):
+                        return None
+            elif (
+                content_hash(path.read_bytes().decode("utf-8")) != edit.new_content_hash
+            ):
+                return None
+        return document.digest
+    except Exception:
+        # Optional evidence must never prevent a build or change its result.
+        return None
+
+
 def _verify_build(
     engine: DexEngine,
     project,
@@ -7781,6 +7933,7 @@ def _verify_build(
     attribution: Any = None,
     history: tuple[Path, str] | None = None,
     plan_id: str | None = None,
+    document_digest: str | None = None,
     impact: Any = None,
 ) -> BuildVerification:
     """The sweep, or the statement that it did not run, recorded as the next
@@ -7845,8 +7998,10 @@ def _verify_build(
             suppressed=result.suppressed,
             fingerprints=result.fingerprints,
             unchecked=unchecked_keys(result.payload()),
+            acknowledged=result.acknowledged_fingerprints,
             invocation_id=invocation_id,
             plan_id=plan_id,
+            document_digest=document_digest,
         )
     return result
 
@@ -8639,11 +8794,14 @@ def _price_build(
             engine.budget if engine.budget is not None else engine.config.budget.ceiling
         )
         compile_env = _build_env(connector, adapter.paradigm, ceiling)
-        guard_options = (
+        guard_options: dict[str, Any] = (
             {"approved_functions": frozenset(engine.config.guards.approved_functions)}
             if engine.config.guards.approved_functions
             else {}
         )
+        strict = getattr(engine.config.guards, "guarded_subset", False)
+        if strict:
+            guard_options["guarded_subset"] = True
         # Quoted before anything is priced: it is one line of its own rather
         # than folded into whichever node is priced first, and the model reads
         # the warehouse as this build found it, before dbt wakes it.
@@ -8654,7 +8812,12 @@ def _price_build(
             target=target,
             select=select,
             env=compile_env,
-            overhead=uptime.quote() if uptime is not None else 0.0,
+            overhead=uptime.quote() if uptime is not None and not strict else 0.0,
+            **(
+                {"quote_overhead": uptime.quote}
+                if strict and uptime is not None
+                else {}
+            ),
             artifact_directory=artifact_directory,
             full_refresh=full_refresh,
             **guard_options,
@@ -8762,7 +8925,9 @@ def _price_build(
             estimate, per_node, notes, upper_bounds, adapter, tuple(unpriced)
         )
     except Exception as exc:
-        if engine.config.guards.approved_functions:
+        if engine.config.guards.approved_functions or getattr(
+            engine.config.guards, "guarded_subset", False
+        ):
             # An enabled execution check cannot degrade to an unchecked build.
             raise
         if cloud_capacity_required and not cloud_capacity_proved:
@@ -9090,6 +9255,7 @@ def _attach_prerequisites(
         edits=inputs.get("edits"),
         previous_run=inputs.get("previous_run"),
         install_dir=_install_dir(inputs.get("project")),
+        build_target=inputs.get("build_target"),
     )
     found.sort(
         key=lambda entry: (
@@ -9345,6 +9511,7 @@ def _completion_inputs(
     *,
     previous_run: dict[str, Any] | None = None,
     orchestrated: Any = None,
+    build_target: str | None = None,
 ) -> dict[str, Any]:
     """What the completion block reads beyond the result: the change it was
     asked to validate, the manifest's dependency edges (a skip's cause, a
@@ -9355,6 +9522,10 @@ def _completion_inputs(
         "project": project,
         "previous_run": previous_run,
         "orchestrated": orchestrated,
+        # The target this build read its parents from, resolved the way
+        # the build resolves it, so a missing parent's pointer names it
+        # rather than assuming dev (#1974).
+        "build_target": build_target or engine.config.dbt_target or "dev",
     }
     if cold_report is not None:
         inputs["cold"] = cold_report
@@ -9451,6 +9622,7 @@ def _make_plan(
     *,
     no_parse: bool = False,
     orchestration: list[PlanEdit] | None = None,
+    orchestration_record: dict[str, Any] | None = None,
 ) -> PlanResult:
     from ..adapters import get_dialect
     from ..adapters.project import PlacingProject, placement_gap
@@ -9542,6 +9714,7 @@ def _make_plan(
             project_format=editable,
             compiled_models=compiled_models,
             orchestration=_orchestration_surface(engine, repo_root),
+            orchestration_record=orchestration_record,
         )
     except DexError as exc:
         # A format with a placement gap fell back to dbt's project and dbt's

@@ -12,7 +12,9 @@ as the planner does:
 - Two shapes of file, and only YAML: ``dex_schedule.yml`` at the orchestration
   project's root, and a ``defs.yaml`` under ``src/<name>/defs/``, at any depth
   there. Any other path, any Python file, and any path that reaches its file
-  through a symbolic link is refused.
+  through a symbolic link is refused, and so is a path naming an existing
+  folder or file in another spelling than its folder lists (#1942), which a
+  disk that ignores case or Unicode normalisation would write into.
 - A ``dex_schedule.yml`` is a generated declaration that nothing renders, so a
   ``{{`` in it refuses the plan, naming the line. Each file must be YAML whose
   documents are mappings.
@@ -28,6 +30,7 @@ component refuses to load what that rule refuses.
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 import secrets
 import shutil
@@ -73,6 +76,47 @@ def _windows_cannot_hold(part: str) -> bool:
     which it drops."""
 
     return part.endswith(".") or part.split(".", 1)[0].upper() in _WINDOWS_DEVICES
+
+
+def _aliased_part(root: Path, parts: tuple[str, ...]) -> int | None:
+    """The index of the first of ``parts``, walked down from ``root``, that
+    names an existing folder or file its folder lists under another spelling,
+    or None where every part that exists is listed exactly as written (#1942).
+
+    A disk that ignores case (macOS and Windows by default, a casefolded
+    folder on Linux) opens ``Y`` as the ``y`` it holds, and one that ignores
+    Unicode normalisation (macOS, a casefolded folder on Linux) opens a
+    composed accent as the decomposed one it holds. ``Path.resolve()`` keeps
+    the requested spelling on macOS and Linux, so only the folder's own
+    listing tells the two names apart there. A part that does not exist yet
+    is a name of its own on every disk, and nothing below it exists.
+
+    A folder that exists and cannot be listed is refused: what it holds
+    cannot be told apart from an alias. On a Mac OS Extended (HFS+) volume,
+    which stores every name decomposed, a part written with a composed
+    accent is refused even where it was created with one, since the folder
+    lists it decomposed; APFS, macOS's default, keeps the spelling given."""
+
+    folder = root
+    for index, part in enumerate(parts):
+        try:
+            listed = {entry.name for entry in folder.iterdir()}
+        except (FileNotFoundError, NotADirectoryError):
+            # Not a folder: what it holds is refused by the caller's reader,
+            # and there is no name below it to alias.
+            return None
+        except OSError:
+            raise PlanError(
+                f"'{folder.relative_to(root).as_posix()}' cannot be listed, so "
+                "an orchestration_yml edit cannot tell a name in it from one "
+                "the disk reads as another; make it readable"
+            ) from None
+        if part not in listed:
+            if not os.path.lexists(folder / part):
+                return None
+            return index
+        folder = folder / part
+    return None
 
 
 @dataclass(frozen=True)
@@ -135,6 +179,26 @@ class OrchestrationSurface:
                 "a device or cannot hold as written; an orchestration_yml edit's "
                 "path names the same file on every platform"
             )
+        aliased = _aliased_part(self.repo_root, parts)
+        if aliased is not None and aliased < len(prefix):
+            raise PlanError(
+                f"orchestration.path ('{self.path}') names '{parts[aliased]}', "
+                "which the disk opens as an entry its folder lists under another "
+                "spelling: spelled in another case than on disk, or in another "
+                "Unicode normalisation. Spell orchestration.path in "
+                ".dex/config.yml as the folder above it lists it"
+            )
+        if aliased is not None:
+            raise PlanError(
+                f"'{rel_path}' names '{parts[aliased]}', which the disk opens as "
+                "an entry its folder lists under another spelling: spelled in "
+                "another case than on disk, or in another Unicode normalisation. "
+                "An orchestration_yml edit writes the file at its own path, never "
+                "into one that a disk reads as the same name"
+            )
+        # The checks below follow links and junctions. Their case clause is a
+        # backstop now: Windows' resolve() still spells an existing folder as
+        # it is on disk, should one appear between the listing and here.
         lexical = self.base.joinpath(*parts[len(prefix) :])
         base = self.base.resolve()
         repo = self.repo_root.resolve()

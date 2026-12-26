@@ -539,6 +539,11 @@ def refuse_orchestration_in_dbt_paths(
             )
 
 
+#: The base of an edit written against no file (#1825): planning refuses it
+#: where the file exists by then, as a changed base is refused.
+ABSENT_BASE = "absent"
+
+
 def plan(
     intent: str,
     edits: list[PlanEdit],
@@ -554,12 +559,16 @@ def plan(
     dialect: str | None = None,
     compiled_models: Any = None,
     orchestration: Any = None,
+    orchestration_record: dict[str, Any] | None = None,
 ) -> tuple[TransformPlan, list[dict[str, Any]], list[str]]:
     """Validate agent-authored edits and store them as a plan. Writes no source file.
 
     ``orchestration`` is the orchestration project an ``orchestration_yml`` edit
     may write into (:class:`~.orchestration_edits.OrchestrationSurface`), or
     ``None`` where orchestration is off, which refuses such an edit.
+    ``orchestration_record`` is the schedule derivation the plan records, for
+    the next plan's reference (#1723), stored in the same write as the plan
+    (#1825), so a plan is never stored without it.
 
     Returns the plan, the reviewable diffs against the current project, and any
     validation warnings. Each edit is pinned to the sha256 of the file it would
@@ -764,14 +773,19 @@ def plan(
             # its bytes) is refused once that file has changed, its line
             # endings included: the edit repeats the whole file, so planning
             # it would revert the change unannounced.
+            # A derived schedule is written against the file as the derivation
+            # read it, an absent one included (#1825).
             base = edit.old_content_hash
             if base is not None and (
-                found is None or base != _raw_sha256(orchestration, edit.path)
+                found is not None
+                if base == ABSENT_BASE
+                else (found is None or base != _raw_sha256(orchestration, edit.path))
             ):
                 raise PlanError(
                     f"{edit.path} has changed since this edit was written against "
-                    "it (base_sha256): produce the edit again from the file as it "
-                    "is now"
+                    "it (base_sha256, or the schedule derivation that read it): "
+                    "produce the edit again from the file as it is now, or plan "
+                    "again"
                 )
             pinned.append(
                 edit.model_copy(
@@ -950,6 +964,7 @@ def plan(
         project_dir=rel_project,
         edit_target=edit_target,
         edits=pinned,
+        orchestration=orchestration_record,
     )
     store.save_plan(new_plan)
     return new_plan, diffs, warnings

@@ -32,9 +32,11 @@ what a reviewer of the plan needs beside the entries:
   (:func:`~exmergo_dex_core.orchestration_derivation._tick`): a time the
   clocks skip at the first time after the gap, a time that happens twice at
   the second, and, for a cron that ticks every hour however written, at both
-  passes of a repeated hour; a day field is restricted unless it is a bare
-  ``*``, as Dagster's iterator reads it. Entries Dex wrote are not judged:
-  the derivation places their triggers inside their windows by construction.
+  passes of a repeated hour; and the two day fields combine as Dagster's
+  iterator combines them (:func:`~exmergo_dex_core.cron.restricted_day_fields`:
+  ``*/2`` restricts the days, ``*/1`` beside a ``*`` does not). Entries Dex
+  wrote are not judged: the derivation places their triggers inside their
+  windows by construction.
 - **The probe price** (:mod:`.probe_cost`).
 
 A payload that writes the schedule file itself is not derived over
@@ -52,6 +54,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .. import orchestration_derivation as od
+from ..cron import restricted_day_fields
 from ..semantic_declarations import normalized_lag
 
 __all__ = [
@@ -173,6 +176,11 @@ def complete(
                 report,
                 observed,
                 {name: source.relation for name, source in graph.sources.items()},
+                unresolved=frozenset(
+                    name
+                    for name, source in graph.sources.items()
+                    if source.placement_unresolved
+                ),
             )
         )
     return warnings
@@ -606,7 +614,7 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
         if tick <= start:
             continue
         if tick - previous > window:
-            if previous + window > end:
+            if previous + window >= end:
                 # The window passes after the coming year: no miss within it.
                 return None
             gap = int((tick - previous).total_seconds())
@@ -628,7 +636,7 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
             "day": _local_day(start, tz).isoformat(),
             "detail": "its cron does not tick in the coming year",
         }
-    if previous + window > end:
+    if previous + window >= end:
         return None
     return {
         "policy": "materialized_within",
@@ -659,12 +667,12 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
     )
     weekdays = {0 if d == 7 else d for d in weekdays}
     fields = cron.split()
-    # As Dagster's iterator reads a cron (croniter's rules): a day field is
-    # restricted unless it is a bare ``*``, so ``*/2`` is; and a cron that
-    # ticks every hour however written (``*``, ``0-23``, ``*/1``) ticks both
-    # passes of a repeated hour.
-    restricted_day = fields[2] != "*"
-    restricted_weekday = fields[4] != "*"
+    # As Dagster's iterator reads a cron (croniter's rules): the day fields
+    # combine by :func:`~exmergo_dex_core.cron.restricted_day_fields`, so
+    # ``*/2`` restricts the days and ``*/1`` beside a ``*`` does not; and a
+    # cron that ticks every hour however written (``*``, ``0-23``, ``*/1``)
+    # ticks both passes of a repeated hour.
+    restricted_day, restricted_weekday = restricted_day_fields(fields[2], fields[4])
     both_passes = hours == set(range(24))
     zone = ZoneInfo(tz)
     first = start.astimezone(zone).date() - timedelta(days=1)
@@ -716,8 +724,9 @@ def _day_matches(
     restricted_day: bool,
     restricted_weekday: bool,
 ) -> bool:
-    """Cron's day rule: where both the day of the month and the day of the
-    week are restricted, either matching is enough; else both must."""
+    """Dagster's day rule: where both the day of the month and the day of the
+    week restrict the days (:func:`~exmergo_dex_core.cron.restricted_day_fields`),
+    either matching is enough; else both must."""
 
     by_day = day.day in days
     by_weekday = (day.weekday() + 1) % 7 in weekdays

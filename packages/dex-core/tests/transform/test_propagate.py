@@ -136,6 +136,102 @@ class TestColumnRename:
         assert "stg_orders.order_id" in str(exc.value)
         assert "stg_customers.order_id" in str(exc.value)
 
+    def test_the_walk_stops_where_a_model_renames_the_column(self, project: Path):
+        """`mart_a` reads a column of its own that shares the name."""
+
+        _write(
+            project / "models/marts/int_orders.sql",
+            "select o.order_id as oid, o.amount from {{ ref('stg_orders') }} o\n",
+        )
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        assert {e.path for e in result.edits} == {
+            "models/staging/stg_orders.sql",
+            "models/marts/int_orders.sql",
+            "models/staging/schema.yml",
+        }
+
+    def test_a_relationship_test_names_the_column_of_the_model_it_points_at(
+        self, project: Path
+    ):
+        _write(
+            project / "models/staging/other.yml",
+            "version: 2\nmodels:\n  - name: stg_customers\n    columns:\n"
+            "      - name: order_id\n        tests:\n          - relationships:\n"
+            "              to: ref('stg_orders')\n              field: order_id\n",
+        )
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        other = next(e for e in result.edits if e.path.endswith("other.yml"))
+        assert "field: order_key" in other.new_content
+        assert "- name: order_id" in other.new_content
+
+    def test_a_tests_arguments_win_over_the_keys_beside_them(self, project: Path):
+        """dbt reads `amount` here, so the direct `field` names nothing."""
+
+        _write(
+            project / "models/staging/other.yml",
+            "version: 2\nmodels:\n  - name: stg_customers\n    data_tests:\n"
+            "      - relationships:\n          field: order_id\n          arguments:\n"
+            "            to: ref('stg_orders')\n            field: amount\n",
+        )
+        by_id = _propagate(project, "column", "stg_orders.order_id", "order_key")
+        assert not [e for e in by_id.edits if e.path.endswith("other.yml")]
+        by_amount = _propagate(project, "column", "stg_orders.amount", "total")
+        other = next(e for e in by_amount.edits if e.path.endswith("other.yml"))
+        assert "field: total" in other.new_content
+
+
+class TestSameNameInAnotherInput:
+    """A rename is made by name, so every use has to be the renamed column."""
+
+    def _join(self, project: Path, select: str, customers: str) -> None:
+        _write(
+            project / "models/marts/int_orders.sql",
+            f"with c as (\n    {customers}\n)\nselect {select}, o.amount\n"
+            "from {{ ref('stg_orders') }} o\njoin c on true\n",
+        )
+
+    @pytest.mark.parametrize(
+        "select", ["o.order_id, c.order_id as other", "order_id", "c.order_id"]
+    )
+    def test_a_use_of_the_other_inputs_column_refuses(self, project: Path, select):
+        self._join(project, select, "select * from {{ ref('stg_customers') }}")
+        with pytest.raises(PropagationRefusedError, match="not shown to come from"):
+            _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+    @pytest.mark.parametrize(
+        ("select", "customers"),
+        [
+            ("o.order_id, c.region", "select * from {{ ref('stg_customers') }}"),
+            ("order_id, c.region", "select region from {{ ref('stg_customers') }}"),
+            ("o.order_id, c.x", "select * from {{ source('raw', 'unknown') }}"),
+        ],
+    )
+    def test_uses_shown_to_be_the_renamed_column_are_renamed(
+        self, project: Path, select, customers
+    ):
+        self._join(project, select, customers)
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+        sql = next(e for e in result.edits if e.path.endswith("int_orders.sql"))
+        assert "order_key" in sql.new_content and "order_id" not in sql.new_content
+
+    def test_an_unqualified_use_beside_an_unknown_input_refuses(self, project: Path):
+        self._join(project, "order_id", "select * from {{ source('raw', 'unknown') }}")
+        with pytest.raises(PropagationRefusedError, match="not shown to come from"):
+            _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+    @pytest.mark.parametrize(
+        "select", ["order_id, amount", "*, 1 as amount", "order_id, 1 as amount"]
+    )
+    def test_a_new_name_already_there_refuses(self, project: Path, select):
+        _write(
+            project / "models/marts/int_orders.sql",
+            f"select {select}\nfrom {{{{ ref('stg_orders') }}}}\n",
+        )
+        with pytest.raises(PropagationRefusedError, match="leave two"):
+            _propagate(project, "column", "stg_orders.order_id", "amount")
+
 
 class TestRefusals:
     def test_an_unresolvable_reference_refuses_and_says_why_it_differs(
@@ -818,3 +914,119 @@ class TestColumnParseLimit:
     def test_a_column_rename_is_refused(self, opaque: Path):
         with pytest.raises(PropagationRefusedError, match="cannot promise"):
             _propagate(opaque, "column", "stg_orders.order_id", "order_key")
+
+
+class TestFilesThatBuildNoNode:
+    """A singular test, an analysis or a macro is no node of the project graph
+    (#1713), and still breaks when a column it reads is renamed or removed."""
+
+    READERS = pytest.mark.parametrize(
+        ("path", "sql"),
+        [
+            ("tests/no_blank.sql", "select amount from {{ ref('MODEL') }}\n"),
+            ("analyses/look.sql", "select amount from {{ ref('MODEL') }}\n"),
+            (
+                "macros/totals.sql",
+                "{% macro totals() %}\nselect amount from {{ ref('MODEL') }}\n"
+                "{% endmacro %}\n",
+            ),
+        ],
+    )
+
+    @READERS
+    @pytest.mark.parametrize("model", ["stg_orders", "mart_a"])
+    def test_a_rename_reaches_it(self, project: Path, path: str, sql: str, model: str):
+        _write(project / path, sql.replace("MODEL", model))
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        edits = {edit.path: edit.new_content for edit in result.edits}
+        assert "select total from" in edits[path]
+
+    @READERS
+    def test_a_removal_that_leaves_its_read_is_refused(
+        self, project: Path, path: str, sql: str
+    ):
+        _write(project / path, sql.replace("MODEL", "mart_a"))
+
+        with pytest.raises(PropagationRefusedError, match=path):
+            _propagate(project, "column", "mart_a.amount")
+
+    @READERS
+    def test_its_read_is_attributed_to_the_model(
+        self, project: Path, path: str, sql: str
+    ):
+        from exmergo_dex_core.references import ReferenceIndex
+
+        _write(project / path, sql.replace("MODEL", "mart_a"))
+        index = ReferenceIndex(load(project), scan_packages=False)
+
+        notes = {
+            hit.path: hit.note
+            for hit in index.references_to("mart_a.amount", "column")[0]
+        }
+        assert notes[path] == "lineage_resolved"
+        assert index.below("mart_a").nodes == frozenset()
+
+    def test_one_reading_another_lineage_is_left_alone(self, project: Path):
+        _write(
+            project / "tests/no_blank.sql",
+            "select order_id from {{ ref('stg_customers') }}\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        assert "tests/no_blank.sql" not in {edit.path for edit in result.edits}
+
+    @pytest.mark.parametrize(
+        ("path", "wrap"),
+        [
+            ("tests/both.sql", "%s"),
+            ("analyses/both.sql", "%s"),
+            ("macros/both.sql", "{%% macro both() %%}\n%s{%% endmacro %%}\n"),
+        ],
+    )
+    def test_one_reading_two_columns_of_the_name_refuses_the_rename(
+        self, project: Path, path: str, wrap: str
+    ):
+        """Renaming by name would rewrite `c.order_id`, another model's column."""
+
+        _write(
+            project / path,
+            wrap % "select o.order_id, c.order_id as other\n"
+            "from {{ ref('stg_orders') }} o\n"
+            "join {{ ref('stg_customers') }} c on o.customer_id = c.region\n",
+        )
+
+        with pytest.raises(PropagationRefusedError, match=f"{path}: 'c.order_id'"):
+            _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+    @pytest.mark.parametrize("folder", ["tests", "analyses", "macros"])
+    def test_one_named_after_a_model_is_not_that_model(
+        self, project: Path, folder: str
+    ):
+        """The model of the same name reads another lineage, and is left alone."""
+
+        _write(
+            project / folder / "stg_customers.sql",
+            "select order_id from {{ ref('stg_orders') }}\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        paths = {edit.path for edit in result.edits}
+        assert f"{folder}/stg_customers.sql" in paths
+        assert "models/staging/stg_customers.sql" not in paths
+
+    def test_a_removal_leaves_one_named_after_the_model_to_the_caller(
+        self, project: Path
+    ):
+        """It reads the model; it is not the model the column is removed from."""
+
+        _write(
+            project / "analyses/mart_a.sql",
+            "select order_id, amount from {{ ref('mart_a') }}\n",
+        )
+
+        with pytest.raises(PropagationRefusedError, match=r"analyses/mart_a\.sql"):
+            _propagate(project, "column", "mart_a.amount")

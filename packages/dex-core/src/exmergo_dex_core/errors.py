@@ -45,6 +45,10 @@ class DexError(Exception):
     caught here.
     """
 
+    #: What the message says in values-free mode, set by a refusal whose own
+    #: message quotes words dex did not write (a storage backend's parse error).
+    values_free_message: str | None = None
+
 
 class ConfigurationError(DexError, ValueError):
     """The engine was built without something it needs, or with a contradiction.

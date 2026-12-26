@@ -698,8 +698,13 @@ def confirm(
             continue
         mismatches: list[dict[str, str]] = []
 
-        def miss(code: str, detail: str, subject: str, into=mismatches) -> None:
-            into.append({"code": code, "subject": subject, "detail": detail})
+        def miss(
+            code: str, detail: str, subject: str, ref: str = "", into=mismatches
+        ) -> None:
+            into.append(
+                {"code": code, "subject": subject, "detail": detail}
+                | ({"ref": ref} if ref else {})
+            )
 
         expected_uid: dict[str, str] = {}
         default = entry.get("default", {}).get("after")
@@ -767,6 +772,7 @@ def confirm(
                     f"{consumer['model']}'s {consumer['ref']} resolves to "
                     f"{', '.join(depends) or 'nothing'} in the manifest, not {want}",
                     consumer["model"],
+                    ref=str(consumer["ref"]),
                 )
         entry["manifest"] = (
             {"status": "contradicted", "mismatches": mismatches}
@@ -873,7 +879,7 @@ def records(report: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 def findings(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Each contradicted record as a finding: ``code``, ``model``, ``severity``,
-    ``detail``."""
+    ``detail``, ``data``."""
 
     out: list[dict[str, Any]] = []
     for base, entry in report.items():
@@ -885,6 +891,7 @@ def findings(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "model": m["subject"],
                 "severity": _SEVERITY.get(m["code"], "high"),
                 "detail": f"'{base}': {m['detail']}",
+                "data": {"base": base} | ({"ref": m["ref"]} if "ref" in m else {}),
             }
             for m in (entry.get("manifest") or {}).get("mismatches") or []
         )
@@ -897,6 +904,7 @@ def findings(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                     f"'{version['label']}' did not build in this run "
                     f"({version.get('build_status')})"
                 ),
+                "data": {"base": base},
             }
             for version in entry.get("versions") or []
             if version.get("build_status") not in (None, "success", "not_run")

@@ -39,7 +39,7 @@ from .fixture import (
     OrchestrationFixture,
     requires_orchestration,
 )
-from .harness import FixtureLoadError, load_definitions
+from .harness import FixtureLoadError, load_definitions, on_cron_reading
 
 pytestmark = requires_orchestration
 
@@ -158,9 +158,16 @@ def test_the_clean_schedule_loads_and_each_asset_carries_its_condition(loaded):
     assert specs["stg_orders"].automation_condition == (
         _applied("0 5 * * *").ignore(ignore)
     )
+    # Its source is observed, so it is read against the model's last build.
     assert specs["stg_shipments"].automation_condition == (
-        _applied("0 5 * * *").ignore(ignore)
-    )
+        on_cron_reading(
+            "0 5 * * *",
+            ROME,
+            "stg_shipments",
+            source="shop/shipments",
+            deadline="0 7 * * *",
+        )
+    ).ignore(ignore)
     assert specs[CHILD_MODEL].automation_condition == (
         _applied("30 6 * * *").ignore(ignore)
     )
@@ -207,16 +214,18 @@ def test_freshness_with_a_tz_of_its_own_refuses_naming_the_model(built, tmp_path
 
 
 def test_without_it_the_condition_and_the_policy_carry_the_entrys_zone(loaded):
-    import dagster as dg
 
     _, definitions = loaded("scheduled")
     spec = _specs(definitions)["stg_shipments"]
     assert spec.automation_condition == (
-        (
-            dg.AutomationCondition.on_cron("0 5 * * *", cron_timezone=ROME)
-            & dg.AutomationCondition.all_deps_blocking_checks_passed()
-        ).ignore(_unobserved_selection())
-    )
+        on_cron_reading(
+            "0 5 * * *",
+            ROME,
+            "stg_shipments",
+            source="shop/shipments",
+            deadline="0 7 * * *",
+        )
+    ).ignore(_unobserved_selection())
     policy = spec.freshness_policy
     assert type(policy).__name__ == "CronFreshnessPolicy"
     assert policy.timezone == ROME
@@ -241,11 +250,10 @@ def test_an_on_cron_entry_is_exactly_its_condition_when_every_source_is_observed
         ),
     )
     specs = _specs(load_definitions(fixture))
-    # Nothing is left unobserved, so nothing is ignored: the condition is
-    # exactly the entry's cron in its zone, stopped by a failed blocking check.
+    # Nothing is left unobserved, so nothing is ignored beside the source the
+    # model reads: the entry's cron in its zone, stopped by a failed check.
     assert specs["stg_orders"].automation_condition == (
-        dg.AutomationCondition.on_cron("0 5 * * *", cron_timezone=ROME)
-        & dg.AutomationCondition.all_deps_blocking_checks_passed()
+        on_cron_reading("0 5 * * *", ROME, "stg_orders", source="shop/orders")
     )
     assert specs["stg_order_items"].automation_condition == (
         dg.AutomationCondition.any_downstream_conditions()

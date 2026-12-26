@@ -171,9 +171,11 @@ the project edits, migrations and dev builds described below.
    column that came back all NULL, a parent that vanished, or rows that
    multiplied is a defect to fix, not a data issue to report. Each record in
    `join_coverage`, `parent_population` and `temporal_contracts` is `satisfied`,
-   `contradicted` (a finding to fix), `not_applicable` (nothing to judge, such as
-   an empty input, which is not full coverage) or `unchecked` (its `reason_code`
-   says why, and it is not clean). The same holds for
+   `contradicted` (a finding to fix), `acknowledged` (a join finding a person
+   accepted in `.dex/config.yml`; adding one is never your decision),
+   `not_applicable` (nothing to judge, such as an empty input, which is not full
+   coverage) or `unchecked` (its `reason_code` says why, and it is not clean). The
+   same holds for
    `data.completion.obligations`: a `comparison` entry that is not `satisfied`
    (a rewrite applied uncompared, or compared without an `as_expected` or
    `equivalent` verdict) and an `incremental_replay` entry that is not
@@ -455,8 +457,8 @@ fetches the engine's dependencies from PyPI or your configured index.
   it before ordinary commands.
 - With no warehouse to point at, `demo` generates a seeded local DuckDB warehouse
   and its `.dex/config.yml`, after which every command runs with no flags, beside
-  a small dbt project and a Dagster project that runs it (`dg dev`, as its next
-  steps print it, needs the `[dagster]` extra and no network). Offer
+  a small dbt project and a Dagster project that runs it (`dg dev`, run
+  exactly as its next steps print it, with no network). Offer
   it rather than assume it: a user who has a warehouse wants that one read. It
   only ever creates, and refuses rather than touch an existing file.
 - `config validate` checks `.dex/config.yml` and `config get [key]` shows what

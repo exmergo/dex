@@ -208,6 +208,17 @@ so a measure, entity declaration or semantic model that no metric draws on is ab
 from it; that one is a note, because it is a property of the layer's shape rather
 than a field that cannot exist.
 
+### What Dex adds to a metric
+
+`annotations` on a metric is a fact Dex carries beside the definition and no vendor
+defines. Today it is one: the declared `limit` that `maintain verify` holds the
+metric's live value to. `source.kind` says where it is written: `native_metadata`
+for the metric's own (`config.meta.dex`, `meta.dex` or `ai_context.dex`), or
+`companion_file` with its `path`, for Databricks and Snowflake, whose formats have
+no metadata key. A malformed one carries `problem` instead. The key is absent where
+nothing is declared, and on a catalog read from a deployment rather than the
+repository. [How to write one](../skills/transform/references/declarations.md#a-limit-on-a-metric).
+
 ### Scoping a large layer
 
 `explore semantic list --metric <m>` keeps the named metrics and everything

@@ -22,12 +22,16 @@ Rebalance by moving prefixes when one job becomes the long pole (each job
 prints its slowest tests and uploads JUnit timings). One prefix may not sit in
 two groups, which ``tests/test_ci_groups.py`` holds.
 
-Every group runs on every supported Python, and a job is held to five minutes
+Every group runs on the oldest and the newest supported Python on each push to
+a pull request, and on every supported Python in the merge queue (``PYTHONS``,
+``PER_PUSH`` and ``pythons_for`` below). The target for a job is five minutes
 including setup (about a minute of checkout and sync), so each group is cut to
-at most about three minutes of tests on the slowest interpreter. The figures
-beside the groups below are seconds of test time from the 2026-11-09 run, the
-slowest of the four Pythons. Real dbt subprocesses dominate; keep those
-acceptance tests intact and split them rather than trimming them.
+at most about three minutes of tests on the slowest interpreter. CI does not
+check the target: ``timeout-minutes`` in ci.yml is well over it, and is there to
+stop a job that hangs. The figures beside the groups below are seconds of test
+time from the 2026-11-09 run, the slowest of the four Pythons. Real dbt
+subprocesses dominate; keep those acceptance tests intact and split them rather
+than trimming them.
 """
 
 from __future__ import annotations
@@ -264,6 +268,16 @@ GROUPS: dict[str, tuple[str, ...]] = {
         # What each generated test costs per production run (#1462).
         f"{_T}test_generated_test_cost.py",
     ),
+    # dex_not_future (#2053): its parity rows and its own file, whose last
+    # cases each run a dbt build.
+    "transform-parity-not-future": (
+        *_tests(
+            "test_generated_parity.py",
+            "test_the_not_future_rows_agree_and_the_plan_writes_their_macro",
+            "test_a_not_future_macro_that_disagrees_fails_the_harness",
+        ),
+        f"{_T}test_not_future.py",
+    ),
     # dex_continuity (#1461): its parity rows, its planted macros, and its own
     # file, whose last cases each run a dbt build.
     "transform-parity-continuity": (
@@ -391,6 +405,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_a_dex_every_run_test_runs_in_the_materialization",
         "test_a_failed_error_severity_scheduled_test_does_not_stop_the_child",
         "test_a_held_out_check_never_blocks_so_a_parent_re_run_does_not_stop_the_child",
+        "test_a_job_whose_tests_name_begins_a_models_builds_no_model",
         "test_a_model_under_a_held_out_tests_name_is_still_built",
         "test_the_job_runs_the_held_out_tests_and_never_a_model",
     ),
@@ -498,6 +513,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
     # One cumulative story of thirteen runs and nine ticks: it cannot be cut,
     # so it runs alone (85s to 115s, and once 215s on 3.13).
     "orchestration-diagnosis": (f"{_O}test_diagnosis_sensor.py",),
+    "orchestration-channels": (f"{_O}test_hostile_channels.py",),
     "orchestration-sensors": (  # 117s
         f"{_O}test_diagnosis_sensor.py::test_the_canary_finds_every_sentinel_where_it_was_planted",
         f"{_O}test_diagnosis_sensor.py::test_a_reader_that_takes_event_messages_turns_the_canary_red",
@@ -520,6 +536,19 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_the_ops_own_exclude_takes_its_tests_out_of_the_reach",
         "test_an_ejected_location_logs_each_test_its_job_reaches",
     ),
+    # A job whose checks sit on two dbt ops (#1976): each op's build held to
+    # dbt, and its pair, in -c; the job run as its schedule runs it, counting
+    # each test's runs across its two builds, in -d (164s for the three on a
+    # Windows workstation).
+    "orchestration-job-reach-c": _cut(
+        _JOB_REACH,
+        "test_a_two_op_jobs_records_are_what_each_build_runs",
+        "test_a_two_op_job_reaching_nothing_more_records_nothing",
+    ),
+    "orchestration-job-reach-d": _cut(
+        _JOB_REACH,
+        "test_a_run_of_a_two_op_job_runs_each_test_as_often_as_recorded",
+    ),
     "orchestration-fixture": (f"{_O}test_fixture.py",),  # 114s
     "orchestration-edits": (  # 137s
         f"{_O}test_eject.py",
@@ -527,7 +556,11 @@ GROUPS: dict[str, tuple[str, ...]] = {
     ),
     # dex demo's orchestration project, loaded and run (#1741): one module-
     # scoped demo, a dbt parse and a build (45s to 85s on Windows, not yet timed in CI).
-    "orchestration-demo": (f"{_O}test_demo_orchestration.py",),
+    "orchestration-demo": (
+        f"{_O}test_demo_orchestration.py",
+        # The README install of the built wheel, then the printed `dg dev` (#1897).
+        f"{_O}test_demo_installed.py",
+    ),
     # The end-to-end acceptance on dex demo (#1744): one story, steps 1 to 8
     # run once by a module-scoped fixture and read by a test per stage. It is
     # over the three minutes a group is cut to (549s on a Windows workstation,
@@ -546,11 +579,31 @@ GROUPS: dict[str, tuple[str, ...]] = {
 
 
 #: The parts the groups run in, one ci.yml job each: GitHub expands a job's
-#: matrix to at most 256 jobs, and every group runs on every supported Python.
+#: matrix to at most 256 jobs, and the merge queue runs every group on every
+#: supported Python.
 PARTS = ("engine", "orchestration")
-#: The Pythons every group runs on, as ci.yml's matrix lists them.
-PYTHONS = 4
+#: Every supported Python, oldest first. The merge queue runs every group on
+#: each, so the matrix limit is counted against all of them.
+PYTHONS = ("3.11", "3.12", "3.13", "3.14")
+#: The Pythons a push to a pull request runs every group on: the oldest and the
+#: newest supported, read from ``PYTHONS`` so a new Python moves the newest.
+PER_PUSH = (PYTHONS[0], PYTHONS[-1])
+#: The events that run only ``PER_PUSH``.
+PER_PUSH_EVENTS = ("pull_request",)
 MATRIX_LIMIT = 256
+
+
+def pythons_for(event: str | None) -> tuple[str, ...]:
+    """The Pythons ci.yml runs every group on for the GitHub ``event``.
+
+    Only a push to a pull request takes the pair. Every other event, the merge
+    queue's ``merge_group`` and any event this does not know, takes every
+    supported Python, so a typo or a new trigger costs runner time rather than
+    coverage. ``scripts/check_test_groups.py verify --event`` expects the same
+    set.
+    """
+
+    return PER_PUSH if event in PER_PUSH_EVENTS else PYTHONS
 
 
 def part_of(group: str) -> str:

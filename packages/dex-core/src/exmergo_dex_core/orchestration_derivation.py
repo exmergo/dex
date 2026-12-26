@@ -187,6 +187,7 @@ class SourceNode:
     name: str
     loaded_at_field: str | None = None
     relation: str | None = None
+    placement_unresolved: bool = False
 
 
 @dataclass(frozen=True)

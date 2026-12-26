@@ -35,6 +35,50 @@ def record_invocations(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     return started
 
 
+def record_invocation_environments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[list[str], dict[str, str | None]]]:
+    """Every dbt command line a run starts, with the job environment
+    (``ORCHESTRATOR`` and ``JOB_RUN_ID``, #1921) it starts under."""
+
+    import os
+
+    from dagster_dbt import DbtCliResource
+
+    started: list[tuple[list[str], dict[str, str | None]]] = []
+    cli = DbtCliResource.cli
+
+    def recording(self, args, *rest, **kwargs):
+        started.append(
+            (
+                list(args),
+                {name: os.environ.get(name) for name in ("ORCHESTRATOR", "JOB_RUN_ID")},
+            )
+        )
+        return cli(self, args, *rest, **kwargs)
+
+    monkeypatch.setattr(DbtCliResource, "cli", recording)
+    return started
+
+
+def schema_from_orchestrator(fixture: OrchestrationFixture) -> None:
+    """Point every profile output's schema at
+    ``env_var('ORCHESTRATOR', 'local')`` (#1921): a build under the job
+    environment writes to ``dagster``, a dbt started without it reads
+    ``local``. The warehouse is named as this fixture's own, so a copy of a
+    built fixture writes to its copy, not the original's file."""
+
+    import yaml
+
+    path = fixture.dbt_dir / "profiles.yml"
+    profiles = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for profile in profiles.values():
+        for output in profile["outputs"].values():
+            output["schema"] = "{{ env_var('ORCHESTRATOR', 'local') }}"
+            output["path"] = fixture.warehouse.as_posix()
+    path.write_text(yaml.safe_dump(profiles, sort_keys=False), encoding="utf-8")
+
+
 def builds(started: list[list[str]]) -> list[list[str]]:
     """The `dbt build` command lines among ``started``."""
 
@@ -68,8 +112,15 @@ def whole_range(definitions: Any, name: str) -> tuple[str, str]:
     return definition.get_first_partition_key(), definition.get_last_partition_key()
 
 
-def partition_count(definitions: Any, name: str) -> int:
-    return len(assets_def(definitions, name).partitions_def.get_partition_keys())
+def partition_count(definitions: Any, name: str, first: str, last: str) -> int:
+    """How many partitions lie in the closed range ``first``..``last``."""
+
+    import dagster as dg
+
+    definition = assets_def(definitions, name).partitions_def
+    return len(
+        definition.get_partition_keys_in_range(dg.PartitionKeyRange(first, last))
+    )
 
 
 def run(

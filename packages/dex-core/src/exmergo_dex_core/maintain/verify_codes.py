@@ -4,11 +4,12 @@ The Dex Dagster component gives each model's asset a check per claim
 (:mod:`~exmergo_dex_core.verify_claims`). This module runs ``maintain verify``
 for a batch of those claims on the component's values-free engine, and reduces
 what it found to one :class:`VerifyCheckCodes` per claim: the ``dex_verify``
-entry each check result carries, versioned as ``dex.dagster.verify`` 1 and
-published as ``schemas/dagster-verify.v1.json``.
+entry each check result carries, versioned as ``dex.dagster.verify`` 2 and
+published as ``schemas/dagster-verify.v2.json``.
 
 - **Unmeasured never reads as passed.** A claim is ``passed`` only where verify
-  measured it (a record, a compared count, a read relation) and found nothing;
+  measured it (a record, a compared count, a read relation) and found nothing,
+  or nothing but findings the config acknowledges (``reason``: ``acknowledged``);
   ``failed`` where a finding maps to it; ``not_applicable`` where verify's own
   record says there was nothing to judge (an empty input, a deadline not yet
   due); otherwise ``unchecked`` with a ``reason`` code.
@@ -60,10 +61,10 @@ __all__ = [
 ]
 
 SCHEMA: Literal["dex.dagster.verify"] = "dex.dagster.verify"
-VERSION: Literal[1] = 1
+VERSION: Literal[2] = 2
 
 #: The file the schema ships as, in ``exmergo_dex_core.schemas``.
-SCHEMA_RESOURCE = "dagster-verify.v1.json"
+SCHEMA_RESOURCE = "dagster-verify.v2.json"
 
 #: The command the verify statements are gated, admitted and ledgered under.
 COMMAND = "maintain verify"
@@ -105,10 +106,14 @@ COUNTS = frozenset(
         "null_rows",
         "non_null_count",
         "out_of_range_rows",
+        # date formats
+        "mismatched_rows",
         # freshness
         "rows",
         "lag_seconds",
         "stale",
+        # not in the future
+        "future_rows",
         # temporal contracts
         "compared",
         "mismatched_entities",
@@ -145,13 +150,16 @@ CODE_KINDS: Mapping[str, ClaimKind] = {
     "join_field_all_null": ClaimKind.JOINS,
     "join_field_newly_null": ClaimKind.JOINS,
     "grain_broken": ClaimKind.GRAIN,
+    "range_out_of_bounds": ClaimKind.RANGE,
     "unit_out_of_range": ClaimKind.UNIT,
+    "date_format_mismatch": ClaimKind.DATE_FORMAT,
     "additivity_contradicted": ClaimKind.ADDITIVITY,
     "population_contradicted": ClaimKind.POPULATION_FILTER,
     "parent_population_missing": ClaimKind.POPULATION_PARENT,
     "parent_population_unexpected": ClaimKind.POPULATION_PARENT,
     "freshness_exceeded": ClaimKind.FRESHNESS,
     "deadline_missed": ClaimKind.DEADLINE,
+    "future_values": ClaimKind.NOT_FUTURE,
     "temporal_transition_count_mismatch": ClaimKind.HISTORY,
     "temporal_latest_transition_mismatch": ClaimKind.HISTORY,
     "temporal_first_attainment_mismatch": ClaimKind.HISTORY,
@@ -197,12 +205,13 @@ class FindingCodes(Value):
 
 
 class VerifyCheckCodes(Value):
-    """One ``dex_verify`` entry: ``dex.dagster.verify``, version 1."""
+    """One ``dex_verify`` entry: ``dex.dagster.verify``, version 2."""
 
     model_config = Value.model_config | {"populate_by_name": True}
 
     schema_: Literal["dex.dagster.verify"] = Field(default=SCHEMA, alias="schema")
-    version: Literal[1] = VERSION
+    version: Literal[2] = VERSION
+    relation: Identifier | None
     model: Identifier
     claim: ClaimId
     kind: ClaimKind
@@ -240,6 +249,13 @@ def json_schema() -> dict[str, Any]:
     :class:`VerifyCheckCodes`; a test holds the published file to it."""
 
     generated = VerifyCheckCodes.model_json_schema(by_alias=True, mode="serialization")
+    # Readers tolerate added fields and claim kinds. The producer's Value
+    # models stay closed, including the values-free measurement allowlists.
+    for obj in (generated, generated["$defs"]["FindingCodes"]):
+        obj.pop("additionalProperties", None)
+    kind = generated["$defs"]["ClaimKind"]
+    kind.pop("enum")
+    kind["pattern"] = "^[a-z][a-z0-9_]*$"
     # `patternProperties` constrains only the keys that match it: closed, so a
     # key that is no code is refused rather than accepted with any value.
     finding = generated["$defs"]["FindingCodes"]["properties"]
@@ -249,7 +265,7 @@ def json_schema() -> dict[str, Any]:
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://github.com/exmergo/dex/schemas/" + SCHEMA_RESOURCE,
         **generated,
-        "title": "dex_verify, dex.dagster.verify version 1",
+        "title": "dex_verify, dex.dagster.verify version 2",
         "description": (
             "One Dex verify check on a dbt model's asset: the claim it checks, "
             "what maintain verify established about it, and the findings' codes "
@@ -259,13 +275,17 @@ def json_schema() -> dict[str, Any]:
     }
 
 
-def schema() -> dict[str, Any]:
+def schema(version: int = VERSION) -> dict[str, Any]:
     """The published JSON schema of one ``dex_verify`` entry."""
 
     import json
     from importlib import resources
 
-    text = resources.files("exmergo_dex_core.schemas").joinpath(SCHEMA_RESOURCE)
+    if version not in (1, VERSION):
+        raise ValueError(f"Unknown verify schema version {version}")
+    text = resources.files("exmergo_dex_core.schemas").joinpath(
+        f"dagster-verify.v{version}.json"
+    )
     return json.loads(text.read_text(encoding="utf-8"))
 
 
@@ -366,6 +386,7 @@ def verify_codes(
             )
     if failure is not None or result is None:
         return all_unchecked(failure or "unexpected_error")
+    evidence["relations"] = {m.lower(): r for m, r in result.model_relations.items()}
     current = evidence.get("claims")
     entries = [
         _entry(claim, CheckStatus.UNCHECKED, "claim_changed", (), common)
@@ -409,6 +430,7 @@ def _judge(
     cadence: Cadence,
     common: Mapping[str, Any],
 ) -> VerifyCheckCodes:
+    relation = evidence["relations"].get(claim.model.lower())
     findings = [f for f in result.findings if _about(f, claim)]
     if findings:
         return _entry(
@@ -417,9 +439,22 @@ def _judge(
             None,
             tuple(_finding_codes(f) for f in findings),
             common,
+            relation,
         )
     status, reason = _measured(claim, result, evidence, cadence)
-    return _entry(claim, status, reason, (), common)
+    accepted = [a.finding for a in result.acknowledged if _about(a.finding, claim)]
+    if accepted and status is CheckStatus.PASSED:
+        # Measured in full, and all it found is acknowledged (#646): a pass that
+        # says so and keeps the counts, so it never reads as a clean one.
+        return _entry(
+            claim,
+            status,
+            "acknowledged",
+            tuple(_finding_codes(f) for f in accepted),
+            common,
+            relation,
+        )
+    return _entry(claim, status, reason, (), common, relation)
 
 
 def _about(finding: Any, claim: VerifyClaim) -> bool:
@@ -454,16 +489,11 @@ def _measured(
     column = (claim.column or "").lower()
     kind = claim.kind
     if kind is ClaimKind.RELATION:
-        from ..cache import match_identifier
-
-        relations = {
-            name.lower(): relation
-            for name, relation in (evidence.get("model_relations") or {}).items()
-        }
-        relation = relations.get(model)
-        if relation is None:
+        if model in evidence.get("ambiguous", ()):
+            return CheckStatus.UNCHECKED, "ambiguous"
+        if model not in evidence["relations"]:
             return CheckStatus.UNCHECKED, "no_relation_declared"
-        if match_identifier(relation, list(evidence.get("live") or [])):
+        if evidence["relations"][model] is not None:
             return CheckStatus.PASSED, None
         return CheckStatus.UNCHECKED, "outside_allowlist"
     if kind is ClaimKind.COLUMNS:
@@ -525,7 +555,13 @@ def _measured(
         return CheckStatus.UNCHECKED, _code(
             reasons[0] if reasons else None, "not_measured"
         )
-    if kind in (ClaimKind.UNIT, ClaimKind.ADDITIVITY, ClaimKind.POPULATION_FILTER):
+    if kind in (
+        ClaimKind.RANGE,
+        ClaimKind.UNIT,
+        ClaimKind.DATE_FORMAT,
+        ClaimKind.ADDITIVITY,
+        ClaimKind.POPULATION_FILTER,
+    ):
         fact_class = VERIFY_CLASS[kind]
         measured = {
             (m.lower(), c, col) for m, c, col in evidence.get("facts_measured") or ()
@@ -548,6 +584,14 @@ def _measured(
             r
             for r in result.temporal_contracts or ()
             if str(r.get("model") or "").lower() == model
+        ]
+        return _from_records(records)
+    if kind is ClaimKind.NOT_FUTURE:
+        records = [
+            r
+            for r in result.not_future or ()
+            if str(r.get("model") or "").lower() == model
+            and str(r.get("column") or "").lower() == column
         ]
         return _from_records(records)
     # freshness and deadline
@@ -610,7 +654,12 @@ def _from_records(
         return CheckStatus.UNCHECKED, "not_measured"
     statuses = [str(r.get("status") or "") for r in records]
     for record, status in zip(records, statuses, strict=True):
-        if status not in ("satisfied", "not_applicable", "contradicted"):
+        if status not in (
+            "satisfied",
+            "acknowledged",
+            "not_applicable",
+            "contradicted",
+        ):
             return CheckStatus.UNCHECKED, _code(
                 record.get("reason_code") or record.get("reason"), "not_measured"
             )
@@ -703,8 +752,19 @@ def _entry(
     reason: str | None,
     findings: tuple[FindingCodes, ...],
     common: Mapping[str, Any],
+    relation: str | None = None,
 ) -> VerifyCheckCodes:
+    if status in (CheckStatus.UNCHECKED, CheckStatus.NOT_APPLICABLE):
+        relation = None
+    elif relation is None:
+        reason = reason or "no_relation"
+    elif _identifier(relation) is None:
+        relation = None
+        reason = "invalid_identifier"
+    if status is CheckStatus.PASSED and relation is None:
+        status = CheckStatus.UNCHECKED
     return VerifyCheckCodes(
+        relation=relation,
         model=_identifier(claim.model) or "unmapped",
         claim=claim.claim,
         kind=claim.kind,

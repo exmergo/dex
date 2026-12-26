@@ -531,6 +531,32 @@ def test_a_source_column_retyped_is_named_as_the_loader_cause(tmp_path: Path):
     )
 
 
+def test_a_retype_accepted_for_its_source_alone_is_still_the_cause(tmp_path: Path):
+    """The baseline took the new type after the break, for this relation only (#2049),
+    so the type before it is the earlier baseline's."""
+
+    root, warehouse = _build(
+        tmp_path, Shop(failing=NOT_NULL, amount_type="VARCHAR", snapshot=True)
+    )
+    path = root / ".dex" / "snapshot.json"
+    first = Snapshot.model_validate_json(path.read_text())
+    accepted = first.model_copy(deep=True)
+    accepted.warehouse.datasets[0].columns[2].data_type = "VARCHAR"
+    later = _runs()[-1].started + timedelta(minutes=30)
+    accepted.created_at = later.replace(tzinfo=UTC).isoformat()
+    accepted.warehouse_pinned_at = first.created_at
+    accepted.advanced = {"dev.raw.orders": accepted.created_at}
+    path.write_text(accepted.model_dump_json(indent=2))
+    _commit(root, "accept one relation")
+
+    cause = _the_cause(_one(_diagnose(root, warehouse)), "source_retyped")
+    against = cause["evidence"]["measured_against"]
+    assert cause["evidence"]["type_before"] == "INTEGER"
+    [own] = against["by_relation"].values()
+    assert own["snapshot_before_created_at"] == first.created_at
+    assert own["after"] == {"snapshot_created_at": accepted.created_at}
+
+
 def test_the_same_source_with_no_retype_reports_no_cause(tmp_path: Path):
     root, warehouse = _build(tmp_path, Shop(failing=NOT_NULL, snapshot=True))
     assert _count(warehouse, NULL_AMOUNTS) == 0

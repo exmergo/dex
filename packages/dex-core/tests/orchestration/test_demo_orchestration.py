@@ -132,6 +132,65 @@ def test_the_demo_loads_under_the_harness(loaded):
     assert status == "read" and found["schedule"] == graph["schedule"]
 
 
+def test_the_demos_mart_is_requested_at_its_tick_for_a_load_before_it(loaded):
+    """The demo's own chain (#1957): shipments land an hour before the mart's
+    05:00 Rome tick (04:00 UTC in January), and the mart and its staging model
+    are requested at the tick, once. The pair: with no load, neither is."""
+
+    from datetime import UTC, datetime, timedelta
+
+    import dagster as dg
+
+    _, definitions, _ = loaded
+    stg, mart = dg.AssetKey("stg_shipments"), dg.AssetKey(MART_MODEL)
+    graph = definitions.resolve_asset_graph()
+    checks = [c for c in graph.asset_check_keys if c.asset_key in (stg, mart)]
+
+    def requested(*, load: bool) -> list[set[str]]:
+        with dg.DagsterInstance.ephemeral() as instance:
+
+            def observe(version: str) -> None:
+                instance.report_runless_asset_event(
+                    dg.AssetObservation(
+                        ["shop", "shipments"], tags={"dagster/data_version": version}
+                    )
+                )
+
+            # Both built, and their checks passed, on the source's first version.
+            observe("1")
+            for key in (stg, mart):
+                instance.report_runless_asset_event(dg.AssetMaterialization(key))
+            for check in checks:
+                instance.report_runless_asset_event(
+                    dg.AssetCheckEvaluation(
+                        asset_key=check.asset_key, check_name=check.name, passed=True
+                    )
+                )
+            at, cursor, found = datetime(2026, 1, 5, 2, 45, tzinfo=UTC), None, []
+            for minutes in (0, 15, 80, 81):
+                if minutes == 15:
+                    observe("2" if load else "1")
+                result = dg.evaluate_automation_conditions(
+                    defs=definitions,
+                    instance=instance,
+                    asset_selection=dg.AssetSelection.assets(stg, mart),
+                    evaluation_time=at + timedelta(minutes=minutes),
+                    cursor=cursor,
+                )
+                cursor = result.cursor
+                found.append(
+                    {
+                        key.to_user_string()
+                        for key in (stg, mart)
+                        if result.get_num_requested(key)
+                    }
+                )
+            return found
+
+    assert requested(load=True) == [set(), set(), {"stg_shipments", MART_MODEL}, set()]
+    assert requested(load=False) == [set()] * 4
+
+
 def test_a_demo_whose_component_file_is_planted_broken_does_not_load(tmp_path):
     """The pair to the load: `project` misspelled in the demo's `defs.yaml`."""
 

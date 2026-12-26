@@ -1,10 +1,11 @@
 """What a code location can write into the dev build's refusal and its stdout (#1876).
 
 Dagster's own duplicate-key refusal is named by its key; the same words raised
-by a project file are that file's message, withheld like any other. What the
-load writes to stdout, through ``print`` or a logging handler bound to stdout
-before it (dbt's event logger), goes to stderr. No dbt and no fixture: the
-errors are raised as Dagster and as a project file raise them.
+by a project file are that file's message, withheld like any other, and so is a
+project's name Dagster quotes as it refuses it. What the load writes to stdout,
+through ``print``, a logging handler bound to stdout before it (dbt's event
+logger), a child process or native code, goes to stderr. No dbt and no fixture:
+the errors are raised as Dagster and as a project file raise them.
 """
 
 from __future__ import annotations
@@ -71,6 +72,16 @@ def test_the_words_wrapped_in_dagsters_own_error_type_are_still_withheld(tmp_pat
         raise dg.DagsterInvalidDefinitionError("Error loading defs") from raised
     except Exception as wrapper:
         assert dev_build._dagster_duplicate_key(dev_build._chain(wrapper)) is None
+
+
+def test_the_words_in_a_name_dagster_refuses_are_withheld(tmp_path):
+    # Dagster raises this one itself, with the project's name in its message.
+    with pytest.raises(dg.DagsterInvalidDefinitionError) as raised:
+        dg.asset(name=HOSTILE)(lambda: None)
+    assert dev_build._raised_by_dagster(raised.value)
+    reason = dev_build._reason(raised.value, tmp_path)
+    assert reason.startswith("DagsterInvalidDefinitionError; its message is withheld")
+    assert "words a team chose" not in reason
 
 
 def test_dagsters_own_duplicate_key_refusal_is_named(tmp_path):
@@ -147,3 +158,84 @@ def test_a_file_handler_keeps_its_file(tmp_path, capsys):
         handler.close()
     assert "to the file" in (tmp_path / "log.txt").read_text(encoding="utf-8")
     assert "to the file" not in capsys.readouterr().err
+
+
+def test_what_goes_past_sys_stdout_reaches_stderr_during_the_load():
+    # In a process of its own: pytest holds this one's descriptors. The load
+    # raises, so this is also the way out of one that fails. A flush that
+    # cannot be made costs held text only: the descriptor still moves and comes
+    # back.
+    import subprocess
+    import sys
+
+    script = """\
+import ctypes
+import os
+import subprocess
+import sys
+
+from exmergo_dex_core.dagster.dev_build import _stdout_to
+
+
+def child(text):
+    subprocess.run([sys.executable, "-c", f"print({text!r})"], check=True)
+
+
+libc = ctypes.CDLL("ucrtbase" if os.name == "nt" else None)
+libc.puts(b"native-before")
+print("before")
+free = os.dup(1)
+os.close(free)
+try:
+    with _stdout_to(sys.stderr):
+        child("child-inside")
+        os.write(1, b"descriptor-inside ")
+        libc.puts(b"native-inside")
+        sys.__stdout__.write("held-inside ")
+        raise RuntimeError
+except RuntimeError:
+    pass
+assert os.dup(1) == free, "a descriptor was left open"
+print("after", flush=True)
+child("child-after")
+
+
+def no_library(name):
+    raise OSError(name)
+
+
+ctypes.CDLL = no_library  # the C library cannot be loaded
+with _stdout_to(sys.stderr):
+    child("child-unflushed")
+sys.modules["ctypes"] = None  # nor ctypes imported
+with _stdout_to(sys.stderr):
+    child("child-no-ctypes")
+    sys.__stdout__ = None  # a defs module took it away
+child("child-restored")
+with _stdout_to(sys.stderr):  # as in a process started with stdout closed
+    pass
+"""
+    done = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == [
+        "before",
+        "native-before",
+        "after",
+        "child-after",
+        "child-restored",
+    ]
+    inside = {
+        "child-inside",
+        "descriptor-inside",
+        "native-inside",
+        "held-inside",
+        "child-unflushed",
+        "child-no-ctypes",
+    }
+    assert inside <= set(done.stderr.split())

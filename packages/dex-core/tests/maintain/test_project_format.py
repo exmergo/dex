@@ -155,16 +155,22 @@ def test_verify_runs_portable_checks_through_the_project_format(
         "join_contract",
         "unit",
         "additivity",
+        "date_format",
+        "range",
+        "metric_limit",
         "population",
         "parent_population",
         "temporal",
         "freshness",
+        "not_future",
         # No orchestration project is configured (#1737): named, never clean.
         "orchestration",
         "orchestration_load",
     }
     for key in ("orchestration", "orchestration_load"):
         assert "orchestration.vendor is unset" in suppressed.pop(key)
+    # A limit is read from the semantic layer, with or without dbt.
+    assert suppressed.pop("metric_limit") == "the project declares no semantic layer"
     assert all(
         "'graph' project format does not provide dbt target/ artifacts" in reason
         for reason in suppressed.values()

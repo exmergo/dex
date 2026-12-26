@@ -394,12 +394,18 @@ def retype(
             )
         )
         return
-    bounds = diag.bound(series_read.series, work.span)
-    before = (
-        series_read.snapshots.get(bounds.before.commit)
-        if bounds.before is not None
-        else None
-    )
+    sources = manifest.get("sources") or {}
+    # Each source against the snapshots that bound the break for it: a snapshot
+    # can hold one relation newer than the rest (#2049).
+    named = {uid: _named(series_read, sources.get(uid) or {}) for uid in found.sources}
+    held = {
+        identifier: _snapshots(series_read, work.span, identifier)
+        for identifier in named.values()
+        if identifier is not None
+    }
+    before, later = _snapshots(series_read, work.span, None)
+    if before is None:
+        before = next((b for b, _ in held.values() if b is not None), None)
     if before is None:
         work.candidates.append(
             ck.retype_unmeasured(
@@ -410,35 +416,35 @@ def retype(
             )
         )
         return
-    later: Snapshot | None = (
-        series_read.snapshots.get(bounds.after.commit)
-        if bounds.after is not None
-        else None
-    )
-    sources = manifest.get("sources") or {}
-    baseline = {d.identifier: d for d in before.warehouse.datasets}
     adapter: Adapter | None = None
     checked: list[str] = []
     unmeasured: list[str] = []
     retyped: dict[str, list[Any]] = {}
     relation_sources: dict[str, str] = {}
+    apart: dict[str, dict[str, Any]] = {}
     for uid in found.sources:
         source = sources.get(uid) or {}
-        identifier = _match(
-            list(baseline),
-            str(source.get("schema") or ""),
-            str(source.get("identifier") or source.get("name") or ""),
-            str(source.get("database") or "") or None,
+        identifier = named[uid]
+        own_before, own_later = held.get(identifier or "", (None, None))
+        baseline = (
+            {d.identifier: d for d in own_before.warehouse.datasets}
+            if own_before is not None
+            else {}
         )
         if identifier is not None:
             relation_sources[identifier] = uid
-        if identifier is None or not baseline[identifier].columns:
+        if (
+            identifier is None
+            or own_before is None
+            or identifier not in baseline
+            or not baseline[identifier].columns
+        ):
             name = source.get("identifier") or source.get("name")
             unmeasured.append(f"{source.get('schema')}.{name}")
             continue
-        if later is not None:
+        if own_later is not None:
             current = [
-                d for d in later.warehouse.datasets if d.identifier == identifier
+                d for d in own_later.warehouse.datasets if d.identifier == identifier
             ]
         else:
             if adapter is None:
@@ -448,15 +454,14 @@ def retype(
             # Gone since: the schema axis reports a dropped table, not a retype.
             unmeasured.append(identifier)
             continue
-        findings = drift_mod.schema_drift(current, before, scope={identifier})
+        findings = drift_mod.schema_drift(current, own_before, scope={identifier})
+        if own_before is not before or own_later is not later:
+            apart[identifier] = _against(own_before, own_later)
         retyped[identifier] = [f for f in findings if f.code == "column_retyped"]
         checked.append(identifier)
-    against: dict[str, Any] = {"snapshot_before_created_at": before.created_at}
-    against["after"] = (
-        {"snapshot_created_at": later.created_at}
-        if later is not None
-        else "the live catalog"
-    )
+    against = _against(before, later)
+    if apart:
+        against["by_relation"] = apart
     for candidate in ck.retype_candidates(
         found,
         retyped,
@@ -468,6 +473,45 @@ def retype(
         work.candidates.append(candidate)
         if candidate.status == "confirmed":
             work.next_steps.append(_retype_step(candidate))
+
+
+def _against(before: Snapshot, later: Snapshot | None) -> dict[str, Any]:
+    return {
+        "snapshot_before_created_at": before.created_at,
+        "after": {"snapshot_created_at": later.created_at}
+        if later is not None
+        else "the live catalog",
+    }
+
+
+def _snapshots(
+    series_read: SeriesRead, span: diag.DiagnosisRange, relation: str | None
+) -> tuple[Snapshot | None, Snapshot | None]:
+    """The snapshots that bound the break for ``relation``, or as a whole."""
+
+    bounds = diag.bound(series_read.series, span, relation)
+    before, after = (
+        series_read.snapshots.get(point.commit) if point is not None else None
+        for point in (bounds.before, bounds.after)
+    )
+    return before, after
+
+
+def _named(series_read: SeriesRead, source: Mapping[str, Any]) -> str | None:
+    """The one relation the snapshots hold for a manifest source."""
+
+    return _match(
+        list(
+            {
+                d.identifier
+                for snapshot in series_read.snapshots.values()
+                for d in snapshot.warehouse.datasets
+            }
+        ),
+        str(source.get("schema") or ""),
+        str(source.get("identifier") or source.get("name") or ""),
+        str(source.get("database") or "") or None,
+    )
 
 
 def _match(
@@ -1093,8 +1137,8 @@ def _arrival_step(
             "edits": edits,
             "purpose": (
                 f"{landed}: this edit to {schedule.path} observes {source} on "
-                f"{capture}, so a run on a cron waits for the source to update "
-                "after its tick instead of reading it before the rows land. "
+                f"{capture}, so a run on a cron waits for the source to change "
+                f"since {model} was last built instead of running on the clock. "
                 "The probe scans the column; the plan prices it per day under "
                 "data.orchestration.probe_cost. Pipe this step's `edits` to "
                 "the command, review and apply the plan, rebuild "
@@ -1162,18 +1206,20 @@ def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
         return None
     folder = str(surface.path).rstrip("/")
     relative = posixpath.normpath(f"{folder}/{SCHEDULE_FILE}")
+    refused = ScheduleRead(
+        relative,
+        "",
+        None,
+        f"{relative} is not a file an orchestration_yml edit writes (a link, "
+        "a path outside orchestration.path, or a name spelled otherwise than "
+        "on disk)",
+    )
     try:
         # The surface refuses a path an edit could not write (a link, a path
         # outside orchestration.path); the bytes it vouches for are read once.
         current = surface.read(relative)
     except PlanError:
-        return ScheduleRead(
-            relative,
-            "",
-            None,
-            f"{relative} is not a file an orchestration_yml edit writes (a link, "
-            "or a path outside orchestration.path)",
-        )
+        return refused
     except OSError:
         return ScheduleRead(relative, "", None, f"{relative} could not be read")
     if current is None:
@@ -1183,6 +1229,10 @@ def _schedule_of(engine: DexEngine) -> ScheduleRead | None:
     try:
         raw = surface.contained(relative).read_bytes()
         text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except PlanError:
+        # The path changed between the two reads (a link put in its place, the
+        # root renamed to another spelling): refused as the first read is.
+        return refused
     except (OSError, UnicodeDecodeError):
         return ScheduleRead(relative, "", None, f"{relative} could not be read")
     try:
