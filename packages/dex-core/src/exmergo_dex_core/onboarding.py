@@ -595,7 +595,7 @@ def initialize(
         document = _read(root / filename) or ""
         files[filename] = agent_document(document, _ending(document))
     # Validate the README's markers before writing anything or opening a client.
-    old_readme = _read(root / "README.md") or ""
+    old_readme = _read(root / "README.md")
     managed(old_readme or "", "", README_BEGIN, README_END)
     state_data = {
         "version": 1,
@@ -727,9 +727,9 @@ def initialize(
         body,
         README_BEGIN,
         README_END,
-        _ending(old_readme),
+        _ending(old_readme or ""),
     )
-    if (_read(root / "README.md") or "") != old_readme:
+    if _read(root / "README.md") != old_readme:
         result.problems.append(
             "README.md changed during setup; run dex init again to"
             " refresh its managed section"

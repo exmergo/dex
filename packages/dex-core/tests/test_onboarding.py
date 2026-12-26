@@ -284,6 +284,46 @@ def test_repeat_leaves_a_crlf_config_alone(tmp_path, capsys):
     assert all(diff["path"] != ".dex/config.yml" for diff in repeat["diffs"])
 
 
+@pytest.mark.parametrize("hand", [b"One\r\nTwo\r\n", b"One\r\nTwo\n"])
+def test_first_init_and_repeat_keep_hand_written_endings(
+    tmp_path, capsys, monkeypatch, hand
+):
+    windows_text_mode(monkeypatch)
+    for name in ("AGENTS.md", "README.md"):
+        (tmp_path / name).write_bytes(hand)
+
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    for name in ("AGENTS.md", "README.md"):
+        data = (tmp_path / name).read_bytes()
+        assert data.startswith(hand)
+        added = data[len(hand) :]
+        assert added.count(b"\n") == added.count(b"\r\n")
+        assert b"\r\r" not in data
+
+    code, repeat = run(tmp_path, capsys)
+    assert code == 0, repeat
+    assert repeat["data"]["updated"] == []
+
+
+def test_a_crlf_setup_file_keeps_its_endings(tmp_path, capsys, monkeypatch):
+    windows_text_mode(monkeypatch)
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    state = tmp_path / ".dex/setup.json"
+    crlf = state.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+    state.write_bytes(crlf)
+    code, repeat = run(tmp_path, capsys)
+    assert code == 0, repeat
+    assert repeat["data"]["updated"] == []
+
+    state.write_bytes(crlf + b"\r\n")
+    code, changed = run(tmp_path, capsys)
+    assert code == 0, changed
+    assert state.read_bytes() == crlf
+
+
 @pytest.mark.parametrize(
     "name,extra,project",
     [
