@@ -1438,6 +1438,8 @@ def test_only_trims_that_reach_the_original_branch_are_refused():
     assert pw.check_rewrite(outward, _rewrite(outward)) is None
     compact = MODEL.replace("\n{% endif %}", "{%- endif %}")
     assert pw.check_rewrite(compact, _rewrite(compact)) is None
+    compact_open = MODEL.replace("is_incremental() %}\n", "is_incremental() -%}")
+    assert pw.check_rewrite(compact_open, _rewrite(compact_open)) is None
 
 
 def test_an_explicit_default_strategy_reads_the_adapters_default():
