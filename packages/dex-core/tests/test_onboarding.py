@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 import yaml
@@ -140,13 +141,48 @@ def test_complete_demo_and_repeat_preserve_authored_content(tmp_path, capsys):
     assert repeat["data"]["created"] == []
 
 
+def windows_text_mode(monkeypatch):
+    """Emulate a Windows text-mode write, so Linux checks can see CR doubling.
+
+    Pull requests are tested on Linux only, where a text-mode write leaves
+    ``\\n`` alone. As on Windows, a ``write_text`` with no ``newline`` here
+    translates every ``\\n`` to ``\\r\\n``; passing ``newline=""`` writes the
+    bytes as they stand. Asserting the written bytes under this emulation
+    pins both write branches.
+    """
+    posix_write_text = Path.write_text
+
+    def windows_write_text(self, data, encoding=None, errors=None, newline=None):
+        if newline is None:
+            data, newline = data.replace("\n", "\r\n"), "\n"
+        return posix_write_text(self, data, encoding, errors, newline)
+
+    monkeypatch.setattr(Path, "write_text", windows_write_text)
+
+
+def stale_agents(root, capsys, before, after):
+    """A generated AGENTS.md with a stale section between hand-written lines."""
+    code, result = run(root, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    agents = root / "AGENTS.md"
+    document = agents.read_text(encoding="utf-8")
+    start = document.index(procedure.BEGIN) + len(procedure.BEGIN)
+    stale = (
+        document[:start]
+        + "\nOutdated section body.\n"
+        + document[document.index(procedure.END) :]
+    )
+    agents.write_bytes(before + stale.encode("utf-8") + after)
+    return agents
+
+
 def test_read_normalizes_line_endings(tmp_path):
     path = tmp_path / "AGENTS.md"
     path.write_bytes(b"# Notes\r\n\r\nHand written line.\r\n")
     assert onboarding._text(onboarding._read(path)) == "# Notes\n\nHand written line.\n"
 
 
-def test_managed_section_update_keeps_crlf_line_endings(tmp_path, capsys):
+def test_managed_section_update_keeps_crlf_line_endings(tmp_path, capsys, monkeypatch):
     code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
     assert code == 0, result
     agents = tmp_path / "AGENTS.md"
@@ -163,6 +199,7 @@ def test_managed_section_update_keeps_crlf_line_endings(tmp_path, capsys):
         is not procedure.CopyStatus.CURRENT
     )
 
+    windows_text_mode(monkeypatch)
     code, result = run(tmp_path, capsys)
     assert code == 0, result
 
@@ -174,6 +211,48 @@ def test_managed_section_update_keeps_crlf_line_endings(tmp_path, capsys):
     )
     assert data.count(b"\n") == data.count(b"\r\n")
     assert b"\r\r" not in data
+
+
+def test_managed_section_update_keeps_a_mixed_files_lf_lines(
+    tmp_path, capsys, monkeypatch
+):
+    # Hand-written lines end CRLF, LF, CRLF, LF. Only the managed section
+    # takes the file's CRLF; every line outside it keeps its own ending.
+    agents = stale_agents(tmp_path, capsys, b"One\r\nTwo\n", b"Three\r\nFour\n")
+    windows_text_mode(monkeypatch)
+
+    code, result = run(tmp_path, capsys)
+    assert code == 0, result
+
+    data = agents.read_bytes()
+    assert data.startswith(b"One\r\nTwo\n")
+    assert data.endswith(b"Three\r\nFour\n")
+    assert procedure.BEGIN.encode("utf-8") + b"\r\n" in data
+    assert b"\r\n" + procedure.END.encode("utf-8") in data
+    assert b"\r\r" not in data
+    assert (
+        procedure.check(agents.read_text(encoding="utf-8"))
+        is procedure.CopyStatus.CURRENT
+    )
+
+
+def test_managed_section_update_keeps_an_lf_file_lf(tmp_path, capsys, monkeypatch):
+    agents = stale_agents(tmp_path, capsys, b"One\nTwo\n", b"Three\nFour\n")
+    windows_text_mode(monkeypatch)
+
+    code, result = run(tmp_path, capsys)
+    assert code == 0, result
+
+    data = agents.read_bytes()
+    assert data.startswith(b"One\nTwo\n")
+    assert data.endswith(b"Three\nFour\n")
+    # Written in text mode, the emulated Windows translation would have
+    # turned every LF into CRLF.
+    assert b"\r" not in data
+    assert (
+        procedure.check(agents.read_text(encoding="utf-8"))
+        is procedure.CopyStatus.CURRENT
+    )
 
 
 def test_repeat_leaves_a_crlf_document_alone(tmp_path, capsys):

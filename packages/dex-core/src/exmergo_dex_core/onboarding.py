@@ -108,12 +108,18 @@ def _read(path: Path) -> str | None:
 
 
 def _text(document: str) -> str:
-    """The document with its line endings normalized, for comparing and splicing.
+    """The document with its line endings normalized, for comparing only.
 
     A CRLF document has to compare equal to the LF text dex builds, or every run
-    rewrites it. What gets written keeps the line endings the file already uses.
+    rewrites it. Splicing happens on the original text, so lines outside a
+    managed section keep the endings they were written with.
     """
     return document.replace("\r\n", "\n")
+
+
+def _ending(document: str) -> str:
+    """The ending a managed section takes: CRLF if the file uses it anywhere."""
+    return "\r\n" if "\r\n" in document else "\n"
 
 
 def _relative(root: Path, path: Path) -> str:
@@ -586,9 +592,10 @@ def initialize(
     for filename in chosen_agents:
         if filename not in {"AGENTS.md", "CLAUDE.md"}:
             raise RequestError("agent files must be AGENTS.md or CLAUDE.md")
-        files[filename] = agent_document(_text(_read(root / filename) or ""))
+        document = _read(root / filename) or ""
+        files[filename] = agent_document(document, _ending(document))
     # Validate the README's markers before writing anything or opening a client.
-    old_readme = _text(_read(root / "README.md") or "")
+    old_readme = _read(root / "README.md") or ""
     managed(old_readme or "", "", README_BEGIN, README_END)
     state_data = {
         "version": 1,
@@ -716,9 +723,13 @@ def initialize(
         target=config.dbt_target or "dev",
     )
     readme = managed(
-        old_readme or f"# Dex {project_name}\n", body, README_BEGIN, README_END
+        old_readme or f"# Dex {project_name}\n",
+        body,
+        README_BEGIN,
+        README_END,
+        _ending(old_readme),
     )
-    if _text(_read(root / "README.md") or "") != old_readme:
+    if (_read(root / "README.md") or "") != old_readme:
         result.problems.append(
             "README.md changed during setup; run dex init again to"
             " refresh its managed section"
@@ -1231,9 +1242,14 @@ def _write(root: Path, filename: str, content: str, result: SetupResult) -> None
     if filename == ".dex/config.yml":
         path.parent.mkdir(parents=True, exist_ok=True)
         ConfigDocument(content, repo_root=root).write(path)
-    elif existing is not None and "\r\n" in existing:
-        # Write the file back with the line endings it already used, and keep text
-        # mode from turning those into \r\r\n on Windows.
+    elif (
+        existing is not None
+        and "\r\n" in existing
+        and filename not in {"AGENTS.md", "CLAUDE.md", "README.md"}
+    ):
+        # A generated file keeps the CRLF it already used. The documents above
+        # are spliced in their original text instead, so their content already
+        # carries each line's own ending and is written as it stands.
         write_project_file(path, new.replace("\n", "\r\n"), newline="")
     else:
         # Written as read: `_read` keeps the file's bytes, so a text-mode write
