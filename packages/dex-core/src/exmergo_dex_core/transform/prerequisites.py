@@ -357,11 +357,13 @@ def _missing_parent(
     parents from dev, so a parent nobody built yet fails the child with a
     missing-relation error that is not a defect in the child's SQL (#1974).
     Only a model, seed or snapshot parent counts: a missing source is the
-    loader's to land, not a dev build's to make. The missing phrase must sit
-    beside the parent's relation name, its alias where it has one, so a
-    column error that merely mentions the parent does not claim it. The
-    occurrence must name the relation itself: ``stg.shipped_at`` names a
-    column of it, a name inside a ``Did you mean`` suggestion is not the
+    loader's to land, not a dev build's to make, and an ephemeral parent
+    compiles to a CTE, never a warehouse relation a build could create. The
+    missing phrase must sit beside the parent's relation name, its alias
+    where it has one, so a column error that merely mentions the parent does
+    not claim it. The occurrence must name the relation itself:
+    ``stg.shipped_at`` names a column of it, a name inside a ``Did you
+    mean`` suggestion is not the
     missing relation, a name after ``Referenced table`` or ``inside`` is a
     defect in the model's SQL, and a qualified ``raw.dev.stg`` is a
     namesake where the manifest knows the parent's own database and schema.
@@ -377,6 +379,9 @@ def _missing_parent(
             continue
         parent = nodes.get(parent_id)
         parent = parent if isinstance(parent, Mapping) else {}
+        config = parent.get("config")
+        if isinstance(config, Mapping) and config.get("materialized") == "ephemeral":
+            continue
         # The relation is the alias where the parent has one; the model
         # name then names something else, or nothing.
         name = str(parent.get("alias") or parent.get("name") or _name_of(parent_id))

@@ -641,3 +641,11 @@ def test_a_missing_phrase_far_from_the_parent_claims_no_missing_parent():
 def test_a_longer_relation_name_that_ends_in_the_parents_claims_nothing():
     entry = _failed_with("Table with name dim_stg does not exist!")
     assert "missing_parent" not in entry
+
+
+def test_an_ephemeral_parent_is_not_a_relation_a_dev_build_makes():
+    manifest = _manifest()
+    manifest["nodes"][OWN] = _node(OWN, config={"materialized": "ephemeral"})
+    entry = _failed_with('relation "dev.stg" does not exist', manifest)
+    assert "missing_parent" not in entry
+    assert entry["next"] == "repair: transform plan on rpt"
