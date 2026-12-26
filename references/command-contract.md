@@ -675,7 +675,9 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      counted under elided, each passing test whose pass is not
                                      counted, which makes no model asserted: an Elementary test
                                      compiled to its no-results query, package_disabled or
-                                     compiled_to_no_results, or one judging the run against stored
+                                     compiled_to_no_results, a freshness SLA still in its grace period
+                                     (before_deadline), an SLA pass with inconclusive execution
+                                     timing (sla_timing_unavailable), or one judging the run against stored
                                      history dex did not measure, whenever the package is enabled,
                                      history_unmeasured, #1308; on an Elementary release outside the
                                      range from the oldest release the fixture runs to the newest (a

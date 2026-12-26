@@ -94,6 +94,94 @@ def _dex_dir(project: Path) -> Path:
     return directory
 
 
+def test_last_run_distinguishes_a_pass_before_the_sla_deadline(project: Path):
+    directory = _dex_dir(project)
+    _write_results(directory, {NOT_NULL: "pass", UNIQUE: "pass", SINGULAR: "fail"})
+    path = directory / "run_results.json"
+    document = json.loads(path.read_text())
+    manifest = _manifest()
+    for row in document["results"]:
+        node = manifest["nodes"][row["unique_id"]]
+        node["depends_on"] = {"macros": ["macro.elementary.test_data_freshness_sla"]}
+        row["timing"] = [{"name": "execute", "completed_at": "2026-11-15T11:00:00Z"}]
+        deadline = "10:00:00" if row["unique_id"] == UNIQUE else "12:00:00"
+        row["compiled_code"] = (
+            "with sla_deadline as (select timestamp('2026-11-15 12:00:00') "
+            "as deadline_utc) select * from sla_deadline"
+        ).replace("12:00:00", deadline)
+    path.write_text(json.dumps(document))
+    found = coverage_runs.last_run(project, manifest, now=NOW)
+    assert found.statuses == {
+        NOT_NULL: "before_deadline",
+        UNIQUE: "pass",
+        SINGULAR: "fail",
+    }
+    assert coverage_runs.counts(found.statuses.values())["before_deadline"] == 1
+
+
+@pytest.mark.parametrize("hour, status", [("11", "pass"), ("12", " PASS ")])
+def test_last_run_notes_when_a_fresh_parse_loses_the_sla_macro(
+    project: Path, hour: str, status: str
+):
+    directory = _dex_dir(project)
+    _write_results(directory, {NOT_NULL: status, UNIQUE: "pass", SINGULAR: "fail"})
+    path = directory / "run_results.json"
+    document = json.loads(path.read_text())
+    for row in document["results"]:
+        row["compiled_code"] = (
+            "with sla_deadline as (select timestamp('2026-11-15 12:00:00') "
+            "as deadline_utc) select secret_value from sla_deadline"
+        )
+        # Only the first pass finished by the deadline, even though
+        # the run itself finished later.
+        finished = "13" if row["unique_id"] == UNIQUE else hour
+        row["timing"] = [
+            {"name": "execute", "completed_at": f"2026-11-15T{finished}:00:00Z"}
+        ]
+    document["metadata"]["generated_at"] = "2026-11-15T13:00:00Z"
+    path.write_text(json.dumps(document))
+
+    manifest = _manifest()
+    manifest["nodes"][NOT_NULL]["depends_on"] = {
+        "macros": ["macro.elementary.test_data_freshness_sla"]
+    }
+    assert (
+        coverage_runs.last_run(project, manifest).statuses[NOT_NULL]
+        == "before_deadline"
+    )
+    del manifest["nodes"][NOT_NULL]["depends_on"]
+    found = coverage_runs.last_run(project, manifest)
+    assert found.statuses == {NOT_NULL: "pass", UNIQUE: "pass", SINGULAR: "fail"}
+    notes = [note for note in found.notes if "before_deadline" in note]
+    assert len(notes) == 1
+    assert "unavailable for 1" in notes[0]
+    assert all(uid not in notes[0] for uid in found.statuses)
+    assert "secret_value" not in notes[0]
+
+
+@pytest.mark.parametrize("timing", [[], [{"name": "execute", "completed_at": "bad"}]])
+def test_run_end_cannot_establish_a_late_sla_pass(project: Path, timing):
+    directory = _dex_dir(project)
+    _write_results(directory, {NOT_NULL: "pass", UNIQUE: "pass"})
+    path = directory / "run_results.json"
+    document = json.loads(path.read_text())
+    manifest = _manifest()
+    for row in document["results"]:
+        row["timing"] = timing
+        row["compiled_code"] = (
+            "with sla_deadline as (select timestamp('2026-11-15 10:00:00') "
+            "as deadline_utc) select * from sla_deadline"
+        )
+    manifest["nodes"][NOT_NULL]["depends_on"] = {
+        "macros": ["macro.elementary.test_data_freshness_sla"]
+    }
+    path.write_text(json.dumps(document))
+    found = coverage_runs.last_run(project, manifest)
+    assert found.statuses == {NOT_NULL: "pass", UNIQUE: "pass"}
+    assert any("execution time" in note and "1 pass" in note for note in found.notes)
+    assert not any("does not confirm" in note for note in found.notes)
+
+
 def test_reads_a_dex_build(project: Path) -> None:
     _write_results(
         _dex_dir(project),
@@ -178,7 +266,15 @@ def test_a_test_added_after_the_run_is_absent(project: Path) -> None:
     assert added not in found.statuses
     assert coverage_runs.counts(
         [found.statuses.get(uid, "not_run") for uid in (NOT_NULL, added)]
-    ) == {"pass": 1, "fail": 0, "warn": 0, "error": 0, "skipped": 0, "not_run": 1}
+    ) == {
+        "pass": 1,
+        "fail": 0,
+        "warn": 0,
+        "error": 0,
+        "skipped": 0,
+        "not_run": 1,
+        "before_deadline": 0,
+    }
 
 
 def test_a_skipped_test_is_skipped(project: Path) -> None:

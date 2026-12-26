@@ -7,6 +7,7 @@ The fixture's real manifests are read in ``test_elementary_fixture.py``.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -871,6 +872,7 @@ def _elementary_test_manifest(*, models: str) -> dict[str, Any]:
 
 def _with_tests(built: dict[str, Any], compiled: dict[str, str | None]) -> dict:
     macro_of = {
+        "sla": "macro.elementary.test_data_freshness_sla",
         "volume": "macro.elementary.test_volume_anomalies",
         "changes": "macro.elementary.test_schema_changes",
         "threshold": "macro.elementary.test_volume_threshold",
@@ -925,6 +927,152 @@ def test_with_the_package_disabled_and_no_compiled_sql_the_enabled_check_decides
         {"volume": None, "with_context": None, "not_null_fct_id": None},
     )
     assert _classified(built) == {"volume": "package_disabled"}
+
+
+def _write_sla_project(tmp_path: Path):
+    from exmergo_dex_core.transform import elementary
+
+    _write(tmp_path, "dbt_project.yml", project_yml())
+    _write(
+        tmp_path,
+        "dbt_packages/elementary/dbt_project.yml",
+        f'name: elementary\nversion: "{elementary.NEWEST_TESTED}"\n',
+    )
+
+
+@pytest.mark.parametrize(
+    "deadline",
+    [
+        "cast('2026-11-15 10:00:00' as timestamp)",
+        r"cast(regexp_replace(cast('2026-11-15 10:00:00' as string), "
+        r"r'(\.\d{6})\d+', r'\1') as timestamp)",
+    ],
+)
+def test_sla_uses_the_execution_time_of_this_build(tmp_path: Path, deadline: str):
+    from exmergo_dex_core.transform.commands import (
+        _attach_completion,
+        _completion_inputs,
+    )
+    from exmergo_dex_core.transform.evidence import (
+        BuildEvidence,
+        BuildNode,
+        BuildOutcome,
+    )
+    from exmergo_dex_core.transform.results import BuildResult
+
+    _write_sla_project(tmp_path)
+    sql = """with sla_deadline as (
+        select DEADLINE as deadline_utc,
+        cast('2026-11-15 00:00:00' as timestamp) as target_date_start_utc
+    ) select * from sla_deadline""".replace("DEADLINE", deadline)
+    built = _with_tests(
+        _elementary_test_manifest(models="enabled"), {"sla": sql, "json": sql}
+    )
+    built["metadata"]["invocation_id"] = "this"
+    _write(tmp_path, "manifest.json", json.dumps(built))
+    timing = {"name": "execute", "completed_at": "2026-11-15T10:59:00+01:00"}
+    run = {
+        "metadata": {"invocation_id": "this", "generated_at": "2026-11-15T11:00:00Z"},
+        "results": [
+            {"unique_id": f"test.shop.{name}", "status": "pass", "timing": [timing]}
+            for name in ("sla", "json")
+        ],
+    }
+
+    def read():
+        _write(tmp_path, "run_results.json", json.dumps(run))
+        inputs = _completion_inputs(None, None, None, tmp_path, tmp_path)
+        evidence = BuildEvidence(
+            outcome=BuildOutcome.VALIDATED,
+            invocation={"invocation_id": "this"},
+            nodes=[
+                BuildNode(unique_id="model.shop.fct", name="fct", status="success"),
+                *(
+                    BuildNode(
+                        unique_id=f"test.shop.{name}",
+                        name=name,
+                        resource_type="test",
+                        status="pass",
+                    )
+                    for name in ("sla", "json")
+                ),
+            ],
+        )
+        result = BuildResult(success=True, summary={"success": True}, evidence=evidence)
+        _attach_completion(result, None, inputs)
+        assert result.completion is not None, result.notes
+        return result.completion.assurance.unchecked_tests
+
+    early = read()
+    assert [(t.test, t.reason_code) for t in early] == [("sla", "before_deadline")]
+    timing["completed_at"] = "2026-11-15T10:00:01Z"
+    assert read() is None
+    # A late run end does not prove that this test ran after the deadline.
+    timing.pop("completed_at")
+    for missing in (None, "bad timestamp"):
+        if missing:
+            timing["completed_at"] = missing
+        unknown = read()
+        assert [(t.test, t.reason_code) for t in unknown or []] == [
+            ("sla", "sla_timing_unavailable")
+        ]
+    timing["completed_at"] = "2026-11-15T09:59:00Z"
+    run["metadata"]["invocation_id"] = "other"
+    assert read() is None
+
+    # A later build replaced both files, so the pair agrees with itself.
+    built["metadata"]["invocation_id"] = "other"
+    _write(tmp_path, "manifest.json", json.dumps(built))
+    assert read() is None
+
+
+@pytest.mark.parametrize(
+    "run, has_sla_pass",
+    [
+        (["not a document"], False),
+        ({"metadata": "bad"}, False),
+        ({"metadata": {"invocation_id": "this"}, "results": 42}, False),
+        (
+            {"metadata": {"invocation_id": "this"}, "results": [{"unique_id": []}]},
+            False,
+        ),
+        (
+            {
+                "metadata": {"invocation_id": "this"},
+                "results": [
+                    {"unique_id": "test.shop.sla", "status": "pass", "timing": 42}
+                ],
+            },
+            True,
+        ),
+    ],
+)
+def test_bad_sla_timing_preserves_manifest_exclusions(tmp_path, run, has_sla_pass):
+    from exmergo_dex_core.transform.commands import _completion_inputs, _unchecked_tests
+
+    _write_sla_project(tmp_path)
+    built = _with_tests(
+        _elementary_test_manifest(models="enabled"),
+        {
+            "sla": (
+                "with sla_deadline as (select timestamp('2026-11-15 10:00:00') "
+                "as deadline_utc)"
+            ),
+            "volume": "select * from fct",
+            "collect": NO_RESULTS,
+        },
+    )
+    built["metadata"]["invocation_id"] = "this"
+    _write(tmp_path, "manifest.json", json.dumps(built))
+    _write(tmp_path, "run_results.json", json.dumps(run))
+    inputs = _completion_inputs(None, None, None, tmp_path, tmp_path)
+    expected = {
+        "test.shop.volume": "history_unmeasured",
+        "test.shop.collect": "compiled_to_no_results",
+    }
+    if has_sla_pass:
+        expected["test.shop.sla"] = "sla_timing_unavailable"
+    assert _unchecked_tests({**inputs, "invocation_id": "this"}) == expected
 
 
 def test_with_the_package_enabled_the_history_tests_are_unchecked():

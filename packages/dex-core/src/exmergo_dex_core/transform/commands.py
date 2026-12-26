@@ -9344,7 +9344,12 @@ def _attach_completion(
             incremental_replay=_incremental_replay_inputs(result, inputs),
             repair=inputs.get("repair"),
             population_accepted=inputs.get("population_accepted"),
-            unchecked_tests=_unchecked_tests(inputs),
+            unchecked_tests=_unchecked_tests(
+                {
+                    **inputs,
+                    "invocation_id": result.evidence.invocation.get("invocation_id"),
+                }
+            ),
             orchestration=completion_input(orchestrated, result.evidence),
         )
         # The list may be capped, or cut whole by the budget: the count is
@@ -9386,7 +9391,24 @@ def _unchecked_tests(inputs: dict[str, Any]) -> dict[str, str] | None:
     from . import elementary as elementary_mod
 
     with contextlib.suppress(Exception):
-        return dict(elementary_mod.unchecked_tests(inputs["manifest"], runtime)) or None
+        manifest = inputs["manifest"]
+        run = None
+        # Another build can replace both files after we captured the evidence.
+        # Matching each other is insufficient to attribute timing to this build.
+        invocation = inputs.get("invocation_id")
+        if (
+            invocation
+            and invocation == (manifest.get("metadata") or {}).get("invocation_id")
+            and inputs.get("run_results_path")
+            and any(
+                "sla_deadline" in str(node.get("compiled_code") or "").lower()
+                for node in manifest.get("nodes", {}).values()
+                if isinstance(node, dict) and node.get("resource_type") == "test"
+            )
+        ):
+            with contextlib.suppress(OSError, ValueError):
+                run = json.loads(inputs["run_results_path"].read_text(encoding="utf-8"))
+        return dict(elementary_mod.unchecked_tests(manifest, runtime, run)) or None
     return None
 
 
@@ -9546,6 +9568,7 @@ def _completion_inputs(
             artifact_paths(directory).manifest.read_text(encoding="utf-8")
         )
         inputs["manifest"] = manifest
+        inputs["run_results_path"] = artifact_paths(directory).run_results
         inputs["graph"] = {
             uid: list((node.get("depends_on") or {}).get("nodes") or [])
             for section in ("nodes", "unit_tests")
