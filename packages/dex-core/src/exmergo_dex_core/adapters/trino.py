@@ -438,6 +438,12 @@ class TrinoAdapter:
         if self._inventory_loaded:
             return
         for catalog, schema in self._scopes():
+            if schema is None:
+                # ``listing_covered`` answers from the schema list this same
+                # read saw (#1661): bound beside the listing it bounds, so a
+                # schema that only becomes visible afterward is never marked
+                # enumerated by this listing.
+                self._schemas(catalog)
             where = "table_schema <> 'information_schema'"
             if schema:
                 where += f" AND table_schema = '{_escape_literal(schema)}'"
@@ -528,6 +534,29 @@ class TrinoAdapter:
             if c.lower() != catalog:
                 continue
             if s is None or s.lower() == schema:
+                return True
+        return False
+
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the resolved scopes this command's listing read covered
+        ``namespace`` — ``in_scope``'s pairing under warehouse spelling, not
+        its fold (#1661).
+
+        A catalog-wide scope lists the schemas the identity can see, so a
+        schema it cannot see was never enumerated: coverage follows the
+        listing, not the catalog the schema sits in (#1661).
+        """
+
+        token = namespace.strip()
+        catalog, _, schema = token.partition(".")
+        for c, s in self._scopes():
+            if c != catalog:
+                continue
+            if s is not None:
+                if s == schema:
+                    return True
+            elif schema.lower() in self._schemas(c):
+                # The catalog-wide listing enumerated this schema.
                 return True
         return False
 

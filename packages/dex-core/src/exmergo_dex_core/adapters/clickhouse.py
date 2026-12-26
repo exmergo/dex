@@ -705,6 +705,18 @@ class ClickHouseAdapter:
             return True
         return token in {d.lower() for d in self._resolve_databases()}
 
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the database set this command's listing read covered
+        ``namespace``, spelled the warehouse's way — the resolved scope set
+        ``_load_inventory`` filtered on. ClickHouse database names keep case,
+        so a committed ``sales`` never covers a cached ``Sales`` the way
+        ``in_scope``'s folded comparison says (#1661)."""
+
+        token = namespace.strip()
+        if "." in token:
+            token = token.split(".")[0]
+        return token in set(self._resolve_databases())
+
     def _resolve_databases(self) -> list[str]:
         visible = self._databases()
         if not self.target.databases:

@@ -741,6 +741,27 @@ class MotherDuckAdapter(DuckDBAdapter):
             return False
         return not allowed or parts[1] in allowed
 
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether this command's listing enumerated ``namespace`` (#1661).
+
+        The catalog read filters to ``_schemas``' allowlist, so a cached
+        relation outside it is absent without being gone: the boundary the
+        listing read is ``in_scope``'s, spelled the same warehouse way. A
+        single-component namespace is a schema name — the parent a legacy
+        ``schema.relation`` cache spelling hands — never the database: a
+        schema that shares the database's name is still uncovered where the
+        allowlist excluded it."""
+
+        parts = [part.lower() for part in namespace.strip().split(".") if part]
+        if not parts:
+            return False
+        allowed = {schema.lower() for schema in self._schemas()}
+        if len(parts) == 1:
+            return not allowed or parts[0] in allowed
+        if parts[0] != self.target.database.lower():
+            return False
+        return not allowed or parts[1] in allowed
+
     def _schema_filter(self) -> tuple[str, list[str]]:
         hidden = ", ".join("?" for _ in pricing.HIDDEN_SCHEMAS)
         clause = f"database_name = ? AND schema_name NOT IN ({hidden})"
