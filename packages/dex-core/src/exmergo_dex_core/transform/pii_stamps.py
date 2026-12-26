@@ -184,9 +184,6 @@ def stamp(
     return edits, warnings, ({"models": report} if report else None)
 
 
-_REF = r"""ref\(\s*(?:['"][^'"]+['"]\s*,\s*)?['"]([^'"]+)['"]"""
-
-
 def _refs(sql: str) -> set[str]:
     """The model names ``sql`` reads through ``ref()``, one- or two-argument.
 
@@ -194,9 +191,9 @@ def _refs(sql: str) -> set[str]:
     lineage, so this is what tells a project model from a source table that
     happens to share its name."""
 
-    import re
+    from ..dbt_project import REF_PATTERN
 
-    return set(re.findall(_REF, sql))
+    return {name for name, *_ in REF_PATTERN.findall(sql)}
 
 
 def _producers_first(

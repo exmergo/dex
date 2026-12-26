@@ -30,7 +30,6 @@ from ..dbt_project import (
     jinja_regions,
     node_files,
     node_name,
-    path_family,
 )
 from ..references import (
     BUILT_KINDS,
@@ -276,11 +275,10 @@ def column_scope(
     ``RewriteError`` naming the model where renaming by name would be wrong.
     """
 
-    # A singular test reads a model the way another model does.
+    # A singular test, an analysis or a macro reads a model the way another model
+    # does, so each use in it is traced the same way.
     paths = {
-        node_name(path): path
-        for path in view.files
-        if path.endswith(".sql") and path_family(Path(view.root), path, view) == "test"
+        index.reader_of(path): path for path in view.files if path.endswith(".sql")
     } | {node_name(path): path for path in node_files(view)}
     models: dict[str, _Model] = {}
 
@@ -310,9 +308,10 @@ def column_scope(
     def readers(parent: str) -> set[str]:
         below = index.below(index.node_id(parent), depth=1, kinds=BUILT_KINDS).nodes
         found = {index.stem_of(child) for child in below}
+        found |= index.files_reading({index.stem_of(parent)})
         if parent in scope.carriers and "." in parent:
             found |= {
-                node_name(hit.path)
+                index.reader_of(hit.path)
                 for hit in index.references_to(parent, "source")[0]
                 if hit.form == "source_call" and hit.package is None
             }
