@@ -2408,6 +2408,83 @@ def test_anything_else_is_left_as_it_is(tmp_path):
     assert {p: p.read_text("utf-8") for p in before} == before
 
 
+def test_an_absent_or_true_install_deps_is_set_to_false_and_false_is_left(tmp_path):
+    location = tmp_path / "loc"
+    paths = {
+        name: _defs(
+            location,
+            name,
+            [
+                {
+                    "type": DEX_COMPONENT_TYPE,
+                    "attributes": {"project": {"project_dir": "../dbt", **extra}},
+                }
+            ],
+        )
+        for name, extra in (
+            ("absent", {}),
+            ("true", {"install_deps": True}),
+            ("false", {"install_deps": False}),
+        )
+    }
+    before = paths["false"].read_text("utf-8")
+    assert olc.skip_package_install(location) == [
+        f"src/{ROOT_MODULE}/defs/absent/defs.yaml",
+        f"src/{ROOT_MODULE}/defs/true/defs.yaml",
+    ]
+    for name in ("absent", "true"):
+        (document,) = yaml.safe_load_all(paths[name].read_text("utf-8"))
+        assert document["attributes"]["project"]["install_deps"] is False
+    assert paths["false"].read_text("utf-8") == before
+
+
+def test_an_install_deps_that_is_not_a_boolean_is_left_for_the_load(tmp_path):
+    location = tmp_path / "loc"
+    invalid = _defs(
+        location,
+        "invalid",
+        [
+            {
+                "type": DEX_COMPONENT_TYPE,
+                "attributes": {
+                    "project": {"project_dir": "../dbt", "install_deps": 42}
+                },
+            }
+        ],
+    )
+    before = invalid.read_text("utf-8")
+    assert olc.skip_package_install(location) == []
+    assert invalid.read_text("utf-8") == before
+
+
+def test_an_invalid_install_deps_reaches_the_load_as_written(
+    tmp_path, monkeypatch, load
+):
+    """The real load refusing it is in tests/orchestration/test_plan_load_check.py."""
+
+    root = _repo(tmp_path, monkeypatch)
+    real = root / DEFS
+    document = yaml.safe_load(real.read_text("utf-8"))
+    document["attributes"]["project"] = {
+        "project_dir": "../../../../../analytics",
+        "install_deps": 42,
+    }
+    real.write_text(yaml.safe_dump(document), "utf-8")
+    before = real.read_text("utf-8")
+    seen: dict[str, str] = {}
+
+    def reading(location: Path, scratch: Path, *, timeout: float):
+        copied = location / "src" / ROOT_MODULE / "defs" / "analytics" / "defs.yaml"
+        seen["defs"] = copied.read_text("utf-8")
+        return load(location, scratch, timeout=timeout)
+
+    monkeypatch.setattr(olc, "run_load", reading)
+    _plan(root, MART_EDIT)
+    (copied,) = yaml.safe_load_all(seen["defs"])
+    assert copied["attributes"]["project"]["install_deps"] == 42
+    assert real.read_text("utf-8") == before
+
+
 def test_the_copys_component_installs_no_package_and_the_tree_keeps_its_own(
     tmp_path, monkeypatch, load
 ):
