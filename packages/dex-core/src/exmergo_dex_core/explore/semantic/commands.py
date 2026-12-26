@@ -18,7 +18,14 @@ packaging suite installs `[semantic-api]` alone and asserts sqlglot is absent.
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING, Any
+import contextlib
+import functools
+import io
+import logging
+import sys
+import threading
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ... import envelope as env
 from ...results import to_envelope
@@ -27,7 +34,163 @@ from ..results import SemanticListResult, SemanticQueryResult, SemanticValuesRes
 if TYPE_CHECKING:
     from ...engine import DexEngine
 
+_ResultT = TypeVar("_ResultT")
 
+_capture_lock = threading.Lock()
+
+
+class _LibraryLogHandler(logging.Handler):
+    """Collect the calling thread's warning records; forward other threads'.
+
+    Replacing the root handlers process-wide would discard records from
+    unrelated threads, because their original handlers have been removed. So
+    this handler stays on the root logger beside the originals: records from
+    the capture thread are collected, and records from every other thread are
+    forwarded to the handlers that were in place before capture began.
+    """
+
+    def __init__(
+        self,
+        sink: list[str],
+        capture_thread: threading.Thread,
+        original_handlers: list[logging.Handler],
+    ) -> None:
+        super().__init__(level=logging.WARNING)
+        self._sink = sink
+        self._capture_thread = capture_thread
+        self._original_handlers = original_handlers
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return
+        if not message:
+            return
+        if threading.current_thread() is self._capture_thread:
+            self._sink.append(message)
+            return
+        for handler in self._original_handlers:
+            handler.handle(record)
+
+
+class _ThreadedStdout(io.StringIO):
+    """A StringIO that captures only the calling thread's stdout writes.
+
+    `redirect_stdout` replaces stdout process-wide, so an unrelated thread
+    printing while a semantic command runs would otherwise land in the
+    command's captured warnings. Writes from other threads are forwarded to
+    the stream that was stdout when capture began instead.
+    """
+
+    def __init__(self, capture_thread: threading.Thread, original: Any) -> None:
+        super().__init__()
+        self._capture_thread = capture_thread
+        self._original = original
+
+    def write(self, data: str) -> int:
+        if threading.current_thread() is self._capture_thread:
+            return super().write(data)
+        return self._original.write(data)
+
+    def flush(self) -> None:
+        if threading.current_thread() is self._capture_thread:
+            return super().flush()
+        return self._original.flush()
+
+
+def _unique_messages(stream: io.StringIO, records: list[str]) -> list[str]:
+    """Deduplicated stdout lines and logging records, in capture order."""
+    messages: list[str] = []
+    for line in stream.getvalue().splitlines():
+        line = line.strip()
+        if line:
+            messages.append(line)
+    messages.extend(records)
+    unique: list[str] = []
+    for message in messages:
+        if message not in unique:
+            unique.append(message)
+    return unique
+
+
+def _capture_library_output(call: Callable[[], _ResultT]) -> tuple[_ResultT, list[str]]:
+    """Run ``call`` with library stdout and logging captured.
+
+    MetricFlow writes warnings such as ``fix_proxy_metrics``'s through
+    ``logging`` and, depending on how the host configured logging, that can land
+    on stdout ahead of the JSON envelope. The envelope is the only thing stdout
+    may carry, so the command runs with stdout redirected and the root logger
+    wired to a collecting handler, and every collected line rides back under
+    ``warnings`` (issue #1861).
+
+    Capture is scoped to the calling thread: other threads' stdout writes are
+    forwarded to the original stream and their log records are forwarded to the
+    original root handlers, so unrelated output stays out of the semantic
+    warnings and keeps its normal destination. Restoration preserves handlers
+    or a root level another thread set while capture was running instead of
+    overwriting them with the pre-capture snapshot. When ``call`` raises, the
+    messages gathered so far are attached to the exception before re-raising so
+    the error envelope does not lose them.
+    """
+
+    with _capture_lock:
+        capture_thread = threading.current_thread()
+        original_stdout = sys.stdout
+        stream = _ThreadedStdout(capture_thread, original_stdout)
+        records: list[str] = []
+        root = logging.getLogger()
+        previous_handlers = root.handlers[:]
+        previous_level = root.level
+        handler = _LibraryLogHandler(records, capture_thread, previous_handlers)
+        root.handlers = [handler]
+        if previous_level == logging.NOTSET or previous_level > logging.WARNING:
+            root.setLevel(logging.WARNING)
+        try:
+            with contextlib.redirect_stdout(stream):
+                result = call()
+        except Exception as exc:
+            exc.messages = _unique_messages(stream, records)
+            raise
+        finally:
+            # Restore only what capture changed. Another thread may have
+            # added a handler or set a level while the window was open, and
+            # a blind assignment here would silently discard it.
+            added = [
+                h
+                for h in root.handlers
+                if h is not handler and h not in previous_handlers
+            ]
+            root.handlers = [*previous_handlers, *added]
+            if (
+                (previous_level == logging.NOTSET or previous_level > logging.WARNING)
+                and root.level == logging.WARNING
+            ):
+                root.setLevel(previous_level)
+
+        return result, _unique_messages(stream, records)
+
+
+def _captures_library_output(func: Callable[..., _ResultT]) -> Callable[..., _ResultT]:
+    """Decorate an ``explore semantic`` handler with output capture.
+
+    All three handlers go through this rather than only the CLI shim, so a
+    library caller sees the same warnings the envelope carries and no call site
+    can forget the rule.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> _ResultT:
+        result, messages = _capture_library_output(lambda: func(*args, **kwargs))
+        for message in messages:
+            if message not in result.warnings:
+                result.warnings.append(message)
+        return result
+
+    return wrapper
+
+
+@_captures_library_output
 def semantic_list(
     engine: DexEngine,
     *,
@@ -222,6 +385,7 @@ def _disclosed(backend: Any, result: Any) -> Any:
     return result
 
 
+@_captures_library_output
 def semantic_values(
     engine: DexEngine,
     dimension: str,
@@ -252,6 +416,7 @@ def semantic_values(
     )
 
 
+@_captures_library_output
 def semantic_query(
     engine: DexEngine,
     metrics: list[str],
@@ -394,4 +559,7 @@ def cmd_semantic(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             )
         )
     except SemanticBackendError as exc:
-        return env.error_for(exc)
+        envelope = env.error_for(exc)
+        if hasattr(exc, "messages") and exc.messages:
+            envelope.warnings.extend(exc.messages)
+        return envelope

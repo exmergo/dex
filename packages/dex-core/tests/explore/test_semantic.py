@@ -10,7 +10,10 @@ and the honest hosted cost posture.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import sys
+import threading
 from pathlib import Path
 from typing import ClassVar
 
@@ -2208,6 +2211,39 @@ def test_the_real_resolver_answers_in_the_same_shape(tmp_path: Path):
     assert time_axis.semantic_model is None
 
 
+def test_a_metricflow_proxy_metric_warning_reaches_warnings_not_stdout(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """MetricFlow logs a warning while it parses a proxy metric, and a host
+    whose logging writes to stdout used to print it ahead of the JSON envelope
+    (issue #1861). The library output is captured and surfaced as a warning, and
+    stdout stays one parseable envelope."""
+
+    pytest.importorskip("metricflow_semantics")
+
+    project = _metricflow_manifest(tmp_path)
+    manifest_path = project / "target" / "semantic_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    measure = manifest["semantic_models"][0]["measures"][0]
+    measure["create_metric"] = True
+    measure["expr"] = "order_key"
+    # A simple metric that is a proxy for that measure but carries its own expr
+    # is exactly what fix_proxy_metrics warns about.
+    manifest["metrics"][0]["type_params"]["expr"] = "something_else"
+    manifest_path.write_text(json.dumps(manifest))
+
+    backend = _local(project, resolve_paths=dbt_project_module.resolve_group_by_paths)
+    monkeypatch.setattr(sem, "resolve_backend", lambda *a, **k: backend)
+
+    envelope = to_envelope(semantic_commands.semantic_list(_engine()))
+    env.emit(envelope)
+
+    parsed = json.loads(capsys.readouterr().out)
+    assert any(
+        "should not have an expr set" in warning for warning in parsed["warnings"]
+    )
+
+
 def test_a_manifest_the_resolver_cannot_read_degrades_rather_than_failing(
     tmp_path: Path,
 ):
@@ -3022,3 +3058,86 @@ def test_the_hosted_surface_needs_nothing_on_the_filesystem(
     assert result.catalog is not None
     assert {p.name for p in tmp_path.rglob("*")} == before
     assert not (tmp_path / ".dex").exists()
+
+
+def test_capture_library_output_keeps_other_threads_output_out_of_warnings():
+    """Unrelated threads writing while a command runs stay out of its warnings,
+    while the calling thread's output is captured (issue #1861, concurrency
+    follow-up)."""
+
+    from exmergo_dex_core.explore.semantic.commands import _capture_library_output
+
+    def call():
+        logging.warning("calling-thread-warning")
+        sys.stdout.write("calling-thread-stdout\n")
+
+        other_seen = threading.Event()
+
+        def other():
+            # Unrelated output produced while the capture window is open.
+            logging.warning("other-thread-warning")
+            sys.stdout.write("other-thread-stdout\n")
+            other_seen.set()
+
+        thread = threading.Thread(target=other)
+        thread.start()
+        thread.join()
+        assert other_seen.is_set()
+        return "result"
+
+    result, messages = _capture_library_output(call)
+
+    assert result == "result"
+    assert "calling-thread-warning" in messages
+    assert "calling-thread-stdout" in messages
+    assert "other-thread-warning" not in messages
+    assert "other-thread-stdout" not in messages
+
+
+def test_capture_library_output_preserves_handlers_added_during_capture():
+    """A handler another thread installs while a command runs survives the
+    restore instead of being discarded by the pre-capture snapshot."""
+
+    from exmergo_dex_core.explore.semantic.commands import _capture_library_output
+
+    root = logging.getLogger()
+    before = root.handlers[:]
+    added = logging.NullHandler()
+
+    def call():
+        root.addHandler(added)
+        return "result"
+
+    try:
+        result, _messages = _capture_library_output(call)
+        assert result == "result"
+        assert added in root.handlers
+        assert root.handlers[: len(before)] == before
+        assert added not in before
+    finally:
+        if added in root.handlers:
+            root.removeHandler(added)
+
+
+def test_capture_library_output_attaches_messages_on_failure():
+    """When a handler raises after logging or printing, the collected output
+    rides on the exception instead of being lost or overwritten with empty."""
+
+    from exmergo_dex_core.explore.semantic.commands import _capture_library_output
+
+    class Boom(RuntimeError):
+        pass
+
+    def call():
+        logging.warning("boom-warning")
+        sys.stdout.write("boom-stdout\n")
+        raise Boom("kaboom")
+
+    try:
+        _capture_library_output(call)
+    except Boom as exc:
+        assert "boom-warning" in exc.messages
+        assert "boom-stdout" in exc.messages
+        assert exc.messages == ["boom-stdout", "boom-warning"]
+    else:
+        raise AssertionError("_capture_library_output did not re-raise")
