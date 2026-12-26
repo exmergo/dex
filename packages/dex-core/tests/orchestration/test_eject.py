@@ -263,6 +263,76 @@ def test_the_ejected_location_refuses_a_never_built_partitioned_run(
     )
 
 
+def test_the_ejected_location_reads_relations_under_its_job_environment(
+    built, tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """The ejected module applies the read's job environment (#1921), from
+    the same code as the component: with the profile's schema named from
+    ``env_var('ORCHESTRATOR', 'local')``, a never-built partitioned run is
+    refused naming the flag and the whole range, and after the whole-range
+    full refresh builds the model where the build writes (``dagster``), one
+    partition proceeds. The read carries the run's id as ``JOB_RUN_ID``."""
+
+    import os
+
+    from .fixture import INCREMENTAL_MODEL
+    from .partition_runs import (
+        builds,
+        failure,
+        materialized,
+        record_invocation_environments,
+        relation_exists,
+        relation_reads,
+        run,
+        schema_from_orchestrator,
+        whole_range,
+    )
+
+    monkeypatch.delenv("ORCHESTRATOR", raising=False)
+    monkeypatch.delenv("JOB_RUN_ID", raising=False)
+    fixture = _copy(built("partitioned"), tmp_path)
+    # The copy holds no warehouse file of its own: give it the original's,
+    # then name its schema from the orchestrator.
+    shutil.copyfile(built("partitioned").warehouse, fixture.warehouse)
+    schema_from_orchestrator(fixture)
+    _eject(fixture)
+    ejected = load_definitions(fixture)
+    assert materialize(ejected, ["stg_shipments"]).success
+    assert not relation_exists(fixture, "dagster", INCREMENTAL_MODEL)
+    assert not relation_exists(fixture, "local", INCREMENTAL_MODEL)
+    first, last = whole_range(ejected, INCREMENTAL_MODEL)
+    started = record_invocation_environments(monkeypatch)
+
+    never = run(ejected, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+
+    assert not never.success
+    message = failure(never)
+    assert "never built" in message
+    assert "full_refresh: true" in message
+    assert f"{first}...{last}" in message
+    (read,) = [(args, env) for args, env in started if relation_reads([args])]
+    assert read[1] == {"ORCHESTRATOR": "dagster", "JOB_RUN_ID": never.run_id}
+    assert builds([args for args, _env in started]) == []
+    assert "ORCHESTRATOR" not in os.environ
+    assert "JOB_RUN_ID" not in os.environ
+
+    started.clear()
+    full = run(ejected, INCREMENTAL_MODEL, first, last, full_refresh=True)
+    assert full.success, failure(full)
+    assert relation_exists(fixture, "dagster", INCREMENTAL_MODEL)
+    assert not relation_exists(fixture, "local", INCREMENTAL_MODEL)
+
+    started.clear()
+    one = run(ejected, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+
+    assert one.success, failure(one)
+    assert materialized(one, INCREMENTAL_MODEL) == ["2026-03-05"]
+    (read,) = [(args, env) for args, env in started if relation_reads([args])]
+    assert read[1] == {"ORCHESTRATOR": "dagster", "JOB_RUN_ID": one.run_id}
+    assert "ORCHESTRATOR" not in os.environ
+    assert "JOB_RUN_ID" not in os.environ
+
+
 def test_the_ejected_location_materializes(pair):
     _, _, ejected = pair("scheduled")
     run = materialize(ejected, ["stg_orders"])

@@ -10,6 +10,7 @@ the same rule on real Dagster and real dbt.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -201,6 +202,7 @@ class _Context:
     keys: tuple[str, str] | None
     config: Any = None
     log: _Log = field(default_factory=_Log)
+    run_id: str = "the-run-id"
 
     @property
     def has_partition_key(self) -> bool:
@@ -582,3 +584,87 @@ def test_a_run_queued_past_midnight_keeps_its_launched_range() -> None:
         PartitionedRunRefusedError, match=re.escape("2026-01-01...2026-03-04")
     ):
         _check(_context(("2026-01-01", "2026-03-04")), _Dbt([]), full_refresh=True)
+
+
+# --- the read's job environment (#1921) --------------------------------------------
+
+
+class _StreamingInvocation:
+    """An invocation whose events are produced when they are streamed, as
+    dbt's are when it runs."""
+
+    def __init__(self, events) -> None:
+        self._events = events
+
+    def stream_raw_events(self):
+        return self._events()
+
+    def is_successful(self) -> bool:
+        return True
+
+
+@dataclass
+class _DbtBySchema:
+    """dbt whose model exists only in the schemas ``built_in``: each
+    ``run-operation`` answers for the schema a profile reading
+    ``env_var('ORCHESTRATOR', 'local')`` names in the environment dbt starts
+    in, read when the invocation streams."""
+
+    built_in: frozenset[str]
+    seen: list[dict[str, str | None]] = field(default_factory=list)
+
+    def cli(self, args, raise_on_error=True):
+        assert raise_on_error is False
+
+        def events():
+            self.seen.append(
+                {name: os.environ.get(name) for name in ("ORCHESTRATOR", "JOB_RUN_ID")}
+            )
+            schema = os.environ.get("ORCHESTRATOR", "local")
+            yield _Event(_answer({MODEL: schema in self.built_in}))
+
+        return _StreamingInvocation(events)
+
+
+def test_a_model_built_in_the_job_environments_schema_reads_as_built(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A profile naming its schema from ``ORCHESTRATOR``: the model an
+    earlier run built where the build writes (``dagster``) is found by the
+    read, and one partition proceeds."""
+
+    monkeypatch.delenv("ORCHESTRATOR", raising=False)
+    monkeypatch.delenv("JOB_RUN_ID", raising=False)
+    dbt = _DbtBySchema(built_in=frozenset({"dagster"}))
+
+    _check(_context(("2026-03-05", "2026-03-05")), dbt)
+
+    assert dbt.seen == [{"ORCHESTRATOR": "dagster", "JOB_RUN_ID": "the-run-id"}]
+    # Restored after the read, as after the build: neither variable is left.
+    assert "ORCHESTRATOR" not in os.environ
+    assert "JOB_RUN_ID" not in os.environ
+
+
+def test_a_model_absent_from_the_job_environments_schema_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same profile with the model only where an unset ``ORCHESTRATOR``
+    points (``local``, the decoy): the read looks where the build writes,
+    finds nothing, and refuses naming the flag and the whole range."""
+
+    monkeypatch.setenv("ORCHESTRATOR", "local")
+    monkeypatch.setenv("JOB_RUN_ID", "an-outer-run")
+    dbt = _DbtBySchema(built_in=frozenset({"local"}))
+    first, last = full_range(DAILY)
+
+    with pytest.raises(PartitionedRunRefusedError) as refused:
+        _check(_context(("2026-03-05", "2026-03-05")), dbt)
+
+    message = str(refused.value)
+    assert "fct_events was never built" in message
+    assert "full_refresh: true" in message
+    assert f"{first}...{last}" in message
+    assert dbt.seen == [{"ORCHESTRATOR": "dagster", "JOB_RUN_ID": "the-run-id"}]
+    # Restored after the refusal too: what the process held stands again.
+    assert os.environ["ORCHESTRATOR"] == "local"
+    assert os.environ["JOB_RUN_ID"] == "an-outer-run"
