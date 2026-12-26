@@ -3101,7 +3101,7 @@ def test_capture_library_output_preserves_handlers_added_during_capture():
     from exmergo_dex_core.explore.semantic.commands import _capture_library_output
 
     root = logging.getLogger()
-    before = root.handlers[:]
+    before = root.handlers.copy()
     added = logging.NullHandler()
 
     def call():

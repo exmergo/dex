@@ -140,7 +140,7 @@ def _capture_library_output(call: Callable[[], _ResultT]) -> tuple[_ResultT, lis
         stream = _ThreadedStdout(capture_thread, original_stdout)
         records: list[str] = []
         root = logging.getLogger()
-        previous_handlers = root.handlers[:]
+        previous_handlers = root.handlers.copy()
         previous_level = root.level
         handler = _LibraryLogHandler(records, capture_thread, previous_handlers)
         root.handlers = [handler]
