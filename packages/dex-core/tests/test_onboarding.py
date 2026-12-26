@@ -26,6 +26,38 @@ def config(root):
     return yaml.safe_load((root / ".dex/config.yml").read_text(encoding="utf-8"))
 
 
+def test_adopting_a_valid_project_in_a_reserved_directory(
+    tmp_path, capsys, duckdb_file
+):
+    project = tmp_path / "dbt"
+    project.mkdir()
+    _adoptable(project, duckdb_file)
+    original = (project / "dbt_project.yml").read_text(encoding="utf-8")
+    for _ in range(2):
+        code, result = run(tmp_path, capsys, "dbt", "--no-elementary")
+        assert code == 0, result
+        assert result["data"]["mode"] == "adopt"
+        assert config(tmp_path)["dbt_project_dir"] == "dbt"
+        assert (project / "dbt_project.yml").read_text(encoding="utf-8") == original
+
+
+def test_repair_of_corrected_legacy_reserved_project(tmp_path, capsys, duckdb_file):
+    project = tmp_path / "dbt"
+    project.mkdir()
+    _adoptable(project, duckdb_file)
+    code, result = run(tmp_path, capsys, "dbt", "--no-elementary")
+    assert code == 0, result
+    setup_file = tmp_path / ".dex/setup.json"
+    setup = json.loads(setup_file.read_text(encoding="utf-8"))
+    setup.update(mode="new", project_name="dbt")
+    setup_file.write_text(json.dumps(setup), encoding="utf-8")
+    original = (project / "dbt_project.yml").read_bytes()
+    code, result = run(tmp_path, capsys, "--no-elementary")
+    assert code == 0, result
+    assert (project / "dbt_project.yml").read_bytes() == original
+    assert config(tmp_path)["dbt_project_dir"] == "dbt"
+
+
 def test_noninteractive_empty_setup_is_actionable_without_writes(tmp_path, capsys):
     code, result = run(tmp_path, capsys)
     assert code == 1
