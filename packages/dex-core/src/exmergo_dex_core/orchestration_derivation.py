@@ -130,6 +130,11 @@ _YEAR = timedelta(days=366)
 #: A name the schedule file reads unquoted and as itself.
 _PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
 
+#: The characters a YAML double quote does not read back as themselves: DEL and
+#: the C1 controls, NEL among them, the two line separators PyYAML's line marks
+#: do not count, the noncharacters, and a lone surrogate.
+_YAML_UNSAFE = re.compile("[\x7f-\x9f\u2028\u2029\ufeff\ud800-\udfff\ufffe\uffff]")
+
 
 # --- inputs -------------------------------------------------------------------------
 
@@ -342,11 +347,19 @@ def render_file(entries: Iterable[Entry]) -> str:
 
 def _scalar(value: str) -> str:
     """``value`` as YAML reads it back as the same text: plain where that is
-    safe, else double-quoted (ASCII, escaped)."""
+    safe, else double-quoted and escaped, with the code points themselves kept.
+
+    ``json.dumps``' ASCII escaping writes a non-BMP character as a surrogate
+    pair (``\\ud83d\\ude00``), which YAML double quotes read back as two code
+    points, so the value does not round-trip (#1828). The characters it leaves
+    unescaped and YAML does not read back as themselves, a control or DEL, the
+    NEL YAML reads as a line break, and the two line separators PyYAML's line
+    marks do not count, are escaped here instead."""
 
     if _PLAIN.fullmatch(value) and yaml.safe_load(value) == value:
         return value
-    return json.dumps(value)
+    escaped = json.dumps(value, ensure_ascii=False)
+    return _YAML_UNSAFE.sub(lambda found: f"\\u{ord(found.group()):04x}", escaped)
 
 
 def _flow(pairs: tuple[tuple[str, str], ...]) -> str:

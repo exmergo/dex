@@ -1584,3 +1584,105 @@ def test_without_orchestration_vendor_the_scaffolds_schedule_is_not_derived(
     assert result.paths == ["models/schema.yml"]
     apply(root, result.plan_id)
     assert schedule_text(root) == EMPTY_SCHEDULE
+
+
+# --- the file the derivation writes reads back as it was given (#1828) ------------
+
+
+def _spliced(text: str, entry: od.Entry) -> tuple[str, str | None]:
+    from exmergo_dex_core.transform import orchestration_schedule_plan as osp
+
+    out, _rows, _divergences, why = osp._splice(
+        text, load_schedule(text), {}, od.Derivation(entries=[entry]), record=False
+    )
+    return out, why
+
+
+def test_a_non_bmp_name_is_written_as_itself_and_read_back_whole():
+    name = "loaded_\U0001f600"
+    entry = od.Entry(
+        kind="model", name=name, trigger="capture_deadline", probe=(("column", name),)
+    )
+    written = "\n".join(entry.lines())
+    assert "\U0001f600" in written
+    assert "\\ud83d" not in written
+    import yaml
+
+    assert yaml.safe_load(written)[0]["model"] == name
+    assert yaml.safe_load(written)[0]["probe"] == {"column": name}
+
+
+def test_the_comment_on_an_empty_entries_list_survives_the_first_entry():
+    text = "version: 1\nentries: [] # keep\n"
+    entry = od.Entry(kind="model", name="stg_a", trigger="capture_deadline")
+    out, why = _spliced(text, entry)
+    assert why is None
+    assert "entries: # keep" in out
+    import yaml
+
+    assert [e["model"] for e in yaml.safe_load(out)["entries"]] == ["stg_a"]
+
+
+def test_a_bracket_sequence_on_its_own_line_is_replaced_whole():
+    text = "version: 1\nentries:\n  []\n"
+    entry = od.Entry(kind="model", name="stg_a", trigger="capture_deadline")
+    out, why = _spliced(text, entry)
+    assert why is None
+    assert "[]" not in out
+    import yaml
+
+    assert [e["model"] for e in yaml.safe_load(out)["entries"]] == ["stg_a"]
+
+
+def test_a_name_holding_a_character_yaml_would_not_read_back_is_escaped():
+    for character in ("\u0085", "\x7f", "\u2028"):
+        name = f"loaded{character}at"
+        quoted = od._scalar(name)
+        assert character not in quoted
+        import yaml
+
+        assert yaml.safe_load("k: " + quoted)["k"] == name
+
+
+def test_a_comment_between_the_key_and_a_bracket_sequence_is_kept():
+    text = "version: 1\nentries:\n  # keep\n  []\n"
+    entry = od.Entry(kind="model", name="stg_a", trigger="capture_deadline")
+    out, why = _spliced(text, entry)
+    assert why is None
+    assert "# keep" in out
+    import yaml
+
+    assert [e["model"] for e in yaml.safe_load(out)["entries"]] == ["stg_a"]
+
+
+def test_an_aliased_entries_sequence_replaces_the_alias_not_the_node_it_names():
+    text = "version: 1\njobs: &a []\nentries: *a\n"
+    entry = od.Entry(kind="model", name="stg_a", trigger="capture_deadline")
+    out, why = _spliced(text, entry)
+    assert why is None
+    import yaml
+
+    data = yaml.safe_load(out)
+    assert data["jobs"] == []
+    assert [e["model"] for e in data["entries"]] == ["stg_a"]
+
+
+def test_a_noncharacter_or_a_lone_surrogate_is_escaped_too():
+    import yaml
+
+    for character in ("\ufffe", "\uffff", "\ud83d"):
+        name = f"loaded{character}at"
+        quoted = od._scalar(name)
+        assert character not in quoted
+        assert yaml.safe_load("k: " + quoted)["k"] == name
+
+
+def test_a_comment_with_no_space_before_it_still_reads_after_the_splice():
+    import yaml
+
+    text = "version: 1\nentries: []# keep\n"
+    entry = od.Entry(kind="model", name="stg_a", trigger="capture_deadline")
+    out, why = _spliced(text, entry)
+    assert why is None
+    assert "# keep" in out
+    assert yaml.safe_load(out)["entries"]
