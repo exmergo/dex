@@ -26,6 +26,7 @@ import yaml
 
 from .. import generated_tests as gt
 from .. import model_versions as mv
+from ..references import BUILT_KINDS
 
 #: The snapshot config keys the reading needs, and nothing else.
 _KEYS = ("hard_deletes", "snapshot_meta_column_names", "invalidate_hard_deletes")
@@ -115,19 +116,22 @@ def _lineage(
             f"'{model}' is not a SQL model the project's ref() graph holds",
             (),
         )
-    ancestors: set[str] = set()
+    ancestors: set[str] = set(nodes)
+    unread: list[str] = []
     for node in nodes:
-        ancestors |= graph.ancestors_of(node)
+        lineage = graph.above(node, kinds=BUILT_KINDS)
+        ancestors |= lineage.nodes
+        unread.extend(
+            f"{reference.path} carries a ref() dex could not resolve"
+            for reference in lineage.indeterminate
+            if reference.kind == "model"
+        )
+        unread.extend(lineage.limits)
     lowered = {name.lower() for name in ancestors}
     if snapshot.lower() in lowered:
         return "descends", None, ()
-    for reference in graph.indeterminate_for("model"):
-        if PurePosixPath(reference.path).stem.lower() in lowered:
-            return (
-                "unknown",
-                f"{reference.path} carries a ref() dex could not resolve",
-                (),
-            )
+    if unread:
+        return "unknown", unread[0], ()
     for name in sorted(ancestors):
         known = graph.node_kind(name) or graph.package_node_kind(name)
         if name not in nodes and known is None:

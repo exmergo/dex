@@ -152,8 +152,21 @@ sql = ["sqlglot>=28.6,<31"]
 # through dbt-core's requests and each warehouse client, so the floor sits where
 # it arrives and protects an install that resolves its own versions, which the
 # lockfile cannot.
+#
+# Add [dagster] explicitly for orchestration, including the full demo.
 duckdb = [
   "duckdb>=1.5,<3",
+  "dbt-duckdb>=1.11",
+  "urllib3>=2.8.0",
+  "exmergo-dex-core[sql]",
+]
+# MotherDuck (#822): the duckdb client and its MotherDuck extension, which the
+# client downloads on the first `md:` open. Capped below 2.1 because MotherDuck
+# supports a bounded window of client releases (1.4.0 to 2.0.1 when this was
+# written), and an unsupported client fails at connect. dbt-duckdb builds into
+# the local mirror `dex mirror` writes (#1793), never on MotherDuck.
+motherduck = [
+  "duckdb>=1.5,<2.1",
   "dbt-duckdb>=1.11",
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
@@ -233,12 +246,13 @@ trino = [
 # connector and cost guard. Just the metricflow library (not dbt-metricflow, whose
 # CLI bundle pulls a dbt adapter the active connector extra already provides).
 # One minor line, because MetricFlow's renderer and manifest-parser modules are
-# internal API that moves between minors: 0.213 is the line dbt Core 1.12 requires,
-# and it ships its schemas only as `metricflow_semantic_interfaces` (no
+# internal API that moves between minors: 0.214 is the line this was last moved
+# to, on the suite passing against it under dbt Core 1.12, and like 0.213 it
+# ships its schemas only as `metricflow_semantic_interfaces` (no
 # `dbt_semantic_interfaces` at all), which `transform/semantic.py` imports first.
 # `explore semantic list --local` is a pure manifest read-view and needs none of
 # this.
-semantic = ["metricflow>=0.213,<0.214", "exmergo-dex-core[sql]"]
+semantic = ["metricflow>=0.214,<0.215", "exmergo-dex-core[sql]"]
 # The hosted dbt Cloud Semantic Layer backend (`explore semantic --api`): a thin
 # GraphQL client over httpx, nothing else. No warehouse client and no dbt-core:
 # dbt Cloud owns the warehouse connection and executes server-side, so a
@@ -306,9 +320,12 @@ metric-views = ["exmergo-dex-core[sql]"]
 # both.
 semantic-views = ["exmergo-dex-core[sql]"]
 # The Dagster runtime (`orchestration.vendor: dagster`, #1716), importable as
-# `exmergo_dex_core.dagster`. Heavy, so never in a base install: Dagster brings
-# gRPC and SQLAlchemy, dagster-graphql a GraphQL stack, and dagster-dbt its own
-# dbt-core. Nothing outside that one
+# `exmergo_dex_core.dagster`. Kept separate from connectors because Dagster brings
+# gRPC and SQLAlchemy, dagster-graphql a GraphQL stack, dagster-dbt its own
+# dbt-core, and dagster-webserver (which serves an instance's GraphQL API, to
+# `dg dev` and to the run-history reader's fixture, #1731) starlette and
+# uvicorn. dex's run-history reader itself (`maintain/dagster_runs.py`) imports
+# none of them: it speaks HTTP with the standard library. Nothing outside that one
 # package may import `dagster`, `dagster_dbt`, `dagster_graphql` or `dagster_dg*`,
 # and the package checks `exmergo_dex_core.dagster_dependency.ensure_available`
 # before it imports any of them, so an install without the extra is refused by
@@ -336,6 +353,7 @@ dagster = [
   "dagster-dbt[dbt-core]>=0.29.32",
   "dagster-dg-cli>=1.13.32",
   "dagster-graphql>=1.13.32",
+  "dagster-webserver>=1.13.32",
 ]
 # k-means clustering (`explore cluster`). scikit-learn pulls numpy and scipy, so
 # it is deliberately NOT a base dependency: the light default and the [duckdb]
@@ -402,17 +420,19 @@ values-free-conformance = ["pytest>=8", "exmergo-dex-core[duckdb]"]
 # every extra. Excludes dev and storage-conformance, both contributor tooling rather
 # than a capability: nobody installing "everything dex can do" wants a test runner.
 # This is the heaviest install there is (eight dbt adapters, MetricFlow, and
-# scikit-learn); the light default and the [duckdb] on-ramp are unchanged.
+# scikit-learn); the light default is unchanged.
 all = [
-  "exmergo-dex-core[bigquery,clickhouse,cluster,cube,dagster,databricks,duckdb,metric-views,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
+  "exmergo-dex-core[bigquery,clickhouse,cluster,cube,dagster,databricks,duckdb,metric-views,motherduck,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
 ]
 # Contributor tooling, plus the optional libraries the suite exercises directly
 # (the clustering tests need scikit-learn, the firewall tests need the dialect
 # engine, the Ossie tests need the schema validator), so `uv sync --extra dev`
 # runs the whole suite without also picking a connector. towncrier is the version
 # scripts/prepare_release.sh runs, so the changelog tests exercise it offline;
-# tests/test_changelog.py fails if the two pins part.
-dev = ["ruff==0.17.5", "towncrier==26.9.0", "scikit-learn>=1.4", "exmergo-dex-core[ossie,sql,storage-conformance]"]
+# tests/test_changelog.py fails if the two pins part. mypy and types-PyYAML are
+# pinned for the Lint workflow, which runs them, with the pydantic this lock holds,
+# through scripts/uvx_locked.py.
+dev = ["ruff==0.17.8", "towncrier==26.9.0", "mypy==2.5.0", "types-PyYAML==6.0.12.20261217", "scikit-learn>=1.4", "exmergo-dex-core[ossie,sql,storage-conformance]"]
 
 [project.urls]
 Homepage = "https://www.exmergo.com/dex"
@@ -447,7 +467,7 @@ source = "vcs"
 [tool.hatch.version.raw-options]
 # This package lives in a subdirectory; the repository .git is two levels up.
 root = "../.."
-fallback_version = "1.19.4"
+fallback_version = "1.20.3"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -467,6 +487,7 @@ markers = [
   "postgres: PostgreSQL-specific integration tests",
   "redshift: Redshift-specific integration tests",
   "clickhouse: ClickHouse-specific integration tests",
+  "motherduck: MotherDuck-specific integration tests",
   "clickhouse_cloud: narrow ClickHouse Cloud integration tests (protected credentials required)",
   "trino: Trino-specific integration tests (the keyless local container)",
   "trino_iceberg: narrow Trino integration tests against the Glue and S3 Iceberg catalog (protected credentials required)",
@@ -481,6 +502,7 @@ python_version = "3.11"
 plugins = ["pydantic.mypy"]
 files = [
   "src/exmergo_dex_core/maintain",
+  "src/exmergo_dex_core/readings.py",
   "src/exmergo_dex_core/storage",
   "src/exmergo_dex_core/node_ids.py",
   "src/exmergo_dex_core/graph_check.py",

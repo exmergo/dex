@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import datetime
 import re
+from collections.abc import Mapping
 from typing import NamedTuple
 
 import sqlglot
@@ -145,7 +146,9 @@ def unit_test_scaffold(
             "to scaffold a fixture from"
         )
     cache = _pinned_to_sources(cache, view, sql)
-    declared = _declared_source_relations(view)
+    declared = _declared_source_relations(
+        {path: file.content for path, file in view.files.items()}
+    )
     known = [d.identifier for d in cache.datasets] if cache is not None else []
     inputs = [
         i._replace(lookup=_cached_relation(declared.get(_source_key(i), ""), known))
@@ -185,6 +188,30 @@ def unit_test_scaffold(
         for name, columns in incremental_reads.items():
             reads.setdefault(name, set()).update(columns)
         watermark = _watermark(incremental, reads)
+
+    window_vars: dict[str, object] | None = None
+    window_parsed: exp.Expression | None = None
+    window_this: set[str] = set()
+    if variants is not None and variants.window is not None:
+        window_vars = _window_vars(view, model_name)
+        window_parsed = _parse_model(model_name, variants.window, window_vars)
+        window_reads: dict[str, set[str]] = {}
+        _resolve_reads(
+            window_parsed,
+            {},
+            {
+                **inputs_by_lower,
+                THIS_PLACEHOLDER: ModelInput(THIS, THIS, lookup=model_name),
+            },
+            window_reads,
+            cache,
+            outermost=True,
+        )
+        window_this = window_reads.pop(THIS, set()) | _subquery_reads_of_this(
+            window_parsed
+        )
+        for name, columns in window_reads.items():
+            reads.setdefault(name, set()).update(columns)
 
     unread = [i.name for i in inputs if not reads.get(i.name)]
     if unread:
@@ -241,6 +268,12 @@ def unit_test_scaffold(
     ]
     if this_types:
         given.append(_this_given(this_types, watermark))
+    else:
+        # dbt refuses an incremental unit test with no `this` input, so one
+        # whose branch reads none still gets a typed one.
+        given.append(
+            _this_given(_output_types(model_name, full_output, types, cache), None)
+        )
     incremental_test = _test_block(
         incremental_name,
         model_name,
@@ -250,29 +283,251 @@ def unit_test_scaffold(
             "for this test: the rows this incremental run inserts or merges, "
             "not the whole table"
         ),
+        # The partition window's shape (#1739): the watermark run passes no
+        # window, stated, so a project that sets the vars cannot make this
+        # test run the window arm.
+        vars=(
+            {"min_date": None, "max_date": None}
+            if variants.window is not None
+            else None
+        ),
     )
+    tests = [full_test, incremental_test]
+    names = [f"test_{model_name}", incremental_name]
+    window_report: dict[str, object] | None = None
+    if window_parsed is not None and window_vars is not None:
+        window_name = f"test_{model_name}_window"
+        window_test, window_report = _window_test(
+            window_name,
+            model_name,
+            window_parsed,
+            window_vars,
+            inputs,
+            inputs_by_lower,
+            reads,
+            types,
+            # dbt refuses an incremental unit test with no `this` input, so
+            # the window test carries one even where its arm reads none.
+            window_this | this_reads,
+            full_output,
+            cache,
+            watermark,
+        )
+        tests.append(window_test)
+        names.append(window_name)
     edit = PlanEdit(
         path=yaml_path,
         kind=EditKind.SCHEMA_YML,
-        new_content=_unit_tests_yaml([full_test, incremental_test]),
+        new_content=_unit_tests_yaml(tests),
     )
+    incremental_report: dict[str, object] = {
+        "tests": names,
+        "watermark": watermark._asdict() if watermark is not None else None,
+    }
+    if window_report is not None:
+        incremental_report["window"] = window_report
     return UnitTestScaffold(
         edits=[edit],
         inputs=[i.name for i in inputs],
         window_boundaries=windows.boundaries,
         window_notes=windows.notes,
-        incremental={
-            "tests": [f"test_{model_name}", incremental_name],
-            "watermark": watermark._asdict() if watermark is not None else None,
-        },
+        incremental=incremental_report,
     )
 
 
-def _parse_model(model_name: str, sql: str) -> exp.Expression:
-    """One program of the model, rendered and parsed, or a scaffold refusal."""
+# --- the partition window (issue #1739) --------------------------------------------
+
+#: The window the window test passes, by grain: half-open, as a partitioned run
+#: passes it (``YYYY-MM-DD`` at a day grain, ``YYYY-MM-DD HH:MM:SS`` at an hour).
+WINDOW_TEST_VARS: dict[str, dict[str, object]] = {
+    "day": {"min_date": "2024-01-02", "max_date": "2024-01-03"},
+    "hour": {"min_date": "2024-01-02 03:00:00", "max_date": "2024-01-02 04:00:00"},
+}
+
+_WINDOW_NOTES: tuple[str, ...] = (
+    "just before min_date: outside the window",
+    "on min_date: the window's first instant, inside it",
+    "just before max_date: the window's last instant, inside it",
+    "on max_date: the first instant after the window, outside it",
+    "no time value: outside every window",
+)
+
+
+def _output_types(
+    model_name: str,
+    full_output: _Derived,
+    types: dict[str, dict[str, str]],
+    cache: DexCache | None,
+) -> dict[str, str]:
+    """The model's output columns, typed: the ``this`` an incremental test
+    needs where its branch reads none. From the input columns the full build
+    passes through, else the cached profile of the model's own relation; never
+    empty, since an empty typed fixture is no SQL, so where neither types a
+    column the scaffold refuses, naming the profile that would."""
+
+    out: dict[str, str] = {}
+    for column, provenance in full_output.items():
+        if provenance is not None:
+            data_type = types.get(provenance[0], {}).get(provenance[1])
+            if data_type:
+                out[column] = data_type
+    if out:
+        return out
+    if cache is not None:
+        matches = match_identifier(model_name, [d.identifier for d in cache.datasets])
+        if len(matches) == 1:
+            dataset = next(d for d in cache.datasets if d.identifier == matches[0])
+            out = {c.name: c.data_type for c in dataset.columns if c.data_type}
+    if not out:
+        raise TestScaffoldError(
+            f"'{model_name}': its incremental tests need a typed `this` input, "
+            "which dbt requires, and no output column passes an input column "
+            "through or is typed by the exploration cache; profile the model's "
+            "built relation first (`explore profile "
+            f"<dev namespace>.{model_name} --target dev`)"
+        )
+    return out
+
+
+def _window_vars(view: DbtProjectView, model_name: str) -> dict[str, object]:
+    """The vars the window test passes, at the grain the model's
+    ``partitions`` declares (a day where it declares none)."""
+
+    from .drafting import read_declared
+
+    files = {path: source.content for path, source in view.files.items()}
+    declared = read_declared(files, model_name).get("partitions")
+    grain = declared.get("grain") if isinstance(declared, dict) else None
+    return dict(WINDOW_TEST_VARS.get(str(grain), WINDOW_TEST_VARS["day"]))
+
+
+def _window_column(parsed: exp.Expression, low: object) -> str | None:
+    """The column the window arm compares with ``min_date``: the one column
+    a ``>=`` reads against the rendered ``min_date`` literal."""
+
+    found = set()
+    for predicate in parsed.find_all(exp.GTE, exp.LTE):
+        sides = (predicate.this, predicate.expression)
+        if isinstance(predicate, exp.LTE):
+            sides = (predicate.expression, predicate.this)
+        column, bound = sides
+        if (
+            isinstance(column, exp.Column)
+            and isinstance(bound, exp.Literal)
+            and bound.is_string
+            and bound.this == str(low)
+        ):
+            found.add(column.name)
+    return found.pop() if len(found) == 1 else None
+
+
+def _edge_values(data_type: str, vars: dict[str, object]) -> list[object] | None:
+    """Just before ``min_date``, on it, just before ``max_date`` and on it, in
+    ``data_type``: a second apart for a timestamp, a day for a date. ``None``
+    for a type with no order the window reads (text, a number)."""
+
+    upper = data_type.upper()
+    low = datetime.datetime.fromisoformat(str(vars["min_date"]))
+    high = datetime.datetime.fromisoformat(str(vars["max_date"]))
+    if "TIMESTAMP" in upper or "DATETIME" in upper:
+        step = datetime.timedelta(seconds=1)
+        return [
+            (value).strftime("%Y-%m-%d %H:%M:%S")
+            for value in (low - step, low, high - step, high)
+        ]
+    if "DATE" in upper:
+        step = datetime.timedelta(days=1)
+        return [
+            value.date().isoformat() for value in (low - step, low, high - step, high)
+        ]
+    return None
+
+
+def _window_test(
+    name: str,
+    model_name: str,
+    parsed: exp.Expression,
+    vars: dict[str, object],
+    inputs: list[ModelInput],
+    inputs_by_lower: dict[str, ModelInput],
+    reads: dict[str, set[str]],
+    types: dict[str, dict[str, str]],
+    this_reads: set[str],
+    full_output: _Derived,
+    cache: DexCache | None,
+    watermark: Watermark | None,
+) -> tuple[list[str], dict[str, object]]:
+    """The window test (#1739): the incremental run of one partition, with
+    ``overrides: vars:`` passing the window and, on the window column's input,
+    a row on each side of each edge. Other inputs get the full test's
+    calendar-window rows where :mod:`.window_fixture` places them."""
+
+    column = _window_column(parsed, vars["min_date"])
+    owner = _owner(reads, column) if column is not None else None
+    windows = window_fixture.boundary_rows(
+        parsed,
+        {key: found.name for key, found in inputs_by_lower.items()},
+        reads,
+        types,
+        _example_value,
+    )
+    given: list[_Given] = []
+    placed = False
+    for model_input in inputs:
+        columns = reads[model_input.name]
+        typed = types[model_input.name]
+        actual = _actual(columns, column) if column is not None else None
+        edges = (
+            _edge_values(typed[actual], vars)
+            if model_input.name == owner and actual in typed
+            else None
+        )
+        if edges is None:
+            rows = windows.rows.get(model_input.name) or [_example_row(typed, columns)]
+            given.append(_Given(model_input.literal, rows, [None] * len(rows)))
+            continue
+        rows = []
+        for index, value in enumerate([*edges, None], start=1):
+            row = _example_row(typed, columns, index)
+            row[actual] = value
+            rows.append(row)
+        given.append(_Given(model_input.literal, rows, list(_WINDOW_NOTES)))
+        placed = True
+    if this_reads:
+        this_types = _this_types(model_name, this_reads, full_output, types, cache)
+        given.append(_this_given(this_types, watermark))
+    else:
+        given.append(
+            _this_given(_output_types(model_name, full_output, types, cache), None)
+        )
+    block = _test_block(
+        name,
+        model_name,
+        given,
+        is_incremental=True,
+        vars=vars,
+        expect_note=(
+            "for this test: the rows one partition's run inserts or merges, "
+            "which are exactly the window's"
+        ),
+    )
+    report: dict[str, object] = {
+        "column": column,
+        "input": owner,
+        "vars": dict(vars),
+        "edges": "placed" if placed else "not_placed",
+    }
+    return block, report
+
+
+def _parse_model(
+    model_name: str, sql: str, vars: dict[str, object] | None = None
+) -> exp.Expression:
+    """One program of the model, rendered and parsed, or a scaffold refusal.
+    ``vars`` are the values a ``{{ var() }}`` call reads (the window's)."""
 
     try:
-        rendered = render_model_sql(sql, naming_resolver)
+        rendered = render_model_sql(sql, naming_resolver, vars)
     except UnattributableError as exc:
         raise TestScaffoldError(
             f"'{model_name}': {exc}; a unit test needs a statically readable SELECT"
@@ -510,33 +765,56 @@ _IF_INCREMENTAL = re.compile(r"if\s+is_incremental\s*\(\s*\)")
 
 class _Variants(NamedTuple):
     full: str
+    #: The next incremental run with no partition window passed: the branch,
+    #: or in the partition window's shape (#1739) its fallback arm.
     incremental: str
+    #: The next incremental run of a partition, where the branch holds the
+    #: partition window's shape (#1739); ``None`` for a flat branch.
+    window: str | None = None
 
 
 def _incremental_variants(sql: str) -> _Variants | None:
     """The model as its full build and as its incremental run, or ``None``.
 
     Only a flat ``{% if is_incremental() %} ... [{% else %} ...] {% endif %}``
-    is read, any number of times. Any other statement block (another ``if``, a
-    ``for``, a nested ``if``) returns ``None``, so the caller's own render
-    refuses it exactly as before. ``{{ this }}`` becomes
-    :data:`THIS_PLACEHOLDER`, and a ``{{ this }}`` outside the branch also
-    returns ``None``, since the full build has no ``this`` to fixture.
+    is read, any number of times, and one nested shape: the partition window
+    (#1739), ``{% if var('min_date', none) is not none and var('max_date',
+    none) is not none %} <window> {% else %} <watermark> {% endif %}`` directly
+    inside the branch, which makes three programs (the full build, the window
+    and the watermark). Any other statement block (another ``if``, a ``for``,
+    any other nesting) returns ``None``, so the caller's own render refuses it
+    exactly as before. ``{{ this }}`` becomes :data:`THIS_PLACEHOLDER`, and a
+    ``{{ this }}`` outside the branch also returns ``None``, since the full
+    build has no ``this`` to fixture.
     """
+
+    from .partition_window import _is_guard
 
     regions, text = jinja_regions(sql)
     if not any(r.kind == "statement" for r in regions):
         return None
     full: list[str] = []
     incremental: list[str] = []
+    window: list[str] = []
     branch: str | None = None
-    seen = False
+    # Inside the branch: None, "window", "fallback", or "closed" once the
+    # partition window's own `{% endif %}` is read.
+    arm: str | None = None
+    seen = nested = False
+    # Text inside the branch but outside the partition window's block, which
+    # the one nested shape does not have: refused, as any other shape is.
+    beside: list[str] = []
 
     def emit(piece: str) -> None:
         """Write ``piece`` into each program the current branch belongs to."""
 
+        if branch == "if" and arm in (None, "closed"):
+            beside.append(piece)
         if branch != "else":
-            incremental.append(piece)
+            if arm != "window":
+                incremental.append(piece)
+            if arm != "fallback":
+                window.append(piece)
         if branch != "if":
             full.append(piece)
 
@@ -549,11 +827,24 @@ def _incremental_variants(sql: str) -> _Variants | None:
             emit(THIS_PLACEHOLDER if word == THIS else text[region.start : region.end])
             continue
         if branch is None and _IF_INCREMENTAL.fullmatch(word):
-            branch, seen = "if", True
-        elif branch == "if" and word == "else":
+            branch, arm, seen = "if", None, True
+            beside = []
+        elif branch == "if" and arm is None and _is_guard(region.body):
+            if "".join(beside).strip():
+                return None
+            arm, nested = "window", True
+        elif arm == "window" and word == "else":
+            arm = "fallback"
+        elif arm == "fallback" and word == "endif":
+            arm, beside = "closed", []
+        elif branch == "if" and arm in (None, "closed") and word == "else":
+            if arm == "closed" and "".join(beside).strip():
+                return None
             branch = "else"
-        elif branch is not None and word == "endif":
-            branch = None
+        elif branch is not None and arm in (None, "closed") and word == "endif":
+            if branch == "if" and arm == "closed" and "".join(beside).strip():
+                return None
+            branch, arm = None, None
         else:
             return None
     emit(text[cursor:])
@@ -562,7 +853,9 @@ def _incremental_variants(sql: str) -> _Variants | None:
     full_text = "".join(full)
     if THIS_PLACEHOLDER in full_text:
         return None
-    return _Variants(full_text, "".join(incremental))
+    return _Variants(
+        full_text, "".join(incremental), "".join(window) if nested else None
+    )
 
 
 def _is_this(node: exp.Expression) -> bool:
@@ -721,7 +1014,9 @@ def _pinned_to_sources(
 
     if cache is None:
         return None
-    declared = _declared_source_relations(view)
+    declared = _declared_source_relations(
+        {path: file.content for path, file in view.files.items()}
+    )
     known = {d.identifier.lower() for d in cache.datasets}
     pinned: dict[str, str] = {}
     for match in SOURCE_PATTERN.finditer(sql):
@@ -753,18 +1048,20 @@ def _source_key(model_input: ModelInput) -> tuple[str, str]:
     return (match.group(1), match.group(2)) if match else ("", model_input.name)
 
 
-def _declared_source_relations(view: DbtProjectView) -> dict[tuple[str, str], str]:
+def _declared_source_relations(
+    files: Mapping[str, str],
+) -> dict[tuple[str, str], str]:
     """``(source, table)`` -> the dotted relation it declares, for every source
     the project's YAML declares. dbt's own defaults apply: ``schema`` is the
     source's name when unset, and a table's ``identifier`` overrides its name.
     A file that does not parse declares nothing here."""
 
     relations: dict[tuple[str, str], str] = {}
-    for path, file in view.files.items():
-        if not path.endswith((".yml", ".yaml")) or "sources:" not in file.content:
+    for path, text in files.items():
+        if not path.endswith((".yml", ".yaml")) or "sources:" not in text:
             continue
         try:
-            doc = yaml.safe_load(file.content) or {}
+            doc = yaml.safe_load(text) or {}
         except yaml.YAMLError:
             continue
         for source in doc.get("sources") or [] if isinstance(doc, dict) else []:
@@ -1050,9 +1347,11 @@ def _test_block(
     *,
     is_incremental: bool | None = None,
     expect_note: str | None = None,
+    vars: dict[str, object] | None = None,
 ) -> list[str]:
     """One unit test's YAML lines. ``is_incremental`` sets dbt's override,
-    which is left out where it is ``None``."""
+    which is left out where it is ``None``; ``vars`` sets ``overrides: vars:``
+    (the partition window, #1739)."""
 
     lines = [f"  - name: {name}", f"    model: {model_name}"]
     if is_incremental is not None:
@@ -1069,6 +1368,25 @@ def _test_block(
             "      macros:",
             f"        # {note}",
             f"        is_incremental: {'true' if is_incremental else 'false'}",
+        ]
+    if vars:
+        if is_incremental is None:
+            lines.append("    overrides:")
+        lines += (
+            [
+                "      vars:",
+                "        # no partition window: the run a plain dbt build or a",
+                "        # run with no partition makes, whatever the project sets",
+            ]
+            if all(value is None for value in vars.values())
+            else [
+                "      vars:",
+                "        # the partition window a partitioned run passes: half-open,",
+                "        # min_date inside it and max_date the first instant after it",
+            ]
+        )
+        lines += [
+            f"        {key}: {_yaml_scalar(value)}" for key, value in vars.items()
         ]
     lines.append("    given:")
     for block in given:

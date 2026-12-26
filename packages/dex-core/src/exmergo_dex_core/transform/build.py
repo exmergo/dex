@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -51,6 +52,7 @@ from ..dbt_project import load as load_project
 from ..envelope import Cost, EstimateQuality, Paradigm, redact
 from ..errors import DexError, PrerequisiteError
 from ..guards.cost_guard import UPTIME_LINE, preflight
+from ..manifest_paths import posix
 from ..value_mask import mask_values
 from .artifact_runtime import (
     DEFAULT_ARTIFACT_POLICY,
@@ -108,6 +110,57 @@ class DbtRunError(DexError):
     pass
 
 
+class DbtStoppedAtBudgetError(DbtRunError):
+    """dbt ran for all the confirmed budget left for it and Dex stopped it
+    (#1817). ``seconds`` is how long it ran, on the wall clock: what the
+    connector settles the stopped run at, since no artifact says more."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        seconds: float,
+        stop: Any = None,
+        finished: Sequence[float] = (),
+    ) -> None:
+        super().__init__(message)
+        self.seconds = seconds
+        #: What the connector's ``on_deadline`` hook reported, where it has one.
+        self.stop = stop
+        #: The execution time of each node dbt reported finished before it was
+        #: stopped, read from its output: a stopped run writes no run results.
+        self.finished = tuple(finished)
+
+
+#: The dbt log events that report one finished node with its execution time.
+_NODE_RESULT_EVENTS = frozenset(
+    {"LogModelResult", "LogTestResult", "LogSeedResult", "LogSnapshotResult"}
+)
+
+
+def finished_execution_times(stdout: str | None) -> list[float]:
+    """The execution time of each node a ``--log-format json`` dbt output
+    reports finished, in the order it printed them. Lines that are not such an
+    event are skipped, so a run cut off mid-line still reads."""
+
+    times: list[float] = []
+    for line in (stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        info, data = event.get("info"), event.get("data")
+        if not isinstance(info, dict) or not isinstance(data, dict):
+            continue
+        if info.get("name") not in _NODE_RESULT_EVENTS:
+            continue
+        with contextlib.suppress(TypeError, ValueError):
+            times.append(float(data.get("execution_time") or 0.0))
+    return times
+
+
 def assert_dev_target(
     target: str, configured: str | None = None, *, prod: str | None = None
 ) -> str:
@@ -158,6 +211,7 @@ def build(
     runner: Runner | None = None,
     timeout: float = _DBT_TIMEOUT_SECONDS,
     dependencies: DependencyPolicy = DependencyPolicy.INSTALL,
+    guarded_subset: bool = False,
     approved_functions: frozenset[str] | None = None,
     runtime_key: str | None = None,
     artifact_directory: Path | str | None = None,
@@ -166,6 +220,9 @@ def build(
     full_refresh: bool = False,
     run_cwd: Path | None = None,
     seed_history_directory: Path | None = None,
+    budget_seconds: float | None = None,
+    on_deadline: Callable[[], Any] | None = None,
+    document_binding: Callable[[], str | None] | None = None,
 ) -> tuple[dict[str, Any], Cost]:
     """Run ``dbt build`` against a dev target, gated. Returns (summary, cost).
 
@@ -211,6 +268,12 @@ def build(
     ``dbt seed --full-refresh`` right before the build, and the summary says so
     under ``full_refresh``. Injected like ``dev_target_check``, and for the same
     reason; without it the build runs as it always has.
+
+    ``budget_seconds`` is what is left of the confirmed budget for a connector
+    whose dbt adapter Dex cannot hand a server-side cap (#1817): dbt is held to
+    it on the wall clock and stopped there, raising
+    :class:`DbtStoppedAtBudgetError`, after ``on_deadline`` has had its chance
+    to stop dbt's statement on the warehouse. Ignored where ``runner`` is given.
     """
 
     assert_dev_target(target, configured_target, prod=prod_target)
@@ -322,16 +385,41 @@ def build(
         )
     except (OSError, ValueError) as exc:
         target_warnings = [*target_warnings, f"could not read seed type history: {exc}"]
-    clear_run_results(artifacts)
-
     # cwd is pinned to the project dir so relative paths in profiles.yml (for
     # example a DuckDB `path: ./dev.duckdb`) resolve against the project, never
     # against whatever directory the caller happened to launch from.
     # A cold checkout builds a copy and keeps cwd at the real project, for the
     # relative DuckDB path the comment above is about (see `ShadowRun`).
-    run = runner or _default_runner(
-        timeout, run_cwd or project, env=_build_env(connector, paradigm, ceiling)
+    # Where no server-side cap carries the budget (#1817), the runner holds
+    # dbt to what is left of it and stops it there.
+    run = runner or (
+        watched_runner(
+            min(timeout, budget_seconds),
+            run_cwd or project,
+            env=_build_env(connector, paradigm, ceiling),
+            on_deadline=on_deadline,
+        )
+        if budget_seconds is not None
+        else _default_runner(
+            timeout, run_cwd or project, env=_build_env(connector, paradigm, ceiling)
+        )
     )
+    if guarded_subset or approved_functions:
+        from ..adapters import get_dialect
+
+        with compile_directory(artifacts, guarded_subset) as checked:
+            _compile_checked(
+                project,
+                target=target,
+                select=select,
+                runner=run,
+                artifacts=checked,
+                full_refresh=full_refresh,
+                dialect=get_dialect(connector or "duckdb"),
+                guarded_subset=guarded_subset,
+                approved_functions=approved_functions,
+            )
+    clear_run_results(artifacts)
     stale: list[dict[str, Any]] = []
     # A requested full refresh rebuilds every seed the build selects, stale or
     # not, so the pre-step would only drop the same tables twice.
@@ -356,24 +444,6 @@ def build(
                 "fails as dbt reports it, and a changed column_types entry "
                 "may not apply",
             ]
-    if approved_functions:
-        from ..adapters import get_dialect
-
-        _compile_project(
-            project,
-            target=target,
-            select=select,
-            runner=run,
-            artifacts=artifacts,
-            full_refresh=full_refresh,
-        )
-        _assert_compiled_functions(
-            artifacts,
-            dialect=get_dialect(connector or "duckdb"),
-            approved_functions=approved_functions,
-        )
-        # Compilation also writes run_results; it is not build evidence.
-        clear_run_results(artifacts)
     # After every gate above, so a refused build has dropped nothing.
     refreshed: list[str] = []
     if stale:
@@ -400,10 +470,25 @@ def build(
         # The build that follows reloads these seeds and tests them, so its own
         # results are the evidence; the refresh's are not.
         clear_run_results(artifacts)
+    digest = document_binding() if document_binding else None
+    checked_at = datetime.now(UTC).isoformat()
     completed = run(argv)
+    # A persistent change during dbt invalidates the pre-build observation.
+    if document_binding and (not digest or document_binding() != digest):
+        digest = None
+        target_warnings = [
+            *target_warnings,
+            "build_not_bound: could not confirm the document edits "
+            "in the build checkout before and after dbt. A cold checkout "
+            "can rewrite local package paths.",
+        ]
     # Before anything else reads or replaces it: the next build overwrites this
     # run_results.json, and the record keeps what this one attempted (#1524).
-    record_node_runs(artifacts)
+    record_node_runs(
+        artifacts,
+        binding=(digest, checked_at) if digest else None,
+        logged_id=_logged_invocation_id(completed),
+    )
 
     summary = _summarize(
         project,
@@ -413,6 +498,8 @@ def build(
         log_file=log_file,
         label_root=run_cwd if detached else None,
     )
+    if digest:
+        summary["bound_document_digest"] = digest
     if select is not None:
         summary.setdefault("selection", select)
     try:
@@ -602,17 +689,23 @@ def _seeds_to_refresh(
     return [stale[unique_id] for unique_id in sorted(stale) if unique_id in listed]
 
 
-def _exact_seed(node: dict[str, Any]) -> str:
-    """A dbt selection matching this one seed and nothing else.
+def exact_node_selector(node: Mapping[str, Any]) -> str:
+    """A dbt selection matching this one manifest node and nothing else.
 
     dbt's fqn method also matches an fqn without its package and as a prefix,
-    which reaches a same-named seed in another package or the seeds in a
+    which reaches a same-named node in another package or the nodes in a
     directory of the same name, so the package and the file name pin it.
     """
 
     fqn = [str(part) for part in node["fqn"]]
-    name = Path(node["original_file_path"]).name
+    name = Path(str(node["original_file_path"])).name
     return f"package:{fqn[0]},fqn:{'.'.join(fqn)},file:{name}"
+
+
+def _exact_seed(node: dict[str, Any]) -> str:
+    """A dbt selection matching this one seed and nothing else."""
+
+    return exact_node_selector(node)
 
 
 @contextlib.contextmanager
@@ -822,6 +915,10 @@ _CHILD_ENV_WITHHELD = (
     "DEX_TEST_CH_CLOUD_API_SECRET",
     # The hosted Semantic Layer token belongs to dex's own GraphQL client.
     "DBT_SL_TOKEN",
+    # The test suite's MotherDuck token. `MOTHERDUCK_TOKEN` and
+    # `motherduck_token` reach dbt, which builds on MotherDuck (#1816), as
+    # every other connector's credential does.
+    "DEX_TEST_MOTHERDUCK_TOKEN",
     # Source-forge and agent-host tokens.
     "GITHUB_TOKEN",
     "GH_TOKEN",
@@ -1900,6 +1997,27 @@ def _is_templated(value: Any) -> bool:
     return isinstance(value, str) and ("{{" in value or "{%" in value)
 
 
+def _link_directory(place: Path, real: Path) -> None:
+    """Make ``place`` resolve to the directory ``real``.
+
+    A symbolic link where the platform makes one. Windows refuses one to a
+    process without the symlink privilege unless Developer Mode is on (WinError
+    1314), so there it falls back to a directory junction, which needs no
+    privilege and resolves the same path. Removing the copy removes the junction
+    and leaves the package it points to: ``shutil.rmtree`` does not descend into
+    a junction (Python 3.8 and later).
+    """
+
+    try:
+        place.symlink_to(real, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi  # Windows only, and only reached there
+
+        _winapi.CreateJunction(str(real), str(place))
+
+
 def _keep_local_packages_reachable(shadow: Path, project: Path) -> bool:
     """Make each relative ``local:`` package resolve from the copy. True if the
     lockfile had to go.
@@ -1932,7 +2050,7 @@ def _keep_local_packages_reachable(shadow: Path, project: Path) -> bool:
                 continue
             if place.is_relative_to(boundary):
                 place.parent.mkdir(parents=True, exist_ok=True)
-                place.symlink_to(real, target_is_directory=True)
+                _link_directory(place, real)
             else:
                 entry["local"] = str(real)
                 changed = True
@@ -2003,7 +2121,15 @@ def _compare_installed(project: Path, shadow: Path) -> dict[str, Any]:
 
     installed = packages_dir(project)
     fresh = packages_dir(shadow)
-    linked = _linked_packages(installed, fresh)
+    # dbt links a `local:` package where the platform makes a link and copies it
+    # where it does not (Windows without the symlink privilege), and a copy looks
+    # like any installed package: the lockfile says which ones are local.
+    local = {
+        str(entry["name"])
+        for entry in _locked_packages(shadow)
+        if entry["source"] == "local" and entry["name"]
+    }
+    linked = sorted(set(_linked_packages(installed, fresh)) | local)
     if not installed.is_dir():
         return {
             "compared": False,
@@ -2199,7 +2325,9 @@ def compile_estimate(
     runner: Runner | None = None,
     env: dict[str, str] | None = None,
     timeout: float = _COMPILE_TIMEOUT_SECONDS,
+    guarded_subset: bool = False,
     approved_functions: frozenset[str] | None = None,
+    quote_overhead: Callable[[], float] | None = None,
     overhead: float = 0.0,
     artifact_directory: Path | str | None = None,
     full_refresh: bool = False,
@@ -2253,21 +2381,22 @@ def compile_estimate(
         else resolve_build_artifact_dir(project)
     )
     estimator = getattr(adapter, "query_estimate", None)
-    if estimator is None and not approved_functions:
+    if estimator is None and not (approved_functions or guarded_subset):
         return _unestimated()
 
-    _compile_project(
+    _compile_checked(
         project,
         target=target,
         select=select,
         runner=runner or _default_runner(timeout, project, env),
         artifacts=artifacts,
         full_refresh=full_refresh,
+        dialect=adapter.dialect if guarded_subset or approved_functions else "",
+        guarded_subset=guarded_subset,
+        approved_functions=approved_functions,
     )
-    if approved_functions:
-        _assert_compiled_functions(
-            artifacts, dialect=adapter.dialect, approved_functions=approved_functions
-        )
+    if quote_overhead is not None:
+        overhead = quote_overhead()
     if estimator is None:
         return _unestimated()
 
@@ -2497,6 +2626,118 @@ def _compile_project(
     if completed.returncode != 0:
         messages = _collect_messages(completed, log_hint=project / "logs" / "dbt.log")
         raise DbtRunError(messages[0] if messages else "dbt compile failed")
+
+
+@contextlib.contextmanager
+def compile_directory(artifacts: Path, strict: bool) -> Iterator[Path]:
+    """Bind the entire guarded compile and its readers to a private target."""
+    if strict:
+        with tempfile.TemporaryDirectory(prefix="dex-guard-") as directory:
+            yield Path(directory)
+    else:
+        yield artifacts
+
+
+def _compile_checked(
+    project: Path,
+    *,
+    artifacts: Path,
+    dialect: str,
+    guarded_subset: bool,
+    approved_functions: frozenset[str] | None,
+    **kwargs: Any,
+) -> None:
+    from ..guards.sql_guard import GuardedBuildError
+
+    try:
+        _compile_project(project, artifacts=artifacts, **kwargs)
+    except (DbtRunError, OSError) as exc:
+        if not guarded_subset:
+            raise
+        raise GuardedBuildError("compilation_failed", node=None) from exc
+    if guarded_subset:
+        _check_subset(artifacts, dialect, approved_functions or frozenset())
+    elif approved_functions:
+        _assert_compiled_functions(
+            artifacts, dialect=dialect, approved_functions=approved_functions
+        )
+
+
+def _check_subset(artifacts: Path, dialect: str, approved: frozenset[str]) -> None:
+    """Check selected nodes plus run hooks, which ignore dbt selection."""
+    from ..guards.execution import guarded_statement_verdict
+    from ..guards.sql_guard import GuardedBuildError
+
+    def check(uid: str, sql: Any, hook: str | None = None) -> None:
+        if (
+            not isinstance(sql, str)
+            or not sql.strip()
+            or (hook and any(t in sql for t in ("{{", "{%", "{#")))
+        ):
+            raise GuardedBuildError(
+                "unreadable_hook" if hook else "missing_compiled_sql",
+                node=uid,
+                hook=hook,
+            )
+        verdict = guarded_statement_verdict(
+            sql,
+            node=uid,
+            dialect=dialect,
+            approved_functions=approved,
+            guarded_subset=True,
+        )
+        if verdict.reason:
+            raise GuardedBuildError(verdict.reason, node=uid, hook=hook)
+
+    uid = None
+    try:
+        paths = artifact_paths(artifacts)
+        results = json.loads(paths.run_results.read_text(encoding="utf-8"))["results"]
+        manifest = json.loads(paths.manifest.read_text(encoding="utf-8"))
+        nodes = manifest["nodes"]
+        if not isinstance(results, list) or not results or not isinstance(nodes, dict):
+            raise ValueError
+        for uid, node in nodes.items():
+            if node.get("resource_type") == "operation":
+                check(uid, node.get("raw_code"), "run")
+        # dbt build executes unit tests with their model, but dbt compile
+        # omits unit test IDs. SQL fixtures carry executable statements.
+        selected = {result["unique_id"] for result in results}
+        for uid, test in manifest.get("unit_tests", {}).items():
+            if not selected.intersection(test["depends_on"]["nodes"]):
+                continue
+            for fixture in [*test["given"], test["expect"]]:
+                if fixture.get("format") == "sql":
+                    check(uid, fixture.get("rows"))
+        for result in results:
+            uid = result["unique_id"]
+            node = nodes[uid]
+            kind = node["resource_type"]
+            if kind == "operation":
+                continue
+            config = node["config"]
+            for key in ("pre-hook", "post-hook", "pre_hook", "post_hook"):
+                hooks = config.get(key, [])
+                if not isinstance(hooks, list):
+                    hooks = [hooks]
+                for index, hook in enumerate(hooks):
+                    check(
+                        uid,
+                        hook.get("sql") if isinstance(hook, dict) else hook,
+                        f"{key}[{index}]",
+                    )
+            if kind == "seed":
+                continue
+            if (
+                kind not in {"model", "test", "snapshot", "analysis"}
+                or node.get("language", "sql") != "sql"
+            ):
+                raise GuardedBuildError("not_a_query", node=uid)
+            check(uid, node.get("compiled_code"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise GuardedBuildError(
+            "missing_compiled_sql", node=uid if isinstance(uid, str) else None
+        ) from exc
 
 
 def _assert_compiled_functions(
@@ -2782,6 +3023,114 @@ def _build_env(
     return {**_child_environ(), **overrides}
 
 
+def _stop_tree(process: subprocess.Popen) -> None:
+    """Stop a dbt process and everything beneath it. On Windows the venv's
+    ``dbt.exe`` is a launcher that runs Python as its own child, which a plain
+    kill leaves running, still holding its connection; ``taskkill /T`` ends the
+    tree. Elsewhere dbt runs in a session of its own, ended as a group."""
+
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
+                [str(system / "taskkill.exe"), "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+    else:
+        import signal
+
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        process.kill()
+
+
+def watched_runner(
+    budget_seconds: float,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    *,
+    on_deadline: Callable[[], Any] | None = None,
+) -> Runner:
+    """A runner that holds every dbt invocation it runs to one deadline,
+    ``budget_seconds`` of wall clock from now, and stops dbt there (#1817).
+
+    For a connector whose dbt adapter carries no server-side cap Dex can set
+    per build (MotherDuck: dbt-duckdb has no statement timeout), this is the
+    cap. Wall clock bounds compute from above on a connector that bills
+    statement time, except where a minimum per statement makes many short
+    statements bill more than they ran, which the settlement accounts for and
+    the cap cannot. The deadline spans the invocations, so a seed reload
+    before the build draws on the same budget the build does.
+
+    ``on_deadline`` runs at the deadline while dbt is still alive, before it is
+    stopped: the connector's chance to stop dbt's statement on the warehouse,
+    which ending the client does not do (MotherDuck runs it on until it
+    notices the disconnect). What it returns rides on the error as ``stop``."""
+
+    deadline = time.monotonic() + budget_seconds
+
+    def stopped(stop: Any = None, out: str | None = None) -> DbtStoppedAtBudgetError:
+        return DbtStoppedAtBudgetError(
+            f"dbt ran for {budget_seconds:g}s, all the confirmed budget left for "
+            "it, and Dex stopped it. Nothing on the warehouse caps a statement "
+            "this dbt adapter runs, so stopping dbt is the cap",
+            seconds=budget_seconds,
+            stop=stop,
+            finished=finished_execution_times(out),
+        )
+
+    def run(argv: list[str]) -> subprocess.CompletedProcess:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise stopped()
+        options: dict[str, Any] = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+            if sys.platform == "win32"
+            else {"start_new_session": True}
+        )
+        # The argv is engine-built (dbt executable + validated target/paths),
+        # never raw user input, and shell=False.
+        process = subprocess.Popen(  # noqa: S603
+            argv,
+            cwd=str(cwd),
+            env=env if env is not None else _child_environ(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **options,
+        )
+        try:
+            stdout, stderr = process.communicate(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            stop = None
+            out: str | None = None
+            try:
+                if on_deadline is not None:
+                    with contextlib.suppress(Exception):
+                        stop = on_deadline()
+            finally:
+                # Even a Ctrl-C while the hook waits on the warehouse ends dbt:
+                # it runs in its own process group, out of the terminal's reach.
+                _stop_tree(process)
+                with contextlib.suppress(
+                    subprocess.TimeoutExpired, OSError, ValueError
+                ):
+                    out, _ = process.communicate(timeout=30)
+            raise stopped(stop, out) from None
+        except BaseException:
+            _stop_tree(process)
+            raise
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+    return run
+
+
 def _default_runner(
     timeout: float, cwd: Path, env: dict[str, str] | None = None
 ) -> Runner:
@@ -2885,7 +3234,10 @@ def _failed_node(completed: subprocess.CompletedProcess) -> tuple[str, str] | No
         tail = mask_values(clean[found.end() :])
         rest = [part.strip() for part in tail.splitlines() if part.strip()]
         reason = rest[0] if rest else found.group(0)
-        return found.group(1).strip(), redact(mask_values(reason))[:300]
+        # dbt names the file with the platform's separator (``models\x.sql`` on
+        # Windows); the manifest's ``original_file_path`` it is matched to, and
+        # the ``path:`` selector it is excluded by, both read POSIX.
+        return posix(found.group(1).strip()), redact(mask_values(reason))[:300]
     return None
 
 

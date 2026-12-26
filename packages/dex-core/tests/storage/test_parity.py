@@ -16,7 +16,12 @@ from pathlib import Path
 
 import pytest
 
-from exmergo_dex_core.storage import FilesystemStore, MemoryStore, SqliteStore
+from exmergo_dex_core.storage import (
+    FilesystemStore,
+    LockScope,
+    MemoryStore,
+    SqliteStore,
+)
 from exmergo_dex_core.storage.conformance import (
     MutationRecordsContract,
     SpendHistoryContract,
@@ -28,6 +33,8 @@ from exmergo_dex_core.storage.conformance import (
 class TestFilesystemStore(
     MutationRecordsContract, SpendHistoryContract, SpendLockContract, StoreContract
 ):
+    expected_lock_scope = LockScope.HOST
+
     @pytest.fixture(autouse=True)
     def _root(self, tmp_path: Path):
         # One root per test, with the key as a subdirectory: two keys are two
@@ -41,6 +48,8 @@ class TestFilesystemStore(
 class TestMemoryStore(
     MutationRecordsContract, SpendHistoryContract, SpendLockContract, StoreContract
 ):
+    expected_lock_scope = LockScope.PROCESS
+
     def make_store(self, key: str) -> MemoryStore:
         # Nothing to key on: a MemoryStore's state is the instance, so a distinct
         # instance is a distinct key by construction.
@@ -50,6 +59,8 @@ class TestMemoryStore(
 class TestSqliteStore(
     MutationRecordsContract, SpendHistoryContract, SpendLockContract, StoreContract
 ):
+    expected_lock_scope = LockScope.HOST
+
     @pytest.fixture(autouse=True)
     def _root(self, tmp_path: Path):
         # Same convention as TestFilesystemStore: one root per test, the key as a

@@ -1234,7 +1234,7 @@ def profile(
             composite_keys=composite_keys,
             key_evidence=composite_probe.evidence,
             data_quality=data_quality,
-            profiled_at=datetime.now(UTC).isoformat(),
+            profiled_at=_profiled_at(adapter),
         )
         if progress is not None:
             progress.advance()
@@ -1826,3 +1826,28 @@ def _is_closed_enumeration(aggregate: ColumnAggregate, row_count: int | None) ->
     if not non_null:
         return False
     return (distinct / non_null) <= _ENUM_MAX_DISTINCT_FRACTION
+
+
+def _profiled_at(adapter: object) -> str:
+    """When the data a profile describes was read from its source.
+
+    Now, on a warehouse. An adapter reading a copy says how old the copy is
+    with ``data_as_of`` (the local mirror of a MotherDuck database is as old as
+    its last refresh), and the profile takes that date where it is earlier: its
+    evidence, a PII flag's confidence included, is that old however recently
+    the scan ran, and every freshness and newer-profile comparison downstream
+    then reads the data's age and not the scan's.
+    """
+
+    now = datetime.now(UTC)
+    as_of = getattr(adapter, "data_as_of", None)
+    if as_of:
+        try:
+            stamp = datetime.fromisoformat(str(as_of))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            if stamp < now:
+                return stamp.isoformat()
+        except ValueError:
+            pass
+    return now.isoformat()

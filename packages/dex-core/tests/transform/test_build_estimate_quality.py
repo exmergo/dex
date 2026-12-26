@@ -207,6 +207,53 @@ def test_a_build_with_no_estimate_stays_unknown_and_names_nothing(
     assert ask["cost"]["unpriced"] is None
 
 
+@pytest.mark.parametrize("degraded", ["nodes_left_out", "pricing_raised"])
+def test_a_finished_build_says_why_it_carries_no_estimate(
+    bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch, degraded: str
+):
+    """What the live Redshift build reads once it ran (#2007): a total of zero
+    carries `build_nodes` and the warning that names the nodes it left out, and
+    pricing that could not run gives its failure in a warning. Both stay
+    `unknown`, and the build still runs and settles."""
+
+    left_out = (
+        "1 node(s) could not be priced and are excluded from the estimate: "
+        "stg_customers; the total is a partial floor"
+    )
+    if degraded == "nodes_left_out":
+        _price(
+            monkeypatch,
+            confirmed=True,
+            estimate=0.0,
+            per_node={},
+            excluded=("stg_customers",),
+            notes=[left_out],
+        )
+    else:
+        _price(monkeypatch, confirmed=True)
+        build_module = importlib.import_module("exmergo_dex_core.transform.build")
+
+        def refused(*_args, **_kwargs):
+            raise RuntimeError("the catalog read was refused")
+
+        monkeypatch.setattr(build_module, "compile_estimate", refused)
+    _serve_successful_build(bigquery_project_dir, monkeypatch)
+    rc, built = _build(tmp_path, capsys, "--confirm")
+    assert rc == 0, built
+    assert built["status"] == "ok"
+    assert built["cost"]["estimate_quality"] == "unknown"
+    if degraded == "nodes_left_out":
+        assert built["cost"]["estimate"] == 0.0
+        assert built["cost"]["unpriced"] == ["build_nodes"]
+        assert left_out in built["warnings"], built["warnings"]
+    else:
+        assert built["cost"]["estimate"] is None
+        assert any(
+            "could not price this build upfront (RuntimeError: the catalog read" in w
+            for w in built["warnings"]
+        ), built["warnings"]
+
+
 # --- --verify phases priced before the build ---------------------------------
 
 

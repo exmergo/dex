@@ -101,6 +101,9 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "ground",
         "classify",
         "preflight",
+        # The Dex component written out as Python @dbt_assets, once (#1751):
+        # one stored plan, repo-only and free.
+        "orchestration",
     ],
     # `define`/`update`/`plan` author the dbt semantic layer; each vendor whose
     # native documents dex authors gets a subcommand of its own name for them.
@@ -137,10 +140,14 @@ COMMAND_SURFACE: dict[str, list[str]] = {
     # and a file that cannot build one is exactly when these are needed.
     "config": ["get", "validate", "set", "unset"],
     # demo: the on-ramp. No subcommands, because there is exactly one thing to
-    # do and it is the first command a new user runs. It is also the only verb
-    # that creates a data file, which is why it lives on its own path (see
-    # `demo/warehouse.py`) rather than anywhere near a connector.
+    # do and it is the first command a new user runs. With `mirror`, it is one
+    # of the two verbs that create a data file, which is why it lives on its own
+    # path (see `demo/warehouse.py`) rather than anywhere near a connector.
     "demo": [],
+    # mirror: a Dex-owned local DuckDB copy of a MotherDuck database (#1793).
+    # No subcommands. With demo, the only verb that creates a data file, and it
+    # writes through `mirror/writer.py`, off the connector path like demo's.
+    "mirror": [],
     # procedure: the agent procedure (#502), the one text every SKILL.md and
     # AGENTS.md carries between markers. No subcommands, and routed in `main`
     # before an engine is built, like `config`: an agent with only the package,
@@ -302,6 +309,8 @@ _GROUP_HELP: dict[str, str] = {
     "config": "read, check and change .dex/config.yml, as reviewable diffs",
     "demo": "create a seeded local DuckDB warehouse to try dex against "
     "(no credentials, no network)",
+    "mirror": "copy a MotherDuck database into a local DuckDB file dex owns "
+    "(priced, confirmed; refresh by running it again)",
     "procedure": "print the agent procedure, or the block to paste into "
     "CLAUDE.md / AGENTS.md (no connection)",
     "feedback": "report a bug or suggest an improvement: the environment to "
@@ -423,6 +432,14 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "file an orchestrator wrote (--graph-file). Reports each edge found on "
         "one side only, as identifiers and codes. Repo-only and free; runs no "
         "dbt and opens no connection.",
+    ),
+    ("transform", "orchestration"): (
+        "eject the Dex Dagster component to Python @dbt_assets",
+        "`orchestration eject` stores one plan that replaces the Dex component's "
+        "defs.yaml with a Python module the team owns (@dbt_assets with a "
+        "translator reading dex_schedule.yml) and marks the orchestration project "
+        "ejected. One time: a project already ejected is refused. Repo-only and "
+        "free; imports no Dagster and runs no dbt.",
     ),
     ("transform", "rename"): (
         "plan every edit a rename needs",
@@ -547,8 +564,9 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("maintain", "snapshot"): (
         "capture the known-good baseline in .dex/snapshot.json",
         "Pin the current map and fingerprint the project layers as the "
-        "baseline drift is measured against. --project-only opens no "
-        "connection.",
+        "baseline drift is measured against. --finding and --relation advance "
+        "only what they name and carry the rest forward. --project-only opens "
+        "no connection.",
     ),
     ("maintain", "check"): (
         "sweep every drift axis against the snapshot",
@@ -584,8 +602,9 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("maintain", "verify"): (
         "check the project is correct now, with no baseline",
         "Check build status, column contracts, row population, grain and join "
-        "contracts against the built relations. Mostly free metadata; view row "
-        "counts and join probes are offered with an estimate.",
+        "contracts against the built relations, and metrics against their declared "
+        "limits. Mostly free metadata; view row counts, join probes and metric "
+        "queries are offered with an estimate.",
     ),
     ("maintain", "coverage"): (
         "inventory the tests the dbt project declares",
@@ -872,6 +891,23 @@ def _build_parser() -> argparse.ArgumentParser:
                             "refingerprint only the project layers; opens no connection"
                         ),
                     )
+                    for flag, dest, metavar, what in (
+                        (
+                            "--finding",
+                            "findings",
+                            "ID",
+                            "the part this finding_id is on",
+                        ),
+                        ("--relation", "relations", "NAME", "this warehouse relation"),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            dest=dest,
+                            action="append",
+                            default=None,
+                            metavar=metavar,
+                            help=f"advance only {what}; repeatable, comma-separated",
+                        )
                 if group == "explore" and name == "inventory":
                     sp.add_argument(
                         "--rank",
@@ -1390,6 +1426,18 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=False,
                         help="scaffold into the current directory instead of <name>/",
                     )
+                    # Not `choices=`: argparse's refusal is not an envelope, and
+                    # the engine's names the supported set the same way on every
+                    # surface (#1722).
+                    sp.add_argument(
+                        "--orchestrator",
+                        default=None,
+                        metavar="NAME",
+                        help=(
+                            "also scaffold a Dagster project; with no name, "
+                            "around the existing dbt project"
+                        ),
+                    )
                 if group == "transform" and name == "plan":
                     # The agent-authored edits payload: a JSON file, or - for stdin.
                     sp.add_argument(
@@ -1532,6 +1580,22 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="store_true",
                         default=False,
                         help="also report how other models use each model.column",
+                    )
+                if group == "transform" and name == "orchestration":
+                    # The action is validated in the command, not by argparse
+                    # `choices`, so a typo still returns one JSON envelope.
+                    sp.add_argument(
+                        "action",
+                        nargs="?",
+                        default=None,
+                        help="what to do: eject",
+                    )
+                    sp.add_argument(
+                        "--component",
+                        default=None,
+                        metavar="FOLDER",
+                        help="the Dex component's folder, where the project "
+                        "holds more than one",
                     )
                 if group == "transform" and name == "graph-check":
                     sp.add_argument(
@@ -1874,6 +1938,18 @@ def _build_parser() -> argparse.ArgumentParser:
                             "prod-looking targets are refused"
                         ),
                     )
+                    sp.add_argument(
+                        "--local",
+                        action="store_true",
+                        default=False,
+                        help="have Dex compute metrics with a declared limit",
+                    )
+                    sp.add_argument(
+                        "--api",
+                        action="store_true",
+                        default=False,
+                        help="have the vendor compute limited metrics; no cost ceiling",
+                    )
                 if group == "maintain" and name == "coverage":
                     sp.add_argument(
                         "--full",
@@ -1917,11 +1993,65 @@ def _build_parser() -> argparse.ArgumentParser:
                     sp.add_argument(
                         "drift_class",
                         nargs="?",
-                        choices=["schema", "volume", "grain", "semantic"],
+                        choices=[
+                            "schema",
+                            "volume",
+                            "grain",
+                            "semantic",
+                            "orchestration",
+                        ],
                         default=None,
                         help="reconcile only this drift class (default: all)",
                     )
+                    for flag, dest, metavar, what in (
+                        ("--finding", "findings", "ID", "this finding_id"),
+                        (
+                            "--relation",
+                            "relations",
+                            "NAME",
+                            "findings on this relation",
+                        ),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            dest=dest,
+                            action="append",
+                            default=None,
+                            metavar=metavar,
+                            help=f"reconcile only {what}; repeatable, comma-separated",
+                        )
+                    sp.add_argument(
+                        "--rename",
+                        dest="renames",
+                        action="append",
+                        default=None,
+                        metavar="RELATION.OLD=NEW",
+                        help="confirm a possible_rename; repeatable, comma-separated",
+                    )
     return parser
+
+
+def _serve_from_mirror(args: argparse.Namespace, engine: DexEngine) -> None:
+    """Under ``connector: motherduck``, switch the engine onto the local mirror
+    for the ``explore`` and ``maintain`` reads ``motherduck.read_from: mirror``
+    sends there. Applied once, before dispatch."""
+
+    from . import connect
+
+    if (engine.connector or engine.config.connector) != "motherduck":
+        return
+    group = getattr(args, "group", None)
+    subcommand = getattr(args, "subcommand", None)
+    if connect.served_from_mirror(
+        engine.config,
+        group,
+        subcommand,
+        # A read of the dev target, and a refresh that runs dbt, go to
+        # MotherDuck, where dbt builds (#1816); the mirror holds neither.
+        target_dev=getattr(args, "target", None) is not None
+        or bool(getattr(args, "mutate", False)),
+    ):
+        engine.serve_from_mirror(required=connect.mirror_required(group, subcommand))
 
 
 def dispatch(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
@@ -2009,6 +2139,11 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         from .demo.commands import cmd_demo
 
         return cmd_demo(args, engine)
+
+    if args.group == "mirror":
+        from .mirror.commands import cmd_mirror
+
+        return cmd_mirror(args, engine)
 
     if args.group == "connect" and args.subcommand == "test":
         from .results import to_envelope
@@ -2126,6 +2261,12 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         from .graph_check import cmd_graph_check
 
         return cmd_graph_check(args, engine)
+    # The eject reads the orchestration project's files and renders text: no
+    # dialect engine, no Dagster, no dbt (#1751).
+    if args.group == "transform" and args.subcommand == "orchestration":
+        from .transform.orchestration_eject import cmd_orchestration
+
+        return cmd_orchestration(args, engine)
 
     # Native semantic authoring is routed around the table for the same trade,
     # and without `ensure_dialect_available`: it authors whole documents through
@@ -2192,7 +2333,7 @@ def _apply_authors_sql(args: argparse.Namespace, engine: Any) -> bool:
             if latest is None:
                 return True
             plan_id = latest.plan_id
-        return store.load_plan(plan_id).edit_target != "semantic"
+        return store.load_plan(plan_id).edit_target == "project"
     except Exception:
         return True
 
@@ -2374,6 +2515,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_ceiling_cap=session_cap,
             )
             try:
+                _serve_from_mirror(args, engine)
                 envelope = dispatch(args, engine)
             finally:
                 # Unlike an adapter, the paradigm survives a connection that could

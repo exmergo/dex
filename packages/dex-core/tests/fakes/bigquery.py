@@ -35,6 +35,8 @@ class FakeTable:
     table_type: str = "TABLE"
     require_partition_filter: bool = False
     location: str = "US"
+    #: ``tables.get``'s ``modified``: when the table's data last changed.
+    modified: Any = None
 
     @property
     def identifier(self) -> str:
@@ -94,11 +96,12 @@ class FakeQueryJob:
         result_payload: FakeResult | None = None,
         dry_run: bool = False,
         location: str | None = None,
+        billed_bytes: int | None = None,
     ):
         self.job_id = job_id
         self.location = location
         self.total_bytes_processed = total_bytes
-        self.total_bytes_billed = 0 if dry_run else total_bytes
+        self.total_bytes_billed = 0 if dry_run else billed_bytes
         self._error = error
         self._payload = result_payload or FakeResult(rows=[])
         self._dry_run = dry_run
@@ -154,6 +157,13 @@ class FakeBigQueryClient:
         # query(), as the real client's does, for SQL this returns an error for.
         self.dry_run_error: Callable[[str], Exception | None] | None = None
         self.result_error: Exception | None = None
+        # What an executed job reports as `total_bytes_billed`. None keeps the
+        # default (every byte it processed); 0 models a job whose bill BigQuery
+        # could not state yet when dex stopped waiting for it (e.g. cancelled).
+        self.result_billed_bytes: int | None = None
+        # Raised from cancel_job after the call is recorded, modelling an
+        # interrupt or transport failure while asking BigQuery to cancel.
+        self.cancel_error: BaseException | None = None
 
     # --- metadata surface (free API calls) ------------------------------------
 
@@ -242,16 +252,24 @@ class FakeBigQueryClient:
             payload = (
                 resolved if isinstance(resolved, FakeResult) else FakeResult(resolved)
             )
+        billed_bytes = (
+            total_bytes
+            if self.result_billed_bytes is None
+            else self.result_billed_bytes
+        )
         return FakeQueryJob(
             job_id=job_id,
             total_bytes=total_bytes,
             error=error,
             result_payload=payload,
             location=location,
+            billed_bytes=billed_bytes,
         )
 
     def cancel_job(self, job_id: str, location: str | None = None):
         self.cancelled_jobs.append(job_id)
+        if self.cancel_error is not None:
+            raise self.cancel_error
 
     def close(self):
         self.closed = True

@@ -798,7 +798,7 @@ def test_a_path_outside_the_configured_models_is_refused(tmp_path, capsys, path,
     ids=["datasource-in-storage", "outside-storage"],
 )
 def test_a_configured_model_symlinked_away_from_models_is_refused(
-    tmp_path, capsys, secret_at
+    tmp_path, capsys, secret_at, symlinks
 ):
     root = repo(tmp_path, [ORDERS, CUSTOMERS], **{CUSTOMERS: dump(customers())})
     secret = tmp_path / secret_at

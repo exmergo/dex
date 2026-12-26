@@ -43,6 +43,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from ..dbt_project import jinja_regions
+from ..references import BUILT_KINDS
 from .declarations import model_sql_path
 from .drafting import (
     Usage,
@@ -68,9 +69,12 @@ _COLUMN_FIELDS = (
     "aggregation",
     "additivity",
     "unit",
+    "date_format",
     "references",
     "freshness",
     "continuity",
+    "range",
+    "not_future",
 )
 
 
@@ -381,7 +385,13 @@ def _parent_verdict(
     said = ", ".join(drivers) or None
     if parent.lower() in {d.lower() for d in drivers}:
         return _Verdict("holds", said=said, signature=signature)
-    if graph is not None and _in_lineage(graph, parent, drivers, model):
+    if graph is not None and _in_lineage(
+        graph,
+        parent,
+        drivers,
+        model,
+        lambda d: _read_by(graph, side, model_paths, model, d),
+    ):
         return _Verdict("holds", said=said, signature=signature)
 
     def unknown(reason: str) -> _Verdict:
@@ -408,18 +418,63 @@ def _parent_verdict(
     return _Verdict("contradicted", said=said, signature=signature)
 
 
-def _lowered(names: set[str]) -> set[str]:
-    return {name.lower() for name in names}
+def _lineage_names(graph: ReferenceIndex, node: str, name: str) -> set[str]:
+    """``node`` (the node ``name`` reaches) and everything it reads, by every
+    name each answers to (a version by its label, its file and, for the
+    default version, its bare name), lowercased."""
+
+    nodes = graph.above(node, kinds=BUILT_KINDS).nodes | {node}
+    return {s.lower() for n in nodes for s in graph.spellings(n)} | {name.lower()}
+
+
+def _read_by(
+    graph: ReferenceIndex,
+    side: _Side,
+    model_paths: list[str],
+    model: str,
+    driver: str,
+) -> str | None:
+    """The node ``driver`` is for this side of the model: a versioned model's
+    version as this side's own SQL pins it (the default where it pins none),
+    so the prior side is read from the prior SQL, never from the project the
+    plan leaves (#2024). ``None`` where this side's ref() pins an expression,
+    or a version the model does not declare."""
+
+    from ..model_versions import lookup, ref_target, written_ref_version
+    from .model_versions import model_refs
+
+    if lookup(graph.versions, driver) is None:
+        return graph.node_id(driver)
+    path = model_sql_path(side.files, model_paths, model)
+    text = side.files.get(path) if path is not None else None
+    if text is None:
+        return graph.read_by(model, driver)
+    labels = {
+        ref_target(driver, written_ref_version(written), graph.versions)
+        for name, _version, written in model_refs(text)
+        if name.lower() == driver.lower()
+    }
+    if not labels:
+        return graph.read_by(model, driver)
+    return next(iter(labels)) if len(labels) == 1 else None
 
 
 def _in_lineage(
-    graph: ReferenceIndex, parent: str, drivers: list[str], model: str
+    graph: ReferenceIndex,
+    parent: str,
+    drivers: list[str],
+    model: str,
+    read: Callable[[str], str | None],
 ) -> bool:
-    """Whether any driver derives from the parent or feeds it."""
+    """Whether any driver derives from the parent or feeds it. ``read`` names
+    the node each driver is for the side being judged."""
 
-    upstream = _lowered(graph.ancestors_of(parent))
+    upstream = _lineage_names(graph, graph.edge_node(parent), parent)
     for driver in drivers:
-        if parent.lower() in _lowered(graph.ancestors_of(driver)):
+        # The version the model's own ref() reads (a `v=` pin included); one
+        # dex cannot name leaves this driver to the unsettled check.
+        node = read(driver)
+        if node is not None and parent.lower() in _lineage_names(graph, node, driver):
             return True
         if driver.lower() in upstream:
             return True
@@ -528,30 +583,40 @@ def _unsettled(
         for call in region.calls
         if call.callee == "source" and call.args
     }
-    if graph.node_kind(parent) is None and graph.package_node_kind(parent) is None:
+    start = graph.edge_node(parent)
+    if graph.node_kind(start) is None and graph.package_node_kind(start) is None:
         return (
             f"the declared parent '{parent}' is not defined in this project or an "
             "installed package, so its lineage cannot be read"
         )
-    lineage = set(graph.ancestors_of(parent))
+    walks = [graph.above(start, kinds=BUILT_KINDS)]
+    lineage = {start} | walks[0].nodes
     for driver in drivers:
         if driver.lower() in sources:
             continue
-        if graph.node_kind(driver) is None and graph.package_node_kind(driver) is None:
+        node = _read_by(graph, side, model_paths, model, driver)
+        if node is None:
+            return (
+                f"'{driver}' is a versioned model and dex cannot tell which of its "
+                "versions this model's ref() reads, so its lineage cannot be read"
+            )
+        if graph.node_kind(node) is None and graph.package_node_kind(node) is None:
             return (
                 f"'{driver}' is not a SQL model of this project or an installed "
-                "package (a Python model, a versioned model's base name, packages "
-                "not installed yet, or a name nothing defines), so its lineage "
-                "cannot be read"
+                "package (a Python model, packages not installed yet, or a name "
+                "nothing defines), so its lineage cannot be read"
             )
-        lineage |= graph.ancestors_of(driver)
-    stems = _lowered(lineage)
-    for reference in graph.indeterminate_for("model"):
-        if PurePosixPath(reference.path).stem.lower() in stems:
-            return (
-                f"{reference.path} carries a ref() dex could not resolve, so the "
-                "lineage may reach the parent"
-            )
+        walks.append(graph.above(node, kinds=BUILT_KINDS))
+        lineage |= {node} | walks[-1].nodes
+    for walk in walks:
+        for reference in walk.indeterminate:
+            if reference.kind == "model":
+                return (
+                    f"{reference.path} carries a ref() dex could not resolve, so "
+                    "the lineage may reach the parent"
+                )
+        if walk.limits:
+            return f"{walk.limits[0]}, so the lineage may reach the parent"
     for name in sorted(lineage):
         path = model_sql_path(side.files, model_paths, name)
         text = side.files[path] if path is not None else _package_sql(graph, name)

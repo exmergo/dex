@@ -29,6 +29,7 @@ from .guards.cost_guard import (
     CostGuardError,
     OverCeilingError,
     SessionCeilingDecisionRequiredError,
+    estimate_quality_of,
     suggested_session_ceiling,
 )
 from .results import ConfirmationRequest, Result
@@ -254,8 +255,8 @@ def billed_handshake(
     upper_bounds: dict[str, str] | None = None,
     unpriced: dict[str, Any] | None = None,
     unpriced_codes: list[str] | None = None,
-) -> None:
-    """The cost-before-spend handshake on billed connectors.
+) -> Cost | None:
+    """Return the admitted quote on a billed connector, including uptime overhead.
 
     The estimate comes from free dry-runs, so the unconfirmed pass spends
     nothing: it either passes the gate (confirmed, within budget) or raises
@@ -297,7 +298,7 @@ def billed_handshake(
     reserve = getattr(adapter, "profile_reserve", None)
     reserve = reserve(estimate) if reserve is not None else None
     try:
-        gate.preflight_command(estimate)
+        quote = gate.preflight_command(estimate)
     except SessionCeilingDecisionRequiredError as exc:
         _mark_unpriced(exc, unpriced, unpriced_codes)
         # Before the plain confirmation clause below, which would otherwise
@@ -401,6 +402,10 @@ def billed_handshake(
         raise
     if uptime is not None:
         uptime.admit()
+    quote.estimate_quality = estimate_quality_of(
+        adapter, estimate, paradigm=gate.paradigm
+    )
+    return quote
 
 
 def _tail_advice(

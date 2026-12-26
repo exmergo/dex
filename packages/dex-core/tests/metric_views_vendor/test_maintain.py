@@ -870,3 +870,28 @@ def test_reconcile_refused_repair_leaves_advisories_uncovered(warehouse, capsys)
     assert all("covered by" not in p["action"] for p in proposals)
     assert data.get("mechanical_count", 0) == 0
     assert data["advisory_count"] == len(proposals)
+
+
+def test_reconcile_cuts_a_removed_measures_limit_with_it(warehouse, capsys):
+    """The companion entry of a measure the plan removes goes too, or the plan
+    would strand a limit on a metric nothing defines (#2055)."""
+
+    companion = warehouse / "views" / "orders.dex.yaml"
+    companion.write_text(
+        "version: 1\nmetrics:\n"
+        "  orders.revenue:\n    limit: {min: 1, period: all}\n"
+        "  # kept\n"
+        "  orders.order_count:\n    limit: {min: 1, period: all}\n"
+    )
+    _drift(capsys, warehouse, "ALTER TABLE orders DROP COLUMN amount")
+    rc, envelope = _run(capsys, warehouse, "maintain", "reconcile")
+    assert rc == 0, envelope["errors"]
+    assert "semantic_plan_id" in envelope["data"], envelope["warnings"]
+    plan_id = envelope["data"]["semantic_plan_id"]
+    rc, applied = _run(capsys, warehouse, "transform", "apply", plan_id)
+    assert rc == 0, applied["errors"]
+    assert companion.read_text() == (
+        "version: 1\nmetrics:\n"
+        "  # kept\n"
+        "  orders.order_count:\n    limit: {min: 1, period: all}\n"
+    )

@@ -52,9 +52,17 @@ from typing import TYPE_CHECKING
 # subprocess per command, so keeping package import to almost nothing is free
 # latency on every invocation.
 _EXPORTS = {
+    "MirrorDependencyError": "mirror.writer",
+    "MirrorError": "mirror.writer",
+    "MirrorGuardError": "mirror.writer",
+    "MirrorInterruptedError": "mirror.writer",
+    "MirrorRequestError": "mirror.writer",
+    "MotherDuckConnectionError": "adapters.motherduck",
+    "MotherDuckTokenMissingError": "connect",
     "SetupResult": "onboarding",
     "BaselineUnreadableError": "maintain.commands",
     "BudgetExhaustedError": "results",
+    "GuardedBuildError": "guards.sql_guard",
     "BuildEvidenceError": "transform.evidence",
     "CacheLock": "storage",
     "CacheRequiredError": "explore.commands",
@@ -62,6 +70,7 @@ _EXPORTS = {
     "CeilingRequiredError": "guards.cost_guard",
     "ClusterDependencyError": "explore.cluster",
     "ClusterError": "explore.cluster",
+    "CodeLocationLoadError": "transform.orchestration_load_check",
     "ColumnProfile": "cache",
     "ConfigEditError": "config_document",
     "ConfigurationError": "errors",
@@ -76,16 +85,21 @@ _EXPORTS = {
     "CredentialDiscoveryError": "connect",
     "DEMO_FILENAME": "demo",
     "DagsterDependencyError": "dagster_dependency",
+    "DbtStoppedAtBudgetError": "transform.build",
+    "DiagnoseCodesError": "maintain.diagnosis_codes",
     "Dataset": "cache",
     "DeclarationError": "transform.declarations",
     "DemoDependencyError": "demo",
     "DemoError": "demo",
     "DemoPathError": "demo",
+    "DevBuildLoadError": "transform.orchestration_build",
     "DemoTargetExistsError": "demo",
     "DexCache": "cache",
     "DexConfig": "config",
     "DexEngine": "engine",
+    "DexComponentError": "orchestration_templates",
     "DexError": "errors",
+    "EjectError": "transform.orchestration_eject",
     "DialectDependencyError": "guards.dialect",
     "Document": "storage",
     "ElementaryLayoutError": "maintain.elementary_layouts",
@@ -98,6 +112,7 @@ _EXPORTS = {
     "IncompatibleArtifactsError": "transform.artifact_runtime",
     "InvalidConfigError": "config_document",
     "LedgerUnreadableError": "guards.cost_guard",
+    "LockScope": "storage",
     "MaintainStore": "storage",
     "MemoryStore": "storage",
     "MermaidDiagram": "explore.diagram",
@@ -112,6 +127,7 @@ _EXPORTS = {
     "NoBaselineError": "maintain.commands",
     "NoConnectorSelectedError": "errors",
     "OssieDependencyError": "ossie.loader",
+    "OrchestrationBuildError": "transform.orchestration_build",
     "OverCeilingError": "guards.cost_guard",
     "LineageSelectorError": "explore.lineage_select",
     "GraphFileError": "graph_check",
@@ -122,6 +138,7 @@ _EXPORTS = {
     "PlanNotFoundError": "transform.plans",
     "PrerequisiteError": "errors",
     "ProjectError": "errors",
+    "QueryNotAllowedError": "maintain.dagster_runs",
     "QueryRefusedError": "guards.query_firewall",
     "Relationship": "cache",
     "RepoRootRequiredError": "errors",
@@ -129,6 +146,7 @@ _EXPORTS = {
     "UndeclaredPopulationChangeError": "errors",
     "Result": "results",
     "ScaffoldError": "transform.scaffold",
+    "ScheduleFileError": "orchestration_schedule",
     "ScaffoldPrerequisiteError": "transform.scaffold",
     "ScopeError": "connect",
     "SlayerDependencyError": "slayer.dependency",
@@ -157,12 +175,16 @@ _EXPORTS = {
 }
 
 if TYPE_CHECKING:  # what a type checker and an IDE see; never run
+    from .adapters.motherduck import (
+        MotherDuckConnectionError,
+    )
     from .cache import ColumnProfile, Dataset, DexCache, Relationship
     from .config import DexConfig
     from .config_document import ConfigEditError, InvalidConfigError
     from .connect import (
         ConnectionSource,
         CredentialDiscoveryError,
+        MotherDuckTokenMissingError,
         ScopeError,
         SemanticSource,
     )
@@ -214,15 +236,27 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     )
     from .guards.dialect import DialectDependencyError
     from .guards.query_firewall import QueryRefusedError
+    from .guards.sql_guard import GuardedBuildError
     from .maintain.commands import BaselineUnreadableError, NoBaselineError
     from .maintain.commit_history import HistoryUnreadableError
+    from .maintain.dagster_runs import QueryNotAllowedError
+    from .maintain.diagnosis_codes import DiagnoseCodesError
     from .maintain.elementary_layouts import ElementaryLayoutError
     from .maintain.elementary_refusals import ElementaryReadError
     from .maintain.incidents import FoldInputError
     from .maintain.snapshot import Snapshot
     from .metric_views.dependency import MetricViewDependencyError
     from .metric_views.ossie_bridge import ConversionError
+    from .mirror.writer import (
+        MirrorDependencyError,
+        MirrorError,
+        MirrorGuardError,
+        MirrorInterruptedError,
+        MirrorRequestError,
+    )
     from .onboarding import SetupResult
+    from .orchestration_schedule import ScheduleFileError
+    from .orchestration_templates import DexComponentError
     from .ossie.loader import OssieDependencyError
     from .results import (
         BudgetExhaustedError,
@@ -238,6 +272,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
         Document,
         ExploreStore,
         FilesystemStore,
+        LockScope,
         MaintainStore,
         MemoryStore,
         SpendHistory,
@@ -248,12 +283,19 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     )
     from .transform.artifact_runtime import IncompatibleArtifactsError
     from .transform.build import (
+        DbtStoppedAtBudgetError,
         MissingPackagesError,
         PlanDeclaresMissingPackagesError,
     )
     from .transform.evidence import BuildEvidenceError
     from .transform.expected_change import ExpectationError
     from .transform.model_versions import ModelVersionError
+    from .transform.orchestration_build import (
+        DevBuildLoadError,
+        OrchestrationBuildError,
+    )
+    from .transform.orchestration_eject import EjectError
+    from .transform.orchestration_load_check import CodeLocationLoadError
     from .transform.package_repair import RepairRefusedError
     from .transform.plans import PlanError, PlanNotFoundError
     from .transform.portable import PlanDigestMismatchError, PlanDocumentError
@@ -286,6 +328,7 @@ __all__ = [
     "CeilingRequiredError",
     "ClusterDependencyError",
     "ClusterError",
+    "CodeLocationLoadError",
     "ColumnProfile",
     "ConfigEditError",
     "ConfigurationError",
@@ -301,17 +344,22 @@ __all__ = [
     "CubeTransportDependencyError",
     "DagsterDependencyError",
     "Dataset",
+    "DbtStoppedAtBudgetError",
     "DeclarationError",
     "DemoDependencyError",
     "DemoError",
     "DemoPathError",
     "DemoTargetExistsError",
+    "DevBuildLoadError",
     "DexCache",
+    "DexComponentError",
     "DexConfig",
     "DexEngine",
     "DexError",
+    "DiagnoseCodesError",
     "DialectDependencyError",
     "Document",
+    "EjectError",
     "ElementaryLayoutError",
     "ElementaryReadError",
     "ExpectationError",
@@ -319,19 +367,29 @@ __all__ = [
     "FilesystemStore",
     "FoldInputError",
     "GraphFileError",
+    "GuardedBuildError",
     "HistoryUnreadableError",
     "IncompatibleArtifactsError",
     "InvalidConfigError",
     "LedgerUnreadableError",
     "LineageSelectorError",
+    "LockScope",
     "MaintainStore",
     "MemoryStore",
     "MermaidDiagram",
     "MetricViewDependencyError",
+    "MirrorDependencyError",
+    "MirrorError",
+    "MirrorGuardError",
+    "MirrorInterruptedError",
+    "MirrorRequestError",
     "MissingPackagesError",
     "ModelVersionError",
+    "MotherDuckConnectionError",
+    "MotherDuckTokenMissingError",
     "NoBaselineError",
     "NoConnectorSelectedError",
+    "OrchestrationBuildError",
     "OssieDependencyError",
     "OverCeilingError",
     "Paradigm",
@@ -342,6 +400,7 @@ __all__ = [
     "PlanNotFoundError",
     "PrerequisiteError",
     "ProjectError",
+    "QueryNotAllowedError",
     "QueryRefusedError",
     "Relationship",
     "RepairRefusedError",
@@ -351,6 +410,7 @@ __all__ = [
     "ResultMode",
     "ScaffoldError",
     "ScaffoldPrerequisiteError",
+    "ScheduleFileError",
     "ScopeError",
     "SemanticBackendError",
     "SemanticLayerError",

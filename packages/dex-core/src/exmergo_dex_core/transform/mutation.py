@@ -1238,6 +1238,12 @@ def downstream_closure(
     model) stops the walk on that branch and is named, because what it reads
     is its relation in the warehouse rather than the mutant, and so is
     everything below it. A model reached by two paths is visited once.
+
+    The manifest's graph, not the project graph: the static graph answers for a
+    plan not yet applied and the manifest for what runs (#1714). A mutant is
+    routed through what dbt compiled, and whether a node can be is read from
+    its compiled config (``sql_header``, its package), which only the manifest
+    holds.
     """
 
     nodes = manifest.get("nodes") or {}

@@ -208,6 +208,17 @@ so a measure, entity declaration or semantic model that no metric draws on is ab
 from it; that one is a note, because it is a property of the layer's shape rather
 than a field that cannot exist.
 
+### What Dex adds to a metric
+
+`annotations` on a metric is a fact Dex carries beside the definition and no vendor
+defines. Today it is one: the declared `limit` that `maintain verify` holds the
+metric's live value to. `source.kind` says where it is written: `native_metadata`
+for the metric's own (`config.meta.dex`, `meta.dex` or `ai_context.dex`), or
+`companion_file` with its `path`, for Databricks and Snowflake, whose formats have
+no metadata key. A malformed one carries `problem` instead. The key is absent where
+nothing is declared, and on a catalog read from a deployment rather than the
+repository. [How to write one](../skills/transform/references/declarations.md#a-limit-on-a-metric).
+
 ### Scoping a large layer
 
 `explore semantic list --metric <m>` keeps the named metrics and everything
@@ -1195,7 +1206,7 @@ for it has been read for that dialect:
 | connector | |
 |---|---|
 | DuckDB, BigQuery, Snowflake, Postgres, Redshift | supported |
-| Databricks | refused: SLayer buckets a timestamp with Spark's `TRUNC`, which answers NULL below a week, and renders a median with `PERCENTILE_APPROX`; both run and return wrong numbers |
+| Databricks | refused: SLayer buckets a timestamp with Spark's `TRUNC`, which answers NULL below a week, and (with a sqlglot before 30.34) renders a median with `PERCENTILE_APPROX`; both run and return wrong numbers |
 | ClickHouse | refused: SLayer probes the server through a live client while preparing a correlated semi-join, which a dry run would not survive |
 | Trino | refused: SLayer has a Trino dialect, but no golden of its rendered SQL has been read yet |
 

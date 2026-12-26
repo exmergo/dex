@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/exmergo/dex/schemas/dagster-observation.v1.json",
+  "$defs": {
+    "ObservationStatus": {
+      "description": "What one tick established about one source.\n\n``new_data``: the window the last tick fingerprinted changed, so rows\nlanded (or the catalog's modified time moved); the data version changed.\n``no_new_data``: the same window read the same; nothing changed.\n``baseline``: the tick read, with nothing of its own to compare against\n(a first tick, a reset cursor, a changed rung): it starts the comparison\nand changes no data version. ``unchecked``: the tick read nothing, and\n``reason`` says why; it is never read as no new data.",
+      "enum": [
+        "new_data",
+        "no_new_data",
+        "baseline",
+        "unchecked"
+      ],
+      "title": "ObservationStatus",
+      "type": "string"
+    },
+    "Paradigm": {
+      "description": "Cost paradigm of the active connector. DuckDB is free/local.\n\n``FREE_LOCAL`` is DuckDB's own paradigm and never a stand-in for \"not\napplicable\": it is a positive claim that the connector in play bills\nnothing. A command with no connector to describe reports no paradigm at all\n(``Cost.paradigm is None``) rather than borrowing this one.",
+      "enum": [
+        "free_local",
+        "bytes_scanned",
+        "compute_time",
+        "db_load",
+        "hosted"
+      ],
+      "title": "Paradigm",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "One tick of the Dagster source observation sensor on an observed dbt source's asset. Codes, counts and manifest identifiers only: no warehouse value, no free text.",
+  "properties": {
+    "schema": {
+      "const": "dex.dagster.observation",
+      "default": "dex.dagster.observation",
+      "title": "Schema",
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "source": {
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+      "title": "Source",
+      "type": "string"
+    },
+    "status": {
+      "$ref": "#/$defs/ObservationStatus"
+    },
+    "rung": {
+      "enum": [
+        "metadata",
+        "pruned",
+        "scan"
+      ],
+      "title": "Rung",
+      "type": "string"
+    },
+    "requested_rung": {
+      "enum": [
+        "metadata",
+        "pruned",
+        "scan"
+      ],
+      "title": "Requested Rung",
+      "type": "string"
+    },
+    "reason": {
+      "anyOf": [
+        {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Reason"
+    },
+    "arrived_rows": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Arrived Rows"
+    },
+    "paradigm": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Paradigm"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "lock_scope": {
+      "default": "unknown",
+      "enum": [
+        "none",
+        "process",
+        "host",
+        "shared",
+        "unknown"
+      ],
+      "title": "Lock Scope",
+      "type": "string"
+    }
+  },
+  "required": [
+    "source",
+    "status",
+    "rung",
+    "requested_rung"
+  ],
+  "title": "dex_observation, dex.dagster.observation version 1",
+  "type": "object"
+}

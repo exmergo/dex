@@ -17,6 +17,7 @@ them, and CI runs them because a broken install is a broken release.
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -239,8 +240,15 @@ def test_the_declared_sqlglot_floor_is_high_enough_for_the_guards(wheel: str):
         "from exmergo_dex_core.guards import query_firewall, sql_guard;"
         "import exmergo_dex_core.explore.commands, exmergo_dex_core.maintain.drift;"
         "print(sqlglot.__version__)",
-        extras=["duckdb"],
-        pins=[f"sqlglot=={_declared_sqlglot_floor()}"],
+        extras=["sql"],
+        pins=[
+            f"sqlglot=={_declared_sqlglot_floor()}",
+            *(
+                r
+                for r in _project_metadata()["optional-dependencies"]["duckdb"]
+                if not r.startswith("exmergo-dex-core[")
+            ),
+        ],
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip().startswith(_declared_sqlglot_floor())
@@ -379,6 +387,7 @@ def test_the_all_extra_installs_every_optional_capability(wheel: str):
         # The Dagster runtime, the package that may import it, and the beta API
         # the floors are pinned for (#1718).
         "import dagster, dagster_dbt, dagster_dg_cli, dagster_graphql;"
+        "import dagster_webserver;"
         "import exmergo_dex_core.dagster;"
         "assert callable(dagster.AutomationCondition.any_downstream_conditions);"
         "print('every capability imported')",
@@ -492,11 +501,30 @@ def test_the_first_run_on_ramp_works_on_a_clean_install(wheel: str, tmp_path: Pa
         "demo_project/dbt/models/staging/stg_shipments.sql",
         "demo_project/dbt/models/semantic/metricflow_time_spine.sql",
         "demo_project/dbt/models/semantic/_semantic.yml",
+        "demo_project/dbt/models/marts/fct_landed_shipments.sql",
+        "demo_project/dbt/models/marts/fct_landed_shipments.yml",
         "demo_project/dbt/dbt_packages/elementary/dbt_project.yml",
         "demo_project/dbt/target/manifest.json",
         "demo_project/dbt/target/run_results.json",
         "demo_project/dbt/target/semantic_manifest.json",
+        # The orchestration project (#1741), written on `[duckdb]` alone.
+        "demo_project/orchestration/pyproject.toml",
+        "demo_project/orchestration/src/dex_demo/__init__.py",
+        "demo_project/orchestration/src/dex_demo/definitions.py",
+        "demo_project/orchestration/src/dex_demo/defs/__init__.py",
+        "demo_project/orchestration/src/dex_demo/defs/analytics/defs.yaml",
+        "demo_project/orchestration/profiles.yml",
+        "demo_project/orchestration/dex_schedule.yml",
+        "demo_project/dagster_home/dagster.yaml",
     ]
+    commands = [step["command"] for step in created["data"]["next_steps"]]
+    assert 'uv tool install "exmergo-dex-core[duckdb,dagster]"' in commands
+    (dg_dev,) = [c for c in commands if " dev --target-path " in c]
+    path, home, dg = shlex.split(dg_dev)[:3]
+    assert path.startswith("PATH=") and path.endswith(":$PATH")
+    assert home.startswith("DAGSTER_HOME=")
+    assert path == f"PATH={Path(dg).parent}:$PATH"
+    assert Path(dg).name == "dg"
     # The shop's 29,512 rows, the loader's 168 shipments, and the 48 the seeded
     # history puts in Elementary's 4 tables.
     assert created["data"]["row_count"] == 29512 + 168 + 48
@@ -627,6 +655,7 @@ def test_the_wheel_ships_the_host_conformance_vectors(wheel: str):
         "the package has the reader and none of the fixtures"
     )
     assert any(n.endswith("plan-valid.json") for n in vectors), sorted(vectors)[:10]
+    assert sum("/subset-" in n for n in vectors) >= 27
 
 
 def test_the_wheel_ships_the_agent_procedure(wheel: str):
@@ -701,6 +730,10 @@ class TinyStore:
     else, keyed by tenant and durable: state lives in a process-wide registry, so
     two instances built from one key see the same documents. That is what a hosted
     backend does between requests, and nothing here resets it."""
+
+    # A plain string: a backend needs no import from dex to declare its reach.
+    # The spend lock below is a threading lock, so it reaches this process.
+    lock_scope = "process"
 
     _state: dict = {}
 
@@ -839,6 +872,9 @@ from exmergo_dex_core.storage.conformance import ExploreStoreContract
 
 class TinyExploreStore:
     """The narrow tier, written from `ExploreStore` alone, and durable per key."""
+
+    # No spend lock, so the cumulative ceiling is advisory here, and it says so.
+    lock_scope = "none"
 
     _state: dict = {}
 
@@ -1991,24 +2027,44 @@ def test_the_scan_sees_every_way_to_import_dagster(source: str, expected: list[s
     assert [name for _, name in _dagster_imports(source)] == expected
 
 
-def _every_extra_but_dagster() -> list[str]:
-    """Every extra the wheel declares except `[dagster]` and the `[all]` and
-    `[dev]` aggregates, so the only thing such an install lacks is Dagster."""
+CONNECTOR_EXTRAS = (
+    "bigquery",
+    "clickhouse",
+    "databricks",
+    "duckdb",
+    "motherduck",
+    "postgres",
+    "redshift",
+    "snowflake",
+    "trino",
+)
 
+
+def _every_extra_but_dagster() -> list[str]:
     extras = _project_metadata()["optional-dependencies"]
     return sorted(set(extras) - {"all", "dev", "dagster"})
 
 
-DAGSTER_DISTRIBUTIONS = ("dagster", "dagster-dbt", "dagster-dg-cli", "dagster-graphql")
+def test_connector_extras_leave_dagster_optional():
+    extras = _project_metadata()["optional-dependencies"]
+    with_adapter = {
+        name
+        for name, requirements in extras.items()
+        if name not in ("dev", "dagster")
+        and any(r.startswith("dbt-") for r in requirements)
+    }
+    assert with_adapter == set(CONNECTOR_EXTRAS)
+    for name in CONNECTOR_EXTRAS:
+        assert "exmergo-dex-core[dagster]" not in extras[name], name
 
 
 def test_every_module_but_dagster_imports_on_an_install_without_dagster(wheel: str):
     """Every other module of the installed package imports where everything but
     Dagster is installed, and the Dagster package refuses by name there.
 
-    Every other extra goes in, so a module behind some other extra is not
-    mistaken for one that needs Dagster: the only thing this environment lacks is
-    the `[dagster]` extra, and the first assertion checks that.
+    Everything the other extras install goes in, so a module behind some other
+    extra is not mistaken for one that needs Dagster: the only thing this
+    environment lacks is Dagster, and the first assertion checks that.
     """
 
     done = _run_isolated(
@@ -2017,12 +2073,8 @@ def test_every_module_but_dagster_imports_on_an_install_without_dagster(wheel: s
         "from importlib import metadata\n"
         "from pathlib import Path\n"
         "import exmergo_dex_core\n"
-        f"for name in {DAGSTER_DISTRIBUTIONS!r}:\n"
-        "    try:\n"
-        "        metadata.version(name)\n"
-        "    except metadata.PackageNotFoundError:\n"
-        "        continue\n"
-        "    raise SystemExit(f'{name} is installed')\n"
+        "assert not [d.name for d in metadata.distributions()"
+        " if d.name.lower().startswith('dagster')]\n"
         "base = Path(exmergo_dex_core.__file__).parent\n"
         "modules = []\n"
         "for path in sorted(base.rglob('*.py')):\n"

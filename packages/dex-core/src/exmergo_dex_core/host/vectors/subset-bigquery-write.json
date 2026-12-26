@@ -1,0 +1,16 @@
+{
+  "name": "subset-bigquery-write",
+  "contract": "guarded-subset",
+  "description": "bigquery guarded statement, expecting write.",
+  "payload": {
+    "dialect": "bigquery",
+    "node": "model.demo.orders",
+    "sql": "delete from orders",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "write"
+  }
+}

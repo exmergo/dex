@@ -46,6 +46,7 @@ from .dbt_semantic import (
 from .diffs import file_diff
 from .edits import ApplyResult, Conflict, Edit, EditOp, content_hash
 from .errors import ProjectError, RequestError
+from .metric_annotations import native_annotations
 from .metricflow_dialect import METRIC_TIME
 from .node_ids import NodeIds, label_of, manifest_node_label, strip_relation_quoting
 from .project_definitions import (
@@ -158,8 +159,11 @@ def stale_semantic_files(project: Path | str) -> list[str]:
 # The ref()/source() call shapes as they appear in model SQL, schema YAML test
 # arguments, and semantic-model `model:` fields. Shared by every reader that
 # traces a dbt-level name, so they can never disagree on what counts as a ref.
+# A ref's first positional argument is the package when a second one follows
+# (dbt's `ref('package', 'model')`); group 1 is always the model, never the
+# package, and groups 2/3 carry the optional `v=`/`version=` label.
 REF_PATTERN = re.compile(
-    r"ref\(\s*['\"]([^'\"]+)['\"]"
+    r"ref\(\s*(?:['\"][^'\"]+['\"]\s*,\s*)?['\"]([^'\"]+)['\"]"
     r"(?:\s*,\s*(?:v|version)\s*=\s*(?:['\"]([^'\"]+)['\"]|([^\s,)]+)))?"
 )
 SOURCE_PATTERN = re.compile(r"source\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]")
@@ -306,6 +310,36 @@ def find_project(repo_root: Path | str = ".") -> Path:
     )
 
 
+def family_paths(raw: dict[str, Any]) -> dict[str, list[str]]:
+    """Each authored path family's configured folders, from ``dbt_project.yml``.
+
+    dbt's own defaults when a key is absent, so a skeleton project's first
+    scaffolded macro, snapshot, or seed lands where dbt will look for it."""
+
+    return {
+        "model": list(raw.get("model-paths", ["models"])),
+        "macro": list(raw.get("macro-paths", ["macros"])),
+        "snapshot": list(raw.get("snapshot-paths", ["snapshots"])),
+        "seed": list(raw.get("seed-paths", ["seeds"])),
+        "test": list(raw.get("test-paths", ["tests"])),
+        "analysis": list(raw.get("analysis-paths", ["analyses"])),
+    }
+
+
+def scanned_paths(paths: dict[str, list[str]]) -> dict[str, set[str]]:
+    """The suffixes read in each folder of :func:`family_paths`.
+
+    Unioned per directory rather than per family, so a project that points two
+    families at one directory gets both sets scanned instead of whichever
+    happened to be visited last."""
+
+    scan: dict[str, set[str]] = {}
+    for family, folders in paths.items():
+        for configured in folders:
+            scan.setdefault(configured, set()).update(_FAMILY_SUFFIXES[family])
+    return scan
+
+
 def load(
     project_dir: Path | str = ".", *, read_manifest: bool = True
 ) -> DbtProjectView:
@@ -333,29 +367,8 @@ def load(
     project_name = raw.get("name")
     if not project_name:
         raise DbtProjectError(f"{project_file} has no 'name'")
-    model_paths = list(raw.get("model-paths", ["models"]))
-    # dbt's own defaults when a key is absent, so a skeleton project's first
-    # scaffolded macro, snapshot, or seed lands where dbt will look for it.
-    macro_paths = list(raw.get("macro-paths", ["macros"]))
-    snapshot_paths = list(raw.get("snapshot-paths", ["snapshots"]))
-    seed_paths = list(raw.get("seed-paths", ["seeds"]))
-    test_paths = list(raw.get("test-paths", ["tests"]))
-    analysis_paths = list(raw.get("analysis-paths", ["analyses"]))
-
-    # Suffixes unioned per directory rather than per family, so a project that
-    # points two families at one directory gets both sets scanned instead of
-    # whichever happened to be visited last.
-    scan: dict[str, set[str]] = {}
-    for family, paths in (
-        ("model", model_paths),
-        ("macro", macro_paths),
-        ("snapshot", snapshot_paths),
-        ("seed", seed_paths),
-        ("test", test_paths),
-        ("analysis", analysis_paths),
-    ):
-        for configured in paths:
-            scan.setdefault(configured, set()).update(_FAMILY_SUFFIXES[family])
+    paths = family_paths(raw)
+    scan = scanned_paths(paths)
 
     files: dict[str, SourceFile] = {}
     for configured, suffixes in scan.items():
@@ -407,12 +420,12 @@ def load(
         project_name=project_name,
         # dbt defaults the profile name to the project name when unset.
         profile_name=raw.get("profile", project_name),
-        model_paths=model_paths,
-        macro_paths=macro_paths,
-        snapshot_paths=snapshot_paths,
-        seed_paths=seed_paths,
-        test_paths=test_paths,
-        analysis_paths=analysis_paths,
+        model_paths=paths["model"],
+        macro_paths=paths["macro"],
+        snapshot_paths=paths["snapshot"],
+        seed_paths=paths["seed"],
+        test_paths=paths["test"],
+        analysis_paths=paths["analysis"],
         files=files,
         manifest=manifest,
         vars=_project_vars(raw, str(project_name)),
@@ -474,6 +487,29 @@ def resolve_target(project_dir: Path | str, target: str | None = None) -> Target
 # namespace identifier, not a credential: no user, account, host, password, token,
 # or key path is ever surfaced, so what comes back is always safe to put in an
 # envelope and show to the agent.
+#: The ``path`` spellings dbt-duckdb and the DuckDB extension read as a
+#: MotherDuck database rather than a local file (#1816).
+MOTHERDUCK_PATH_PREFIXES = ("md:", "motherduck:")
+
+
+def is_motherduck_path(path: object) -> bool:
+    """Whether a dbt-duckdb ``path`` names a MotherDuck database."""
+
+    return str(path).strip().lower().startswith(MOTHERDUCK_PATH_PREFIXES)
+
+
+def motherduck_path_database(path: object) -> str | None:
+    """The database an ``md:`` path names, without its query string, or
+    ``None`` for any other path (a bare ``md:`` names no database)."""
+
+    text = str(path).strip()
+    for prefix in MOTHERDUCK_PATH_PREFIXES:
+        if text.lower().startswith(prefix):
+            database = text[len(prefix) :].split("?", 1)[0].strip()
+            return database or None
+    return None
+
+
 _TARGET_IDENTIFIER_KEYS = frozenset(
     {"type", "database", "schema", "warehouse", "dataset", "project", "catalog", "path"}
 )
@@ -510,6 +546,25 @@ def target_identifiers(
         for key, value in output.items()
         if key in _TARGET_IDENTIFIER_KEYS and value is not None
     }
+
+
+def target_names(project_dir: Path | str) -> list[str]:
+    """The output names the project's profile declares, and nothing else.
+
+    Only the names leave this module, never an output's fields, so the list is
+    envelope-safe as :func:`target_identifiers` is. ``dex init`` reads it to
+    propose ``dbt_prod_target`` (#1658). An unreadable profile yields ``[]``.
+    """
+
+    project = Path(project_dir)
+    try:
+        view_profile = load(project).profile_name
+        profiles = _load_profiles(project)
+    except (DbtProjectError, yaml.YAMLError):
+        return []
+    profile = profiles.get(view_profile)
+    outputs = profile.get("outputs") if isinstance(profile, dict) else None
+    return [str(name) for name in outputs] if isinstance(outputs, dict) else []
 
 
 def target_role(project_dir: Path | str, target: str | None = None) -> str | None:
@@ -580,10 +635,11 @@ def duckdb_target_path(
     """The database file a duckdb target points at, or None.
 
     Relative paths resolve against the project dir, matching the cwd dbt runs
-    with. None for non-duckdb outputs, in-memory databases, or an unresolvable
-    profile/target. Only the path crosses the boundary; the output's other
-    connection fields stay behind, per this module's contract (a local file
-    path is not a credential).
+    with. None for non-duckdb outputs, in-memory databases, a MotherDuck
+    database (``md:``, #1816), or an unresolvable profile/target. Only the
+    path crosses the boundary; the output's other connection fields stay
+    behind, per this module's contract (a local file path is not a
+    credential).
     """
 
     project = Path(project_dir)
@@ -612,6 +668,8 @@ def duckdb_target_path(
         if not resolved:
             return None
         raw_path = resolved
+    if is_motherduck_path(raw_path):
+        return None
     path = Path(str(raw_path))
     return path if path.is_absolute() else project / path
 
@@ -638,7 +696,7 @@ def _load_profiles(project_dir: Path) -> dict[str, Any]:
     return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
-def write_project_file(path: Path, content: str) -> None:
+def write_project_file(path: Path, content: str, *, newline: str | None = None) -> None:
     """Write one file into a dbt project, creating its parent directories.
 
     ``profiles.yml`` is written owner-only (0600) whatever the umask says. What
@@ -650,16 +708,19 @@ def write_project_file(path: Path, content: str) -> None:
     tightened the same way. Windows governs access through ACLs rather than mode
     bits, so there the call changes nothing that matters, and before Python 3.13
     ``fchmod`` does not exist on it at all.
+
+    ``newline`` is :func:`open`'s: ``""`` writes ``content``'s line endings as
+    they are, for a caller that read the file as bytes and splices into it.
     """
 
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.name != PROFILES_FILE:
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8", newline=newline)
         return
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     if hasattr(os, "fchmod"):
         os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
         handle.write(content)
 
 
@@ -698,43 +759,15 @@ def write_edits(
         current = (
             target_path.read_text(encoding="utf-8") if target_path.is_file() else None
         )
-        current_hash = content_hash(current) if current is not None else None
-
-        if edit.op is EditOp.DELETE and current is None:
-            # Already gone (e.g. a re-run): a no-op, not a conflict.
+        action = stage_action(edit, current, case_renames)
+        if action is None:
             continue
-        if (
-            edit.op is EditOp.UPSERT
-            and current is not None
-            and current == edit.new_content
-            and _casefold_path(edit.path) not in case_renames
-        ):
-            # Already applied (e.g. a re-run): a no-op, not a conflict. A
-            # case-only rename's create looks identical on a case-insensitive
-            # filesystem, so that pair is not skipped here.
-            continue
-        pair = case_renames.get(_casefold_path(edit.path))
-        is_rename_create = (
-            pair is not None
-            and edit.op is EditOp.UPSERT
-            and edit.old_content_hash is None
-            and current_hash in (None, pair[0].old_content_hash)
-        )
-        if (
-            edit.op is EditOp.UPSERT
-            and current is not None
-            and current == edit.new_content
-            and not is_rename_create
-        ):
-            continue
-        if current_hash != edit.old_content_hash and not is_rename_create:
-            # A case-only rename's create resolves to the file being renamed on a
-            # case-insensitive filesystem; that is not a human conflict (#981).
+        if action == "conflict":
             conflicts.append(
                 Conflict(
                     path=edit.path,
                     expected_sha256=edit.old_content_hash,
-                    found_sha256=current_hash,
+                    found_sha256=content_hash(current) if current is not None else None,
                 )
             )
         # A delete renders as a diff against /dev/null (new is None).
@@ -774,6 +807,51 @@ def write_edits(
             write_project_file(target_path, edit.new_content)
         written.append(edit.path)
     return ApplyResult(written=written, diffs=diffs, conflicts=conflicts)
+
+
+def stage_action(
+    edit: Edit,
+    current: str | None,
+    case_renames: dict[str, tuple[Edit, Edit]],
+) -> str | None:
+    """What :func:`write_edits` does with ``edit`` against ``current``, the
+    file as it reads now: None to leave it out, ``"conflict"`` where a human
+    changed the file since planning, ``"write"`` otherwise. Read-only, so a
+    caller that reports conflicts without writing reports these.
+
+    A delete of a file already gone, and an upsert already on disk, are left
+    out (a re-run). A case-only rename's create (``case_renames``, from
+    :func:`case_only_renames`) resolves to the file being renamed on a
+    case-insensitive filesystem; that is neither applied nor a conflict
+    (#981)."""
+
+    current_hash = content_hash(current) if current is not None else None
+    if edit.op is EditOp.DELETE and current is None:
+        return None
+    pair = case_renames.get(_casefold_path(edit.path))
+    is_rename_create = (
+        pair is not None
+        and edit.op is EditOp.UPSERT
+        and edit.old_content_hash is None
+        and current_hash in (None, pair[0].old_content_hash)
+    )
+    if (
+        edit.op is EditOp.UPSERT
+        and current is not None
+        and current == edit.new_content
+        and not is_rename_create
+    ):
+        return None
+    if current_hash != edit.old_content_hash and not is_rename_create:
+        return "conflict"
+    return "write"
+
+
+def case_only_renames(edits: list[Edit]) -> dict[str, tuple[Edit, Edit]]:
+    """The case-only renames among ``edits``, as :func:`stage_action` reads
+    them."""
+
+    return _case_only_renames(edits)
 
 
 def _casefold_path(path: str) -> str:
@@ -1791,6 +1869,7 @@ _GENERIC_TYPE_ALIASES: dict[str, str] = {
 _CONNECTOR_TYPE_ALIASES: dict[str, dict[str, str]] = {
     "bigquery": _BIGQUERY_TYPE_ALIASES,
     "duckdb": _DUCKDB_TYPE_ALIASES,
+    "motherduck": _DUCKDB_TYPE_ALIASES,
     "postgres": _POSTGRES_TYPE_ALIASES,
     "redshift": _POSTGRES_TYPE_ALIASES,
     "snowflake": _SNOWFLAKE_TYPE_ALIASES,
@@ -1997,7 +2076,9 @@ def _parse_relation_ref(
     When the ref carries ``v=`` / ``version=``, the version label
     (``dim_teams.v2``) is returned. A bare ``ref('x')`` resolves through
     ``vmap`` to the version an unversioned ``ref()`` would read
-    (``latest_version``), matching the manifest reader (#1125).
+    (``latest_version``), matching the manifest reader (#1125). A two-argument
+    ``ref('package', 'model')`` resolves to the model, never the package
+    (#1789); the package is only a namespace, not a referable name.
     """
 
     if not isinstance(value, str):
@@ -2794,6 +2875,8 @@ def _metric_info(entry: dict[str, Any], index: _LayerIndex) -> MetricInfo:
         for owner in owners:
             groupable.update(index.model_dimensions.get(owner, []))
 
+    from .guards.pii_meta import entry_meta
+
     time_axis: list[str] = []
     axis_grains: list[list[str] | None] = []
     for measure in input_measures:
@@ -2848,6 +2931,7 @@ def _metric_info(entry: dict[str, Any], index: _LayerIndex) -> MetricInfo:
         time_axis=sorted(time_axis) or None,
         queryable_granularities=granularities,
         vendor_params=_metricflow_params(params, str(entry.get("type") or "").lower()),
+        annotations=native_annotations(entry_meta(entry)),
     )
 
 

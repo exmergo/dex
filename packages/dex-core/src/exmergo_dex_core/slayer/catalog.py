@@ -50,6 +50,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from ..adapters import fold_identifier, normalize_relation
+from ..metric_annotations import native_annotations
 from ..project_definitions import (
     DeclaredCompositeKey,
     DeclaredForeignKey,
@@ -287,6 +288,7 @@ def _metric(
         filter=metric_filter,
         time_axis=[time_dimension] if time_dimension else None,
         vendor_params=_measure_params(measure),
+        annotations=native_annotations(measure.meta),
     )
 
 

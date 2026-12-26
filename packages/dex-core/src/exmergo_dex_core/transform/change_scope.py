@@ -202,24 +202,38 @@ def downstream(
     """The unedited models below each rewritten one (#1231), read from the
     project's ``ref()`` graph: what this plan can move without touching.
 
+    Version-aware (#1708): a model reading a version through ``ref()`` is below
+    it, each version named by its label. ``completeness`` is ``incomplete``
+    where a ``ref()`` dex could not read (``indeterminate``, each by path and
+    line) could add a model below one the plan rewrites.
+
     Static and free, and only a pointer: ``transform build --verify
     --for-plan`` measures each against the tree before the plan and reports
-    it under ``data.completion.impact``. ``None`` when nothing is below.
+    it under ``data.completion.impact``. ``None`` when nothing is below and
+    nothing unread could be.
     """
 
+    from ..project_graph import BUILT_KINDS, COMPLETE, INCOMPLETE
     from ..references import ReferenceIndex
 
     index = ReferenceIndex(view)
     edited = {
-        PurePosixPath(str(getattr(edit, "path", ""))).stem.lower() for edit in edits
+        index.node_id(PurePosixPath(str(getattr(edit, "path", ""))).stem).lower()
+        for edit in edits
     }
     per_model: dict[str, Any] = {}
     every: set[str] = set()
+    unread: dict[tuple[str, int], Any] = {}
+    limits: set[str] = set()
     for entry in report.get("models") or []:
-        model = str(entry.get("model") or "")
+        model = index.node_id(str(entry.get("model") or ""))
+        lineage = index.below(model, kinds=BUILT_KINDS)
+        for reference in lineage.indeterminate:
+            unread.setdefault((reference.path, reference.line), reference)
+        limits.update(lineage.limits)
         below = sorted(
             name
-            for name in index.descendants_of(model)
+            for name in lineage.nodes
             if name.lower() not in edited and name.lower() != model.lower()
         )
         if not below:
@@ -229,11 +243,24 @@ def downstream(
             "count": len(below),
             "models": below[:MAX_DOWNSTREAM],
         }
-    if not per_model:
+    complete = not unread and not limits
+    if not per_model and complete:
         return None
     return {
         "models": per_model,
         "count": len(every),
+        "completeness": COMPLETE if complete else INCOMPLETE,
+        **(
+            {
+                "indeterminate": [
+                    {"path": r.path, "line": r.line, "form": r.form}
+                    for _, r in sorted(unread.items())
+                ]
+            }
+            if unread
+            else {}
+        ),
+        **({"limits": sorted(limits)} if limits else {}),
         "measured_by": "transform build --target dev --verify --for-plan <plan-id>",
     }
 
@@ -1480,6 +1507,22 @@ def warnings(report: Mapping[str, Any] | None) -> list[str]:
             "governs. If the request asks for it, record an assumption naming that "
             "`column`, with the evidence that settles it; otherwise undo it "
             "(data.change_scope)"
+        )
+    below = (report or {}).get("downstream") or {}
+    if below.get("completeness") == "incomplete":
+        sites = [f"{r['path']}:{r['line']}" for r in below.get("indeterminate") or []]
+        why = list(below.get("limits") or [])
+        if sites:
+            why.insert(
+                0,
+                f"a ref() dex could not read ({', '.join(sites[:4])}"
+                + (f", {len(sites) - 4} more" if len(sites) > 4 else "")
+                + ")",
+            )
+        out.append(
+            "the models listed below what this plan rewrites may be incomplete: "
+            f"{'; '.join(why)} could read one of them "
+            "(data.change_scope.downstream)"
         )
     removed = (report or {}).get("removed_tests") or []
     if removed:

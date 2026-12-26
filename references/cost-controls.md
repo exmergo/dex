@@ -105,6 +105,7 @@ bills nothing; `null` means no connector was resolved.
 | Postgres | `db_load` | database-seconds | [`postgres.md`](postgres.md) |
 | ClickHouse | `db_load`, or `compute_time` on Cloud | database-seconds | [`clickhouse.md`](clickhouse.md) |
 | Trino | `db_load` (self-hosted; Galaxy is refused) | cluster-seconds | [`trino.md`](trino.md) |
+| MotherDuck | `compute_time` | compute-seconds (per statement on `pulse`; the statements plus one cooldown per command otherwise). dbt dev builds run on MotherDuck, priced from a free compile and held to the budget on the clock | [`motherduck.md`](motherduck.md) |
 | DuckDB | `free_local` | nothing to confirm | [`duckdb.md`](duckdb.md) |
 | dbt Cloud Semantic Layer | `hosted` | no ceiling possible | see below |
 
@@ -236,6 +237,18 @@ its estimate. The rest is unchanged by design:
 
 A command admitted only because of calibration says so in `warnings`.
 
+The ceiling binds among the commands that share one store's ledger and its spend
+lock, so it reaches as far as that lock does: the store's `lock_scope`, which
+`connect test` reports as `data.lock_scope`. The CLI's `.dex/` store declares
+`host`, which covers an agent session and an orchestrator it runs in development
+from the same checkout (another repository on the machine keeps its own ledger); a store with no lock declares `none` and every billed
+command warns that the ceiling is advisory there. It is an agent-session guard: a
+production deployment, with nobody present, bounds dex's own work by the
+per-command ceiling, which dex hands the warehouse with each statement it runs,
+and a schedule priced on the plan. A `dbt build` the orchestrator runs directly
+is not a dex statement and is capped only by whatever the project's profile sets,
+which `transform preflight` reports. See `references/storage.md`.
+
 Unlike `budget.ceiling`, a missing `budget.session_ceiling` only warns, because
 refusing would break every project that never set one. Config is read from
 `<repo_root>/.dex/config.yml` and does not inherit, so a second repo root has its
@@ -361,6 +374,13 @@ reports `cost.paradigm: hosted` with no estimate and no ceiling, and states on
 every result that the cost guard is unavailable and spend is governed by the dbt
 Cloud environment. Do not present a hosted result as cost-guarded, and do not
 read the absence of an estimate as "it was free".
+
+`maintain verify` computes every metric that declares a limit, and nobody asked for
+those queries one by one. It therefore sends none that only the vendor can run: the
+limit is reported `unchecked` (`cost_not_boundable`) with the query to run.
+`maintain verify --api` sends them, for that run alone, and says on the result that
+no ceiling applied. As on `explore semantic`, that choice is the person's, and Dex
+asks for no `--confirm` it could not back.
 
 The local backend (`--local`) executes through dex's own connector and keeps the
 full handshake. Which axis decides this is in

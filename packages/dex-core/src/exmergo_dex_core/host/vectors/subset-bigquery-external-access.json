@@ -1,0 +1,16 @@
+{
+  "name": "subset-bigquery-external-access",
+  "contract": "guarded-subset",
+  "description": "bigquery guarded statement, expecting external_access.",
+  "payload": {
+    "dialect": "bigquery",
+    "node": "model.demo.orders",
+    "sql": "select * from ML.GENERATE_TEXT(MODEL `d.m`, TABLE `d.t`)",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "external_access"
+  }
+}

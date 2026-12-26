@@ -24,7 +24,7 @@ does not necessarily install a `dex` executable.
 Dex works in one loop: explore, transform, maintain. `dex <command>` below is
 the `dex` CLI; where it is not installed, run the same command through the
 skill's `scripts/run.py` wrapper. Each command prints one JSON envelope: read
-it and decide the next step from it. Step 1 only reads. Steps 2 to 5 change the
+it and decide the next step from it. Step 1 only reads. Steps 2 to 6 change the
 project, so take them only when the task asks for a change; a question about the
 data stops after step 1 and reports what it found. Explore and maintain report
 findings and hand repair work to transform; only the transform workflow performs
@@ -110,7 +110,25 @@ the project edits, migrations and dev builds described below.
    `as_expected` is the verdict to relay; `unexpected` is a defect, as
    `different` is: its `findings` and `unexpected_keys` name the rows the
    change reached beyond its statement.
-4. **Apply.** `dex transform apply <plan-id>` writes the plan as a reviewable
+4. **Schedule what has to be ready by a time.** "Ready by 7 in Rome" or "never
+   more than six hours old" is a declaration, not a schedule you write: state it
+   as `freshness` on the model's `role: time` column (`deadline`, `timezone` and
+   optional `days`, or `max_lag`, each with its `basis`; a deadline belongs on a
+   `capture` column, when the rows landed) and plan. Where `orchestration.vendor`
+   is set, `transform plan` derives `dex_schedule.yml` from the declarations in
+   the same plan and loads the code location before storing it, so never edit
+   `dex_schedule.yml` or a `defs.yaml` by hand to schedule a model; an entry a
+   person edited stands and is reported, never overwritten. Relay from
+   `data.orchestration` each changed entry and its `status` (a
+   `hand_edit_stands` row shows what the declarations give, not the person's
+   text the file keeps), the `orphans` no trigger reaches, the `divergences`
+   (`edited`, `removed`, `outside_window`), and always `probe_cost.per_day`:
+   the price production pays each day to observe sources, which the person
+   approves with the plan (`unknown` where it is, never free). A plan whose
+   code location does not load is refused with the reason: fix the declaration
+   or file it names and plan again. With `orchestration.vendor` unset nothing
+   is derived; setting it is a config change, which is the person's.
+5. **Apply.** `dex transform apply <plan-id>` writes the plan as a reviewable
    diff. A `needs_confirmation` here means a file changed since planning:
    plan again against it. Apply refuses a plan whose `change_scope` holds an
    `undeclared` population change, naming each under
@@ -120,7 +138,7 @@ the project edits, migrations and dev builds described below.
    anyway and records the reason on the plan; use it only where the request
    settles the change. A commit carrying files Dex wrote ends with the
    `data.commit_trailer` line, after a blank line.
-5. **Build and verify on dev.**
+6. **Build and verify on dev.**
    `dex transform build --target dev --verify --for-plan <plan-id>`. Read
    `data.completion` first: it leads the payload and is bounded, so it survives
    a cut-off read, and `details` names where the rest is. A required deliverable
@@ -130,8 +148,13 @@ the project edits, migrations and dev builds described below.
    change is still open: `data.completion.unverified` names each model and
    reason (`comparison_not_run`, `comparison_contradicted`,
    `undeclared_population_change`, `introduced_high_finding`,
-   `unattributed_high_finding`, `downstream_population_changed`). It is not
-   done.
+   `unattributed_high_finding`, `downstream_population_changed`,
+   `orchestration_disagrees`, `orchestration_not_built`). It is not done.
+   A plan that touched orchestration builds through Dagster in the component's
+   `dev_build` mode on the dev target: `data.completion.orchestration` holds
+   each selected model as Dagster and dbt ran it (`built`, `skipped`,
+   `failed`, `not_run`, `not_an_asset`, `disagrees`) with the blocking checks
+   that failed; a `skipped` child of a failed blocking check is not built.
    `data.verification.introduced` lists the findings this plan introduced,
    judged against the last `--verify` build before it was applied, and they
    lead `findings`; an `existing` finding predates the plan, an `unattributed`
@@ -150,9 +173,11 @@ the project edits, migrations and dev builds described below.
    column that came back all NULL, a parent that vanished, or rows that
    multiplied is a defect to fix, not a data issue to report. Each record in
    `join_coverage`, `parent_population` and `temporal_contracts` is `satisfied`,
-   `contradicted` (a finding to fix), `not_applicable` (nothing to judge, such as
-   an empty input, which is not full coverage) or `unchecked` (its `reason_code`
-   says why, and it is not clean). The same holds for
+   `contradicted` (a finding to fix), `acknowledged` (a join finding a person
+   accepted in `.dex/config.yml`; adding one is never your decision),
+   `not_applicable` (nothing to judge, such as an empty input, which is not full
+   coverage) or `unchecked` (its `reason_code` says why, and it is not clean). The
+   same holds for
    `data.completion.obligations`: a `comparison` entry that is not `satisfied`
    (a rewrite applied uncompared, or compared without an `as_expected` or
    `equivalent` verdict) and an `incremental_replay` entry that is not
@@ -176,7 +201,7 @@ the project edits, migrations and dev builds described below.
    re-drive the model from the child table. A change of driving relation or
    parent is `redriven` in `data.change_scope`, settled only at `request` or
    `contract` tier.
-6. **Maintain.** When a test fails or a model is wrong, run
+7. **Maintain.** When a test fails or a model is wrong, run
    `dex maintain incidents` first, then `dex maintain diagnose` for an open
    incident's cause and `dex maintain verify` on the models whose tests they
    name. Where its `data.sources` reports Elementary `missing` or `refused`,
@@ -186,6 +211,15 @@ the project edits, migrations and dev builds described below.
    `dex maintain verify` checks the project as it stands;
    `dex maintain check` compares it with the last `dex maintain snapshot`;
    `dex maintain reconcile` proposes the fix as a plan for `transform apply`.
+   Where `orchestration.instance.url` names a Dagster instance, `maintain
+   incidents` reads its run history as a third source; `dagster: missing` or
+   `refused` is a history not read, never a clean one. With
+   `orchestration.vendor` set, `maintain verify` holds the schedule to the
+   project (`deadline_unreachable`, `root_untriggered`,
+   `schedule_entry_dangling`, `orchestration_unloadable`) and `maintain check`
+   adds `orchestration_stale` and `deadline_at_risk`. Their repairs, like a
+   diagnosis's schedule steps, are plans for the transform workflow
+   (`maintain reconcile orchestration`); Dex never starts a production run.
 
 **Decide, record, continue.** When a decision is ambiguous, do not stop to ask.
 Decide on the best evidence, record it as an `assumptions` entry with its
@@ -201,7 +235,7 @@ implementation detail. Weigh evidence in this order, and never present a
    settle.
 3. `precedent`: how sibling models decide the same thing
    (`dex transform references <model.column> --usage`).
-4. `data`: what profiling showed about the data (see step 5: counts never
+4. `data`: what profiling showed about the data (see step 6: counts never
    establish the intended population).
 5. `default`: the conventional analytics-engineering choice.
 
@@ -450,17 +484,26 @@ fetches the engine's dependencies from PyPI or your configured index.
 4. **Reconcile.** `maintain reconcile [<class>]` stores the proposed edits as a
    plan and prints a `plan_id`. Read each proposal's `kind` (rules below), then
    apply with `transform apply <plan-id>`. A human edit made since detection
-   comes back as a conflict, never an overwrite.
+   comes back as a conflict, never an overwrite. To repair one finding or table
+   and leave the rest, add `--finding <finding_id>` or `--relation <name>`, and
+   relay `data.selection`: what the plan also answers, and which files the
+   findings left out still need. When the person confirms a `possible_rename`,
+   pass it back with `--rename <relation>.<old>=<new>`.
 5. **Re-baseline** once the result is known-good: `explore map`, then
-   `maintain snapshot`.
+   `maintain snapshot`. It accepts all drift from the baseline; a finding about the
+   state itself (`dangling_reference`, `fully_null_column`) still needs a repair.
+   After a selected repair, accept only that one: `maintain snapshot --finding <finding_id>` or
+   `--relation <name>`, then relay `data.advance` (`accepted_findings`,
+   `still_reported`, and the relations carried forward with open findings).
 
 For a question about the tests rather than the data ("which models have no
 tests", "would our tests catch a bug", "did they pass"), run `maintain coverage`.
 It is free and needs no baseline. Report its answers apart, each with the
 denominator it states: which resources and columns have tests, each test's
 status in the last run (with that run's age), each model's recorded mutation
-score (`fresh` or `stale`, never quoted as current when stale), and what checks
-each declared fact. Never combine them into one coverage number. A column only
+score (`fresh` or `stale`, never quoted as current when stale), what checks
+each declared fact, and, where orchestration is on, which models no schedule
+reaches (`data.schedule`, orphans first, with `summary.models.scheduled`). Never combine them into one coverage number. A column only
 a singular test reads is `referenced`, with the role it is read in, and never
 counts as asserted: a `join` read asserts nothing about the key. A model with
 no score is measured with `transform test --mutate <model>`; to refresh every
@@ -501,11 +544,17 @@ the latest build skipped the test, with the failed node under
 `evidence.caused_by` and the run under `evidence.run`), as what the evidence
 could not show. A late source's repair
 is a rebuild once the rows have landed, and the incident read again; where the
-delay recurs, suggest a declared `freshness.deadline` or a later schedule,
-which is the orchestrator's change and not a project file. `snapshots.series: none` means no baseline was committed, so a
+delay recurs, suggest a declared `freshness.deadline` or a later schedule.
+Where the project has a `dex_schedule.yml`, a schedule step
+(`schedule_parent_downstream`, `observe_late_source`) carries the `transform
+plan` command and its `edits` payload: hand both to the transform workflow,
+which pipes the payload to `--edits-file -`; `schedule_after_arrival` names
+the entry and leaves the new time to the person. `snapshots.series: none` means no baseline was committed, so a
 confirmed cause is present now and when it entered the break is unseen. The
 repair in `next_steps` is a `transform` plan for the transform workflow to
-author; diagnosis writes nothing.
+author; diagnosis writes nothing. Each step also carries a `code` naming the
+repair (`keep_one_row_per_key`, `verify_changed_models`, ...), which is what a
+Dagster asset's `dex_diagnosis` entry holds in place of the command.
 
 Per-axis fields and finding codes are in
 `${CLAUDE_SKILL_DIR}/references/axes.md`. Read it when a finding's code or field
@@ -520,6 +569,14 @@ is not described here.
   against one reference. See the README's "What to commit in `.dex/`" for
   what else in `.dex/` is safe to commit and what must stay out on a
   private-data repo.
+- Commit the project before you snapshot, then commit the snapshot. The baseline
+  records the commit it was taken at and names the project files that commit does
+  not hold (`data.baseline.revision`); relay `uncommitted_changes: true`.
+- When a drift command reports `data.baseline.configuration.status: different`,
+  say so before any finding: the source allowlist, the target or the project
+  settings changed since the baseline, so tables or definitions can read as added
+  or dropped that nobody touched. `not_recorded` and `unchecked` are not a match.
+  A `different` `revision` alone is normal.
 - Never snapshot a state that is already drifted: `check` would then mask the
   very drift that matters. To accept a change as the new normal, re-run
   `explore map` first, then `maintain snapshot`.
@@ -531,6 +588,10 @@ is not described here.
   `maintain snapshot --project-only`. It opens no connection and carries the
   warehouse evidence forward unchanged, reporting `data.baseline.carried_forward: true`,
   so it never launders a stale warehouse into a fresh one.
+- While other drift is open, advance only the settled part with `--finding` or
+  `--relation`. A refusal names findings on the same table that would be accepted
+  too: relay them, and never add them or switch to `--relation` just to get past it.
+  Accepting drift is the user's decision.
 - When a scheduled job checks a different warehouse than the one the committed
   snapshot measured (production, a data branch), keep two baselines. The committed
   `.dex/snapshot.json` holds the reviewed project definitions; the job keeps its
@@ -608,9 +669,19 @@ is not described here.
 - On `maintain verify`, read `data.suppressed` before reading an empty
   `data.findings` as a clean bill. A project that does not compile suppresses
   every other check. A `unit`, `additivity` or `population` suppression means
-  that declaration was not checked, not that it held. Row population is conservative by design, so a quiet answer
+  that declaration was not checked, not that it held. An `unchecked` record under
+  `data.metric_limits` is the same for a metric's declared limit. Row population is conservative by design, so a quiet answer
   is weaker evidence than a finding, and `warnings` names the models that could
   not be lined up.
+- **`data.acknowledged` holds findings a person accepted as intended.** Relay how
+  many there are and why, and do not treat them as open. An entry under
+  `data.acknowledgements_not_applied` no longer covers its finding: relay the
+  warning, since `moved` means the data changed.
+- Never acknowledge a finding on your own decision, to quiet a report or to make a
+  build read `validated`. Where a finding looks intended, say why, show the entry
+  (`finding_id`, `code`, `identifier`, `reason`, `measured`) and run
+  `dex config set maintain.acknowledged_findings '<list>'` without `--confirm`. The
+  person confirms the diff. The list is set whole, so include the entries it holds.
 - For a change you just made, use `transform build --verify` (same sweep, scoped
   to that build). Use `maintain verify` for the whole project, or when somebody
   else ran the build.
@@ -633,12 +704,24 @@ is not described here.
   staging model and into the YAML that already declares it, or into a
   declaration, and leaves every other line alone. Still a reviewable diff. A
   dropped column that hand-written logic reads comes back advisory naming the
-  use, readers further downstream are named in `warnings`, and drift the project
-  already reflects is advisory with a `maintain snapshot` hint.
-- **`advisory`** (grain, volume, semantic): a decision for the user, at most
-  backed by a test edit that makes the break visible in builds. Dex cannot dedup
-  a warehouse or decide whether a new `'refunded'` status belongs in a metric, so
-  relay the decision rather than make it.
+  use, and readers further downstream are named in `warnings`.
+- **`covered`** (on an advisory): the project already reflects this drift, so there
+  is no edit. Relay the model and each finding's `plan_id`, the applied plan that
+  made the change (null where none is shown to have). `maintain snapshot` clears it
+  by re-pinning the whole baseline, so settle any other finding first, then run
+  `maintain check` again: the stored report still holds the old drift until then.
+- **`advisory`**: no repair is written, and `needs` says why. `decision` (grain,
+  volume, semantic) is the user's, at most backed by a test edit that makes the
+  break visible in builds: Dex cannot dedup a warehouse or decide whether a new
+  `'refunded'` status belongs in a metric, so relay the decision rather than make
+  it. `edit` is a change Dex could not place, so relay what stopped it. `nothing`
+  owes no edit. `reason_code` names the exact reason.
+- **A possible rename is the person's to confirm.** Ask; never infer it from the
+  names. Until then it is planned as a drop and an add, so do not apply that plan
+  first. Confirmed with `--rename`, the plan renames the column everywhere it goes,
+  marts included: relay the warning that names the final models whose output
+  column changes. An advisory with `rename_not_placed` wrote nothing; relay its
+  reason and do not fall back to the drop and the add.
 - **A type change is advisory on every format.** The proposal names both
   spellings, and the edit is the user's. On ClickHouse nullability is part of the
   type, so a column that starts accepting nulls is reported as a retype.
@@ -653,6 +736,50 @@ is not described here.
   even in a repository with no dbt project. Relay both plan ids; each applies with `transform apply`.
   On Cube, a view source whose join path walks a removed join stays advisory,
   with that join: re-routing a view is the user's decision.
+
+### Orchestration
+
+Where `.dex/config.yml` sets `orchestration.vendor`, the schedule is a third
+project layer beside the dbt project and the semantic layer, and Dagster's run
+history is evidence.
+
+- **Incidents.** With `orchestration.instance.url` set, `maintain incidents`
+  reads Dagster's run history as the `dagster` source beside Elementary and
+  dbt's run results. Each check execution of a dbt test is an observation, and
+  Elementary's row stands where both recorded a run. Read `data.sources.dagster`
+  like any source: `missing` (`instance_unconfigured`) or `refused`
+  (`unreachable`, `token_refused`, ...) is a history not read, never a clean
+  one. A commit with `commit_basis: orchestrator` came from the run's git tag.
+  `unknown` means none was read. `data.sources.dagster.schedule` holds the runs
+  to `dex_schedule.yml`: each `on_cron` model's `missed_runs` and `on_time`, as
+  counts with their denominators, or `unchecked` with the reason.
+- **Whether it can run as it says.** `maintain verify` judges the schedule with
+  no baseline and no history. `deadline_unreachable` means no trigger reaches a
+  declared deadline in its window. `root_untriggered` means a root model above a
+  freshness declaration has no trigger. `schedule_entry_dangling` means an entry
+  names a model or source the project no longer defines.
+  `orchestration_unloadable` means the code location does not load.
+  `data.suppressed.orchestration` says when the contract was not checked.
+- **Drift.** After `maintain snapshot`, `maintain check` re-derives the schedule
+  on its free `orchestration` axis. `orchestration_stale` is an entry Dex wrote
+  that the declarations now derive differently. `schedule_hand_edited` is an
+  entry a person changed, which stands. With an instance configured,
+  `deadline_at_risk` compares the 95th percentile of the runs' transit with the
+  lead, and is high where a run already ended after its deadline.
+  `deadline_unchecked` (under five runs, or no history) is not clean.
+- **Repairs go to transform.** `maintain reconcile orchestration` stores the
+  stale entries' re-derivation as a plan (`data.orchestration_plan_id`). For a
+  deadline at risk, it proposes a longer `lead` on the declaration
+  (`data.deadline_plan_id`), which the same plan derives into the trigger. A
+  hand-edited entry is never overwritten. That proposal stays advisory. A
+  diagnosis's schedule steps carry the `transform plan` command and payload.
+  Hand them to the transform workflow, and never edit `dex_schedule.yml` or a
+  `defs.yaml` yourself.
+- **Dex never runs production.** Each read here is the history Dagster
+  recorded. Rebuilding or backfilling in production is the person's, through
+  Dagster.
+
+Codes and fields: `${CLAUDE_SKILL_DIR}/references/axes.md`.
 
 ### Cost
 
