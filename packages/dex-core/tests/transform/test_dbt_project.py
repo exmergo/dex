@@ -993,12 +993,92 @@ def test_latest_spec_entries_build_the_top_level_shape():
     assert entries[1][1] == parsed["models"][0]["metrics"][0]
 
 
+@pytest.mark.parametrize(
+    ("semantic_model", "name"),
+    [
+        (True, "stg_orders"),
+        ({}, "stg_orders"),
+        ({"name": "orders"}, "orders"),
+        ({"enabled": True, "name": "orders"}, "orders"),
+    ],
+)
+def test_latest_spec_entries_read_a_semantic_model_as_dbt_defaults_it(
+    semantic_model, name
+):
+    # dbt takes a boolean for the block, and `enabled` defaults to true.
+    metric = {"name": "revenue", "type": "simple", "agg": "sum", "expr": "amount"}
+    model = {
+        "name": "stg_orders",
+        "semantic_model": semantic_model,
+        "metrics": [metric],
+    }
+    assert latest_spec_entries({"models": [model]}) == [
+        (
+            "semantic_model",
+            {
+                "name": name,
+                "model": "ref('stg_orders')",
+                "measures": [{"name": "revenue", "agg": "sum", "expr": "amount"}],
+            },
+        ),
+        ("metric", metric),
+    ]
+
+
+def test_latest_spec_entries_default_a_metric_type_to_simple():
+    metric = {"name": "revenue", "agg": "sum", "expr": "amount"}
+    entries = latest_spec_entries(
+        {"models": [{"name": "a", "semantic_model": True, "metrics": [metric]}]}
+    )
+    assert entries[0][1]["measures"] == [metric]
+    # The metric itself stays as the author wrote it.
+    assert entries[1] == ("metric", metric)
+
+
+def test_latest_spec_entries_carry_the_models_primary_entity():
+    model = {"name": "a", "semantic_model": True, "primary_entity": "order"}
+    ((_, entry),) = latest_spec_entries({"models": [model]})
+    assert entry["primary_entity"] == "order"
+
+
+@pytest.mark.parametrize(
+    ("written", "discrete"),
+    [
+        ({"percentile_type": "discrete"}, True),
+        ({"percentile_type": "continuous"}, False),
+        ({}, False),
+    ],
+)
+def test_latest_spec_entries_carry_a_simple_metrics_percentile(written, discrete):
+    metric = {
+        "name": "p95",
+        "type": "simple",
+        "agg": "percentile",
+        "expr": "amount",
+        "percentile": 0.95,
+        **written,
+    }
+    entries = latest_spec_entries(
+        {"models": [{"name": "a", "semantic_model": True, "metrics": [metric]}]}
+    )
+    assert entries[0][1]["measures"] == [
+        {
+            "name": "p95",
+            "agg": "percentile",
+            "expr": "amount",
+            "agg_params": {
+                "percentile": 0.95,
+                "use_discrete_percentile": discrete,
+            },
+        }
+    ]
+
+
 def test_latest_spec_entries_need_an_enabled_semantic_model():
     assert latest_spec_entries({"models": [{"name": "a"}]}) == []
-    assert (
-        latest_spec_entries({"models": [{"name": "a", "semantic_model": True}]}) == []
-    )
-    assert latest_spec_entries({"models": [{"name": "a", "semantic_model": {}}]}) == []
+    for off in (False, None, {"enabled": False}, {"enabled": False, "name": "b"}):
+        model = {"name": "a", "semantic_model": off, "metrics": [{"name": "m"}]}
+        assert latest_spec_entries({"models": [model]}) == []
     assert latest_spec_entries({"models": "not a list"}) == []
     assert latest_spec_entries({"models": 1}) == []
     # Lists the YAML did not write as lists are read as empty, not iterated.
@@ -1016,6 +1096,9 @@ def test_latest_spec_entries_need_an_enabled_semantic_model():
 
 def test_metric_inputs_reads_promoted_type_params_keys():
     assert metric_inputs({"name": "r", "type": "simple", "agg": "sum"}) == (["r"], [])
+    # dbt defaults the type to simple, only in the spelling with no type_params.
+    assert metric_inputs({"name": "r", "agg": "sum"}) == (["r"], [])
+    assert metric_inputs({"name": "r", "type_params": {"measure": "m"}}) == ([], [])
     # A simple metric with neither a measure nor an agg reads nothing.
     assert metric_inputs({"name": "r", "type": "simple"}) == ([], [])
     assert metric_inputs(

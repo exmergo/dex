@@ -1433,8 +1433,9 @@ def latest_spec_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
     """The semantic models and metrics dbt's latest YAML spec (dbt 1.12 and
     later) nests under ``models:``, in the shape of the top-level spelling.
 
-    A model with ``semantic_model: {enabled: true}`` is one semantic model,
-    named by its ``name`` or else the model's. The entry is built, not copied:
+    A model with ``semantic_model: true``, or a ``semantic_model`` mapping that
+    does not say ``enabled: false``, is one semantic model, named by the
+    mapping's ``name`` or else the model's. The entry is built, not copied:
     ``model`` is ``ref('<model>')``; ``entities`` and ``dimensions`` come from
     the columns' ``entity`` / ``dimension`` (named by their own ``name`` or the
     column's, with the column as ``expr`` where the two differ, and a column's
@@ -1457,7 +1458,9 @@ def latest_spec_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
         if not isinstance(model, dict) or not isinstance(model.get("name"), str):
             continue
         semantic = model.get("semantic_model")
-        if not isinstance(semantic, dict) or semantic.get("enabled") is not True:
+        if isinstance(semantic, dict):
+            semantic = semantic.get("enabled", True)
+        if semantic is not True:
             continue
         metrics = [
             metric
@@ -1482,6 +1485,7 @@ def _latest_semantic_model(
     """One :func:`latest_spec_entries` semantic model, from its dbt model."""
 
     semantic = model["semantic_model"]
+    semantic = semantic if isinstance(semantic, dict) else {}
     entry: dict[str, Any] = {
         "name": semantic.get("name") or model["name"],
         "model": f"ref('{model['name']}')",
@@ -1513,7 +1517,7 @@ def _latest_semantic_model(
     measures = [
         _simple_metric_measure(metric)
         for metric in metrics
-        if str(metric.get("type", "")).lower() == "simple"
+        if _metric_type(metric) == "simple"
     ]
     elements = {"entities": entities, "dimensions": dimensions, "measures": measures}
     entry.update({key: items for key, items in elements.items() if items})
@@ -1585,6 +1589,15 @@ def physical_column(entry: Any) -> str | None:
     return column_reference(entry.get("expr"), entry.get("name"))
 
 
+def _metric_type(entry: dict[str, Any]) -> str:
+    """A metric's ``type``, lowercased. dbt's latest spec, which has no
+    ``type_params``, defaults it to ``simple``."""
+
+    if entry.get("type") is None and not isinstance(entry.get("type_params"), dict):
+        return "simple"
+    return str(entry.get("type", "")).lower()
+
+
 def metric_inputs(entry: dict[str, Any]) -> tuple[list[str], list[str]]:
     """The measures and metrics one metric definition draws from, by type.
 
@@ -1596,11 +1609,12 @@ def metric_inputs(entry: dict[str, Any]) -> tuple[list[str], list[str]]:
     so those are read where ``type_params`` is absent. There a cumulative
     metric reads an ``input_metric``, a derived one ``input_metrics``, a
     conversion one a ``base_metric`` and a ``conversion_metric``, all metrics;
-    and a simple metric with an ``agg`` draws from the measure of its own name
-    that :func:`latest_spec_entries` lists on its semantic model.
+    and a simple metric (the default type there) with an ``agg`` draws from the
+    measure of its own name that :func:`latest_spec_entries` lists on its
+    semantic model.
     """
 
-    metric_type = str(entry.get("type", "")).lower()
+    metric_type = _metric_type(entry)
     params = entry.get("type_params")
     latest = not isinstance(params, dict)
     params = entry if latest else params

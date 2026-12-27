@@ -1985,6 +1985,38 @@ def test_a_nested_simple_metric_is_no_measure_to_a_new_metric(
     assert "revenue" in envelope["errors"][0]
 
 
+def test_a_new_metric_can_read_a_nested_one(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A latest-spec metric is declared under its model (#1790), so a new
+    top-level metric that reads it is not refused as reading an unknown one."""
+
+    (dbt_project_dir / "models" / "staging" / "semantic.yml").write_text(
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [
+            {
+                "kind": "metric",
+                "path": "models/staging/extra.yml",
+                "content": "name: doubled\nlabel: Doubled\ntype: derived\n"
+                "type_params:\n  expr: revenue * 2\n"
+                "  metrics: [{name: revenue}]\n",
+            }
+        ],
+        "reads-nested.json",
+        mode="define",
+    )
+    assert rc == 0, envelope
+
+
 def test_a_delete_entry_is_a_name_and_no_content(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):
