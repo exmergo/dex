@@ -34,6 +34,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Mapping
 from dataclasses import replace
@@ -430,7 +431,7 @@ def _mode_for(target: Path) -> int:
     """The permission bits a write to ``target`` should leave."""
 
     try:
-        return target.stat().st_mode & 0o777
+        return stat.S_IMODE(target.stat().st_mode)
     except FileNotFoundError:
         umask = os.umask(0)
         os.umask(umask)
