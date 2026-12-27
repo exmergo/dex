@@ -18,8 +18,9 @@ an ``orchestration_yml`` edit (:mod:`.transform.orchestration_schedule_plan`).
 - ``freshness.max_lag``, business basis: a ``materialized_within`` policy
   warning at the lag, and no trigger of its own: ``downstream`` where a model
   below has one, else ``default_schedule`` with ``evidence: default``.
-- nothing declared, and a model below declares a trigger: ``downstream``.
-- nothing declared, and nothing below declares one: ``on_cron`` from
+- nothing declared, and a model below has a trigger, one from
+  ``default_schedule`` included: ``downstream``.
+- nothing declared, and no model below has a trigger: ``on_cron`` from
   ``default_schedule``, with ``evidence: default``.
 - a source with ``loaded_at_field``: ``observation``, with a ``probe``.
 - a source without one: no entry, and a note naming the cron its nearest
