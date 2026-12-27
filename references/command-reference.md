@@ -600,8 +600,9 @@ for a `semi_additive` one and `average` for a `non_additive` one, so `sum` is
 never written where adding means nothing. A column both reach gets one test
 whose list is the union, in the package's order; a measure with no
 additivity, any other unit, a column flagged as personal data
-(`pii_flagged`), or a column whose cached type is not numeric
-(`not_numeric`, #1670) gets none. A time column whose `freshness` declares a
+(`pii_flagged`), a column whose cached type is not numeric
+(`not_numeric`, #1670), or one whose numeric type Elementary does not list for
+the connector (`type_not_monitored`, #1689) gets none. A time column whose `freshness` declares a
 `deadline` (#1486) gets an `elementary.data_freshness_sla` on the model, with
 that `timestamp_column`, the deadline as `sla_time`, the `timezone`, and the
 declared `days` as `day_of_week` (Elementary's full day names); a `max_lag`

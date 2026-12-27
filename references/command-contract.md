@@ -2056,7 +2056,10 @@ default, or a filter or operator after it is refused. A key naming a location
   (`not_numeric`, #1670): the package's numeric monitors compute no metric
   on it, and its row names the cached type, the profile that typed it and
   the `explore profile` that would refresh it (`data_type`, `profile`,
-  `command`). A column the cache has not profiled is still written: its row
+  `command`). A numeric type that Elementary 0.26.1 does not list for the
+  connector (DuckDB `VARINT`, Snowflake `DECFLOAT`, ClickHouse 128-bit and
+  256-bit integers and `BFloat16`) gets none for the same reason, as
+  `type_not_monitored` (#1689), with the same row fields. A column the cache has not profiled is still written: its row
   carries the `explore profile` that would settle its type (`command`,
   `detail`) only where the type is unsettled, and the `profile` it has
   (`profile`) where a profile exists but carries no count. A
