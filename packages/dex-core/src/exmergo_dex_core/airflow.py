@@ -24,6 +24,7 @@ from .orchestration_schedule import (
     ScheduleFile,
     read_schedule,
 )
+from .transform.build import exact_node_selector
 from .transform.orchestration_edits import orchestration_surface, require_surface
 
 if TYPE_CHECKING:
@@ -181,11 +182,9 @@ def build_dags(
     try:
         nodes = json.loads(manifest.read_text(encoding="utf-8"))["nodes"]
         groups = _groups(schedule, nodes)
-        selectors = {
-            key: f"fqn:{'.'.join(nodes[key]['fqn'])}"
-            for selected in groups.values()
-            for key in selected
-        }
+        chosen = {key for selected in groups.values() for key in selected}
+        rendered = {key: f"fqn:{'.'.join(nodes[key]['fqn'])}" for key in chosen}
+        built = {key: exact_node_selector(nodes[key]) for key in chosen}
     except (
         OSError,
         json.JSONDecodeError,
@@ -242,10 +241,15 @@ def build_dags(
                     load_method=LoadMode.DBT_MANIFEST,
                     # The full name: a bare one also selects the folder or the
                     # package it names, and every version of a model.
-                    select=sorted(selectors[key] for key in selected),
+                    select=sorted(rendered[key] for key in selected),
                     test_behavior=TestBehavior.NONE,
                 ),
             )
+            # Cosmos matches a full name exactly when it renders, and dbt, when the
+            # task runs, also as the folder of that name.
+            for key in selected:
+                task = group.tasks_map[key]
+                task.models, task.select = None, built[key]
             # Cosmos draws the edges between selected nodes alone. Draw the ones
             # that pass through a node with no task of its own.
             for key, parents in selected.items():

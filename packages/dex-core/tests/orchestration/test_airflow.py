@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -53,10 +54,8 @@ def _repository(root: Path, dbt: str) -> None:
     )
 
 
-def _tasks(
-    root: Path, dbt: str, manifest_path: str | None = None
-) -> dict[tuple[str, str], dict[str, set[str]]]:
-    """Each DAG's tasks and what each waits for, as Airflow loads the module."""
+def _load(root: Path, dbt: str, manifest_path: str | None = None) -> list[Any]:
+    """The DAGs, as Airflow loads the module."""
 
     from airflow.dag_processing.dagbag import DagBag
 
@@ -76,13 +75,22 @@ globals().update(build_dags(
     )
     bag = DagBag(dag_folder=str(dags))
     assert not bag.import_errors
+    return list(bag.dags.values())
+
+
+def _tasks(
+    root: Path, dbt: str, manifest_path: str | None = None
+) -> dict[tuple[str, str], dict[str, set[str]]]:
+    """Each DAG's tasks and what each waits for."""
+
+    dags = _load(root, dbt, manifest_path)
     loaded = {
         (dag.timetable.expression, str(dag.timezone)): {
             task.task_id: task.upstream_task_ids for task in dag.tasks
         }
-        for dag in bag.dags.values()
+        for dag in dags
     }
-    assert len(loaded) == len(bag.dags)
+    assert len(loaded) == len(dags)
     return loaded
 
 
@@ -125,6 +133,31 @@ def test_a_named_manifest_outlives_a_newer_one_for_another_target(tmp_path: Path
     assert _tasks(tmp_path, dbt, "deploy/manifest.json") == SCHEDULED
 
 
+def _built(root: Path, dbt: str) -> dict[str, list[str]]:
+    """The models dbt builds for each task, from the flags the task runs with."""
+
+    project = root / "dbt"
+    ls = [dbt, "--quiet", "ls", "--profiles-dir", str(project), "--target", "prod"]
+    ls += ["--resource-type", "model", "--output", "name", "--select"]
+    selected = {}
+    for dag in _load(root, dbt):
+        for task in dag.tasks:
+            flags = task.add_global_flags()
+            assert "--models" not in flags
+            selected[task.task_id] = flags[flags.index("--select") + 1]
+    built = {}
+    for task_id, select in selected.items():
+        listed = subprocess.run(  # noqa: S603  (fixture dbt executable)
+            [*ls, select],
+            cwd=project,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        built[task_id] = sorted(listed.stdout.split())
+    return built
+
+
 def _entry(model: str, cron: str | None = None) -> str:
     if cron is None:
         return f"  - model: {model}\n    trigger: downstream\n"
@@ -140,11 +173,12 @@ def test_versions_snapshots_and_ephemeral_models_keep_their_edges(
 ):
     dbt = dbt_executable()
     _repository(tmp_path, dbt)
-    # `base` is also a folder: a bare selector would take everything in it.
+    # `base` is also a folder: dbt reads the model's name, full or bare, as every
+    # model in it too.
     _write(
         tmp_path / "dbt",
         {
-            "models/base/base.sql": "select 1 as id\n",
+            "models/base.sql": "select 1 as id\n",
             "models/base/unscheduled.sql": "select 1 as id\n",
             "models/shape.sql": (
                 "{{ config(materialized='ephemeral') }}\n"
@@ -194,4 +228,12 @@ def test_versions_snapshots_and_ephemeral_models_keep_their_edges(
             "models.base_run": set(),
             f"models.buyers_v{other}_run": base,
         },
+    }
+    # What a task runs is dbt's own selection, apart from which tasks there are.
+    assert _built(tmp_path, dbt) == {
+        "models.base_run": ["base"],
+        "models.from_shape_run": ["from_shape"],
+        "models.from_history_run": ["from_history"],
+        "models.buyers_v1_run": ["buyers.v1"],
+        "models.buyers_v2_run": ["buyers.v2"],
     }
