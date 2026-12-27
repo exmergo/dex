@@ -73,17 +73,53 @@ def test_rewrite_inherited_column_test_reaches_same_name_own_column():
     columns:
       - name: id
         tests:
-          - relationships:
-              to: ref('parent')
-              field: parent_id
+          - dbt_utils.unique_combination_of_columns:
+              combination_of_columns: [team_code]
     versions:
       - v: 1
         columns:
           - name: id
 """)
-    test_names = [n for n in names if n.name == "parent_id"]
+    test_names = [n for n in names if n.name == "team_code"]
     assert test_names
     assert all(n.versions == ["m.v1"] for n in test_names)
+
+
+@pytest.mark.parametrize(
+    ("shared_key", "shared_value", "own_key", "own_value", "expected"),
+    [
+        ("tests", "unique", "tests", ["not_null"], ["not_null"]),
+        ("tests", "unique", "data_tests", ["not_null"], ["not_null"]),
+        ("data_tests", ["unique"], "tests", "not_null", ["unique"]),
+        ("tests", ["unique"], "data_tests", "not_null", ["unique"]),
+    ],
+)
+def test_effective_entry_skips_non_list_column_tests(
+    shared_key, shared_value, own_key, own_value, expected
+):
+    from exmergo_dex_core.transform.drafting import read_declared
+
+    entry = {"name": "m", "columns": [{"name": "id", shared_key: shared_value}]}
+    item = {"v": 1, "columns": [{"name": "id", own_key: own_value}]}
+    columns = {c["name"]: c for c in mv.effective_entry(entry, item)["columns"]}
+    assert columns["id"].get("data_tests", columns["id"].get("tests")) == expected
+
+    yml = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: m\n"
+        "    columns:\n"
+        "      - name: id\n"
+        f"        {shared_key}: {json.dumps(shared_value)}\n"
+        "    versions:\n"
+        "      - v: 1\n"
+        "        columns:\n"
+        "          - name: id\n"
+        "            description: own\n"
+        f"            {own_key}: {json.dumps(own_value)}\n"
+    )
+    declared = read_declared({"models/m.yml": yml}, "m.v1")
+    assert declared["columns"]["id"] == {"description": "own"}
 
 
 TEAMS_YML = """\

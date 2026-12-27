@@ -459,6 +459,13 @@ def inherited_columns(
     ]
 
 
+def _column_tests(column: Mapping[str, Any]) -> list[Any]:
+    value = column.get("data_tests")
+    if value is None:
+        value = column.get("tests")
+    return value if isinstance(value, list) else []
+
+
 def effective_entry(
     entry: Mapping[str, Any], item: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -496,9 +503,9 @@ def effective_entry(
     for column in inherited_columns(entry, item) + own_columns(item):
         previous = columns.get(column["name"], {})
         resolved = copy.deepcopy(column)
-        inherited_tests = previous.get("data_tests", previous.get("tests")) or []
+        inherited_tests = _column_tests(previous)
         if inherited_tests:
-            own_tests = resolved.get("data_tests", resolved.get("tests")) or []
+            own_tests = _column_tests(resolved)
             resolved.pop("tests", None)
             resolved["data_tests"] = copy.deepcopy(inherited_tests) + own_tests
         columns[column["name"]] = resolved
