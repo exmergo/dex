@@ -1,0 +1,1 @@
+**`maintain coverage` and the incident adapter now read a `dbt retry`, and coverage no longer loses test statuses to a later `dbt seed` or `dbt run`.** A retry counts as a building command, and coverage reads the newest building run that holds a test result, naming the later runs it passed over in a note.

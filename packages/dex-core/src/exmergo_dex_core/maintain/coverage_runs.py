@@ -3,7 +3,7 @@
 A test that exists may never have run, may have been skipped, or may have
 failed last time, so an inventory of configuration alone reads "has a test" as
 "is protected". This reads the newest ``run_results.json`` a building dbt
-command left (``build``, ``test``, ``run``, ``seed``, ``snapshot``), in the
+command left (``build``, ``test``, ``run``, ``seed``, ``snapshot``, ``retry``), in the
 directories ``transform build`` writes and reads: the project's own target path
 and Dex's isolated ``<target-path>/dex/<dbt-version>/``, each with the ``cold/``
 directory a ``--cold-deps`` build writes beside it. A ``compile``, ``parse`` or
@@ -28,7 +28,7 @@ its id and status is read: no message, no compiled SQL, no failing rows.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -108,6 +108,18 @@ def current_tests(manifest: dict[str, Any]) -> set[str]:
     return ids
 
 
+def ran_tests(document: Mapping[str, Any]) -> bool:
+    """Whether a run holds a result for any test or unit test."""
+
+    results = document.get("results")
+    return any(
+        isinstance(row, Mapping)
+        and isinstance(row.get("unique_id"), str)
+        and row["unique_id"].strip().startswith(("test.", "unit_test."))
+        for row in (results if isinstance(results, list) else ())
+    )
+
+
 def last_run(
     project_dir: Path, manifest: dict[str, Any], *, now: datetime | None = None
 ) -> LastRun:
@@ -123,7 +135,11 @@ def last_run(
                 "test is not_run: nothing records that it ever ran"
             ]
         )
-    newest: BuildingRun = found[-1]
+    # A later run that ran no test (a `dbt seed`, a `dbt run`) holds no status,
+    # so the newest run that did is read, as the incident adapter does (#1468).
+    tested = [run for run in found if ran_tests(run.document)]
+    newest: BuildingRun = (tested or found)[-1]
+    passed_over = found[found.index(newest) + 1 :]
     invocation = newest.invocation_id
     run: dict[str, Any] = {
         "invocation_id": invocation,
@@ -189,6 +205,14 @@ def last_run(
         + (f", {age} second(s) before this read" if age is not None else "")
         + "; it describes that run only. A test it did not run is not_run"
     )
+    if passed_over:
+        commands = sorted({later.command for later in passed_over})
+        result.notes.append(
+            f"{len(passed_over)} later run(s) ({', '.join(commands)}) ran no "
+            "test, so they are not read: a run with no test result observes "
+            "nothing, and reading it would hide the statuses of the last run "
+            "that tested"
+        )
     if dropped:
         result.notes.append(
             f"{dropped} test result(s) in that run belong to tests the project "
