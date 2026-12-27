@@ -65,6 +65,28 @@ def test_column_test_versions_include_own_columns_but_honor_exclusion():
     assert mv.column_versions(entry, "id", tests=True) == ["m.v1", "m.v3"]
 
 
+@pytest.mark.parametrize(
+    ("tests", "expected"),
+    [
+        ({"data_tests": ["unique"]}, ["m.v1", "m.v3"]),
+        ({"tests": ["unique"]}, ["m.v1", "m.v3"]),
+        ({"data_tests": []}, ["m.v3"]),
+        ({}, ["m.v3"]),
+    ],
+)
+def test_a_top_level_entry_reaches_an_own_entry_only_through_its_tests(tests, expected):
+    entry = {
+        "name": "m",
+        "columns": [{"name": "id", **tests}, {"name": "x", "data_tests": ["unique"]}],
+        "versions": [
+            {"v": 1, "columns": [{"name": "id"}]},
+            {"v": 2, "columns": [{"include": "all", "exclude": ["id"]}]},
+            {"v": 3},
+        ],
+    }
+    assert mv.column_entry_versions(entry, "id") == expected
+
+
 def test_rewrite_inherited_column_test_reaches_same_name_own_column():
     from exmergo_dex_core.transform.rewrite import yaml_names
 

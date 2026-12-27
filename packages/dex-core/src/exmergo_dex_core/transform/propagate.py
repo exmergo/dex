@@ -686,12 +686,19 @@ def _version_has(
         for hit in index.references_to(column, "column")[0]
     ):
         return True
-    return any(
-        isinstance(declared, dict) and declared.get("name") == column
+    return column in _declared_columns(model, label)
+
+
+def _declared_columns(model: mv.VersionedModel, label: str) -> list[str]:
+    """The columns of the entry dbt builds version ``label`` from."""
+
+    return [
+        str(declared.get("name"))
         for variant, entry in mv.entry_variants(model.entry)
         if variant == label
         for declared in entry.get("columns") or []
-    )
+        if isinstance(declared, dict)
+    ]
 
 
 class _Builder:
@@ -1003,7 +1010,8 @@ class _Builder:
         reach, and each version it does reach stops inheriting it, declaring its
         own entry under the new name for a rename. The name in an ``include``
         or ``exclude`` list goes with that edit. A test the versions share is
-        refused, since dex cannot split one test into two.
+        refused, since dex cannot split one test into two, and so is a rename on
+        a version that runs the shared entry's tests beside its own entry (#2100).
         """
 
         if found.form in ("yaml_version_include", "yaml_version_exclude"):
@@ -1021,6 +1029,8 @@ class _Builder:
                 f"{what}s, or change the column on every version, and re-run"
             )
         for label in reached:
+            if self.new is not None:
+                self._refuse_second_entry(f"{path}:{line}", found, label, others)
             try:
                 spans = stop_inheriting_column(
                     content, found.owner, label, found.name, self.new
@@ -1039,6 +1049,29 @@ class _Builder:
             f"{', '.join(others)}, so it was kept; {', '.join(reached)} now "
             f"{'excludes' if len(reached) == 1 else 'exclude'} it and {verb}"
         )
+
+    def _refuse_second_entry(
+        self, where: str, found: Any, label: str, others: list[str]
+    ) -> None:
+        """Refuse a rename that would give version ``label`` a copy of the shared
+        entry beside an entry it already has under the old or the new name."""
+
+        model = self.index.versions[found.owner]
+        if label not in mv.column_versions(model.entry, found.name):
+            raise PropagationRefusedError(
+                f"{where}: '{label}' has its own entry for '{found.name}' and also "
+                f"runs the tests of the top-level one, which {', '.join(others)} "
+                "still uses. dex will not merge the two: exclude "
+                f"'{found.name}' from the columns '{label}' includes, write the "
+                "tests it needs in its own entry, and re-run"
+            )
+        new = self._respelled(found.name).casefold()
+        if any(name.casefold() == new for name in _declared_columns(model, label)):
+            raise PropagationRefusedError(
+                f"{where}: '{label}' already declares a column '{self.new}' beside "
+                f"'{found.name}', so renaming one would declare it twice. Merge the "
+                "two entries by hand, then re-run"
+            )
 
     def _seed_file(self, path: str, content: str) -> None:
         """A seed's header row, and never a row below it.

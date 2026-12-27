@@ -51,6 +51,7 @@ from ..yaml_spans import (
     block_end,
     indent_of,
     sequence_item_span,
+    with_leading_comments,
 )
 from .claims import CLAIM_KEY, without_claim
 
@@ -84,11 +85,12 @@ def splice(content: str, edits: list[tuple[int, int, str]]) -> str:
     """Replace each half-open ``[start, end)`` range with its text.
 
     Applied right to left so an earlier edit's offsets are never shifted by a
-    later one. Overlapping ranges are a caller bug rather than an input
-    condition, so they are asserted rather than reconciled.
+    later one, and an insertion lands ahead of a range that starts where it does.
+    Overlapping ranges are a caller bug rather than an input condition, so they
+    are asserted rather than reconciled.
     """
 
-    ordered = sorted(edits, key=lambda edit: edit[0], reverse=True)
+    ordered = sorted(edits, key=lambda edit: edit[:2], reverse=True)
     last_start = len(content) + 1
     out = content
     for start, end, text in ordered:
@@ -991,14 +993,16 @@ def _walk_versioned_entry(
     Mirrors ``ReferenceIndex._scan_versioned_entry``: a top-level column entry
     applies to every version that inherits it, a version's own entries and tests
     to that version, and a name in an ``include`` or ``exclude`` list to the
-    versions the top-level entry of that name reaches (#1126).
+    versions the top-level entry of that name reaches (#1126). A top-level entry
+    with tests also reaches the versions that run them beside an entry of their
+    own, since an edit to it moves those tests (#2100).
     """
 
     _walk_columns(
         fields,
         found,
         owner,
-        lambda c: mv.column_versions(parsed, c),
+        lambda c: mv.column_entry_versions(parsed, c),
         test_versions=lambda c: mv.column_versions(parsed, c, tests=True),
     )
     shared = mv.versions_inheriting_tests(parsed)
@@ -1026,7 +1030,7 @@ def _walk_versioned_entry(
                     kind="column",
                     span=_span(node),
                     owner=owner,
-                    versions=mv.column_versions(parsed, node.value),
+                    versions=mv.column_entry_versions(parsed, node.value),
                     version=label,
                 )
                 for node in _sequence(listed)
@@ -1374,7 +1378,7 @@ def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
                     found.extend(_column_blocks(content, fields, name))
                     continue
                 for block in _column_blocks(content, fields, name):
-                    block.versions = mv.column_versions(parsed, block.name)
+                    block.versions = mv.column_entry_versions(parsed, block.name)
                     found.append(block)
                 if not versions:
                     continue
@@ -1524,7 +1528,9 @@ def stop_inheriting_column(
     dash = _dash_indent(content, columns.value[0], where)
     element = _include_element(columns)
     if element is None:
-        first = content.rfind("\n", 0, columns.value[0].start_mark.index) + 1
+        first = with_leading_comments(
+            content, content.rfind("\n", 0, columns.value[0].start_mark.index) + 1
+        )
         edits.append(
             (first, first, dump_items([{"include": "all", "exclude": [column]}], dash))
         )
