@@ -869,6 +869,9 @@ class CostGate:
         self.settlement_notes: list[str] = []
         self._estimated = 0.0
         self._billed = 0.0
+        # Spend this command made outside the gate, ledgered by its caller (a
+        # dbt run under a watchdog, #1817): it caps what follows, never reported.
+        self._external = 0.0
         self._command_estimate: float | None = None
         # What this gate has itself appended to the ledger, netted. Subtracted
         # from every live reading so `session_spent` keeps meaning what it meant
@@ -878,6 +881,9 @@ class CostGate:
         # its own estimate.
         self._ledger_written = 0.0
         self._reserved = 0.0
+        # A settlement row whose ledger append failed: the amount is not in
+        # the ledger, so `settle` must keep the hold rather than release it.
+        self._settlement_failed = False
         self._settled = False
         self._reservation_id = uuid.uuid4().hex[:16]
         self._read_session_spent: Callable[[], float] = (
@@ -929,6 +935,24 @@ class CostGate:
         """
 
         return self._reservation_id
+
+    @property
+    def charged(self) -> float:
+        """What this command's statements have been charged so far, by
+        estimate, before any of them settled. A caller booking headroom for
+        work the gate cannot see (a dbt run under a watchdog, #1817) reads it
+        to book exactly what is left."""
+
+        return self._estimated
+
+    def account_external(self, spent: float) -> None:
+        """Count spend this command made outside the gate, which its caller
+        ledgers itself, against every later statement's cap: a dbt build's
+        seconds, before its verification phase runs (#1817). Not a settlement:
+        nothing is appended and :attr:`billed` does not move, so the caller's
+        own ledger row is the only record of it."""
+
+        self._external += max(float(spent), 0.0)
 
     @property
     def billed(self) -> float:
@@ -1571,11 +1595,12 @@ class CostGate:
         """
 
         ceiling = self.effective_ceiling()
-        remaining = None if ceiling is None else ceiling - self._billed - reserve
+        spent = self._billed + self._external
+        remaining = None if ceiling is None else ceiling - spent - reserve
         if remaining is not None and remaining < 1:
             return 0
         if self._reserved:
-            booked = self._reserved - self._billed
+            booked = self._reserved - spent
             if reserve_in_booking:
                 booked -= reserve
             remaining = booked if remaining is None else min(remaining, booked)
@@ -1651,18 +1676,29 @@ class CostGate:
         without one recorded no estimate at all. Every statement of one command
         carries the same figure and the same ``reservation_id``, which is what
         :func:`settled_ratios` groups on so six statements read as one command.
+
+        The running total moves only after the row is written. If the append
+        raises, the amount is not counted as billed here and the failure is
+        remembered so :meth:`settle` keeps the reservation standing instead of
+        releasing a hold whose settlement never reached the ledger.
         """
 
+        try:
+            self._append(
+                "settlement",
+                billed,
+                estimate=self._command_estimate,
+                job_id=job_id,
+                statement_sha256=hashlib.sha256(statement.encode("utf-8")).hexdigest()[
+                    :16
+                ]
+                if statement
+                else None,
+            )
+        except Exception:
+            self._settlement_failed = True
+            raise
         self._billed += billed
-        self._append(
-            "settlement",
-            billed,
-            estimate=self._command_estimate,
-            job_id=job_id,
-            statement_sha256=hashlib.sha256(statement.encode("utf-8")).hexdigest()[:16]
-            if statement
-            else None,
-        )
 
     def record_claim(self, claim: dict) -> None:
         """Ledger what this command claimed of a warehouse's resume cycle, as a
@@ -1716,6 +1752,13 @@ class CostGate:
         because the overhead is only knowable once the last statement is done.
         It runs outside the admission section, since it may ask the warehouse a
         question, and the release runs even when it fails.
+
+        **A settlement row whose append failed keeps the hold.** Releasing it
+        would remove the reservation from the ledger while the command's failed
+        settlement was never written, so the day's total could read as though
+        the stopped job (or any unrecorded statement) cost nothing. Leaving the
+        reservation standing is the same safe direction as a killed process:
+        the estimate stays held until the UTC rollover.
         """
 
         if self._settled:
@@ -1734,7 +1777,7 @@ class CostGate:
             # same amount, so the difference between them, which is what
             # `session_spent` holds, does not move.
             with self._admission(strict=False):
-                if self._reserved:
+                if self._reserved and not self._settlement_failed:
                     self._append("release", -self._reserved)
                     self._reserved = 0.0
 

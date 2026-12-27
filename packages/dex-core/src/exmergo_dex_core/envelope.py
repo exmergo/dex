@@ -587,6 +587,13 @@ def error_for(
     can reach, the CLI's catch-all included, and absent from every other one.
     """
 
+    if getattr(exc, "reason_code", None) and hasattr(exc, "hook"):
+        kwargs["data"] = {
+            **(kwargs.get("data") or {}),
+            "reason_code": exc.reason_code,
+            "node": exc.node,
+            "hook": exc.hook,
+        }
     stage = stage_for(exc)
     if stage is not None:
         kwargs["data"] = {**(kwargs.get("data") or {}), "stage": stage.value}

@@ -156,6 +156,10 @@ _DEX_CONFIG_AUTHORITY_KEYS = (
     "semantic",
 )
 
+#: The keys under ``maintain:`` that decide which findings dex reports as open.
+#: The block's other key tunes a detector, so the block as a whole is no signal.
+_DEX_MAINTAIN_AUTHORITY_KEYS = ("acknowledged_findings", "acknowledged_tolerance")
+
 #: Config keys that schedule execution, and the class each implies. Both the
 #: hyphenated dbt spelling and the underscored jinja spelling appear in real
 #: projects, and a leading `+` is how dbt_project.yml writes a config key.
@@ -434,6 +438,13 @@ def _document_signals(document: Any, signals: list[ArtifactSignal]) -> None:
         for key in _DEX_CONFIG_AUTHORITY_KEYS
         if key in document
     )
+    maintain = document.get("maintain")
+    if isinstance(maintain, dict):
+        signals.extend(
+            ArtifactSignal(signal="dex_config", where=f"maintain.{key}", detail=key)
+            for key in _DEX_MAINTAIN_AUTHORITY_KEYS
+            if key in maintain
+        )
 
 
 def _is_component_file(document: Any) -> bool:

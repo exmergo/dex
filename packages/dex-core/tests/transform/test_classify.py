@@ -471,6 +471,22 @@ def test_dex_guard_and_budget_keys_bear_authority():
     ]
 
 
+def test_the_findings_a_config_accepts_bear_authority_and_its_tuning_does_not():
+    path = ".dex/config.yml"
+    accepted = classify_content(
+        "maintain:\n  grain_min_rows: 5\n  acknowledged_tolerance: 0.5\n"
+        "  acknowledged_findings: []\n",
+        path=path,
+    )
+    assert accepted.artifact_class is ArtifactClass.AUTHORITY_BEARING
+    assert _signals(accepted) == [
+        ("dex_config", "acknowledged_findings"),
+        ("dex_config", "acknowledged_tolerance"),
+    ]
+    tuned = classify_content("maintain:\n  grain_min_rows: 5\n", path=path)
+    assert _signals(tuned) == []
+
+
 def test_an_env_var_read_in_yaml_is_not_declarative_and_names_the_variable():
     """dbt renders jinja in YAML, so this copies the agent's environment into
     the manifest, the docs, and with persist_docs the warehouse's comments."""

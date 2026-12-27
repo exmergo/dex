@@ -539,6 +539,11 @@ def refuse_orchestration_in_dbt_paths(
             )
 
 
+#: The base of an edit written against no file (#1825): planning refuses it
+#: where the file exists by then, as a changed base is refused.
+ABSENT_BASE = "absent"
+
+
 def plan(
     intent: str,
     edits: list[PlanEdit],
@@ -554,12 +559,16 @@ def plan(
     dialect: str | None = None,
     compiled_models: Any = None,
     orchestration: Any = None,
+    orchestration_record: dict[str, Any] | None = None,
 ) -> tuple[TransformPlan, list[dict[str, Any]], list[str]]:
     """Validate agent-authored edits and store them as a plan. Writes no source file.
 
     ``orchestration`` is the orchestration project an ``orchestration_yml`` edit
     may write into (:class:`~.orchestration_edits.OrchestrationSurface`), or
     ``None`` where orchestration is off, which refuses such an edit.
+    ``orchestration_record`` is the schedule derivation the plan records, for
+    the next plan's reference (#1723), stored in the same write as the plan
+    (#1825), so a plan is never stored without it.
 
     Returns the plan, the reviewable diffs against the current project, and any
     validation warnings. Each edit is pinned to the sha256 of the file it would
@@ -760,6 +769,24 @@ def plan(
                     f"nothing to delete at '{edit.path}': the orchestration "
                     "project has no such file"
                 )
+            # An edit written against a file (the payload's base_sha256, over
+            # its bytes) is refused once that file has changed, its line
+            # endings included: the edit repeats the whole file, so planning
+            # it would revert the change unannounced.
+            # A derived schedule is written against the file as the derivation
+            # read it, an absent one included (#1825).
+            base = edit.old_content_hash
+            if base is not None and (
+                found is not None
+                if base == ABSENT_BASE
+                else (found is None or base != _raw_sha256(orchestration, edit.path))
+            ):
+                raise PlanError(
+                    f"{edit.path} has changed since this edit was written against "
+                    "it (base_sha256, or the schedule derivation that read it): "
+                    "produce the edit again from the file as it is now, or plan "
+                    "again"
+                )
             pinned.append(
                 edit.model_copy(
                     update={"old_content_hash": found.sha256 if found else None}
@@ -937,6 +964,7 @@ def plan(
         project_dir=rel_project,
         edit_target=edit_target,
         edits=pinned,
+        orchestration=orchestration_record,
     )
     store.save_plan(new_plan)
     return new_plan, diffs, warnings
@@ -979,6 +1007,11 @@ def apply(
     stored = store.load_plan(plan_id)
     project = Path(repo_root) / stored.project_dir
     preimages = _model_preimages(stored, project)
+    # The schedule as it read before the plan, so a build through Dagster
+    # reads which entries the plan added or changed (#1726).
+    from .orchestration_build import schedule_preimages
+
+    preimages.update(schedule_preimages(stored.edits, Path(repo_root)))
     if (
         stored.edit_target == "project"
         and any(e.kind is EditKind.ORCHESTRATION_YML for e in stored.edits)
@@ -1075,6 +1108,18 @@ def apply(
             stored.baseline_sources = preimages
         store.save_plan(stored)
     return result
+
+
+def _raw_sha256(surface: Any, rel_path: str) -> str | None:
+    """The sha256 of ``rel_path``'s bytes as they are on disk, line endings
+    included, which a base written against the raw file is held to."""
+
+    import hashlib
+
+    try:
+        return hashlib.sha256(surface.contained(rel_path).read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def _model_preimages(stored: TransformPlan, project: Path) -> dict[str, str]:

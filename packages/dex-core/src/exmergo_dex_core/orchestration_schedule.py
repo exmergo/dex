@@ -26,6 +26,10 @@ A file looks like::
       - model: stg_orders
         trigger: downstream
         evidence: {kind: consumer}
+      - model: fct_events
+        trigger: downstream
+        partitions: {grain: day, start: "2026-01-01", column: occurred_at}
+        evidence: {kind: consumer}
       - source: shop.shipments
         trigger: observation
         probe: {rung: metadata, column: loaded_at}
@@ -41,6 +45,13 @@ version of a versioned model by its label (``dim_customers.v2``); a source as
 ``<source name>.<table name>``. ``tz`` is the entry's one zone, used for its
 trigger and its freshness policy alike, so a freshness block carries none.
 
+``partitions`` (#1738) says a model is built in UTC time partitions of
+``grain`` (``day`` or ``hour``) from ``start`` (a day), cut on its time
+``column``: the component builds it as its own partitioned assets, backfilled
+in a single run, and passes each run's window to dbt as ``min_date`` and
+``max_date``. Whether the model is incremental is the component's to check
+against the manifest.
+
 Only structure refuses here: whether a trigger reaches its window is judged at
 plan and verify. What the reader refuses it names by entry (or by line, before
 the YAML is read), as a :class:`ScheduleFileError`.
@@ -52,6 +63,7 @@ import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -63,11 +75,13 @@ from .semantic_declarations import lag_seconds, valid_timezone
 
 __all__ = [
     "FRESHNESS_KINDS",
+    "PARTITION_GRAINS",
     "SCHEDULE_FILE",
     "SCHEDULE_VERSION",
     "TRIGGERS",
     "Freshness",
     "Job",
+    "Partitions",
     "Probe",
     "ScheduleEntry",
     "ScheduleFile",
@@ -78,6 +92,12 @@ __all__ = [
 
 #: The file's name in the orchestration project.
 SCHEDULE_FILE = "dex_schedule.yml"
+
+#: The shipped dbt macro a partitioned run reads whether its models' relations
+#: exist through, with `dbt run-operation`, before dbt builds (#1740). The plan
+#: that writes a `partitions` entry writes it into the project's macro paths
+#: where the project defines none.
+RELATIONS_MACRO = "dex_relations_exist"
 
 #: The one version this release reads.
 SCHEDULE_VERSION = 1
@@ -91,6 +111,9 @@ _SOURCE_TRIGGERS = ("observation", "none")
 #: How freshness is stated: by a deadline (Dagster's ``FreshnessPolicy.cron``)
 #: or within a window (``FreshnessPolicy.time_window``).
 FRESHNESS_KINDS = ("materialized_by", "materialized_within")
+
+#: How a partitioned model is cut in time (#1738), in UTC.
+PARTITION_GRAINS = ("day", "hour")
 
 #: How an observed source is probed, cheapest first.
 PROBE_RUNGS = ("metadata", "pruned", "scan")
@@ -119,6 +142,11 @@ _FRESHNESS_KEYS = {
     "materialized_within": ("kind", "fail_window", "warn_window", "margin"),
 }
 _PROBE_KEYS = ("rung", "column")
+_PARTITIONS_KEYS = ("grain", "start", "column")
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+#: A column's name as a declaration accepts one (a quoted output such as
+#: "event time" included): metadata, never interpolated into SQL here.
+_COLUMN = re.compile(r"[^\x00-\x1f\x7f]+")
 _EVIDENCE_KEYS = ("kind", "field", "basis")
 _JOB_KEYS = ("name", "cron", "tz", "select")
 
@@ -141,6 +169,16 @@ class Freshness:
     fail_window: int | None = None
     warn_window: int | None = None
     margin: int | None = None
+
+
+@dataclass(frozen=True)
+class Partitions:
+    """How a model is cut in time (#1738): one UTC ``day`` or ``hour`` per
+    partition from ``start`` (``YYYY-MM-DD``), read on ``column``."""
+
+    grain: str
+    start: str
+    column: str | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +209,7 @@ class ScheduleEntry:
     not_carried: tuple[str, ...]
     line: int
     text: str
+    partitions: Partitions | None = None
 
     @property
     def label(self) -> str:
@@ -181,14 +220,17 @@ class ScheduleEntry:
 
 @dataclass(frozen=True)
 class Job:
-    """A scheduled job the file names. Read and checked here; what runs it
-    arrives with the scheduled-checks job (#1725)."""
+    """A scheduled job the file names (#1725): the Dex component builds a job of
+    the held-out checks its ``select`` reaches
+    (:mod:`exmergo_dex_core.check_cadence`) and a schedule on its ``cron`` in its
+    ``tz``. ``line`` is where the file writes it."""
 
     name: str
     cron: str
     tz: str
     select: str
     text: str
+    line: int = 0
 
 
 @dataclass(frozen=True)
@@ -258,8 +300,16 @@ def read_schedule(path: Path | str) -> ScheduleFile:
     return load_schedule(text)
 
 
-def load_schedule(text: str) -> ScheduleFile:
-    """Check ``text`` as a version 1 schedule file and return what it holds."""
+def load_schedule(text: str, *, recorded: bool = False) -> ScheduleFile:
+    """Check ``text`` as a version 1 schedule file and return what it holds.
+
+    ``recorded`` reads a derivation an applied plan recorded, as history: a
+    cron this version refuses (an equal-ended range, #1960) is kept as
+    written instead of refusing the whole record, so what Dex last wrote
+    stays named and a hand removal beside it still stands. Only the cron
+    values are read that way, and only to name what was written: a recorded
+    schedule is never applied, and the same text as a live file is refused.
+    """
 
     _refuse_templates(text)
     try:
@@ -272,6 +322,13 @@ def load_schedule(text: str) -> ScheduleFile:
         where = f"line {mark.line + 1}: " if mark is not None else ""
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: {where}not YAML a schedule can be read from"
+        ) from None
+    except ValueError:
+        # A scalar YAML resolves and cannot construct, such as the date
+        # 2026-02-30, raises before the schedule's own checks read it.
+        raise ScheduleFileError(
+            f"{SCHEDULE_FILE}: a value is not one YAML can construct (a date "
+            "that does not exist, for one)"
         ) from None
     if not isinstance(document, dict):
         raise ScheduleFileError(
@@ -292,8 +349,10 @@ def load_schedule(text: str) -> ScheduleFile:
     # refused as the version it is.
     _refuse_unknown(document, _TOP_KEYS, "the file")
     lines = text.splitlines(keepends=True)
-    entries = _entries(document.get("entries"), _items(root, "entries"), lines)
-    jobs = _jobs(document.get("jobs"), _items(root, "jobs"), lines)
+    entries = _entries(
+        document.get("entries"), _items(root, "entries"), lines, recorded=recorded
+    )
+    jobs = _jobs(document.get("jobs"), _items(root, "jobs"), lines, recorded=recorded)
     return ScheduleFile(
         version=version,
         entries=entries,
@@ -371,7 +430,7 @@ def _refuse_unknown(found: Mapping[str, Any], known: Sequence[str], where: str) 
 
 
 def _entries(
-    raw: Any, nodes: list[yaml.Node], lines: Sequence[str]
+    raw: Any, nodes: list[yaml.Node], lines: Sequence[str], *, recorded: bool = False
 ) -> tuple[ScheduleEntry, ...]:
     if raw is None:
         return ()
@@ -382,7 +441,7 @@ def _entries(
     for index, item in enumerate(raw):
         node = nodes[index] if index < len(nodes) else None
         line, text = _as_written(node, lines)
-        entry = _entry(item, index, line, text)
+        entry = _entry(item, index, line, text, recorded=recorded)
         identity = (entry.kind, entry.name)
         if identity in seen:
             raise ScheduleFileError(
@@ -394,7 +453,9 @@ def _entries(
     return tuple(found)
 
 
-def _entry(item: Any, index: int, line: int, text: str) -> ScheduleEntry:
+def _entry(
+    item: Any, index: int, line: int, text: str, *, recorded: bool = False
+) -> ScheduleEntry:
     where = f"entry {index + 1} (line {line})"
     if not isinstance(item, dict):
         raise ScheduleFileError(f"{SCHEDULE_FILE}: {where} is not a mapping")
@@ -442,7 +503,7 @@ def _entry(item: Any, index: int, line: int, text: str) -> ScheduleEntry:
                 f"{SCHEDULE_FILE}: {label}: on_cron needs a tz, the zone its cron "
                 "and its freshness policy are read in"
             )
-        cron = _cron(label, "cron", cron)
+        cron = _cron(label, "cron", cron, recorded=recorded)
     elif cron is not None:
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: {label}: a cron belongs to trigger on_cron only, and "
@@ -467,12 +528,13 @@ def _entry(item: Any, index: int, line: int, text: str) -> ScheduleEntry:
             "component defines no asset for a dbt source, so no policy would be "
             "applied to it"
         )
-    freshness = _freshness(label, item.get("freshness"), tz)
-    if item.get("partitions") is not None:
+    freshness = _freshness(label, item.get("freshness"), tz, recorded=recorded)
+    if kind == "source" and item.get("partitions") is not None:
         raise ScheduleFileError(
-            f"{SCHEDULE_FILE}: {label}: partitions are not applied in this release; "
-            "leave `partitions` out or null"
+            f"{SCHEDULE_FILE}: {label}: a source entry takes no partitions; only a "
+            "model is built in partitions"
         )
+    partitions = _partitions(label, item.get("partitions"))
     probe = _probe(label, item.get("probe"))
     if trigger == "observation" and probe is None:
         raise ScheduleFileError(
@@ -495,10 +557,57 @@ def _entry(item: Any, index: int, line: int, text: str) -> ScheduleEntry:
         not_carried=_not_carried(label, item.get("not_carried")),
         line=line,
         text=text,
+        partitions=partitions,
     )
 
 
-def _cron(label: str, setting: str, value: Any) -> str:
+def _partitions(label: str, raw: Any) -> Partitions | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ScheduleFileError(
+            f"{SCHEDULE_FILE}: {label}: `partitions` is a mapping "
+            "(`partitions: {grain: day, start: '2026-01-01'}`)"
+        )
+    _refuse_unknown(raw, _PARTITIONS_KEYS, f"{label}'s partitions")
+    grain = raw.get("grain")
+    if grain not in PARTITION_GRAINS:
+        raise ScheduleFileError(
+            f"{SCHEDULE_FILE}: {label}: partitions grain {_named(grain)} is not one "
+            f"this version reads ({', '.join(PARTITION_GRAINS)})"
+        )
+    start = raw.get("start")
+    if isinstance(start, date) and not isinstance(start, datetime):
+        # YAML reads an unquoted 2026-01-01 as a date.
+        start = start.isoformat()
+    if not isinstance(start, str) or not _DAY.fullmatch(start):
+        raise ScheduleFileError(
+            f"{SCHEDULE_FILE}: {label}: partitions start is a day, written YYYY-MM-DD"
+        )
+    try:
+        date.fromisoformat(start)
+    except ValueError:
+        raise ScheduleFileError(
+            f"{SCHEDULE_FILE}: {label}: partitions start {_named(start)} is not a "
+            "calendar day"
+        ) from None
+    column = raw.get("column")
+    if column is not None and (
+        not isinstance(column, str)
+        or not column.strip()
+        or not _COLUMN.fullmatch(column)
+    ):
+        raise ScheduleFileError(
+            f"{SCHEDULE_FILE}: {label}: partitions column is a column's name"
+        )
+    return Partitions(grain=grain, start=start, column=column)
+
+
+def _cron(label: str, setting: str, value: Any, *, recorded: bool = False) -> str:
+    if recorded and isinstance(value, str):
+        # As written, spacing set aside: the record names what Dex wrote,
+        # and a cron a newer reader refuses must not unname the rest.
+        return " ".join(value.split())
     try:
         return valid_cron(setting, value)
     except ValueError as error:
@@ -512,11 +621,15 @@ def _tz(label: str, setting: str, value: Any) -> str:
             f"written as text, not {_named(value)}"
         )
     try:
-        return valid_timezone(value)
+        tz = valid_timezone(value)
     except ValueError as error:
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: {label}: {setting}: {error}"
         ) from None
+    listed = _listed_zone_problem(tz)
+    if listed is not None:
+        raise ScheduleFileError(f"{SCHEDULE_FILE}: {label}: {setting}: {listed}")
+    return tz
 
 
 def _duration(label: str, setting: str, value: Any) -> int:
@@ -546,7 +659,9 @@ def _has_tz(value: Mapping[str, Any]) -> bool:
     return any(key in ("tz", "timezone") for key in value)
 
 
-def _freshness(label: str, raw: Any, tz: str | None) -> Freshness | None:
+def _freshness(
+    label: str, raw: Any, tz: str | None, *, recorded: bool = False
+) -> Freshness | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -579,7 +694,12 @@ def _freshness(label: str, raw: Any, tz: str | None) -> Freshness | None:
             )
         return Freshness(
             kind=kind,
-            deadline_cron=_cron(label, "freshness.deadline_cron", raw["deadline_cron"]),
+            deadline_cron=_cron(
+                label,
+                "freshness.deadline_cron",
+                raw["deadline_cron"],
+                recorded=recorded,
+            ),
             lower_bound_delta=_duration(
                 label, "freshness.lower_bound_delta", raw["lower_bound_delta"]
             ),
@@ -669,13 +789,16 @@ def _not_carried(label: str, raw: Any) -> tuple[str, ...]:
     return tuple(raw)
 
 
-def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, ...]:
+def _jobs(
+    raw: Any, nodes: list[yaml.Node], lines: Sequence[str], *, recorded: bool = False
+) -> tuple[Job, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, list):
         raise ScheduleFileError(f"{SCHEDULE_FILE}: `jobs` is a list of jobs")
     found: list[Job] = []
     names: set[str] = set()
+    exact: set[str] = set()
     for index, item in enumerate(raw):
         node = nodes[index] if index < len(nodes) else None
         line, text = _as_written(node, lines)
@@ -689,9 +812,21 @@ def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, 
             )
         label = f"job {name}"
         _refuse_unknown(item, _JOB_KEYS, label)
-        if name in names:
-            raise ScheduleFileError(f"{SCHEDULE_FILE}: {label} is named twice")
-        names.add(name)
+        if name.startswith("__"):
+            # Dagster's own jobs (its implicit `__ASSET_JOB`) take this prefix.
+            raise ScheduleFileError(
+                f"{SCHEDULE_FILE}: {label}: a name beginning with '__' is one "
+                "Dagster reserves for its own jobs"
+            )
+        if name.casefold() in names:
+            # Case alone does not tell two jobs apart to a reader, or to a
+            # file system that folds case.
+            raise ScheduleFileError(
+                f"{SCHEDULE_FILE}: {label} is named twice"
+                + ("" if name in exact else ", differing only by case")
+            )
+        names.add(name.casefold())
+        exact.add(name)
         for key in ("cron", "tz", "select"):
             if item.get(key) is None:
                 raise ScheduleFileError(f"{SCHEDULE_FILE}: {label} needs a {key}")
@@ -699,13 +834,39 @@ def _jobs(raw: Any, nodes: list[yaml.Node], lines: Sequence[str]) -> tuple[Job, 
             raise ScheduleFileError(
                 f"{SCHEDULE_FILE}: {label}: `select` is a dbt selection, as text"
             )
+        if not item["select"].strip():
+            # An empty selection is no selection: dbt would read it as every
+            # node.
+            raise ScheduleFileError(
+                f"{SCHEDULE_FILE}: {label}: `select` is empty; name what the job "
+                "runs (for example 'tag:dex_scheduled')"
+            )
+        cron = _cron(label, "cron", item["cron"], recorded=recorded)
+        from .check_cadence import impossible_day
+
+        never = None if recorded else impossible_day(cron)
+        if never is not None:
+            raise ScheduleFileError(f"{SCHEDULE_FILE}: {label}: cron {never}")
+        tz = _tz(label, "tz", item["tz"])
         found.append(
             Job(
                 name=name,
-                cron=_cron(label, "cron", item["cron"]),
-                tz=_tz(label, "tz", item["tz"]),
+                cron=cron,
+                tz=tz,
                 select=item["select"],
                 text=text,
+                line=line,
             )
         )
     return tuple(found)
+
+
+def _listed_zone_problem(tz: str) -> str | None:
+    """Why an entry's zone is not written as the IANA database lists it, or
+    ``None``: ``europe/rome`` names a zone on a disk that folds case and none on
+    one that does not, so a schedule would run on one host and refuse on
+    another. Model entries and jobs are held to the same spelling."""
+
+    from .orchestration_derivation import zone_problem
+
+    return zone_problem(tz)

@@ -1,8 +1,10 @@
 # ruff: noqa: S608
-"""dbt under `connector: motherduck` (#822): every command that authors, builds
-or reads the dev target runs on the local mirror `dex mirror` writes, never on
-MotherDuck. A local DuckDB file stands in for `md:<database>`, so nothing here
-needs a network or a token that works.
+"""dbt under `connector: motherduck` (#1816): dbt builds on MotherDuck, in
+`motherduck.dev`, and every `transform` and `semantic` command, and every read
+of the dev target, runs there. The local mirror `dex mirror` writes serves only
+the `explore` and `maintain` reads `motherduck.read_from: mirror` sends to it. A
+local DuckDB file stands in for `md:<database>`, so nothing here needs a network
+or a token that works.
 """
 
 from __future__ import annotations
@@ -54,6 +56,17 @@ def _repo(tmp_path: Path, extra: str = "") -> Path:
     return repo
 
 
+def _read_from(repo: Path, where: str) -> None:
+    """Point `motherduck.read_from` at ``where`` in the repo's config."""
+
+    config = repo / ".dex" / "config.yml"
+    text = config.read_text(encoding="utf-8")
+    text = text.replace("  read_from: mirror\n", "").replace(
+        "  schemas: [shop]\n", f"  schemas: [shop]\n  read_from: {where}\n"
+    )
+    config.write_text(text, encoding="utf-8")
+
+
 class _Live:
     """Stands in for MotherDuck and counts every connection opened to it."""
 
@@ -101,17 +114,21 @@ def _config(read_from: str = "live") -> DexConfig:
 @pytest.mark.parametrize(
     "group, subcommand, target_dev, read_from, expected",
     [
-        ("transform", "build", False, "live", True),
-        ("transform", "plan", False, "live", True),
-        ("transform", "references", False, "live", True),
-        ("transform", "init", False, "live", False),
+        ("transform", "build", False, "live", False),
+        ("transform", "build", True, "mirror", False),
+        ("transform", "plan", False, "mirror", False),
+        ("transform", "references", False, "live", False),
         ("transform", "init", False, "mirror", False),
-        ("semantic", "plan", False, "live", True),
+        ("semantic", "plan", False, "mirror", False),
+        ("semantic", "define", False, "live", False),
+        ("explore", "semantic", False, "live", False),
+        ("explore", "semantic", True, "mirror", False),
         ("explore", "profile", False, "live", False),
-        ("explore", "profile", True, "live", True),
+        ("explore", "profile", True, "live", False),
+        ("explore", "profile", True, "mirror", False),
         ("explore", "query", False, "mirror", True),
         ("maintain", "verify", False, "live", False),
-        ("maintain", "verify", True, "live", True),
+        ("maintain", "verify", True, "mirror", False),
         ("maintain", "check", False, "mirror", True),
         ("connect", "test", False, "mirror", False),
         ("mirror", None, False, "mirror", False),
@@ -135,7 +152,7 @@ def test_no_other_connector_is_ever_served_from_a_mirror():
             "motherduck": {"database": DATABASE, "read_from": "mirror"},
         }
     )
-    assert not connect.served_from_mirror(config, "transform", "build")
+    assert not connect.served_from_mirror(config, "explore", "profile")
 
 
 def test_the_view_is_duckdb_on_the_mirror_and_keeps_the_motherduck_block():
@@ -155,44 +172,42 @@ def test_read_from_takes_live_or_mirror_only():
 
 
 def test_a_missing_mirror_is_refused_naming_dex_mirror(tmp_path, monkeypatch, capsys):
-    repo = _repo(tmp_path)
+    repo = _repo(tmp_path, extra="  read_from: mirror\n")
     monkeypatch.chdir(repo)
     monkeypatch.setenv("MOTHERDUCK_TOKEN", "not-a-real-token")
-    out = _cli(capsys, "transform", "build", "--target", "dev")
+    out = _cli(capsys, "explore", "profile", "shop.orders")
     assert out["status"] == "error"
     assert "dex mirror" in json.dumps(out["errors"])
     assert not (repo / MIRROR).exists()
-    out = _cli(capsys, "explore", "inventory", "--target", "dev")
-    # A flag the command does not take is argparse's to refuse, not ours.
-    assert out["status"] == "error"
 
 
-def test_repository_only_commands_need_no_mirror(tmp_path, monkeypatch, capsys):
-    repo = _repo(tmp_path)
+def test_transform_needs_no_mirror(tmp_path, monkeypatch, capsys):
+    repo = _repo(tmp_path, extra="  read_from: mirror\n")
     monkeypatch.chdir(repo)
     out = _cli(capsys, "transform", "plans")
     assert out["status"] == "ok", out["errors"]
+    assert out["connection"]["connector"] == "motherduck"
+    assert not (repo / MIRROR).exists()
 
 
 def test_scope_is_refused_by_name_on_a_mirror_served_command(project, capsys):
-    out = _cli(capsys, "transform", "plans", "--scope", "shop")
+    repo, _live = project
+    _read_from(repo, "mirror")
+    out = _cli(capsys, "explore", "profile", "shop.orders", "--scope", "shop")
     assert out["status"] == "error"
     assert "--scope does not apply" in json.dumps(out["errors"])
 
 
-def test_dbt_commands_never_open_motherduck(project, capsys):
-    _repo_dir, live = project
+def test_target_dev_reads_motherduck_even_under_read_from_mirror(project, capsys):
+    """dbt builds on MotherDuck, so the mirror never holds the dev schema."""
+
+    repo, live = project
+    _read_from(repo, "mirror")
     before = live.opened
-    out = _cli(capsys, "explore", "inventory", "--target", "dev")
-    assert out["status"] == "error"  # inventory takes no --target
     out = _cli(capsys, "explore", "profile", "shop.orders", "--target", "dev")
-    assert out["status"] == "ok", out["errors"]
-    assert out["connection"]["connector"] == "duckdb"
-    assert out["connection"]["target"]["mirror_of"] == DATABASE
-    assert out["connection"]["target"]["path"].endswith(f"{DATABASE}.duckdb")
-    assert out["connection"]["source"] == ".dex/config.yml"
-    assert out["cost"]["paradigm"] == "free_local"
-    assert live.opened == before
+    assert out["connection"]["connector"] == "motherduck", out
+    assert out["cost"]["paradigm"] != "free_local"
+    assert live.opened > before
 
 
 def test_read_from_mirror_sends_explore_to_the_mirror(tmp_path, monkeypatch, capsys):
@@ -211,6 +226,31 @@ def test_read_from_mirror_sends_explore_to_the_mirror(tmp_path, monkeypatch, cap
     assert caps["connection"]["connector"] == "motherduck" and live.opened == 1
 
 
+def test_a_dev_build_is_read_with_target_dev_and_refused_without(
+    tmp_path, monkeypatch, capsys
+):
+    """What dbt built into `motherduck.dev` is read live, priced, for the one
+    command that says `--target dev`; any other read names the flag."""
+
+    source = _source(tmp_path / "source")
+    connection = duckdb.connect(str(source))
+    connection.execute("CREATE SCHEMA dbt_dev")
+    connection.execute("CREATE TABLE dbt_dev.stg_orders AS SELECT * FROM shop.orders")
+    connection.close()
+    repo = _repo(tmp_path, extra="  dev: dbt_dev\n")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MOTHERDUCK_TOKEN", "not-a-real-token")
+    monkeypatch.setattr(md_adapter, "_default_connect", _Live(source).connect)
+    sql = f"SELECT count(*) AS n FROM {DATABASE}.dbt_dev.stg_orders"
+    out = _cli(capsys, "explore", "query", sql, "--target", "dev", "--confirm")
+    assert out["status"] == "ok", out["errors"]
+    assert out["connection"]["connector"] == "motherduck"
+    assert out["data"]["cells"] == [[40]]
+    refused = _cli(capsys, "explore", "query", sql, "--confirm")
+    assert refused["status"] == "error"
+    assert "--target dev" in json.dumps(refused["errors"])
+
+
 def test_live_and_mirror_reads_share_one_cache(project, capsys):
     """The mirror's profiles are the live database's, under the same
     identifiers: switching between the two never throws the other's away."""
@@ -224,12 +264,14 @@ def test_live_and_mirror_reads_share_one_cache(project, capsys):
         return json.loads((repo / ".dex" / "cache.json").read_text())
 
     assert stored()["provenance"]["connector"] == "motherduck"
-    out = _cli(capsys, "explore", "profile", "shop.orders", "--target", "dev")
+    _read_from(repo, "mirror")
+    out = _cli(capsys, "explore", "profile", "shop.orders")
     assert out["status"] == "ok", out["errors"]
     assert out["connection"]["connector"] == "duckdb"
     assert not any("prior cache" in note for note in out["data"].get("notes", []))
     assert stored()["provenance"]["connector"] == "motherduck"
     # And back: the live read finds the profile and asks for nothing.
+    _read_from(repo, "live")
     out = _cli(capsys, "explore", "query", "SELECT count(*) AS n FROM shop.orders")
     assert out["status"] == "needs_confirmation"
     assert set(out["data"]["per_table_seconds"]) == set()
@@ -246,24 +288,24 @@ def test_live_explore_stays_on_motherduck(project, capsys):
 # --- transform init ---------------------------------------------------------
 
 
-def test_init_renders_a_duckdb_profile_on_the_mirror(project, capsys):
-    repo, live = project
+def test_init_renders_a_duckdb_profile_on_motherduck(project, capsys):
+    repo, _live = project
     out = _cli(capsys, "transform", "init", "analytics")
     assert out["status"] == "ok", out["errors"]
     profile = yaml.safe_load((repo / "analytics" / "profiles.yml").read_text())
     dev = profile["analytics"]["outputs"]["dev"]
     assert dev == {
         "type": "duckdb",
-        "path": f"../{MIRROR}",
+        "path": f"md:{DATABASE}",
         "schema": "dbt_dev",
+        "settings": {"motherduck_token": "{{ env_var('MOTHERDUCK_TOKEN') }}"},
     }
-    text = (repo / "analytics" / "profiles.yml").read_text()
-    assert "md:" not in text and "token" not in text.lower()
+    # The token is a reference, never a value.
+    assert "not-a-real-token" not in (repo / "analytics" / "profiles.yml").read_text()
     config = yaml.safe_load((repo / ".dex" / "config.yml").read_text())
     assert config["connector"] == "motherduck"
     assert config["motherduck"]["dev"] == "dbt_dev"
     assert "duckdb" not in config
-    assert live.opened == 0
 
 
 def test_init_needs_a_named_database_and_takes_no_path(tmp_path, monkeypatch, capsys):
@@ -288,150 +330,190 @@ def test_init_refuses_a_dev_schema_that_is_also_a_source(tmp_path, monkeypatch, 
     assert "also a source" in json.dumps(out["errors"])
 
 
-# --- building ---------------------------------------------------------------
-
-
-def _write_model(repo: Path) -> None:
-    models = repo / "analytics" / "models" / "staging"
-    (models / "sources.yml").write_text(
-        "version: 2\nsources:\n  - name: shop\n    schema: shop\n"
-        "    tables:\n      - name: orders\n",
-        encoding="utf-8",
-    )
-    (models / "stg_orders.sql").write_text(
-        "select order_id, customer_id, amount from {{ source('shop', 'orders') }}\n",
-        encoding="utf-8",
-    )
+# --- the dev-target preflight (#1819) ----------------------------------------
 
 
 @pytest.fixture
-def built(project, capsys):
-    pytest.importorskip("dbt.adapters.duckdb")
+def initialized(project, capsys):
     repo, live = project
     assert _cli(capsys, "transform", "init", "analytics")["status"] == "ok"
-    _write_model(repo)
-    out = _cli(capsys, "transform", "build", "--target", "dev")
-    assert out["status"] == "ok", out["errors"]
-    return repo, live, out
+    return repo, live
 
 
-def test_a_build_lands_in_the_dev_schema_of_the_mirror_only(built, capsys):
-    repo, live, out = built
-    assert out["connection"]["connector"] == "duckdb"
-    assert out["cost"]["paradigm"] == "free_local"
-    assert live.opened == 0
-    connection = duckdb.connect(str(repo / MIRROR), read_only=True)
-    try:
-        rows = connection.execute(
-            "SELECT table_schema, table_name FROM information_schema.tables "
-            "WHERE table_name = 'stg_orders'"
-        ).fetchall()
-        assert rows == [("dbt_dev", "stg_orders")]
-        assert connection.execute("SELECT current_database()").fetchone()[0] == DATABASE
-    finally:
-        connection.close()
-    # The source the stand-in serves was never written to.
-    source = duckdb.connect(str(live.path), read_only=True)
-    try:
-        assert not source.execute(
-            "SELECT 1 FROM information_schema.tables WHERE table_name = 'stg_orders'"
-        ).fetchall()
-    finally:
-        source.close()
-
-
-def test_the_built_model_is_read_with_target_dev_and_refused_without(built, capsys):
-    _repo_dir, live, _ = built
-    sql = f"SELECT count(*) AS n FROM {DATABASE}.dbt_dev.stg_orders"
-    out = _cli(capsys, "explore", "query", sql, "--target", "dev")
-    assert out["status"] == "ok", out["errors"]
-    assert out["data"]["cells"] == [[40]] and live.opened == 0
-    refused = _cli(capsys, "explore", "query", sql, "--confirm")
-    assert refused["status"] == "error"
-    assert "--target dev" in json.dumps(refused["errors"])
-
-
-def test_a_prod_target_is_refused(built, capsys):
-    _repo_dir, live, _ = built
-    out = _cli(capsys, "transform", "build", "--target", "prod")
-    assert out["status"] == "error" and live.opened == 0
-
-
-def test_a_profile_that_names_motherduck_is_refused(built, capsys):
-    repo, live, _ = built
-    profile = repo / "analytics" / "profiles.yml"
-    profile.write_text(
-        profile.read_text().replace(f"../{MIRROR}", f"md:{DATABASE}"), encoding="utf-8"
-    )
-    out = _cli(capsys, "transform", "build", "--target", "dev")
-    assert out["status"] == "error"
-    assert "names MotherDuck" in json.dumps(out["errors"])
-    assert live.opened == 0
-
-
-def test_a_profile_building_into_another_schema_is_refused(built, capsys):
-    repo, _live, _ = built
-    profile = repo / "analytics" / "profiles.yml"
-    profile.write_text(
-        profile.read_text().replace("schema: dbt_dev", "schema: main"),
-        encoding="utf-8",
-    )
-    out = _cli(capsys, "transform", "build", "--target", "dev")
-    assert out["status"] == "error"
-    assert "motherduck.dev" in json.dumps(out["errors"])
-
-
-def test_a_refresh_drops_the_build_and_the_next_build_restores_it(built, capsys):
-    repo, live, _ = built
-    result = DexEngine.from_repo(repo, confirmed=True).mirror(
-        attach_target=str(live.path)
-    )
-    assert result.data()["dropped_dev_relations"] == 1
-    out = _cli(capsys, "transform", "build", "--target", "dev")
-    assert out["status"] == "ok", out["errors"]
-
-
-def test_a_snapshot_leaves_the_mirrors_dev_builds_out_of_the_baseline(built, capsys):
-    """dbt's models exist only in the mirror, so a baseline that pinned them
-    would have the next live check report each as a dropped table."""
-
-    repo, _live, _ = built
-    model = f"{DATABASE}.dbt_dev.stg_orders"
-    out = _cli(capsys, "explore", "profile", model, "--target", "dev")
-    assert out["status"] == "ok", out["errors"]
-    out = _cli(capsys, "explore", "profile", "shop.orders", "--confirm")
-    assert out["status"] == "ok", out["errors"]
-
-    snap = _cli(capsys, "maintain", "snapshot")
-    assert snap["status"] == "ok", snap["errors"]
-    assert any("left out of the baseline" in w for w in snap["warnings"])
-    pinned = json.loads((repo / ".dex" / "snapshot.json").read_text())
-    identifiers = [d["identifier"] for d in pinned["warehouse"]["datasets"]]
-    assert identifiers == [f"{DATABASE}.shop.orders"]
-
-    check = _cli(capsys, "maintain", "check")
-    assert check["status"] == "ok", check["errors"]
-    assert not [
-        f for f in check["data"]["findings"] if f.get("code") == "table_dropped"
-    ]
-
-
-def test_a_preflight_on_the_unswitched_config_reads_the_same_view(project, capsys):
-    """Setup preflights before any command has switched the engine. A correct
-    profile is not a connector mismatch there, and a missing mirror is still
-    named."""
-
+def _preflight(repo: Path) -> list[str]:
     from exmergo_dex_core.config import load_config
+    from exmergo_dex_core.storage import FilesystemStore
     from exmergo_dex_core.transform import dev_target
 
-    repo, _live = project
-    assert _cli(capsys, "transform", "init", "analytics")["status"] == "ok"
-    config = load_config(repo)
-    assert config.connector == "motherduck"
-    assert dev_target.check(repo / "analytics", "dev", config, repo) == []
-    (repo / MIRROR).unlink()
-    with pytest.raises(dev_target.DevTargetError, match="dex mirror"):
-        dev_target.check(repo / "analytics", "dev", config, repo)
+    return dev_target.check(
+        repo / "analytics",
+        "dev",
+        load_config(repo),
+        repo,
+        store=FilesystemStore(repo),
+    )
+
+
+def _edit_profile(repo: Path, old: str, new: str) -> None:
+    profile = repo / "analytics" / "profiles.yml"
+    text = profile.read_text(encoding="utf-8")
+    assert old in text
+    profile.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def test_the_rendered_profile_passes_and_a_missing_dev_schema_is_a_note(initialized):
+    repo, live = initialized
+    warnings = _preflight(repo)
+    assert any("dbt will create it" in w for w in warnings), warnings
+    assert live.opened >= 1
+
+
+def _jwt(claims: dict) -> str:
+    import base64
+
+    def part(data: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+
+    return f"{part({'alg': 'HS256'})}.{part(claims)}.c2lnbmF0dXJl"
+
+
+def test_a_build_with_a_read_scaling_token_is_refused_before_dbt(
+    initialized, monkeypatch
+):
+    """It reads a replica and cannot write (#1818); a compile, which only
+    reads, still runs with it."""
+
+    from exmergo_dex_core.config import load_config
+    from exmergo_dex_core.storage import FilesystemStore
+    from exmergo_dex_core.transform import dev_target
+
+    repo, _live = initialized
+    monkeypatch.setenv("MOTHERDUCK_TOKEN", _jwt({"tokenType": "read_scaling"}))
+    with pytest.raises(dev_target.DevTargetError, match="read-scaling") as raised:
+        _preflight(repo)
+    # The refusal names where the token came from, never any part of it.
+    assert "eyJ" not in str(raised.value)
+    warnings = dev_target.check(
+        repo / "analytics",
+        "dev",
+        load_config(repo),
+        repo,
+        store=FilesystemStore(repo),
+        writes=False,
+    )
+    assert isinstance(warnings, list)
+
+
+def test_a_build_with_no_token_anywhere_is_refused_before_dbt(initialized, monkeypatch):
+    from exmergo_dex_core.connect import MotherDuckTokenMissingError
+
+    repo, _live = initialized
+    monkeypatch.delenv("MOTHERDUCK_TOKEN", raising=False)
+    monkeypatch.delenv("motherduck_token", raising=False)
+    with pytest.raises(MotherDuckTokenMissingError, match="browser login"):
+        _preflight(repo)
+
+
+def test_a_profile_on_the_mirror_is_drift_naming_the_output_to_write(initialized):
+    """A profile rendered before #1816 points at the mirror; init never touches
+    an existing project, so the refusal spells out the output instead."""
+
+    repo, _live = initialized
+    _edit_profile(repo, f"md:{DATABASE}", f"../{MIRROR}")
+    from exmergo_dex_core.transform.dev_target import DevTargetError
+
+    with pytest.raises(DevTargetError, match="local file") as raised:
+        _preflight(repo)
+    # What the envelope prints, after its masking: a `token: value` line
+    # would read `***` and lose the env_var the reader has to write.
+    from exmergo_dex_core.envelope import redact
+
+    message = redact(str(raised.value))
+    assert f'path: "md:{DATABASE}"' in message
+    assert "`{{ env_var('MOTHERDUCK_TOKEN') }}`" in message
+    assert "***" not in message
+    assert "profiles_yml" in message
+    assert "not-a-real-token" not in message
+
+
+def test_a_build_into_the_mirror_file_is_refused(initialized):
+    """The older spelling (connector duckdb on the mirror) would build into a
+    file every refresh replaces."""
+
+    repo, _live = initialized
+    _edit_profile(repo, f"md:{DATABASE}", f"../{MIRROR}")
+    config = repo / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text().replace(
+            "connector: motherduck\n",
+            f"connector: duckdb\nduckdb:\n  path: {MIRROR}\n",
+        ),
+        encoding="utf-8",
+    )
+    profile = repo / "analytics" / "profiles.yml"
+    profile.write_text(
+        "\n".join(
+            line
+            for line in profile.read_text().splitlines()
+            if "settings" not in line and "motherduck_token" not in line
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    from exmergo_dex_core.transform.dev_target import DevTargetError
+
+    with pytest.raises(DevTargetError, match="replaces on every refresh"):
+        _preflight(repo)
+
+
+def test_a_profile_on_another_database_is_drift(initialized):
+    repo, _live = initialized
+    _edit_profile(repo, f"md:{DATABASE}", "md:otherdb")
+    from exmergo_dex_core.transform.dev_target import DevTargetError
+
+    with pytest.raises(DevTargetError, match=r"motherduck\.database"):
+        _preflight(repo)
+
+
+def test_a_profile_building_into_another_schema_is_drift(initialized):
+    repo, _live = initialized
+    _edit_profile(repo, "schema: dbt_dev", "schema: main")
+    from exmergo_dex_core.transform.dev_target import DevTargetError
+
+    with pytest.raises(DevTargetError, match=r"motherduck\.dev"):
+        _preflight(repo)
+
+
+def test_a_database_the_token_cannot_see_is_refused(initialized, monkeypatch, tmp_path):
+    repo, _live = initialized
+    other = tmp_path / "elsewhere" / "otherdb.duckdb"
+    other.parent.mkdir()
+    duckdb.connect(str(other)).close()
+    monkeypatch.setattr(md_adapter, "_default_connect", _Live(other).connect)
+    from exmergo_dex_core.transform.dev_target import DevTargetError
+
+    with pytest.raises(DevTargetError, match=f"CREATE DATABASE {DATABASE}"):
+        _preflight(repo)
+
+
+def test_an_md_path_under_another_connector_is_refused(initialized):
+    repo, _live = initialized
+    config = repo / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text().replace(
+            "connector: motherduck\n", f"connector: duckdb\nduckdb:\n  path: {MIRROR}\n"
+        ),
+        encoding="utf-8",
+    )
+    from exmergo_dex_core.transform.dev_target import DevTargetError
+
+    with pytest.raises(DevTargetError, match="connector: motherduck"):
+        _preflight(repo)
+
+
+def test_a_prod_target_is_refused(initialized, capsys):
+    out = _cli(capsys, "transform", "build", "--target", "prod")
+    assert out["status"] == "error"
 
 
 def test_a_profile_taken_on_the_mirror_is_dated_by_the_mirrors_refresh(project, capsys):
@@ -445,7 +527,8 @@ def test_a_profile_taken_on_the_mirror_is_dated_by_the_mirrors_refresh(project, 
     record["refreshed_at"] = "2020-01-01T00:00:00+00:00"
     sidecar.write_text(json.dumps(record), encoding="utf-8")
 
-    out = _cli(capsys, "explore", "profile", "shop.orders", "--target", "dev")
+    _read_from(repo, "mirror")
+    out = _cli(capsys, "explore", "profile", "shop.orders")
     assert out["status"] == "ok", out["errors"]
     stored = json.loads((repo / ".dex" / "cache.json").read_text())
     (dataset,) = stored["datasets"]
@@ -454,6 +537,7 @@ def test_a_profile_taken_on_the_mirror_is_dated_by_the_mirrors_refresh(project, 
     assert "2020-01-01" in json.dumps(out["data"]["datasets"][0])
 
     # Too old for the live side to reuse: it asks to take its own.
+    _read_from(repo, "live")
     ask = _cli(capsys, "explore", "profile", "shop.orders")
     assert ask["status"] == "needs_confirmation"
     assert f"{DATABASE}.shop.orders" in ask["data"]["per_table_seconds"]
@@ -474,9 +558,38 @@ def test_a_mirror_profile_never_replaces_newer_live_evidence(project, capsys):
     cache = repo / ".dex" / "cache.json"
     (before,) = json.loads(cache.read_text())["datasets"]
 
-    out = _cli(
-        capsys, "explore", "profile", "shop.orders", "--target", "dev", "--refresh"
-    )
+    _read_from(repo, "mirror")
+    out = _cli(capsys, "explore", "profile", "shop.orders", "--refresh")
     assert out["status"] == "ok", out["errors"]
     (after,) = json.loads(cache.read_text())["datasets"]
     assert after["profiled_at"] == before["profiled_at"]
+
+
+def _md_config():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(motherduck=SimpleNamespace(dev="dbt_dev", database="db"))
+
+
+def test_a_database_motherduck_refuses_is_a_refusal_before_dbt(tmp_path):
+    from exmergo_dex_core.transform import dev_target
+
+    def probe(connector):
+        return None, (
+            "could not preflight the dev database (MotherDuckConnectionError: "
+            "could not open MotherDuck database 'db' read-only); dbt will report"
+        )
+
+    with pytest.raises(dev_target.DevTargetError, match="CREATE DATABASE db"):
+        dev_target._motherduck_namespace(tmp_path, _md_config(), probe)
+
+
+def test_another_probe_failure_stays_a_note(tmp_path):
+    from exmergo_dex_core.transform import dev_target
+
+    def probe(connector):
+        return None, "could not preflight the dev database (ImportError: x)"
+
+    notes = dev_target._motherduck_namespace(tmp_path, _md_config(), probe)
+
+    assert notes == ["could not preflight the dev database (ImportError: x)"]

@@ -122,6 +122,7 @@ Additional capabilities have their own extras:
 | `metric-views` | Reading and authoring Databricks Unity Catalog Metric View YAML files, with no workspace connection; a governed query, `list --deployed`, or reading Unity Catalog alone (`databricks_workspace`), adds `[databricks]` |
 | `semantic-views` | Reading and authoring Snowflake Semantic View YAML files, with no Snowflake connection; a governed query, or reading the account (`snowflake_account`), adds `[snowflake]` |
 | `cluster` | Bounded k-means exploration with `explore cluster` |
+| `dagster` | Running the dbt project under Dagster; combine with your connector, e.g. `exmergo-dex-core[duckdb,dagster]` |
 | `all` | Every connector and optional capability above; a substantially larger install |
 
 Combine extras as needed, for example `exmergo-dex-core[duckdb,semantic]`.

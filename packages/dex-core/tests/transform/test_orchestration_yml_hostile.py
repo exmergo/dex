@@ -63,6 +63,21 @@ def _config(repo: Path) -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_load_check(monkeypatch):
+    """No load check here: these repositories hold no Dagster project,
+    and what they test is the edit kind, not the load. The check, `dg check
+    defs` on a copy of the tree the plan leaves (#1724), has its own tests in
+    tests/orchestration/test_plan_load_check.py and
+    tests/transform/test_plan_load_check.py."""
+
+    from exmergo_dex_core.transform import orchestration_load_check
+
+    monkeypatch.setattr(
+        orchestration_load_check, "check_code_location", lambda *a, **k: None
+    )
+
+
 @pytest.fixture
 def repo(dbt_project_dir: Path) -> Path:
     root = dbt_project_dir.parent
@@ -533,13 +548,14 @@ def _case_insensitive(folder: Path) -> bool:
 def test_a_folder_spelled_in_another_case_than_on_disk_never_writes_into_it(
     surface,
 ):
-    """4. On a disk that ignores case, ``Y`` would write into ``y``: refused.
-    On one that keeps it, ``Y`` is a folder of its own, and ``y`` is
+    """4. On a disk that ignores case, ``Y`` would write into ``y``: refused,
+    on Windows and on macOS, where ``resolve()`` keeps the requested spelling
+    (#1942). On one that keeps it, ``Y`` is a folder of its own, and ``y`` is
     untouched."""
 
     other = f"{ORCH}/src/x/defs/Y/defs.yaml"
     if _case_insensitive(surface.base):
-        with pytest.raises(PlanError, match="does not resolve to its own path"):
+        with pytest.raises(PlanError, match="spelled in another case than on disk"):
             surface.contained(other)
     else:
         assert surface.contained(other) == surface.base / "src/x/defs/Y/defs.yaml"

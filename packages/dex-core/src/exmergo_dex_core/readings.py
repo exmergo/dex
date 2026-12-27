@@ -1,11 +1,14 @@
-"""Typed readings: a count is a ``Count`` and a share is a ``Ratio`` (#1731).
+"""Typed readings: a count is a ``Count``, a share is a ``Ratio`` (#1731), and a
+percentile of measured durations is a ``Percentile`` (#1734).
 
 A reading either was measured or was not, and the two never look alike. A
 measured ``Count`` serializes as a bare integer and an unmeasured one as
 ``{"status": "unchecked", "reason_code": "<code>"}``, so an instance that could
 not be read is never reported as one that holds nothing. A ``Ratio`` measured
 serializes as ``{"numerator": n, "denominator": d}``, so a share always carries
-the denominator it is a share of, the shape ``maintain coverage`` uses.
+the denominator it is a share of, the shape ``maintain coverage`` uses. A
+``Percentile`` measured serializes as ``{"value": v, "percentile": p,
+"sample_size": n}``, so a percentile always carries the sample it was taken over.
 
 Neither can be built from ``None``: a value that was not read is built with
 ``unchecked`` and a reason code, a short lower-case token, never free text, so
@@ -19,7 +22,7 @@ from __future__ import annotations
 import re
 from typing import Any, NoReturn, cast
 
-__all__ = ["REASON_CODE", "Count", "Ratio"]
+__all__ = ["REASON_CODE", "Count", "Percentile", "Ratio"]
 
 #: What a reason code looks like: a short lower-case token, never a sentence
 #: and never a value.
@@ -217,3 +220,96 @@ class Ratio(_Reading):
         if self._reason_code is not None:
             return f"Ratio.unchecked({self._reason_code!r})"
         return f"Ratio({self._numerator}, {self._denominator})"
+
+
+class Percentile(_Reading):
+    """A percentile of a sample of whole numbers (durations in seconds),
+    measured, or unchecked with a reason code.
+
+    ``Percentile.of([...], 95)`` takes the nearest-rank percentile: the
+    smallest value at least ``percentile`` percent of the sample is at or
+    below, so the value is always one that was observed. A percentile of no
+    sample is not zero: build it with :meth:`unchecked`.
+    """
+
+    __slots__ = ("_percentile", "_reason_code", "_sample_size", "_value")
+
+    _value: int | None
+    _percentile: int | None
+    _sample_size: int | None
+    _reason_code: str | None
+
+    def __init__(self, value: int, percentile: int, sample_size: int) -> None:
+        value = _count_value("a percentile's value", value)
+        percentile = _count_value("a percentile", percentile)
+        sample_size = _count_value("a percentile's sample size", sample_size)
+        if not 1 <= percentile <= 100:
+            raise ValueError("a percentile is between 1 and 100")
+        if sample_size == 0:
+            raise ValueError(
+                "a percentile is taken over a sample; one of nothing is unchecked"
+            )
+        object.__setattr__(self, "_value", value)
+        object.__setattr__(self, "_percentile", percentile)
+        object.__setattr__(self, "_sample_size", sample_size)
+        object.__setattr__(self, "_reason_code", None)
+
+    @classmethod
+    def of(cls, sample: list[int] | tuple[int, ...], percentile: int) -> Percentile:
+        """The nearest-rank ``percentile`` of ``sample``, which is not empty."""
+
+        ordered = sorted(_count_value("a sampled value", v) for v in sample)
+        if not ordered:
+            raise ValueError(
+                "a percentile is taken over a sample; one of nothing is unchecked"
+            )
+        rank = max(1, -(-percentile * len(ordered) // 100))
+        return cls(ordered[rank - 1], percentile, len(ordered))
+
+    @classmethod
+    def unchecked(cls, reason_code: str) -> Percentile:
+        """A percentile that was not taken, and why."""
+
+        reading = object.__new__(cls)
+        object.__setattr__(reading, "_value", None)
+        object.__setattr__(reading, "_percentile", None)
+        object.__setattr__(reading, "_sample_size", None)
+        object.__setattr__(reading, "_reason_code", _reason_code(reason_code))
+        return reading
+
+    @property
+    def measured(self) -> bool:
+        return self._reason_code is None
+
+    @property
+    def value(self) -> int | None:
+        return self._value
+
+    @property
+    def percentile(self) -> int | None:
+        return self._percentile
+
+    @property
+    def sample_size(self) -> int | None:
+        return self._sample_size
+
+    @property
+    def reason_code(self) -> str | None:
+        return self._reason_code
+
+    def to_json(self) -> dict[str, Any]:
+        if self._reason_code is not None:
+            return _unchecked_json(self._reason_code)
+        return {
+            "value": self._value,
+            "percentile": self._percentile,
+            "sample_size": self._sample_size,
+        }
+
+    def _key(self) -> tuple[Any, ...]:
+        return (self._value, self._percentile, self._sample_size, self._reason_code)
+
+    def __repr__(self) -> str:
+        if self._reason_code is not None:
+            return f"Percentile.unchecked({self._reason_code!r})"
+        return f"Percentile({self._value}, {self._percentile}, {self._sample_size})"

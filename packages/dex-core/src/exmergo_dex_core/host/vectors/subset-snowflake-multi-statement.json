@@ -1,0 +1,16 @@
+{
+  "name": "subset-snowflake-multi-statement",
+  "contract": "guarded-subset",
+  "description": "snowflake guarded statement, expecting multi_statement.",
+  "payload": {
+    "dialect": "snowflake",
+    "node": "model.demo.orders",
+    "sql": "select 1; select 2",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "multi_statement"
+  }
+}

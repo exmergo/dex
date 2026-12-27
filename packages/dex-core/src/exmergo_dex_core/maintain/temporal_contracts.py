@@ -52,6 +52,7 @@ from ..dbt_project import strip_relation_quoting
 from ..semantic_declarations import History
 from ..transform.evidence import status_kind
 from .drift import DriftFinding
+from .drift_codes import DriftCode
 
 if TYPE_CHECKING:
     from .declared_facts import DeclaredFactsResult, Prepared, _Probe
@@ -61,9 +62,9 @@ _DEFAULT_UPDATED_AT = "dbt_updated_at"
 
 #: The output column each measure compares, and the finding that names a mismatch.
 _MEASURE_FINDINGS = {
-    "transition_count": "temporal_transition_count_mismatch",
-    "latest_target_transition_at": "temporal_latest_transition_mismatch",
-    "first_target_at": "temporal_first_attainment_mismatch",
+    "transition_count": DriftCode.TEMPORAL_TRANSITION_COUNT_MISMATCH.value,
+    "latest_target_transition_at": DriftCode.TEMPORAL_LATEST_TRANSITION_MISMATCH.value,
+    "first_target_at": DriftCode.TEMPORAL_FIRST_ATTAINMENT_MISMATCH.value,
 }
 
 
@@ -743,7 +744,7 @@ def _judge(
 
     def finding(code: str, detail: str, severity: str = "high", **data: Any) -> None:
         result.findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="declaration",
                 code=code,
                 identifier=model,
@@ -873,7 +874,7 @@ def _judge(
         if missing:
             contradicted = True
             finding(
-                "temporal_population_missing",
+                DriftCode.TEMPORAL_POPULATION_MISSING.value,
                 f"'{model}' declares the history population {rule_text}, but "
                 f"{missing} of {eligible} eligible entit(ies) in '{history.snapshot}' "
                 "have no row in it",
@@ -883,7 +884,7 @@ def _judge(
         if unexpected:
             contradicted = True
             finding(
-                "temporal_population_unexpected",
+                DriftCode.TEMPORAL_POPULATION_UNEXPECTED.value,
                 f"'{model}' declares the history population {rule_text}, but "
                 f"{unexpected} of its {row.get('dex_out_keys', 0)} key(s) are not in "
                 f"that population of '{history.snapshot}'",
@@ -901,7 +902,7 @@ def _judge(
                 {"assertion": "time_provenance", "status": "contradicted"}
             )
             finding(
-                "temporal_provenance_contradicted",
+                DriftCode.TEMPORAL_PROVENANCE_CONTRADICTED.value,
                 f"'{model}' declares its time column '{history.time.column}' as "
                 f"{history.time.provenance.value} time, but {problem}",
                 severity="medium",

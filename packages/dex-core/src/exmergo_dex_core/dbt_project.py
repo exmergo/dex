@@ -46,6 +46,7 @@ from .dbt_semantic import (
 from .diffs import file_diff
 from .edits import ApplyResult, Conflict, Edit, EditOp, content_hash
 from .errors import ProjectError, RequestError
+from .metric_annotations import native_annotations
 from .metricflow_dialect import METRIC_TIME
 from .node_ids import NodeIds, label_of, manifest_node_label, strip_relation_quoting
 from .project_definitions import (
@@ -309,6 +310,36 @@ def find_project(repo_root: Path | str = ".") -> Path:
     )
 
 
+def family_paths(raw: dict[str, Any]) -> dict[str, list[str]]:
+    """Each authored path family's configured folders, from ``dbt_project.yml``.
+
+    dbt's own defaults when a key is absent, so a skeleton project's first
+    scaffolded macro, snapshot, or seed lands where dbt will look for it."""
+
+    return {
+        "model": list(raw.get("model-paths", ["models"])),
+        "macro": list(raw.get("macro-paths", ["macros"])),
+        "snapshot": list(raw.get("snapshot-paths", ["snapshots"])),
+        "seed": list(raw.get("seed-paths", ["seeds"])),
+        "test": list(raw.get("test-paths", ["tests"])),
+        "analysis": list(raw.get("analysis-paths", ["analyses"])),
+    }
+
+
+def scanned_paths(paths: dict[str, list[str]]) -> dict[str, set[str]]:
+    """The suffixes read in each folder of :func:`family_paths`.
+
+    Unioned per directory rather than per family, so a project that points two
+    families at one directory gets both sets scanned instead of whichever
+    happened to be visited last."""
+
+    scan: dict[str, set[str]] = {}
+    for family, folders in paths.items():
+        for configured in folders:
+            scan.setdefault(configured, set()).update(_FAMILY_SUFFIXES[family])
+    return scan
+
+
 def load(
     project_dir: Path | str = ".", *, read_manifest: bool = True
 ) -> DbtProjectView:
@@ -336,29 +367,8 @@ def load(
     project_name = raw.get("name")
     if not project_name:
         raise DbtProjectError(f"{project_file} has no 'name'")
-    model_paths = list(raw.get("model-paths", ["models"]))
-    # dbt's own defaults when a key is absent, so a skeleton project's first
-    # scaffolded macro, snapshot, or seed lands where dbt will look for it.
-    macro_paths = list(raw.get("macro-paths", ["macros"]))
-    snapshot_paths = list(raw.get("snapshot-paths", ["snapshots"]))
-    seed_paths = list(raw.get("seed-paths", ["seeds"]))
-    test_paths = list(raw.get("test-paths", ["tests"]))
-    analysis_paths = list(raw.get("analysis-paths", ["analyses"]))
-
-    # Suffixes unioned per directory rather than per family, so a project that
-    # points two families at one directory gets both sets scanned instead of
-    # whichever happened to be visited last.
-    scan: dict[str, set[str]] = {}
-    for family, paths in (
-        ("model", model_paths),
-        ("macro", macro_paths),
-        ("snapshot", snapshot_paths),
-        ("seed", seed_paths),
-        ("test", test_paths),
-        ("analysis", analysis_paths),
-    ):
-        for configured in paths:
-            scan.setdefault(configured, set()).update(_FAMILY_SUFFIXES[family])
+    paths = family_paths(raw)
+    scan = scanned_paths(paths)
 
     files: dict[str, SourceFile] = {}
     for configured, suffixes in scan.items():
@@ -410,12 +420,12 @@ def load(
         project_name=project_name,
         # dbt defaults the profile name to the project name when unset.
         profile_name=raw.get("profile", project_name),
-        model_paths=model_paths,
-        macro_paths=macro_paths,
-        snapshot_paths=snapshot_paths,
-        seed_paths=seed_paths,
-        test_paths=test_paths,
-        analysis_paths=analysis_paths,
+        model_paths=paths["model"],
+        macro_paths=paths["macro"],
+        snapshot_paths=paths["snapshot"],
+        seed_paths=paths["seed"],
+        test_paths=paths["test"],
+        analysis_paths=paths["analysis"],
         files=files,
         manifest=manifest,
         vars=_project_vars(raw, str(project_name)),
@@ -477,6 +487,29 @@ def resolve_target(project_dir: Path | str, target: str | None = None) -> Target
 # namespace identifier, not a credential: no user, account, host, password, token,
 # or key path is ever surfaced, so what comes back is always safe to put in an
 # envelope and show to the agent.
+#: The ``path`` spellings dbt-duckdb and the DuckDB extension read as a
+#: MotherDuck database rather than a local file (#1816).
+MOTHERDUCK_PATH_PREFIXES = ("md:", "motherduck:")
+
+
+def is_motherduck_path(path: object) -> bool:
+    """Whether a dbt-duckdb ``path`` names a MotherDuck database."""
+
+    return str(path).strip().lower().startswith(MOTHERDUCK_PATH_PREFIXES)
+
+
+def motherduck_path_database(path: object) -> str | None:
+    """The database an ``md:`` path names, without its query string, or
+    ``None`` for any other path (a bare ``md:`` names no database)."""
+
+    text = str(path).strip()
+    for prefix in MOTHERDUCK_PATH_PREFIXES:
+        if text.lower().startswith(prefix):
+            database = text[len(prefix) :].split("?", 1)[0].strip()
+            return database or None
+    return None
+
+
 _TARGET_IDENTIFIER_KEYS = frozenset(
     {"type", "database", "schema", "warehouse", "dataset", "project", "catalog", "path"}
 )
@@ -602,10 +635,11 @@ def duckdb_target_path(
     """The database file a duckdb target points at, or None.
 
     Relative paths resolve against the project dir, matching the cwd dbt runs
-    with. None for non-duckdb outputs, in-memory databases, or an unresolvable
-    profile/target. Only the path crosses the boundary; the output's other
-    connection fields stay behind, per this module's contract (a local file
-    path is not a credential).
+    with. None for non-duckdb outputs, in-memory databases, a MotherDuck
+    database (``md:``, #1816), or an unresolvable profile/target. Only the
+    path crosses the boundary; the output's other connection fields stay
+    behind, per this module's contract (a local file path is not a
+    credential).
     """
 
     project = Path(project_dir)
@@ -634,6 +668,8 @@ def duckdb_target_path(
         if not resolved:
             return None
         raw_path = resolved
+    if is_motherduck_path(raw_path):
+        return None
     path = Path(str(raw_path))
     return path if path.is_absolute() else project / path
 
@@ -2839,6 +2875,8 @@ def _metric_info(entry: dict[str, Any], index: _LayerIndex) -> MetricInfo:
         for owner in owners:
             groupable.update(index.model_dimensions.get(owner, []))
 
+    from .guards.pii_meta import entry_meta
+
     time_axis: list[str] = []
     axis_grains: list[list[str] | None] = []
     for measure in input_measures:
@@ -2893,6 +2931,7 @@ def _metric_info(entry: dict[str, Any], index: _LayerIndex) -> MetricInfo:
         time_axis=sorted(time_axis) or None,
         queryable_granularities=granularities,
         vendor_params=_metricflow_params(params, str(entry.get("type") or "").lower()),
+        annotations=native_annotations(entry_meta(entry)),
     )
 
 

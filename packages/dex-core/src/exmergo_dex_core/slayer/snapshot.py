@@ -43,6 +43,7 @@ from ..maintain.snapshot import (
     SemanticModelDef,
     native_declaration_fingerprint,
 )
+from ..metric_annotations import native_annotations
 from . import catalog as catalog_mod
 
 if TYPE_CHECKING:
@@ -166,7 +167,7 @@ def _metric_defs(entry: LoadedModel) -> list[MetricDef]:
             content_sha256=_definition_hash(
                 measure.model_dump(mode="json", exclude_none=True)
             ),
-        )
+        ).annotate(native_annotations(measure.meta))
         for measure in model.measures
     ]
 

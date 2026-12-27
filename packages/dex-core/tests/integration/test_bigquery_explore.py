@@ -469,3 +469,47 @@ def test_scope_cannot_widen_the_committed_allowlist_live(
     assert rc == 1
     assert "never widens" in envelope["errors"][0]
     assert not (tmp_path / ".dex" / "spend.jsonl").exists()
+
+
+def test_verify_codes_identifies_public_table(tmp_path: Path, bq_project: str):
+    """Use a pinned artifact and a public dataset outside the writable project."""
+    import yaml
+
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.verify_claims import Cadence, verify_claims
+
+    from .conftest import integration_budget
+
+    dataset = "bigquery-public-data.thelook_ecommerce"
+    name = "distribution_centers"
+    seed_repo(tmp_path, bq_project, [dataset])
+    config = tmp_path / ".dex" / "config.yml"
+    settings = yaml.safe_load(config.read_text())
+    settings["budget"] = integration_budget(MAX_BYTES)
+    config.write_text(yaml.safe_dump(settings))
+    (tmp_path / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+    artifacts = tmp_path / "invocation"
+    artifacts.mkdir()
+    manifest = {
+        "metadata": {"project_name": "shop"},
+        "nodes": {
+            f"model.shop.{name}": {
+                "name": name,
+                "resource_type": "model",
+                "package_name": "shop",
+                "relation_name": f"`{dataset}.{name}`",
+                "config": {"materialized": "table", "meta": {"dex": {"grain": ["id"]}}},
+            }
+        },
+    }
+    (artifacts / "manifest.json").write_text(json.dumps(manifest))
+    claims = verify_claims(manifest)
+    for cadence in Cadence:
+        engine = DexEngine.from_repo(
+            tmp_path, result_mode="values_free", confirmed=True
+        )
+        entries = engine.verify_codes(claims, cadence=cadence, artifacts=artifacts)
+        assert entries
+        for entry in entries:
+            assert entry.status == "passed", entry.reason
+            assert entry.relation == f"{dataset}.{name}"

@@ -98,6 +98,7 @@
             "group": "Integration contracts",
             "pages": [
               "reference/command-contract",
+              "reference/command-reference",
               "reference/project-formats",
               "reference/storage-backends",
               "reference/host-integration",

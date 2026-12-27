@@ -91,6 +91,7 @@ def test_with_no_block_orchestration_is_off_and_every_default_is_the_issues():
         "scheduled_checks_cron": "0 3 * * *",
         "instance": {"url": None, "token_env": None},
         "observation": {"enabled": True, "minimum_interval": "15m"},
+        "source_keys": {},
     }
     assert orchestration.deadline_lead_seconds == 7200
     assert orchestration.lag_margin_seconds == 7200
@@ -121,6 +122,9 @@ def test_an_orchestrator_dex_does_not_drive_is_refused(written):
         ("0 0 1 JAN *", "0 0 1 JAN *"),
         ("30 23 * * sun,sat", "30 23 * * sun,sat"),
         ("0-59/10 * 1,15 * 7", "0-59/10 * 1,15 * 7"),
+        ("0 0 5 * *", "0 0 5 * *"),
+        ("0 0 5-6 * *", "0 0 5-6 * *"),
+        ("0 0 * * 1-5", "0 0 * * 1-5"),
         ("  0   5 * *   *  ", "0 5 * * *"),
     ],
 )
@@ -143,10 +147,49 @@ def test_a_five_field_cron_is_kept_with_single_spaces(written, stored):
         ("0 5 L * *", "the day of month field 'L' is not a number"),
         ("0 5 ? * *", "the day of month field '?' is not a number"),
         ("0 5 * * FRI-MON", "range whose start is after its end"),
+        (
+            "5-5 0 * * *",
+            "the minute field '5-5' has a range whose two ends are equal; "
+            "write the single value ('5')",
+        ),
+        ("0 3-3 * * *", "the hour field '3-3' has a range whose two ends are equal"),
+        (
+            "0 0 5-5 * *",
+            "the day of month field '5-5' has a range whose two ends are equal",
+        ),
+        ("0 0 * 3-3 *", "the month field '3-3' has a range whose two ends are equal"),
+        (
+            "0 0 * MAR-MAR *",
+            "write the single value ('MAR')",
+        ),
+        (
+            "0 0 * * 2-2",
+            "the day of week field '2-2' has a range whose two ends are equal",
+        ),
+        ("5-5/2 0 * * *", "range whose two ends are equal"),
+        ("0 0 5-5,10 * *", "range whose two ends are equal"),
+        (
+            "0 0 * MAR-3 *",
+            "the month field 'MAR-3' has a range whose two ends are equal; "
+            "write the single value ('MAR')",
+        ),
         ("*/0 * * * *", "step that is not a whole number above zero"),
         ("*/\u0665 * * * *", "step that is not a whole number above zero"),
         ("*/\u00b2 * * * *", "step that is not a whole number above zero"),
         ("5/15 * * * *", "write the range ('5-59/15')"),
+        (
+            "59/5 * * * *",
+            "steps from the field's maximum; write the single value ('59')",
+        ),
+        (
+            "0 23/2 * * *",
+            "steps from the field's maximum; write the single value ('23')",
+        ),
+        (
+            "0 0 * DEC/2 *",
+            "steps from the field's maximum; write the single value ('DEC')",
+        ),
+        ("0 0 * * 7/2", "steps from the field's maximum; write the single value ('7')"),
         ("0,,5 * * * *", "empty item"),
         ("", "is a cron expression written as text"),
     ],

@@ -70,6 +70,7 @@ from .results import IncidentsResult
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
+    from ..envelope import Cost
 
 COMMAND = "maintain incidents"
 
@@ -281,13 +282,16 @@ def read(
             "missing", SUPERSEDED, f"the caller's own source ({names}) was read alone"
         )
         priced = None
+        quote = None
         opened = None
         held_at = None
+        scheduled = None
     else:
         elementary = _elementary(
             engine, project_dir, manifest, claims, window_size, steps, command
         )
         priced = elementary.extra.pop("_price", None)
+        quote = elementary.extra.pop("_quote", None)
         opened = elementary.extra.pop("_adapter", None)
         warnings.extend(elementary.extra.pop("_warnings", []))
         jobs = elementary.extra.pop("_dagster_runs", {})
@@ -302,6 +306,7 @@ def read(
                 engine, project_dir, manifest, claims, window_size, elementary, jobs
             )
         warnings.extend(dagster.extra.pop("_warnings", []))
+        scheduled = dagster.extra.pop("_scheduled", None)
         # Each Elementary run a Dagster run executed, carrying its commit.
         recommitted = dagster.extra.pop("_elementary", None)
         if recommitted is not None:
@@ -319,6 +324,10 @@ def read(
             [dagster, dbt, *added],
             {1: dbt.extra.pop("_started", None)},
         )
+    dagster_timeline = None
+    if scheduled is not None and dagster.history is not None:
+        # Laid once the runs share one order, so it numbers them as the fold.
+        dagster_timeline = _dagster_timeline(dagster, scheduled)
     read = [
         source for source in (elementary, dbt, dagster) if source.history is not None
     ]
@@ -341,6 +350,11 @@ def read(
         current_subjects=current,
         now=datetime.now(UTC),
         history=history,
+        timelines=(
+            None
+            if dagster_timeline is None or dagster.history is None
+            else {DAGSTER: dagster_timeline}
+        ),
     )
     if held_at is not None:
         undated = sum(
@@ -360,7 +374,26 @@ def read(
             "build overwrites the file, so this source reports an open incident "
             "and never a close"
         )
-    left = _left_by_failed_parent(project_dir, manifest, selected, observations)
+    recorded: dict[str, datetime] = {}
+    left = _left_by_failed_parent(
+        project_dir, manifest, selected, observations, recorded
+    )
+    pending = dagster.extra.pop("_unevaluated", ())
+    if pending and scheduled is not None:
+        from .dagster_skips import explain_skips
+
+        explain_skips(
+            project_dir,
+            Path(engine.repo_root or ".") / engine.config.orchestration.path,
+            manifest,
+            scheduled[1],
+            pending,
+            selected,
+            observations,
+            left,
+            notes,
+            recorded,
+        )
     notes.extend(
         f"{finding.detail}, so the test was not observed: no incident opens or "
         "closes for it, and its absence here is not a pass"
@@ -398,6 +431,8 @@ def read(
     # part of it ran still reports what that part billed. Only then: an engine
     # held across commands keeps the last one's settled gate, which a call that
     # read files alone must not report as its own.
+    if quote is not None:
+        result.cost = quote
     if opened is not None:
         command_args.stamp_spend(result, opened)
         if priced is not None and result.price is not None:
@@ -436,6 +471,7 @@ def _left_by_failed_parent(
     manifest: Mapping[str, Any],
     selected: set[str] | None,
     observations: Sequence[Observation],
+    recorded: dict[str, datetime],
 ) -> dict[str, Any]:
     """Each current test, of those selected, that its latest build skipped
     because a parent failed, by ``unique_id``: the ``node_skipped`` finding
@@ -446,9 +482,18 @@ def _left_by_failed_parent(
     observation, so it keeps the note."""
 
     from ..dbt_project import manifest_node_label
-    from .verify import build_status_findings
+    from .observations import DBT_OUTCOMES
+    from .verify import build_status_findings, node_results
 
-    findings, _ = build_status_findings(project_dir)
+    results = node_results(project_dir, manifest=dict(manifest))
+    for uid, (row, run) in results.nodes.items():
+        if run.source != "dex_record":
+            continue
+        outcome = DBT_OUTCOMES.get(str(row.get("status")))
+        at = parse_time(run.generated_at)
+        if outcome in {"good", "bad"} and at is not None:
+            recorded[uid] = at
+    findings, _ = build_status_findings(project_dir, results=results)
     # Matched on the label verify names a node by (dbt's name); two
     # tests sharing one would need node_skipped to carry the unique_id.
     skipped = {
@@ -926,7 +971,8 @@ def _read_elementary(
         _reraise_cost(exc)
         return _Source("refused", "catalog_unavailable", str(exc), base)
     try:
-        priced = _price(engine, adapter, plan, command)
+        priced, quote = _price(engine, adapter, plan, command)
+        base["_quote"] = quote
         # From here a refusal may follow spend, so it keeps what was priced.
         base["_price"] = priced
         read = reader.read_elementary(
@@ -1040,7 +1086,7 @@ def _command_advice(message: str) -> str:
 
 def _price(
     engine: DexEngine, adapter: Any, plan: Any, command: str = COMMAND
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Cost | None]:
     """Price every statement the read sends, and any profile the firewall needs
     first, as one handshake on the read's one adapter: on a billed connector an
     unconfirmed call raises the ask here, before any statement runs. A part
@@ -1081,7 +1127,7 @@ def _price(
             "firewall reads PII flags from the cache: this estimate covers "
             "profiling them first"
         )
-    command_args.billed_handshake(
+    quote = command_args.billed_handshake(
         command,
         adapter,
         total,
@@ -1089,10 +1135,10 @@ def _price(
         notes=notes,
     )
     return {
-        "estimate": total,
+        "estimate": quote.estimate if quote is not None else total,
         "per_statement": per_statement,
         "profile_estimate": profile_estimate if to_profile else None,
-    }
+    }, quote
 
 
 # --- dbt's run results ---------------------------------------------------------
@@ -1230,6 +1276,100 @@ def _graph(root: Path, folder: str) -> tuple[dict[str, Any] | None, str]:
     return loaded, "read"
 
 
+def _dagster_timeline(dagster: _Source, scheduled: tuple[Any, ...]) -> Any:
+    """Dagster's timeline on its ``orchestrator`` heartbeat (#1733), held to the
+    one cron the schedule file declares where it declares one, and its report
+    under ``schedule``."""
+
+    from .schedule_adherence import shared_cron
+    from .timeline import Heartbeat, build_timeline
+
+    status, runs, schedule, graph = scheduled
+    history = dagster.history or SourceHistory(name=DAGSTER)
+    timeline = build_timeline(
+        DAGSTER,
+        Heartbeat(basis="orchestrator", runs=history.runs),
+        dagster.observations,
+        retention_bound=history.retention_bound,
+        declared_cron=shared_cron(schedule),
+    )
+    dagster.extra["schedule"] = _schedule_report(
+        status, timeline, runs, schedule, graph, None
+    )
+    return timeline
+
+
+def _schedule_file(root: Path, folder: str) -> tuple[Any, str]:
+    """``dex_schedule.yml`` at the orchestration project's root, and how it was
+    found: ``read``, ``absent`` or ``unreadable`` (a file the reader refuses)."""
+
+    from ..orchestration_schedule import (
+        SCHEDULE_FILE,
+        ScheduleFileError,
+        read_schedule,
+    )
+
+    path = (root / folder / SCHEDULE_FILE).resolve()
+    if not path.is_file():
+        return None, "absent"
+    try:
+        return read_schedule(path), "read"
+    except (ScheduleFileError, OSError, UnicodeDecodeError):
+        return None, "unreadable"
+
+
+def _schedule_report(
+    status: str,
+    timeline: Any,
+    runs: Any,
+    schedule: Any,
+    graph: Mapping[str, Any] | None,
+    reason_code: str | None,
+) -> dict[str, Any]:
+    """The runs held to the schedule (#1733): the heartbeat's own schedule and
+    missed runs, and each ``on_cron`` model's ticks against its declared cron.
+    A history that was not read leaves every count ``unchecked`` with the
+    read's reason, never ``0``."""
+
+    from ..readings import Count
+    from .schedule_adherence import model_adherence
+
+    report: dict[str, Any] = {"file": status}
+    if timeline is None:
+        report["heartbeat"] = None
+        report["missed_runs"] = Count.unchecked(reason_code or "unread").to_json()
+    else:
+        held = timeline.schedule
+        report["heartbeat"] = {
+            "basis": timeline.heartbeat,
+            "schedule": held.model_dump(mode="json", exclude_none=True),
+        }
+        dated = sum(
+            1
+            for entry in timeline.entries
+            if entry.kind == "run" and entry.in_heartbeat and entry.at is not None
+        )
+        report["missed_runs"] = (
+            # A gap needs two runs: fewer hold no gap, which is not no missed run.
+            Count.unchecked("too_few_runs")
+            if dated < 2
+            else Count.unchecked("schedule_unknown")
+            if held.basis == "unknown"
+            else Count(
+                sum(
+                    entry.missed_runs or 0
+                    for entry in timeline.entries
+                    if entry.kind == "missed"
+                )
+            )
+        ).to_json()
+    report["models"] = [
+        row.to_json()
+        for row in model_adherence(runs, schedule, graph=graph, reason_code=reason_code)
+    ]
+    return report
+
+
 def _graph_shape(graph: Mapping[str, Any]) -> bool:
     """Whether ``assets`` and each asset's ``checks`` are lists where present."""
 
@@ -1270,10 +1410,20 @@ def _dagster(
             "orchestration.instance.url names no Dagster instance, so its run "
             "history was not read",
         )
+    root = Path(engine.repo_root or ".")
+    schedule, schedule_status = _schedule_file(root, orchestration.path)
     if read.reason_code is not None or read.runs is None:
         code = read.reason_code or "schema_unrecognised"
-        return _Source("refused", code, _DAGSTER_DETAIL.get(code))
-    root = Path(engine.repo_root or ".")
+        return _Source(
+            "refused",
+            code,
+            _DAGSTER_DETAIL.get(code),
+            extra={
+                "schedule": _schedule_report(
+                    schedule_status, None, read.runs, schedule, None, code
+                )
+            },
+        )
     graph, graph_status = _graph(root, orchestration.path)
     warned: list[str] = []
     if graph_status == "several":
@@ -1316,6 +1466,8 @@ def _dagster(
         "read",
         extra={
             "_warnings": warned,
+            "_scheduled": (schedule_status, read.runs, schedule, graph),
+            "_unevaluated": built.unevaluated,
             "_elementary": built.elementary if built.matched else None,
             "runs": read.run_count.to_json(),
             "cut": read.cut.to_json(),
@@ -1329,6 +1481,7 @@ def _dagster(
             "unmapped": built.unmapped,
             "ambiguous": built.ambiguous,
             "superseded": built.superseded,
+            "dex_checks": built.dex_checks,
             "graph": graph_status,
         },
         observations=built.observations,

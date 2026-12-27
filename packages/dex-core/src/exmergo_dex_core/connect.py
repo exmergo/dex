@@ -651,23 +651,42 @@ def open_adapter(
 
 
 class MotherDuckTokenMissingError(PrerequisiteError):
-    """No MotherDuck token in the environment. Raised before anything opens,
-    because the extension would otherwise start an interactive browser login."""
+    """No MotherDuck token found. Raised before anything opens, because the
+    extension would otherwise start an interactive browser login."""
 
 
-def require_motherduck_token(environ=None) -> None:
-    """Refuse before opening ``md:`` when no token is in the environment."""
+def require_motherduck_token(
+    environ=None,
+    repo_root: str | Path | None = None,
+    *,
+    project_dir: str | Path | None = None,
+):
+    """The token Dex reads with, or a refusal before anything opens ``md:``.
 
-    from .motherduck_pricing import TOKEN_VARIABLES, token_present
+    The environment first, then, given ``repo_root``, a dbt profile output on
+    ``md:`` that carries one (#1818). Without ``repo_root`` only the
+    environment counts, for a caller that can hand the extension nothing else.
+    """
 
-    if not token_present(os.environ if environ is None else environ):
-        raise MotherDuckTokenMissingError(
-            "no MotherDuck token in the environment: set "
-            f"{' or '.join(TOKEN_VARIABLES)} (a read-scaling token is "
-            "recommended). Dex never opens MotherDuck without one, because the "
-            "extension would start an interactive browser login instead; it "
-            "never reads the MotherDuck CLI's saved login"
+    from .motherduck_pricing import TOKEN_VARIABLES
+    from .motherduck_token import discover
+
+    token = discover(environ, repo_root, project_dir=project_dir)
+    if token is None:
+        where = (
+            ", or a dbt profile output on md: that carries motherduck_token"
+            if repo_root is not None
+            else ""
         )
+        raise MotherDuckTokenMissingError(
+            f"no MotherDuck token found: set {' or '.join(TOKEN_VARIABLES)}"
+            f"{where}. One read/write token serves Dex's reads and dbt's dev "
+            "builds; a read-scaling one serves reads only. Dex never opens "
+            "MotherDuck without one, because the extension would start an "
+            "interactive browser login instead; it never reads the MotherDuck "
+            "CLI's saved login"
+        )
+    return token
 
 
 def motherduck_scopes(target, scopes: list[str] | None) -> list[str] | None:
@@ -701,12 +720,6 @@ def mirror_path(config: DexConfig, repo_root: str | Path) -> Path | None:
     return Path(repo_root) / config.motherduck.mirror_relative
 
 
-#: The transform subcommands that run dbt against the dev target or read it.
-#: Without a mirror file there is nothing for them to run on, and letting dbt
-#: create an empty one would leave a file `dex mirror` refuses to replace.
-_MIRROR_REQUIRED = frozenset({"plan", "build", "compare", "test", "repair"})
-
-
 def served_from_mirror(
     config: DexConfig,
     group: str | None,
@@ -714,36 +727,27 @@ def served_from_mirror(
     *,
     target_dev: bool = False,
 ) -> bool:
-    """Whether a command under ``connector: motherduck`` runs on the local
-    mirror instead of MotherDuck (#822).
+    """Whether a command under ``connector: motherduck`` reads the local
+    mirror instead of MotherDuck.
 
-    dbt never builds on MotherDuck, so everything that authors, builds or reads
-    the dev target does: every ``transform`` subcommand but ``init`` (which
-    writes the profile that points there), the ``semantic`` authoring group,
-    and any command given ``--target dev``. ``explore`` and ``maintain`` read
-    MotherDuck live unless ``motherduck.read_from`` is ``mirror``. ``connect
-    test`` and ``mirror`` always speak to MotherDuck itself.
+    Only ``explore`` and ``maintain`` ever do, and only where
+    ``motherduck.read_from`` is ``mirror``. dbt builds on MotherDuck (#1816),
+    so every ``transform`` and ``semantic`` command runs there, and so does a
+    read of the dev target (``target_dev``), which the mirror does not hold.
+    ``connect test`` and ``mirror`` always speak to MotherDuck itself.
     """
 
     if config.connector != "motherduck" or config.motherduck is None:
         return False
-    if group == "transform":
-        return subcommand != "init"
-    if group == "semantic":
-        return True
     if group in {"explore", "maintain"}:
-        return target_dev or config.motherduck.read_from == "mirror"
+        return not target_dev and config.motherduck.read_from == "mirror"
     return False
 
 
 def mirror_required(group: str | None, subcommand: str | None) -> bool:
     """Whether a mirror-served command cannot run before `dex mirror` has
-    written the file: everything that reads rows or runs dbt on it. A
-    repository-only command (a plan export, a reference lookup, semantic
-    authoring) needs no file."""
+    written the file: all of them, since each reads rows from it."""
 
-    if group == "transform":
-        return subcommand in _MIRROR_REQUIRED
     return group in {"explore", "maintain"}
 
 
@@ -800,7 +804,9 @@ def _open_motherduck(
             "connector: motherduck needs a motherduck block in .dex/config.yml "
             "naming the database: motherduck: {database: <name>, schemas: [main]}"
         )
-    require_motherduck_token()
+    token = require_motherduck_token(
+        repo_root=repo_root, project_dir=config.dbt_project_dir
+    )
     target = narrow_target(
         target, "motherduck", motherduck_scopes(target, scope_override)
     )
@@ -819,6 +825,7 @@ def _open_motherduck(
         mirror_path=mirror_path(config, repo_root),
         mirror_refreshed_at=mirror_refreshed_at(config, repo_root),
         scope_origin=scope_origin("motherduck", "--scope" if scope_override else None),
+        token=token,
     )
 
 
@@ -975,10 +982,6 @@ def dev_target_scope(connector: str, target) -> str | None:
 
     if target is None:
         return None
-    # MotherDuck's dev schema lives in the local mirror, never on MotherDuck
-    # (#1793). It is still named here, so a live read of a dev relation is
-    # refused naming `--target dev`, which is served from the mirror (#822);
-    # under that view the connector is duckdb, whose dev target is the file.
     if connector != "duckdb" and getattr(target, "dev", None):
         return target.dev
     if connector == "bigquery":

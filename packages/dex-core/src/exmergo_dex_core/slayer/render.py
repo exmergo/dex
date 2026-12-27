@@ -127,7 +127,7 @@ EXCLUDED: dict[str, str] = {
     "motherduck": (
         "MotherDuck speaks DuckDB's dialect, but no golden of the SQL SLayer "
         "renders has been run on MotherDuck yet, so dex cannot vouch that its "
-        "numbers are right there"
+        "numbers are right there (https://github.com/exmergo/dex/issues/1821)"
     ),
 }
 

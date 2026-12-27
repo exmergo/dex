@@ -77,6 +77,8 @@ from .values_free import (
 )
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from .adapters.base import Adapter
     from .adapters.project import (
         EditableProject,
@@ -110,7 +112,9 @@ if TYPE_CHECKING:
         SnapshotResult,
         VerifyResult,
     )
+    from .maintain.verify_codes import VerifyCheckCodes
     from .onboarding import SetupResult
+    from .orchestration_observe import ObservedSource, ProbeReading
     from .references import ReferencesResult
     from .semantic_source import SemanticCatalogSource
     from .transform.orchestration_eject import EjectResult
@@ -137,6 +141,7 @@ if TYPE_CHECKING:
         RepairResult,
     )
     from .transform.semantic import DefinitionEdit
+    from .verify_claims import Cadence, VerifyClaim
 
 
 class DexEngine:
@@ -605,6 +610,13 @@ class DexEngine:
             else:
                 raise connect.no_connector_selected(self.repo_root)
         return self.config
+
+    @property
+    def mirror_of(self) -> str | None:
+        """The MotherDuck database whose local mirror serves this engine's reads, or
+        ``None`` where they are not served from one."""
+
+        return getattr(self, "_mirror_of", None)
 
     @property
     def has_declared_config(self) -> bool:
@@ -1134,16 +1146,15 @@ class DexEngine:
 
     def serve_from_mirror(self, *, required: bool = True) -> None:
         """Switch this engine onto the local mirror of the configured MotherDuck
-        database (#822), for a command that must not run on MotherDuck: dbt
-        builds there, and so does every read of the dev target.
+        database (#822), for an ``explore`` or ``maintain`` read that
+        ``motherduck.read_from: mirror`` sends there.
 
         The config becomes :func:`connect.mirror_view`, a DuckDB view of the
-        same project, so the build, compare and verify code runs unchanged and
-        free. ``--scope`` is refused by name rather than dropped: it narrows a
-        billed read, and the mirror is a local file holding only the
-        allowlisted schemas. With ``required``, a mirror that has not been
-        written yet is refused naming `dex mirror`, before dbt can create an
-        empty file in its place.
+        same project, so the read runs unchanged and free. ``--scope`` is
+        refused by name rather than dropped: it narrows a billed read, and the
+        mirror is a local file holding only the allowlisted schemas. With
+        ``required``, a mirror that has not been written yet is refused naming
+        `dex mirror`.
         """
 
         from .errors import PrerequisiteError, RequestError
@@ -1169,8 +1180,8 @@ class DexEngine:
                 f"this command runs on the local mirror of MotherDuck database "
                 f"'{target.database}' ({target.mirror_relative}), which does not "
                 "exist yet. Run `dex mirror` to see what the copy costs, then "
-                "`dex mirror --confirm` to write it. dbt never builds on "
-                "MotherDuck"
+                "`dex mirror --confirm` to write it, or unset "
+                "motherduck.read_from to read MotherDuck live"
             )
         self.close()
         self._last_spend = None
@@ -1437,6 +1448,8 @@ class DexEngine:
         downstream: int | bool | None = None,
         for_plan: str | None = None,
         for_plan_document: Any = None,
+        compare: Sequence[str] | None = None,
+        feeds: bool = False,
         full: bool = False,
         result_mode: ResultMode | str | None = None,
     ) -> LineageResult:
@@ -1444,12 +1457,21 @@ class DexEngine:
 
         Free and connectionless: it reads the manifest on disk, the exploration
         cache (PII flags) and, with a plan, the plan store and the run artifacts.
+        Sources, seeds, snapshots and models list declared column names in
+        manifest order. Attached tests report their configured severity or
+        freshness policy, with None for unit tests. Data tests list applicable
+        non-default threshold names without expressions. ``full=True`` lifts the
+        limits of 12 names and 12 tests per node.
         ``select`` takes dbt selection syntax (a string or a list); ``upstream``
         and ``downstream`` add the selection's ancestors or descendants, all of
         them with ``True`` or within that many hops. ``for_plan`` (a stored plan
         id) or ``for_plan_document`` (an exported plan document) marks each node
-        edited, reached or outside, with its evidence. Returns the envelope the
-        CLI prints; its payload validates against
+        edited, reached or outside, with its evidence. Document builds use
+        the digest and invocation recorded beside dbt's results. Comparisons
+        require the stored plan. ``compare`` takes two selectors instead of
+        ``select`` and marks each node ``both``, ``first`` or ``second``, by
+        which of them reads it, or with ``feeds=True`` feeds it. Returns the
+        envelope the CLI prints; its payload validates against
         :func:`~.explore.lineage.schema`.
         """
 
@@ -1466,6 +1488,8 @@ class DexEngine:
             downstream=downstream,
             for_plan=for_plan,
             for_plan_document=for_plan_document,
+            compare=compare,
+            feeds=feeds,
             full=full,
             result_mode=mode,
         )
@@ -1547,10 +1571,32 @@ class DexEngine:
 
     # --- maintain -------------------------------------------------------------
 
-    def snapshot(self, *, project_only: bool = False) -> SnapshotResult:
+    def snapshot(
+        self,
+        *,
+        project_only: bool = False,
+        findings: list[str] | None = None,
+        relations: list[str] | None = None,
+        result_mode: ResultMode | str | None = None,
+    ) -> SnapshotResult:
+        """Pin the baseline drift is measured against.
+
+        ``findings`` (``finding_id`` values) and ``relations`` advance only the parts
+        of the baseline they name and carry the rest forward unchanged (#2049).
+        """
+
         from .maintain import commands as maintain
 
-        return maintain.snapshot(self, project_only=project_only)
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.snapshot,
+            self,
+            project_only=project_only,
+            findings=findings,
+            relations=relations,
+            result_mode=mode,
+        )
 
     def check(
         self,
@@ -1567,11 +1613,18 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.schema_drift(
-            self, objects, include_elementary=include_elementary
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.schema_drift,
+            self,
+            objects,
+            include_elementary=include_elementary,
+            result_mode=mode,
         )
 
     def volume_drift(
@@ -1579,11 +1632,18 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.volume_drift(
-            self, objects, include_elementary=include_elementary
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.volume_drift,
+            self,
+            objects,
+            include_elementary=include_elementary,
+            result_mode=mode,
         )
 
     def grain_drift(
@@ -1603,20 +1663,50 @@ class DexEngine:
 
         return maintain.semantic_drift(self, objects)
 
-    def reconcile(self, drift_class: str | None = None) -> ReconcileResult:
+    def reconcile(
+        self,
+        drift_class: str | None = None,
+        *,
+        findings: list[str] | None = None,
+        relations: list[str] | None = None,
+        renames: list[str] | None = None,
+    ) -> ReconcileResult:
+        """The edits that reconcile detected drift, as stored plans.
+
+        ``findings`` (``finding_id`` values) and ``relations`` select part of the
+        drift report (#2048); a name that matches no finding is refused.
+        ``renames`` (``relation.old=new``) are possible renames a person confirmed
+        (#2054), planned as renames.
+        """
+
         from .maintain import commands as maintain
 
-        return maintain.reconcile(self, drift_class)
+        return maintain.reconcile(
+            self,
+            drift_class,
+            findings=findings,
+            relations=relations,
+            renames=renames,
+        )
 
     def verify(
         self,
         objects: list[str] | None = None,
         *,
         target: str | None = None,
+        api: bool = False,
+        local: bool = False,
     ) -> VerifyResult:
+        """Is the project correct right now, with no baseline.
+
+        ``api`` and ``local`` choose who computes the metrics that declare a limit,
+        as they do on :meth:`semantic_query`: the vendor, which no cost ceiling can
+        bound, or Dex from the repository's own project. Neither changes any other
+        check, and neither is remembered."""
+
         from .maintain import commands as maintain
 
-        return maintain.verify(self, objects, target=target)
+        return maintain.verify(self, objects, target=target, api=api, local=local)
 
     def coverage(
         self,
@@ -1732,6 +1822,51 @@ class DexEngine:
         return diagnose.diagnose_codes(
             self, objects, extra=extra, exclusive=exclusive, manifest=manifest
         )
+
+    def observe_codes(
+        self,
+        sources: Sequence[ObservedSource],
+        *,
+        now: datetime | None = None,
+    ) -> list[ProbeReading]:
+        """Each observed source's probe, reduced to counts and digests (#1729):
+        what the Dagster source observation sensor decides new data by.
+
+        Runs on an engine pinned to values-free mode, inside its reduced
+        scope. Every statement goes through the query firewall and the cost
+        gate; on a billed connector it runs only with a committed
+        ``budget.ceiling``. A source that could not be read is returned
+        ``unchecked`` with a reason code, never as no new data. See
+        :mod:`.orchestration_observe`.
+        """
+
+        from .orchestration_observe import observe
+
+        return observe(self, sources, now=now)
+
+    def verify_codes(
+        self,
+        claims: Sequence[VerifyClaim],
+        *,
+        cadence: Cadence,
+        artifacts: str | Path | None = None,
+    ) -> list[VerifyCheckCodes]:
+        """:meth:`verify`, one entry of codes and counts per claim (#1728): the
+        ``dex_verify`` entries the Dex Dagster component's asset checks write,
+        versioned as ``dex.dagster.verify`` 2.
+
+        Runs the classes ``cadence`` holds for ``claims``' models: the free
+        ones read only metadata and free counts; the paid ones run on a billed
+        connector only with a committed ``budget.ceiling``, else every claim is
+        ``unchecked`` with ``no_committed_budget``. ``artifacts`` is the dbt
+        artifact directory whose manifest is judged. A claim verify did not
+        measure is ``unchecked`` with a reason code, never a pass. See
+        :mod:`.maintain.verify_codes`.
+        """
+
+        from .maintain.verify_codes import verify_codes
+
+        return verify_codes(self, claims, cadence=cadence, artifacts=artifacts)
 
     # --- transform --------------------------------------------------------
     #
@@ -2384,10 +2519,21 @@ _VALUES_FREE_METHODS = frozenset(
         "query_across",
         "semantic_list",
         "coverage",
+        "snapshot",
+        "schema_drift",
+        "volume_drift",
         # Returns codes, counts and manifest identifiers by its type alone
         # (`maintain.diagnosis_codes`, #1730), running `maintain diagnose` inside
         # `values_free.reduced_scope`; the command itself stays refused.
         "diagnose_codes",
+        # Returns counts and digests by its type alone (`orchestration_observe`,
+        # #1729), its statements held to the values-free shape, running inside
+        # `values_free.reduced_scope`.
+        "observe_codes",
+        # Returns one entry of codes, counts and manifest identifiers per claim
+        # by its type alone (`maintain.verify_codes`, #1728), running `maintain
+        # verify` inside `values_free.reduced_scope`.
+        "verify_codes",
         # The engine's own plumbing.
         "resolve_result_mode",
         "connection_provenance",

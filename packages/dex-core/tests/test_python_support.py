@@ -11,7 +11,8 @@ several places, and each one matters to a different reader:
   ceiling (under one, pip on a newer Python falls back to an older dex release
   instead of refusing; pyproject.toml says so beside it), and the lock's copy;
 - the classifiers PyPI shows;
-- every CI matrix and every interpreter a workflow names;
+- every CI matrix and every interpreter a workflow names, and the Pythons
+  tests/ci_groups.py gives ci.yml's test groups;
 - packages/dex-core/.python-version, what `uv sync` picks for a contributor (uv
   reads it only inside the project, so it cannot sit at the repository root);
 - the prose a user or contributor reads first.
@@ -27,6 +28,7 @@ import re
 import tomllib
 from pathlib import Path
 
+import ci_groups
 import pytest
 import yaml
 from packaging.specifiers import SpecifierSet
@@ -100,23 +102,36 @@ def test_the_classifiers_list_the_range(supported):
     assert listed == supported
 
 
-def _matrices() -> dict[str, list[str]]:
-    found = {}
+def _matrices() -> dict[str, list[str] | str]:
+    found: dict[str, list[str] | str] = {}
     for workflow in sorted(WORKFLOWS.glob("*.yml")):
         jobs = yaml.safe_load(workflow.read_text(encoding="utf-8")).get("jobs", {})
         for name, job in jobs.items():
             matrix = (job.get("strategy") or {}).get("matrix") or {}
             if "python-version" in matrix:
-                found[f"{workflow.name}:{name}"] = [
-                    str(v) for v in matrix["python-version"]
-                ]
+                versions = matrix["python-version"]
+                found[f"{workflow.name}:{name}"] = (
+                    versions
+                    if isinstance(versions, str)
+                    else [str(v) for v in versions]
+                )
     return found
 
 
 def test_every_python_matrix_is_the_range(supported):
     matrices = _matrices()
-    assert "ci.yml:test" in matrices
-    assert {key: value for key, value in matrices.items() if value != supported} == {}
+    # ci.yml's test groups take their Pythons from tests/ci_groups.py, through
+    # the test-groups job, for the event: a pull request's push runs the
+    # oldest and the newest of the set, the merge queue all of it, so the set
+    # is the range (tests/test_ci_groups.py holds the wiring).
+    from_groups = {key for key, value in matrices.items() if isinstance(value, str)}
+    assert "ci.yml:test" in from_groups
+    for key in from_groups:
+        assert key.startswith("ci.yml:"), key
+        assert "needs.test-groups.outputs.pythons" in matrices[key], key
+    assert list(ci_groups.PYTHONS) == supported
+    listed = {key: value for key, value in matrices.items() if key not in from_groups}
+    assert {key: value for key, value in listed.items() if value != supported} == {}
 
 
 def test_every_named_interpreter_is_supported(supported):
