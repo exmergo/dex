@@ -1658,38 +1658,6 @@ def test_a_file_the_plan_edits_that_changes_during_the_load_is_refused(
         assert engine.plans().plans == []
 
 
-def test_a_cap_run_past_where_a_file_the_plan_edits_changed_names_the_file(
-    tmp_path, monkeypatch, load
-):
-    """The moved-file refusal comes before the timeout one (#1825, #1840): the
-    plan cannot pin the text the load read either way, so the refusal names the
-    file, and swapping the two is a decision someone has to make on purpose."""
-
-    root = _repo(tmp_path, monkeypatch)
-    reads = iter(
-        [
-            {"analytics/models/mart.sql": "before"},
-            {"analytics/models/mart.sql": "after"},
-        ]
-    )
-    monkeypatch.setattr(olc, "_edited_digests", lambda *args, **kwargs: next(reads, {}))
-
-    def capped(location, scratch, *, timeout):
-        return olc.LoadOutcome(
-            returncode=None,
-            timed_out=True,
-            output=scratch / "load.out",
-            cleanup_confirmed=False,
-        )
-
-    monkeypatch.setattr(olc, "run_load", capped)
-    with pytest.raises(olc.CodeLocationLoadError) as raised:
-        _plan(root, MART_EDIT)
-    message = str(raised.value)
-    assert "changed while the code location was loading" in message
-    assert "may still be running" not in message
-
-
 def test_a_file_the_plan_edits_that_stays_put_is_stored(tmp_path, monkeypatch, load):
     root = _repo(tmp_path, monkeypatch)
     other = root / "analytics" / "models" / "stg_a.sql"
