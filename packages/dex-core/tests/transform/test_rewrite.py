@@ -200,6 +200,62 @@ class TestYaml:
         assert "- name: order_id" not in removed
         assert "name: stg_customers" in removed
 
+    def test_nested_semantic_exprs_are_read_under_their_model(self):
+        """The latest spec's metrics and derived semantics (#2101).
+
+        A bare ``expr`` is the column it names. A computed one and a simple
+        metric with no ``expr`` are recorded under their own forms, so a rename
+        can refuse them by line. A derived metric's ``expr`` names metrics, so
+        it is not read as a column at all.
+        """
+
+        content = (
+            "version: 2\n"
+            "models:\n"
+            "  - name: orders\n"
+            "    columns:\n      - name: amount\n"
+            "    derived_semantics:\n"
+            "      dimensions:\n"
+            "        - name: band\n          type: categorical\n"
+            "          expr: amount * 2\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+            "      - name: quantity\n        type: simple\n        agg: sum\n"
+            "      - name: doubled\n        type: derived\n"
+            "        expr: revenue * 2\n        input_metrics: [revenue]\n"
+        )
+
+        nested = [
+            (name.name, name.form, name.owner, content[name.span[0] : name.span[1]])
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_expr")
+        ]
+
+        assert nested == [
+            ("amount * 2", "semantic_expr_computed", "orders", "amount * 2"),
+            ("amount", "semantic_expr", "orders", "amount"),
+            ("quantity", "semantic_expr_implicit", "orders", "quantity"),
+        ]
+
+    def test_a_versioned_models_nested_expr_applies_to_its_versions(self):
+        content = (
+            "version: 2\n"
+            "models:\n"
+            "  - name: orders\n"
+            "    latest_version: 2\n"
+            "    versions:\n      - v: 1\n      - v: 2\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+        )
+
+        expr = next(n for n in yaml_names(content) if n.form == "semantic_expr")
+
+        assert expr.owner == "orders"
+        assert expr.versions == ["orders.v1", "orders.v2"]
+
     def test_a_model_entry_ends_before_the_next_model(self):
         block = next(
             b
