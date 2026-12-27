@@ -1226,8 +1226,10 @@ models:
   confidence after `pii_overrides`, on any relation the model's name matches
   where the cache holds several, or an unprofiled name the detector flags
   outright), or one whose cached profile types it as non-numeric
-  (`not_numeric`), gets none (`column_not_output`, `pii_flagged`,
-  `not_numeric`): the monitors store the column's minimum, maximum and sum.
+  (`not_numeric`), or a numeric type Elementary does not list for the
+  connector (`type_not_monitored`), gets none (`column_not_output`,
+  `pii_flagged`, `not_numeric`, `type_not_monitored`): the monitors store the
+  column's minimum, maximum and sum.
 - **Dex chooses no statistic.** Only `timestamp_column`, `dimensions`, a
   column monitor's list, a deadline's `sla_time`, `timezone` and
   `day_of_week`, and the population's `where_expression` are written.
@@ -1279,7 +1281,7 @@ models:
   changed. A `column_anomalies` Dex wrote is `stale` with `changed: column`
   and its `cause` where the column no longer gives one (`not_declared`: its
   unit and additivity give no monitor; `pii_flagged`; `column_not_output`;
-  `not_numeric`),
+  `not_numeric`; `type_not_monitored`),
   and with `changed: column_anomalies` and the current `monitors` where the
   unit or the additivity changed the list, beside its `replacement`. A
   `data_freshness_sla` Dex wrote is `stale` with `changed: deadline` where the
