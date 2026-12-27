@@ -1241,3 +1241,34 @@ def test_prior_model_jinja_error_with_explore_text_stays_unrenderable_sql(
     found = _at(_plan(repo, warehouse, TEXT_REPAIR, capsys), "join")
     assert found["identity_reason_code"] == "unrenderable_sql", found
     assert "prior identity set could not be read" in found["identity_reason"]
+
+
+def test_prior_model_naming_an_unprofiled_relation_reports_unprofiled_input(
+    products_project, capsys
+):
+    """A prior model that reads a relation missing from the exploration cache
+    reports `unprofiled_input`, so the remedy is `explore profile`, not a
+    claim that the model is new."""
+
+    repo, warehouse = products_project
+    unprofiled_prior = (
+        _HEAD
+        + "select p.product_id\n"
+        + "from {{ source('raw', 'retired_products') }} p\n"
+    )
+    (repo / "analytics" / PRODUCTS_PATH).write_text(
+        unprofiled_prior, encoding="utf-8"
+    )
+    found = _at(_plan(repo, warehouse, TEXT_REPAIR, capsys), "join")
+    assert found["identity_reason_code"] == "unprofiled_input", found
+    assert "prior identity set could not be read" in found["identity_reason"]
+
+
+def test_model_with_no_prior_file_reports_new_model(products_project, capsys):
+    """With no prior file at all, the identity comparison reports
+    `new_model`: there is no prior identity set to compare against."""
+
+    repo, warehouse = products_project
+    (repo / "analytics" / PRODUCTS_PATH).unlink()
+    found = _at(_plan(repo, warehouse, TEXT_REPAIR, capsys), "join")
+    assert found["identity_reason_code"] == "new_model", found
