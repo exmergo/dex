@@ -1494,6 +1494,63 @@ def test_a_payload_that_writes_the_schedule_shows_its_orphans_and_its_price(
     assert report["probe_cost"]["per_day"]["sources"] == 1
 
 
+def test_plan_estimates_credits_for_fifty_daily_models(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    models = {f"model_{i}": "select 1 as id\n" for i in range(50)}
+    root = repo(tmp_path, models, orchestration={"dagster_credit_price_usd": 0.05})
+    report = plan(root, sql("model_0", "select 2 as id\n")).data()["orchestration"]
+    assert report["credits"] == {
+        "materializations_per_month": 1500,
+        "estimated_cost": 75.0,
+    }
+
+
+def test_plan_counts_a_shared_downstream_model_once_and_ignores_checks(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {
+            "stg": "select 1 as id\n",
+            "a": "select * from {{ ref('stg') }}\n",
+            "b": "select * from {{ ref('stg') }}\n",
+        },
+    )
+    schedule = """version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: a
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+  - model: b
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    checks = """jobs:
+  - name: dex_scheduled_checks
+    cron: "0 * * * *"
+    tz: UTC
+    select: "tag:dex_scheduled"
+"""
+    for text in (schedule, schedule + checks):
+        report = plan(root, _schedule_edit(text)).data()["orchestration"]
+        assert report["credits"] == {"materializations_per_month": 90}
+
+
+@pytest.mark.parametrize("price", [-1, float("inf"), float("nan")])
+def test_plan_config_rejects_invalid_credit_prices(price):
+    with pytest.raises(ValueError, match="dagster_credit_price_usd"):
+        DexConfig(
+            connector="duckdb",
+            duckdb={"path": "dev.duckdb"},
+            orchestration={"vendor": "dagster", "dagster_credit_price_usd": price},
+        )
+
+
 def test_the_same_payload_writing_the_schedule_as_derived_lists_no_orphan(
     tmp_path, monkeypatch
 ):

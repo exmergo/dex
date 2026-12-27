@@ -50,11 +50,13 @@ from __future__ import annotations
 import bisect
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from .. import orchestration_derivation as od
 from ..cron import restricted_day_fields
+from ..orchestration_credits import ScheduledJob, estimate_credits
 from ..semantic_declarations import normalized_lag
 
 __all__ = [
@@ -165,6 +167,16 @@ def complete(
     divergences.extend(late)
     warnings.extend(said)
     if schedule is not None:
+        price = engine.config.orchestration.dagster_credit_price_usd
+        credits = estimate_credits(
+            _materialization_jobs(graph, schedule),
+            start=now,
+            unit_price=Decimal(str(price)) if price is not None else None,
+        )
+        # The plan envelope holds JSON numbers, not Decimal objects.
+        if "estimated_cost" in credits:
+            credits["estimated_cost"] = float(credits["estimated_cost"])
+        report["credits"] = credits
         observed = [
             e
             for e in schedule.sources()
@@ -394,6 +406,32 @@ def orphans(
             + "; listed under data.orchestration.orphans"
         )
     return found, warnings
+
+
+def _materialization_jobs(graph: od.ProjectGraph, schedule: Any) -> list[ScheduledJob]:
+    """Group model runs by cron and zone, excluding the file's check jobs.
+
+    A downstream model follows the schedules of its consumers. Count it once
+    per distinct schedule even when several paths reach the same consumer.
+    """
+    entries = _model_entries(schedule, set(graph.models))
+    triggers = {
+        name: (entry.cron, entry.tz)
+        for name, entry in entries.items()
+        if entry.trigger == "on_cron"
+    }
+    groups: dict[tuple[str, str], set[str]] = {}
+    for name, entry in entries.items():
+        if entry.trigger == "on_cron":
+            groups.setdefault(triggers[name], set()).add(name)
+        elif entry.trigger == "downstream":
+            for child in od._descendants(name, graph.children):
+                if child in triggers:
+                    groups.setdefault(triggers[child], set()).add(name)
+    return [
+        ScheduledJob(cron, tz, tuple(sorted(models)))
+        for (cron, tz), models in sorted(groups.items())
+    ]
 
 
 def _model_entries(schedule: Any, models: set[str]) -> dict[str, Any]:

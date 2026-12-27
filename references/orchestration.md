@@ -658,6 +658,22 @@ its `status` (`added`, `changed`, `unchanged`, `hand_edit_stands`,
 `hand_removal_stands`) and its `notes` and `warnings`, the `divergences`, the
 `orphans` and the `probe_cost` (below).
 
+### Dagster+ credit estimate
+
+When the plan can read the schedule it leaves, `data.orchestration.credits`
+shows `materializations_per_month` for the 30 days after the plan time. Each
+cron runs in its own time zone. For example, 50 models running once a day
+give 1,500 materializations. Source observations and asset checks add none.
+
+A downstream model follows the schedules of the models that depend on it.
+Several paths to the same cron and time zone count the model once. Distinct
+schedules count separately, even when their runs coincide.
+
+Set `orchestration.dagster_credit_price_usd` in `.dex/config.yml` to your
+non-negative price per credit to include `estimated_cost` in USD. Without
+a price, the plan reports only the count. This estimate assumes one credit
+per materialization and excludes warehouse costs, shown under `probe_cost`.
+
 ### What the plan shows of the schedule it leaves
 
 Read from the file as the plan leaves it: the derived file, or, where the
