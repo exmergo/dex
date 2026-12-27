@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from io import StringIO
 from typing import TYPE_CHECKING, Any
 
+import yaml
+
 from .. import model_versions as mv
 from ..dbt_project import (
     DbtProjectView,
@@ -1166,11 +1168,19 @@ class _Builder:
         replacement = self.new
         if self.kind == "column":
             replacement = self._respelled(name.name)
-            if self.sources and getattr(name, "implicit", None):
+            if getattr(name, "implicit", None):
                 # A semantic member named after its column keeps its name, which
                 # metrics and filters read, and states the column instead.
                 at, before = name.implicit
-                return at, at, before + replacement
+                # Dumped in a list, so that a name YAML would not read back as a
+                # string, such as `yes`, is quoted.
+                dumped = yaml.safe_dump(
+                    [replacement],
+                    default_flow_style=True,
+                    allow_unicode=True,
+                    width=float("inf"),
+                )
+                return at, at, before + dumped.strip()[1:-1]
         if self.kind == "source":
             # A source is named in two halves and either half can change. A
             # `source()` call spells them separately and gets the matching half; a
