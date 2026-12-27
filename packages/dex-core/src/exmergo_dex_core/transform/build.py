@@ -453,7 +453,13 @@ def build(
         clear_run_results(artifacts)
         seed_run = run(seed_argv)
         record_node_runs(artifacts)
-        seeded = _summarize(project, target, seed_run, artifact_directory=artifacts)
+        seeded = _summarize(
+            project,
+            target,
+            seed_run,
+            artifact_directory=artifacts,
+            label_root=run_cwd if detached else None,
+        )
         try:
             remember_seed_types(artifacts, seed_history_directory, target)
         except (OSError, ValueError) as exc:
