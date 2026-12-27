@@ -949,8 +949,11 @@ where the graph file's jobs are not a list or a job's record has no
 `not_checked`, with its `reason_code`; checked, the `exclude` form, the
 noted `cases`, each `unique_id` and `kind`, and `before`: `compared`,
 `not_needed` where no case can refuse, or `not_compared` with its
-`reason_code`: `pre_plan_not_loadable`, `pre_plan_load_failed` or
-`pre_plan_graph_unread`). Each note and refusal says what its case does
+`reason_code`: `pre_plan_not_loadable`, `pre_plan_load_failed`,
+`pre_plan_timed_out`, `pre_plan_timed_out_unconfirmed` or
+`pre_plan_graph_unread`; the unconfirmed one where the load ran past its cap
+and the platform's own killer failed or timed out, so processes it started
+may still run (#1840)). Each note and refusal says what its case does
 under the exclude the graph file records as in force: the tag exclude,
 or one selector per test or none.
 
