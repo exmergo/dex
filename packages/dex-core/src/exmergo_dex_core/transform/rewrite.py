@@ -952,6 +952,7 @@ def _walk_columns(
     owner: str | None,
     versions: Any = None,
     version: str | None = None,
+    test_versions: Any = None,
 ) -> None:
     for column in _sequence(fields.get("columns")):
         column_fields = dict(_mapping(column))
@@ -973,7 +974,13 @@ def _walk_columns(
         )
         for key in ("tests", "data_tests"):
             for test in _sequence(column_fields.get(key)):
-                _walk_test(test, found, owner, reached, version)
+                _walk_test(
+                    test,
+                    found,
+                    owner,
+                    test_versions(name) if test_versions is not None else reached,
+                    version,
+                )
 
 
 def _walk_versioned_entry(
@@ -987,7 +994,13 @@ def _walk_versioned_entry(
     versions the top-level entry of that name reaches (#1126).
     """
 
-    _walk_columns(fields, found, owner, lambda c: mv.column_versions(parsed, c))
+    _walk_columns(
+        fields,
+        found,
+        owner,
+        lambda c: mv.column_versions(parsed, c),
+        test_versions=lambda c: mv.column_versions(parsed, c, tests=True),
+    )
     shared = mv.versions_inheriting_tests(parsed)
     for key in ("tests", "data_tests"):
         for test in _sequence(fields.get(key)):
