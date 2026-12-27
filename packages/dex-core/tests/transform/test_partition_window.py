@@ -1465,6 +1465,134 @@ def test_a_ref_to_an_aliased_model_reads_the_alias_profile():
     assert found == "DATE" and "stg_events_alias" in evidence
 
 
+def test_two_sources_with_the_same_table_name_read_no_type():
+    sources_yml = (
+        "version: 2\nsources:\n"
+        "  - name: a\n    schema: a\n    tables:\n      - name: events\n"
+        "  - name: b\n    schema: b\n    tables:\n      - name: events\n"
+    )
+    cache = _cache(
+        **{
+            "a.events": {"ts": "DATE"},
+            "b.events": {"ts": "TIMESTAMP"},
+        }
+    )
+    for sql in (
+        "select b.* from {{ source('a', 'events') }} a\n"
+        "join {{ source('b', 'events') }} b on a.id = b.id\n",
+        "select b.ts from {{ source('a', 'events') }} a\n"
+        "join {{ source('b', 'events') }} b on a.id = b.id\n",
+    ):
+        files = {
+            "models/fct_events.sql": sql,
+            "models/_sources.yml": sources_yml,
+        }
+        assert pw.time_column_type(
+            files, "fct_events", "models/fct_events.sql", "ts", cache
+        ) == (None, "")
+
+
+def test_an_alias_outside_model_paths_is_ignored():
+    files = {
+        "dbt_project.yml": "name: demo\nmodel-paths: [models]\n",
+        "models/fct_events.sql": (
+            "select event_id, loaded_at from {{ ref('stg_events') }}\n"
+        ),
+        "models/stg_events.sql": (
+            "select event_id, loaded_at from {{ source('wh', 'events') }}\n"
+        ),
+        "analyses/fct_events.sql": "{{ config(alias='old_fct') }}\nselect 1\n",
+        "analyses/stg_events.sql": "{{ config(alias='old_stg') }}\nselect 1\n",
+    }
+    cache = _cache(
+        **{
+            "main.old_fct": {"loaded_at": "DATE"},
+            "main.old_stg": {"loaded_at": "DATE"},
+            "main.stg_events": {"loaded_at": "TIMESTAMP"},
+        }
+    )
+
+    found, evidence = pw.time_column_type(
+        files, "fct_events", "models/fct_events.sql", "loaded_at", cache
+    )
+    assert found == "TIMESTAMP" and "stg_events" in evidence
+
+    # Custom model-paths in dbt_project.yml are honoured.
+    custom = {
+        "dbt_project.yml": "name: demo\nmodel-paths: [custom_models]\n",
+        "custom_models/fct_events.sql": (
+            "{{ config(alias='fct_custom') }}\n"
+            "select event_id, loaded_at from {{ source('wh', 'events') }}\n"
+        ),
+    }
+    custom_cache = _cache(**{"main.fct_custom": {"loaded_at": "DATE"}})
+    assert (
+        pw.time_column_type(
+            custom,
+            "fct_events",
+            "custom_models/fct_events.sql",
+            "loaded_at",
+            custom_cache,
+        )[0]
+        == "DATE"
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "column", "expected"),
+    [
+        (
+            "select * from {{ source('wh', 'events') }}\n",
+            "loaded_at",
+            "DATE",
+        ),
+        (
+            "with r(id, ts) as (\n"
+            "  select event_id, loaded_at from {{ source('wh', 'events') }}\n"
+            ")\n"
+            "select id, ts from r\n",
+            "ts",
+            "DATE",
+        ),
+        (
+            "with r as (\n"
+            "  select event_id, loaded_at + interval '1 hour' as loaded_at\n"
+            "  from {{ source('wh', 'events') }}\n"
+            ")\n"
+            "select event_id, loaded_at from r\n",
+            "loaded_at",
+            None,
+        ),
+        (
+            "select event_id, loaded_at\n"
+            "from {{ source('wh', 'events') }} a\n"
+            "join {{ source('wh', 'users') }} b on a.event_id = b.event_id\n",
+            "loaded_at",
+            None,
+        ),
+    ],
+    ids=[
+        "select_star",
+        "cte_column_list",
+        "computed_in_cte",
+        "unqualified_over_join",
+    ],
+)
+def test_time_column_type_tracing_paths(sql: str, column: str, expected: str | None):
+    files = {"models/fct_events.sql": sql}
+    cache = _cache(
+        **{
+            "main.events": {"loaded_at": "DATE"},
+            "main.users": {"loaded_at": "TIMESTAMP"},
+        }
+    )
+
+    found, _ = pw.time_column_type(
+        files, "fct_events", "models/fct_events.sql", column, cache
+    )
+    assert found == expected
+
+
 def test_an_hour_grain_over_a_source_identifier_refuses_a_date_and_plans_a_timestamp(
     tmp_path: Path,
 ):

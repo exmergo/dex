@@ -1927,21 +1927,11 @@ def time_column_type(
             from .test_scaffold import (
                 _cached_relation,
                 _declared_source_relations,
-                _find_inputs,
                 _source_key,
             )
 
             _, origin_name, input_column = traced
-            inputs = _find_inputs(sql)
-            matched = next(
-                (
-                    i
-                    for i in inputs
-                    if i.name.lower()
-                    in (origin_name.lower(), origin_name.rsplit(".", 1)[-1].lower())
-                ),
-                None,
-            )
+            matched = _matching_input(sql, origin_name)
             if matched is not None:
                 # A source() is profiled under the relation its YAML
                 # declares (schema, identifier), which can differ from the
@@ -1969,17 +1959,45 @@ def time_column_type(
     return None, ""
 
 
-def _model_paths(files: Mapping[str, str]) -> list[str]:
-    """The directories holding the model's SQL files, as ``drafting``'s
-    alias lookup expects its model roots."""
+def _matching_input(sql: str, origin_name: str) -> Any:
+    """The single ``ref()``/``source()`` call in ``sql`` whose name matches
+    ``origin_name``, or ``None`` when none does or two different calls share
+    that name."""
 
-    return sorted(
-        {
-            PurePosixPath(p).parent.as_posix()
-            for p in files
-            if isinstance(p, str) and p.endswith(".sql")
-        }
-    )
+    from ..dbt_project import REF_PATTERN, SOURCE_PATTERN
+    from .test_scaffold import ModelInput
+
+    targets = {origin_name.lower(), origin_name.rsplit(".", 1)[-1].lower()}
+    by_literal: dict[str, ModelInput] = {}
+    for match in REF_PATTERN.finditer(sql):
+        name = match.group(1)
+        if name.lower() in targets:
+            literal = f"ref('{name}')"
+            by_literal.setdefault(literal, ModelInput(name, literal))
+    for match in SOURCE_PATTERN.finditer(sql):
+        name = match.group(2)
+        if name.lower() in targets:
+            literal = f"source('{match.group(1)}', '{name}')"
+            by_literal.setdefault(literal, ModelInput(name, literal))
+    if len(by_literal) != 1:
+        return None
+    return next(iter(by_literal.values()))
+
+
+def _model_paths(files: Mapping[str, str]) -> list[str]:
+    """The model roots configured in ``dbt_project.yml``, defaulting to
+    ``["models"]``."""
+
+    try:
+        project = yaml.safe_load(files.get("dbt_project.yml") or "") or {}
+    except yaml.YAMLError:
+        project = {}
+    raw = project.get("model-paths") if isinstance(project, dict) else None
+    if isinstance(raw, list):
+        paths = [p.strip("/") for p in raw if isinstance(p, str) and p.strip("/")]
+        if paths:
+            return paths
+    return ["models"]
 
 
 def _alias_of_model(
