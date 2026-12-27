@@ -328,6 +328,25 @@ def test_tests_are_attached_by_test_and_column_never_by_their_arguments():
     ]
 
 
+def test_a_unit_test_attaches_to_the_model_it_tests_not_to_a_given_input():
+    """`depends_on` lists the models a unit test's given inputs read beside the
+    model it tests, and a given input can sort first. The tested model is the
+    one the test's own `model` field names."""
+    manifest = _manifest()
+    manifest["unit_tests"]["unit_test.shop.fct_orders.test_fct"]["depends_on"] = {
+        "nodes": ["model.shop.dim_customers.v1", "model.shop.fct_orders"]
+    }
+    graph = read_graph(manifest)
+    attached = [
+        test for test in graph.tests["model.shop.fct_orders"] if test["kind"] == "unit"
+    ]
+    assert [(test["test"], test["column"]) for test in attached] == [("test_fct", None)]
+    assert all(
+        test["kind"] != "unit"
+        for test in graph.tests.get("model.shop.dim_customers.v1", [])
+    )
+
+
 # --- selection -------------------------------------------------------------
 
 
