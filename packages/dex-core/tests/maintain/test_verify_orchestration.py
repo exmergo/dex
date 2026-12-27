@@ -23,6 +23,7 @@ from exmergo_dex_core.transform import orchestration_load_check as olc
 from ..transform.schedule_helpers import (
     ROME,
     SCHEDULE,
+    airflow,
     apply,
     pin_clock,
     plan,
@@ -254,6 +255,20 @@ def test_a_load_without_the_dagster_extra_is_suppressed(
 
     assert "orchestration_unloadable" not in _codes(contract)
     assert "install [dagster]" in contract.suppressed["orchestration_load"]
+
+
+def test_an_airflow_project_never_loads_dagster_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+    airflow(root)
+    _load_raises(monkeypatch, AssertionError("the Dagster loader ran"))
+    contract = _contract(root, load=True)
+
+    assert contract.findings == []
+    # The schedule itself is still held to the project.
+    assert "orchestration" not in contract.suppressed
+    assert "Airflow" in contract.suppressed["orchestration_load"]
 
 
 # --- through maintain verify --------------------------------------------------------

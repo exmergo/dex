@@ -23,7 +23,8 @@ from the repository alone (no warehouse, no run history):
 
 A class that could not run is named in ``suppressed``: ``orchestration`` where
 no orchestration project is configured (never clean), and
-``orchestration_load`` where the load was not run.
+``orchestration_load`` where the load was not run, which is always so for an
+Airflow project: Dex loads no DAG, so the schedule alone is checked.
 """
 
 from __future__ import annotations
@@ -55,6 +56,14 @@ NOT_CONFIGURED = (
 )
 
 
+#: Why the load did not run where Airflow, and not Dagster, runs the schedule.
+AIRFLOW_NOT_LOADED = (
+    "orchestration.vendor is airflow, and Dex does not load Airflow DAGs: whether "
+    "the DAGs import was not checked (`airflow dags list-import-errors` in the "
+    "scheduler's environment says)"
+)
+
+
 @dataclass
 class Contract:
     """What the check found, and the classes it could not run."""
@@ -73,10 +82,12 @@ def check(engine: DexEngine, *, load: bool = True) -> Contract:
         out.suppressed["orchestration_load"] = NOT_CONFIGURED
         return out
     _schedule(engine, out)
-    if load:
+    if not load:
+        out.suppressed["orchestration_load"] = "not_selected"
+    elif engine.config.orchestration.vendor == "dagster":
         _load(engine, out)
     else:
-        out.suppressed["orchestration_load"] = "not_selected"
+        out.suppressed["orchestration_load"] = AIRFLOW_NOT_LOADED
     return out
 
 

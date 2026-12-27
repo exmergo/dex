@@ -82,10 +82,17 @@ def test_a_plan_writing_an_orchestration_file_takes_the_dagster_path():
     [
         (_config(), [_model("a")]),
         (_config(None), [_model("a"), _schedule(CHANGED)]),
+        (_config("airflow"), [_model("a"), _schedule(CHANGED)]),
         (_config(), []),
         (_config(), None),
     ],
-    ids=["no-orchestration-edit", "orchestration-off", "no-edits", "no-plan"],
+    ids=[
+        "no-orchestration-edit",
+        "orchestration-off",
+        "airflow",
+        "no-edits",
+        "no-plan",
+    ],
 )
 def test_every_other_build_runs_as_it_always_has(config, edits):
     assert not ob.takes_dagster_path(config, edits)

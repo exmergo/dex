@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from transform.schedule_helpers import (
     ROME,
+    airflow,
     apply,
     pin_clock,
     plan,
@@ -301,6 +302,25 @@ def test_check_reports_the_risk_and_reconcile_plans_the_lead(tmp_path, monkeypat
     # The entry is what the declaration now derives: not stale.
     codes = {f["code"] for f in _findings(root)}
     assert "orchestration_stale" not in codes
+
+
+def test_dagster_runs_never_judge_an_airflow_deadline(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    # Runs that put the deadline at risk while Dagster owned the schedule.
+    _serve(monkeypatch, _weekday_runs(timedelta(hours=2, minutes=30)))
+    airflow(root)
+
+    with DexEngine.from_repo(str(root)) as engine:
+        result = engine.check()
+    assert result.by_axis["orchestration"].findings == []
+    assert any(
+        "Airflow" in w and "deadline_at_risk is not checked" in w
+        for w in result.warnings
+    )
+    with DexEngine.from_repo(str(root)) as engine:
+        reconciled = engine.reconcile("orchestration")
+    assert reconciled.deadline_plan_id is None
+    assert reconciled.proposals == []
 
 
 def test_runs_well_within_the_lead_raise_nothing(tmp_path, monkeypatch):

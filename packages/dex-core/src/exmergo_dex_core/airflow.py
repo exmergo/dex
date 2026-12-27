@@ -17,7 +17,13 @@ from zoneinfo import ZoneInfo
 from .config import load_config
 from .dbt_project import find_project, manifest_file, profiles_dir
 from .errors import ConfigurationError
-from .orchestration_schedule import SCHEDULE_FILE, ScheduleFile, read_schedule
+from .node_ids import NodeIds, manifest_node_label
+from .orchestration_schedule import (
+    SCHEDULE_FILE,
+    ScheduleEntry,
+    ScheduleFile,
+    read_schedule,
+)
 from .transform.orchestration_edits import orchestration_surface, require_surface
 
 if TYPE_CHECKING:
@@ -26,69 +32,117 @@ if TYPE_CHECKING:
 __all__ = ["build_dags"]
 
 
+#: One clock's models by manifest unique id, each with the selected models it
+#: waits for.
+_Selected = dict[str, set[str]]
+
+
+def _is_ephemeral(node: Mapping[str, Any]) -> bool:
+    return (node.get("config") or {}).get("materialized") == "ephemeral"
+
+
+def _entry_models(
+    schedule: ScheduleFile, nodes: Mapping[str, Any]
+) -> dict[str, ScheduleEntry]:
+    """Each model entry by the unique id it builds: a version by its label, and
+    a versioned model's bare name as the version an unversioned ``ref()`` reads."""
+
+    ids = NodeIds.from_manifest({"nodes": nodes})
+    by_label: dict[str, list[str]] = {}
+    for key, node in nodes.items():
+        if node["resource_type"] == "model":
+            by_label.setdefault(manifest_node_label(key, node), []).append(key)
+
+    entries: dict[str, ScheduleEntry] = {}
+    for entry in schedule.models():
+        found = by_label.get(ids.for_edge(entry.name).label or "", [])
+        if not found:
+            raise ConfigurationError(
+                f"Scheduled model {entry.name} is missing from the dbt manifest"
+            )
+        if len(found) > 1:
+            raise ConfigurationError(
+                f"Ambiguous model {entry.name} in the dbt manifest"
+            )
+        if entry.partitions is not None:
+            raise ConfigurationError(
+                f"Airflow cannot render partitions for {entry.name}"
+            )
+        other = entries.setdefault(found[0], entry)
+        if other is not entry:
+            raise ConfigurationError(
+                f"Schedule entries {other.name} and {entry.name} name one model"
+            )
+    return entries
+
+
+def _parents(name: str, key: str, nodes: Mapping[str, Any]) -> set[str]:
+    """The materialized models ``key`` reads, directly or through nodes that have
+    no schedule entry (an ephemeral model, a snapshot, a seed), as the schedule's
+    derivation draws them. A source ends the walk."""
+
+    found: set[str] = set()
+    seen: set[str] = set()
+    pending = list(nodes[key]["depends_on"]["nodes"])
+    while pending:
+        parent = pending.pop()
+        if parent in seen:
+            continue
+        seen.add(parent)
+        node = nodes.get(parent)
+        if node is None:
+            if parent.startswith(("model.", "snapshot.")):
+                raise ConfigurationError(
+                    f"{name} depends on missing manifest node {parent}"
+                )
+        elif node["resource_type"] == "model" and not _is_ephemeral(node):
+            found.add(parent)
+        else:
+            # A seed's depends_on holds macros alone.
+            pending.extend(node["depends_on"].get("nodes", ()))
+    return found
+
+
 def _groups(
     schedule: ScheduleFile, nodes: Mapping[str, Any]
-) -> dict[tuple[str, str], list[str]]:
+) -> dict[tuple[str, str], _Selected]:
     """Follow each clock back through its downstream-triggered parents.
 
     A shared parent runs once per clock. Refuse a dependency that would
     need a separate DAG run rather than silently severing its edge.
     """
-    models = {
-        key: node for key, node in nodes.items() if node["resource_type"] == "model"
-    }
-    by_name: dict[str, str] = {}
-    for key, node in models.items():
-        name = node["name"]
-        if name in by_name:
-            raise ConfigurationError(f"Ambiguous model {name} in the dbt manifest")
-        by_name[name] = key
-
-    entries = {entry.name: entry for entry in schedule.models()}
-    for name, entry in entries.items():
-        if name not in by_name:
-            raise ConfigurationError(
-                f"Scheduled model {name} is missing from the dbt manifest"
-            )
-        if entry.partitions is not None:
-            raise ConfigurationError(f"Airflow cannot render partitions for {name}")
-
-    groups: dict[tuple[str, str], set[str]] = {}
-    for entry in entries.values():
+    entries = _entry_models(schedule, nodes)
+    groups: dict[tuple[str, str], _Selected] = {}
+    for root, entry in entries.items():
         if entry.trigger != "on_cron":
             continue
         if entry.cron is None or entry.tz is None:
             raise ConfigurationError(f"Missing cron or time zone for {entry.name}")
         clock = (entry.cron, entry.tz)
-        selected = groups.setdefault(clock, set())
-        pending = [entry.name]
+        selected = groups.setdefault(clock, {})
+        pending = [root]
         while pending:
-            name = pending.pop()
-            if name in selected:
+            key = pending.pop()
+            if key in selected:
                 continue
-            selected.add(name)
-            for parent_id in models[by_name[name]]["depends_on"]["nodes"]:
-                if parent_id not in models:
-                    if parent_id.startswith("model."):
-                        raise ConfigurationError(
-                            f"{name} depends on missing manifest node {parent_id}"
-                        )
-                    continue
-                parent = models[parent_id]["name"]
+            name = manifest_node_label(key, nodes[key])
+            selected[key] = _parents(name, key, nodes)
+            for parent in selected[key]:
+                label = manifest_node_label(parent, nodes[parent])
                 upstream = entries.get(parent)
                 if upstream is None or upstream.trigger == "none":
                     raise ConfigurationError(
-                        f"{name} depends on unscheduled model {parent}"
+                        f"{name} depends on unscheduled model {label}"
                     )
                 if (
                     upstream.trigger == "on_cron"
                     and (upstream.cron, upstream.tz) != clock
                 ):
                     raise ConfigurationError(
-                        f"{name} depends on {parent} across Airflow schedules"
+                        f"{name} depends on {label} across Airflow schedules"
                     )
                 pending.append(parent)
-    return {clock: sorted(names) for clock, names in sorted(groups.items())}
+    return dict(sorted(groups.items()))
 
 
 def build_dags(
@@ -99,11 +153,16 @@ def build_dags(
     target_name: str,
     dbt_executable_path: str | Path = "dbt",
     dag_id_prefix: str = "dex",
+    manifest_path: str | Path | None = None,
 ) -> dict[str, DAG]:
     """Return DAGs by stable ID for an Airflow module's globals.
 
     Use an aware start date and a manifest built for the named dbt target.
     Only the scheduled model graph is rendered, with no tests or probes.
+
+    ``manifest_path`` (relative to ``repo_root``, or absolute) names the
+    deployment's own manifest. Without it the newest one in the project is read,
+    so a later dbt or Dex run against another target can change the DAGs.
     """
     root = Path(repo_root).resolve()
     config = load_config(root)
@@ -118,10 +177,15 @@ def build_dags(
     ).resolve()
     if not project.is_relative_to(root):
         raise ConfigurationError("The dbt project must be inside the repository")
-    manifest = manifest_file(project)
+    manifest = manifest_file(project) if manifest_path is None else root / manifest_path
     try:
         nodes = json.loads(manifest.read_text(encoding="utf-8"))["nodes"]
         groups = _groups(schedule, nodes)
+        selectors = {
+            key: f"fqn:{'.'.join(nodes[key]['fqn'])}"
+            for selected in groups.values()
+            for key in selected
+        }
     except (
         OSError,
         json.JSONDecodeError,
@@ -152,7 +216,7 @@ def build_dags(
         ) from exc
 
     dags: dict[str, DAG] = {}
-    for (cron, zone), models in groups.items():
+    for (cron, zone), selected in groups.items():
         suffix = hashlib.sha256(f"{cron}|{zone}".encode()).hexdigest()[:12]
         dag_id = f"{dag_id_prefix}_{suffix}"
         with DAG(
@@ -161,7 +225,7 @@ def build_dags(
             schedule=cron,
             catchup=False,
         ) as dag:
-            DbtTaskGroup(
+            group = DbtTaskGroup(
                 group_id="models",
                 project_config=ProjectConfig(
                     dbt_project_path=project, manifest_path=manifest
@@ -176,9 +240,16 @@ def build_dags(
                 ),
                 render_config=RenderConfig(
                     load_method=LoadMode.DBT_MANIFEST,
-                    select=models,
+                    # The full name: a bare one also selects the folder or the
+                    # package it names, and every version of a model.
+                    select=sorted(selectors[key] for key in selected),
                     test_behavior=TestBehavior.NONE,
                 ),
             )
+            # Cosmos draws the edges between selected nodes alone. Draw the ones
+            # that pass through a node with no task of its own.
+            for key, parents in selected.items():
+                for parent in sorted(parents - set(nodes[key]["depends_on"]["nodes"])):
+                    group.tasks_map[parent] >> group.tasks_map[key]
         dags[dag_id] = dag
     return dags

@@ -198,6 +198,11 @@ Airflow 3.4.1 and Cosmos 1.16.1. The dbt executable can live in its own
 environment. Run `dbt parse` for the same profile and target before loading
 the DAGs. The adapter reads the manifest without invoking dbt at import time.
 
+Copy that manifest to a path only the deployment writes, and name it as
+`manifest_path` (absolute, or relative to the repository). Without it the
+newest manifest in the project is read, so a later dbt or Dex run against
+another target can change the DAGs.
+
 Place a Python module like this in the Airflow DAG directory. The project
 and its profiles must also be available to workers. Use a different prefix
 for each project in the same Airflow deployment.
@@ -215,6 +220,7 @@ globals().update(
         target_name="prod",
         dbt_executable_path="/opt/dbt/bin/dbt",
         dag_id_prefix="analytics",
+        manifest_path="/srv/analytics-deploy/manifest.json",
     )
 )
 ```
@@ -224,8 +230,24 @@ include the `downstream` parents needed by the scheduled models. A shared
 parent runs once in each DAG that needs it. Catchup is off. The renderer
 refuses ambiguous model names, partitions and model dependencies that would
 cross clocks or require an unscheduled model. Source observations, freshness
-policies, check jobs and run history are outside this renderer. The Dagster
-scaffolding and `dg check defs` load check apply only to Dagster projects.
+policies, check jobs and run history are outside this renderer.
+
+A version is scheduled by its label (`orders.v2`), and a versioned model's
+bare name is its `latest_version`. An ephemeral model, a seed and a snapshot
+have no entry and get no task: a model below one waits for the models above
+it, and the refusals reach through it too. **The DAGs do not run snapshots or
+seeds**, so run them separately.
+
+The Dagster scaffolding, the `dg check defs` load check and builds through
+Dagster apply only to Dagster projects. On an Airflow project:
+
+- `maintain verify` holds the schedule to the project and names
+  `orchestration_load` under `suppressed`, since Dex does not load the DAGs.
+- `maintain coverage` reads reach from the schedule file, and notes that
+  whether Airflow loads it was not checked.
+- `maintain check`, `reconcile` and `incidents` read no Dagster run history,
+  even where `orchestration.instance` still names an instance from before a
+  cutover. Deadlines are not held to run durations, and a warning says so.
 
 ## Scaffolding the orchestration project
 
