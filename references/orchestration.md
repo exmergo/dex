@@ -833,7 +833,11 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   sandbox, and a client that opens its own connection is not stopped. Dex
   waits 600 seconds for it. Past that it stops the process tree
   (`os.killpg`, or `taskkill /T`), which can take up to a minute more, and
-  refuses the plan, naming the 600 seconds. A plan that is interrupted
+  refuses the plan, naming the 600 seconds. Where the tree's end is not
+  confirmed, a `taskkill` that failed or timed out so only the direct child
+  was stopped, the refusal says the cleanup could not confirm it and that
+  processes the load started may still be running (#1840). A plan that is
+  interrupted
   (Ctrl-C, a signal) stops the tree the same way and then lets the
   interruption propagate; it is not reported as a timeout.
 - **Packages.** dagster-dbt runs `dbt deps` at every load where
