@@ -2926,6 +2926,8 @@ def test_a_unit_column_whose_cached_type_is_numeric_is_written(data_type):
         ("motherduck", "VARINT"),
         ("snowflake", "DECFLOAT"),
         ("clickhouse", "Nullable(UInt128)"),
+        ("clickhouse", "UInt256"),
+        ("clickhouse", "Int128"),
         ("clickhouse", "Int256"),
         ("clickhouse", "BFloat16"),
     ],
