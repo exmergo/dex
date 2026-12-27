@@ -220,6 +220,16 @@ def test_with_orchestration_off_no_load_runs(tmp_path, monkeypatch, load):
     assert "load" not in (planned.orchestration or {})
 
 
+def test_airflow_derives_the_schedule_without_loading_dagster(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch, orchestration={"vendor": "airflow"})
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["entries"]
+    assert load.calls == []
+    assert "load" not in planned.orchestration
+
+
 def test_with_it_on_a_dbt_edit_loads_the_location_once(tmp_path, monkeypatch, load):
     root = _repo(tmp_path, monkeypatch)
     planned = _plan(root, MART_EDIT)

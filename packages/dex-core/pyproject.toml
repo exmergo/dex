@@ -319,6 +319,9 @@ metric-views = ["exmergo-dex-core[sql]"]
 # and a base install refuses `vendor: snowflake` by name; a packaging test holds
 # both.
 semantic-views = ["exmergo-dex-core[sql]"]
+# The Airflow DAG renderer reads a dbt manifest. The dbt executable can
+# live in a separate environment from the Airflow scheduler.
+airflow = ["apache-airflow>=3.4.1,<4", "astronomer-cosmos>=1.16.1,<2"]
 # The Dagster runtime (`orchestration.vendor: dagster`, #1716), importable as
 # `exmergo_dex_core.dagster`. Kept separate from connectors because Dagster brings
 # gRPC and SQLAlchemy, dagster-graphql a GraphQL stack, dagster-dbt its own
@@ -422,7 +425,7 @@ values-free-conformance = ["pytest>=8", "exmergo-dex-core[duckdb]"]
 # This is the heaviest install there is (eight dbt adapters, MetricFlow, and
 # scikit-learn); the light default is unchanged.
 all = [
-  "exmergo-dex-core[bigquery,clickhouse,cluster,cube,dagster,databricks,duckdb,metric-views,motherduck,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
+  "exmergo-dex-core[bigquery,clickhouse,airflow,cluster,cube,dagster,databricks,duckdb,metric-views,motherduck,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
 ]
 # Contributor tooling, plus the optional libraries the suite exercises directly
 # (the clustering tests need scikit-learn, the firewall tests need the dialect

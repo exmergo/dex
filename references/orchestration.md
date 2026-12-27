@@ -112,7 +112,7 @@ orchestration:
 
 | Key | Default | What it is |
 |---|---|---|
-| `vendor` | unset | The orchestrator. `dagster` is the one Dex drives, read case-insensitively. Unset is orchestration off. Requires the `[dagster]` extra. |
+| `vendor` | unset | The orchestrator, read case-insensitively. Use `dagster` with `[dagster]` or `airflow` with `[airflow]`. Unset is orchestration off. |
 | `path` | `orchestration` | The orchestration project's folder, relative to the repository. |
 | `default_schedule` | `{cron: "0 5 * * *", tz: UTC}` | When a model runs that nothing declares a deadline or a lag for, and the zone a capture-lag trigger takes. |
 | `deadline_lead` | `2h` | How long before a declared freshness deadline its build is triggered, and the deadline policy's `lower_bound_delta`. |
@@ -188,6 +188,44 @@ An unknown key under `orchestration:` rides every envelope's `warnings` with
 the key it was probably meant to be, as anywhere else in the file. `dex config
 get|set|unset|validate` cover the block through the same in-place editor as
 every other setting.
+
+## Rendering Airflow DAGs with Cosmos
+
+Set `orchestration.vendor: airflow` in `.dex/config.yml` and keep
+`dex_schedule.yml` under `orchestration.path`. Install
+`exmergo-dex-core[airflow]` in the scheduler environment. The adapter uses
+Airflow 3.4.1 and Cosmos 1.16.1. The dbt executable can live in its own
+environment. Run `dbt parse` for the same profile and target before loading
+the DAGs. The adapter reads the manifest without invoking dbt at import time.
+
+Place a Python module like this in the Airflow DAG directory. The project
+and its profiles must also be available to workers. Use a different prefix
+for each project in the same Airflow deployment.
+
+```python
+from datetime import UTC, datetime
+
+from exmergo_dex_core.airflow import build_dags
+
+globals().update(
+    build_dags(
+        "/srv/analytics",
+        start_date=datetime(2026, 1, 1, tzinfo=UTC),
+        profile_name="analytics",
+        target_name="prod",
+        dbt_executable_path="/opt/dbt/bin/dbt",
+        dag_id_prefix="analytics",
+    )
+)
+```
+
+Each distinct cron and time zone gets a stable DAG ID. Its model tasks
+include the `downstream` parents needed by the scheduled models. A shared
+parent runs once in each DAG that needs it. Catchup is off. The renderer
+refuses ambiguous model names, partitions and model dependencies that would
+cross clocks or require an unscheduled model. Source observations, freshness
+policies, check jobs and run history are outside this renderer. The Dagster
+scaffolding and `dg check defs` load check apply only to Dagster projects.
 
 ## Scaffolding the orchestration project
 
