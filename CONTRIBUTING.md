@@ -92,12 +92,23 @@ the enabling variables named in the skip reason.
 
 CI runs the same suite split into parallel groups, defined in
 `tests/ci_groups.py`: by test file, and test by test (`file::test_name`) for
-the few dbt-heavy files too slow for one job, so every job stays under five
+the few dbt-heavy files too slow for one job, aiming for jobs under five
 minutes. A new test file needs nothing: it lands in the catch-all group until
 someone moves it. To reproduce one group locally, run
 `uv run pytest --ci-group <name>`. The `tests` check stays red unless the groups,
 between them, ran every collected test exactly once
 (`scripts/check_test_groups.py`).
+
+The integration workflow splits its slow jobs the same way, by
+`tests/integration_groups.py`: the Elementary fixture jobs and the live
+warehouse jobs (BigQuery, Snowflake, Databricks, Redshift) each run as a matrix
+of groups, so each job stays under four minutes. A cut keeps together the tests
+that share a session fixture and, on a live warehouse, every test that writes
+the scratch scope or lists it, since a job's groups run at the same time against
+it. To reproduce one group locally, run its job's pytest command with
+`--integration-group <job>/<group>`. The `integration-groups` job stays red
+unless each split job's groups, between them, collected and selected its whole
+suite exactly once.
 
 Transform groups cover builds, dependencies, artifact edits, retirement,
 refactors, contracts, semantic derivation, monitors, PII and planning. Real dbt
@@ -440,6 +451,50 @@ so a continuity check reporting no gap has the window function wrong. Both
 failures are silent by nature: they produce a clean result rather than an
 error.
 
+## Live MotherDuck integration tests
+
+The `motherduck` marker runs against a real MotherDuck database: the catalog, a
+priced profile and query settled in the ledger, a refused write, and a mirror
+created and refreshed. The suite is skipped unless `DEX_TEST_MOTHERDUCK_TOKEN`
+is set.
+
+```bash
+cd packages/dex-core
+uv sync --extra motherduck --extra dev
+DEX_TEST_MOTHERDUCK_TOKEN="<a read-scaling token>" \
+DEX_TEST_MOTHERDUCK_DATABASE=<a small database> \
+  uv run pytest tests/integration -q -m motherduck
+```
+
+- **Use a read-scaling token.** MotherDuck enforces it as read-only, and it runs
+  on a `pulse` instance, which bills per query. A run costs a few
+  compute-seconds.
+- `DEX_TEST_MOTHERDUCK_DATABASE` defaults to `dex_ci`, and
+  `DEX_TEST_MOTHERDUCK_SCHEMA` to `main`. The schema needs at least one table;
+  keep it small, since the mirror test copies it twice.
+- A database created moments ago may not be on the read-scaling replica yet.
+  Run `CREATE SNAPSHOT OF <database>` with a regular token after seeding it.
+
+In CI the `motherduck` job of `integration.yml` is off until it is set up once,
+with `scripts/setup_motherduck_ci.sh`:
+
+```bash
+scripts/setup_motherduck_ci.sh --token-file <file holding the token> --database <name>
+```
+
+It needs `gh` authenticated with admin on the repository, and `uv`. It checks
+that the token opens the database read-only and that the schema (`--schema`,
+default `main`) holds a table, creates the `motherduck-integration` environment
+restricted to `main`, stores the token as its secret
+`DEX_TEST_MOTHERDUCK_TOKEN` and the database and schema as its variables, and
+sets the repository variable `DEX_MOTHERDUCK_CI` to `true` last. The token is
+read from the file and never printed. Run it again with a new file to rotate
+the token, and with `--off` to switch the job off again.
+
+Until the switch is on the job is skipped. After it, a missing token fails the
+job rather than letting the suite skip itself green. The workflow runs on
+`main` once per day and on manual dispatch, not on pull requests or merges.
+
 ## Live Trino integration tests
 
 The Trino suite lives in the same directory: connection discovery and the
@@ -500,7 +555,7 @@ Postgres dogfood database as `dex_ro`. ClickHouse and Trino are render-only:
 Dex executes over the seeded containers of their own suites, and the Trino
 renderer serves a copy of the model with each table under the `memory`
 catalog, since Dex names every Trino relation with its catalog. No setup and
-no secret: the `cube` job runs it on every push to `main`.
+no secret: the `cube` job runs it once per day on `main`.
 
 ```
 scripts/setup_postgres_dev.sh            # for the Postgres cases
@@ -606,16 +661,16 @@ the adapter reads, not only the model files: a release can keep a column's name
 and type and change what it holds.
 
 In CI both files run in the integration workflow
-(`.github/workflows/integration.yml`): on a push to `main` that matches the
-workflow's `paths` filter (any change under `packages/dex-core/`, for one), on the
-weekly schedule and on a manual dispatch, never on a pull request, since
-installing the package needs the network. The Postgres file runs in its own step
-of the `postgres` job and the DuckDB file in the `elementary_duckdb` job, each
-with `DEX_TEST_ELEMENTARY=1` on that step. Because a skip counts as a pass, each
-step then runs `scripts/check_no_skips.py` over the JUnit report pytest wrote,
-which fails the step on any skipped case (an expected failure, `xfail`,
+(`.github/workflows/integration.yml`): on the daily schedule and on a
+manual dispatch, never on a pull request, since
+installing the package needs the network. The Postgres file runs in the
+`elementary_postgres` job and the DuckDB file in the `elementary_duckdb` job,
+each with `DEX_TEST_ELEMENTARY=1` on its step. Because a skip counts as a pass,
+each step then runs `scripts/check_no_skips.py` over the JUnit report pytest
+wrote, which fails the step on any skipped case (an expected failure, `xfail`,
 included) or an empty run, so a dropped variable fails rather than reading as
-green.
+green. Both jobs run as parallel groups (`tests/integration_groups.py`), so a
+new case lands in a group's catch-all and runs either way.
 
 ### The release matrix
 
@@ -665,6 +720,54 @@ Adding a new Elementary release:
 Apart from the newest slot moving up, a release leaves the matrix only when the
 floor moves. That changes the supported range, so its pull request carries a
 changelog fragment saying so.
+
+## Orchestration fixture tests
+
+`tests/orchestration/fixture.py` builds the DuckDB demo warehouse and dbt project
+with a minimal Dagster Components project beside it, at
+`demo_project/orchestration/`, whose one component is `dagster_dbt`'s dbt project
+component. `tests/orchestration/harness.py` loads its definitions and
+materializes a selection of assets on an ephemeral Dagster instance, in-process,
+or on a kept instance that `dagster-webserver` serves over GraphQL, which is what
+the run-history reader reads back.
+The Orchestration work is proved on it. It comes in variants that later work
+needs: a freshness deadline, a capture-basis lag, dbt source freshness on a
+source with a `loaded_at_field`, an incremental model, a failing error-severity
+test, and a `defs.yaml` that does not load. The fixture's docstring has the
+table.
+
+It needs no network and no credentials. Collecting the folder's tests fails when
+any registered variant would need a secret, so such a variant never reaches CI.
+A variant needs one when it names it in `Variant.secrets`, or when its files read
+the environment in a way the fixture recognizes: dbt's `env_var(`, a Dagster
+`{{ env.X }}` template, a shell `${X}`, or Python's `os.environ` or `getenv`. A
+variant that reads the environment any other way has to name the variable in
+`secrets` itself. The tests that only render files run with the rest of the
+suite. The tests that run dbt through Dagster need the `[dagster]` extra (part of
+`all`) and are opt-in. Add it to the sync you already use, since `uv sync`
+removes the extras a command does not name:
+
+```
+uv sync --extra duckdb --extra bigquery --extra dagster --extra dev
+DEX_TEST_ORCHESTRATION=1 uv run pytest tests/orchestration
+```
+
+Without the variable they collect as skipped with it named in the skip reason.
+With it set, a missing Dagster or dbt fails the test instead of skipping it.
+
+CI sets `DEX_TEST_ORCHESTRATION=1` and installs Dagster through `[all]`.
+Every PR collects the fixture on the oldest and the newest supported Python,
+and the merge queue on every supported Python. The
+`orchestration-channels` group skips execution on unrelated PRs. When a new
+module contributes to those checks, include its path in
+`scripts/orchestration_channels.py`. On every release tag the checks run
+before publishing, along with the reader and observation controls. The
+release job does not consult the PR diff.
+
+Keep groups within the five-minute budget. A new file under
+`tests/orchestration/` lands in the `orchestration` group until you move it
+in `tests/ci_groups.py`. The workflow tests in `tests/test_orchestration_ci.py`
+check selection and release dependencies.
 
 ## Agent evals (`evals/`)
 
@@ -929,8 +1032,8 @@ pre-commit run --all-files
 
 ## The linter must pass before a PR can merge
 
-Every push to `main` and every pull request into `main` runs the **Lint**
-workflow (`.github/workflows/lint.yml`), which fails the build if
+Every pull request into `main`, and the merge queue's run on it, runs the
+**Lint** workflow (`.github/workflows/lint.yml`), which fails the build if
 `ruff check` reports any issue or if `ruff format --check` finds unformatted
 code. Open PRs cannot merge until this check is green, alongside the existing
 CI (tests, safety spine, and the em-dash prose check). Run Ruff or the
@@ -970,6 +1073,28 @@ enforced in CI. Before committing Markdown or text, you can check it locally:
 ```
 python3 scripts/check_no_em_dashes.py path/to/file.md
 ```
+
+## `AGENTS.md` is an index
+
+Every agent working in a checkout loads `AGENTS.md` whole, at the start of every
+session and again in every subagent, so each line in it is paid for on every
+task, whatever the task is. It carries the procedure, one line per subcommand,
+the envelope and the guardrails. Everything else about a command (its fields,
+refusals, reason codes, pricing and edge cases) is that command's row in
+`references/command-reference.md`, which an agent reads one row at a time.
+
+When you add or change a command:
+
+- Put the detail in the command's row in `references/command-reference.md`. A
+  row is one line and starts with the subcommand as the index spells it, which
+  is what lets an agent `grep` for it.
+- Touch the index in `AGENTS.md` only when a subcommand is added, removed or
+  re-spelled, or when its one-line summary stops being true. The first cell of
+  an index row is the first cell of its reference row.
+- `packages/dex-core/tests/test_docs_policy.py` holds both: the two tables name
+  the same subcommands in the same order, every command the parser defines is
+  in them, and `AGENTS.md` stays under its size budget. Raising the budget is
+  the fix only when the index itself has to grow.
 
 ## The documentation site
 
@@ -1057,14 +1182,24 @@ replaces the folder.
 
 ## Keeping tool versions in sync
 
-Ruff and towncrier are pinned in one place: the exact `ruff==<version>` and
-`towncrier==<version>` pins in the `dev` extra of
+Ruff, towncrier, mypy and the PyYAML stubs mypy reads are pinned in one place:
+the exact `ruff==<version>`, `towncrier==<version>`, `mypy==<version>` and
+`types-PyYAML==<version>` pins in the `dev` extra of
 `packages/dex-core/pyproject.toml`, and the matching entries in
 `packages/dex-core/uv.lock`. Everything else runs the locked version through
 `scripts/uvx_locked.py`, which reads the lock and calls `uvx <tool>@<version>`:
 the Lint and Changelog workflows, the pre-commit hooks, `scripts/prepare_release.sh`
 and the commands in this guide. `python3 scripts/uvx_locked.py --version ruff`
-prints the version in use.
+prints the version in use. A package the tool loads joins it with `--with`, at
+the version the lock holds for it, so the Lint workflow type-checks the way you
+can from `packages/dex-core`:
+
+```
+python3 ../../scripts/uvx_locked.py --with pydantic --with types-PyYAML mypy
+```
+
+The pydantic there is the one the engine itself locks, so mypy's plugin moves
+with the engine's pydantic and has no pin of its own.
 
 So a bump is the pin plus `uv lock`, which is exactly the pull request Dependabot's
 `dev-tools` group opens, and nothing else has to move.
@@ -1334,3 +1469,22 @@ credentials:
   `scripts/setup_databricks_ci.sh`; background in `CONTRIBUTING.md` under
   "Live Databricks integration tests". The budget-alert backstop is manual
   (account console, Usage > Budgets).
+
+## Maintain finding codes
+
+For a new built-in finding, add a member with a category, meaning and identity to
+`maintain/drift_codes.py`. The identity names the fields that tell two findings
+with this code apart in one report and stay the same while the divergence lasts,
+never a count, a type or a before or after value; put a name the finding needs
+for it in `data`. Use `DriftFinding.builtin` in the detector and name
+the code in a changelog fragment for a minor release. Refresh the table from
+the repository root with
+`uv run --project packages/dex-core python scripts/render_drift_codes.py`.
+Follow the [stability policy](references/command-contract.md#maintain-finding-codes)
+before changing an existing code or its
+[identity](references/command-contract.md#finding-identity).
+
+A new reason for an advisory reconcile proposal is a member of
+`maintain/advisory_codes.py`, with what it `needs` and a meaning. Build the proposal
+with `Proposal.advisory(code=...)`. The same script refreshes its table, and the same
+policy covers its stability.

@@ -94,6 +94,7 @@ __all__ = [
     "DeclaringProjectContract",
     "EditableProjectContract",
     "ExploreProjectContract",
+    "GraphProjectContract",
     "MaintainProjectContract",
     "PlacingProjectContract",
     "ProjectFactoryContract",
@@ -506,6 +507,99 @@ class SemanticCatalogContract(SemanticCatalogSourceContract):
             "it is checked structurally rather than declared, so a format missing "
             "the member is refused by name at the command rather than here. Drop "
             "this mixin if the format reads no semantic layer"
+        )
+
+
+class GraphProjectContract:
+    """Opt-in, beside the tiers: the format supplies its project graph.
+
+    Mix in when your format implements :class:`~.project.GraphProject`::
+
+        class TestMyProject(GraphProjectContract, MaintainProjectContract):
+            def make_project(self): ...
+            def a_project_where_one_model_reads_another(self): ...
+
+    The hook returns ``(project, parent, child)``: a project of two models in
+    which ``child`` reads ``parent``, by their node ids. The assertions are about
+    what every walk relies on, so a format that passes reads ``above`` and
+    ``below`` exactly as dbt's does: an edge is walked in both directions, the
+    nodes it joins are nodes of the graph, and a graph with no unread edge
+    answers ``complete``.
+    """
+
+    def make_project(self):  # pragma: no cover - provided by the subclass
+        raise NotImplementedError
+
+    def a_project_where_one_model_reads_another(self):
+        # pragma: no cover - provided by the subclass
+        raise NotImplementedError
+
+    def maintenance_name(self, node: str) -> str:
+        """The name ``transform_layer().model_refs`` uses for graph node
+        ``node``. The node id itself by default; a format whose layer names a
+        node otherwise (dbt names a version by its file, ``dim_v2``, where the
+        graph says ``dim.v2``) overrides it."""
+
+        return node
+
+    def test_the_format_declares_the_graph_channel(self) -> None:
+        from .project import GraphProject
+
+        assert isinstance(self.make_project(), GraphProject), (
+            "graph() is how a lineage question reaches a format, and it is "
+            "checked structurally; drop this mixin if the format reads no graph"
+        )
+
+    def test_an_edge_is_walked_both_ways(self) -> None:
+        from ..project_graph import COMPLETE
+
+        project, parent, child = self.a_project_where_one_model_reads_another()
+        graph = project.graph()
+        below = graph.below(parent)
+        above = graph.above(child)
+        assert child in below.nodes, f"below({parent!r}) missed {child!r}"
+        assert parent in above.nodes, f"above({child!r}) missed {parent!r}"
+        assert parent not in below.nodes and child not in above.nodes, (
+            "a walk never returns the node it started from"
+        )
+        assert below.completeness == above.completeness == COMPLETE, (
+            "two models and one written edge leave nothing unread: "
+            f"{below.indeterminate + above.indeterminate}, "
+            f"{below.limits + above.limits}"
+        )
+
+    def test_every_edge_joins_nodes_of_known_kinds(self) -> None:
+        from ..project_graph import GRAPH_KINDS
+
+        project, parent, child = self.a_project_where_one_model_reads_another()
+        graph = project.graph()
+        nodes = graph.nodes
+        for edge in graph.edges:
+            assert edge.parent in nodes and edge.child in nodes, edge
+        assert nodes.get(parent) == nodes.get(child) == "model", (
+            f"both ends of the edge are models: {nodes.get(parent)!r}, "
+            f"{nodes.get(child)!r}"
+        )
+        unknown = {kind for kind in nodes.values() if kind not in (*GRAPH_KINDS, None)}
+        assert not unknown, f"node kinds outside GRAPH_KINDS: {sorted(unknown)}"
+
+    def test_maintain_reads_the_same_edge(self) -> None:
+        """A format that also supplies ``transform_layer()`` states the edge in
+        ``model_refs`` too, in its own names (:meth:`maintenance_name`): that
+        is what ``maintain``'s drift reads to trace a warehouse finding to the
+        models on it, so a graph it disagrees with would leave those models
+        out. ``maintain.snapshot.model_refs_from_graph`` derives one from the
+        other."""
+
+        project, parent, child = self.a_project_where_one_model_reads_another()
+        layer = getattr(project, "transform_layer", None)
+        if layer is None:
+            return
+        refs = layer().model_refs
+        reader, read = self.maintenance_name(child), self.maintenance_name(parent)
+        assert read in refs.get(reader, []), (
+            f"the graph has {child!r} reading {parent!r}, and "
+            f"transform_layer().model_refs does not: {refs.get(reader)!r}"
         )
 
 

@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 from ..adapters import fold_identifier
 from ..cache import match_identifier
 from ..maintain.drift import DriftFinding
+from ..maintain.drift_codes import DriftCode
 from ..semantic_types import bucket
 from .model import DIMENSION, MEASURE, Cube, Member, View, ViewSource
 
@@ -231,7 +232,7 @@ def declared_schema_drift(
             missing = [c for c in columns if table.find(c) is None]
             if missing:
                 state.members[(name, member.name)] = _Cause(
-                    code="declared_column_missing", column=missing[0]
+                    code=DriftCode.DECLARED_COLUMN_MISSING, column=missing[0]
                 )
                 projection = resolved.relations[name].projection
                 if projection and set(missing) & {fold(c) for c in projection.values()}:
@@ -245,7 +246,7 @@ def declared_schema_drift(
             needs = type_conflict(member, warehouse_type)
             if needs:
                 state.members[(name, member.name)] = _Cause(
-                    code="declared_type_conflict",
+                    code=DriftCode.DECLARED_TYPE_CONFLICT,
                     column=column,
                     declared_type=member.type,
                     warehouse_type=warehouse_type,
@@ -275,7 +276,7 @@ def declared_schema_drift(
                 ]
                 if lost:
                     state.joins[(cube.name, join.reached_as)] = _Cause(
-                        code="declared_dependency_dropped",
+                        code=DriftCode.DECLARED_DEPENDENCY_DROPPED,
                         reason=(
                             f"it keys on {', '.join(lost)}, which the warehouse "
                             "no longer has"
@@ -334,7 +335,7 @@ def _cascade(
                 )
                 if reason:
                     state.joins[key] = _Cause(
-                        code="declared_dependency_dropped", reason=reason
+                        code=DriftCode.DECLARED_DEPENDENCY_DROPPED, reason=reason
                     )
                     changed = True
             for member in (*cube.dimensions, *cube.measures, *cube.segments):
@@ -344,7 +345,7 @@ def _cascade(
                 reason = broken(cube.name, list(reads.get(key, [])))
                 if reason:
                     state.members[key] = _Cause(
-                        code="declared_dependency_dropped", reason=reason
+                        code=DriftCode.DECLARED_DEPENDENCY_DROPPED, reason=reason
                     )
                     changed = True
 
@@ -358,9 +359,9 @@ def _cube_findings(
     if cube.name in state.whole:
         identifier = state.whole[cube.name]
         return [
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="schema",
-                code="declared_relation_missing",
+                code=DriftCode.DECLARED_RELATION_MISSING,
                 identifier=identifier,
                 severity="high",
                 detail=(
@@ -400,9 +401,9 @@ def _cube_findings(
             cascaded.append(f"join {join.reached_as}: {cause.reason}")
     if cascaded:
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="schema",
-                code="declared_dependency_dropped",
+                code=DriftCode.DECLARED_DEPENDENCY_DROPPED,
                 identifier=identifier,
                 severity="medium",
                 detail=(
@@ -425,9 +426,9 @@ def _member_finding(
 ) -> DriftFinding:
     data = {**context, "declared_member": member.name, "member_kind": member.kind}
     if cause.code == "declared_column_missing":
-        return DriftFinding(
+        return DriftFinding.builtin(
             axis="schema",
-            code="declared_column_missing",
+            code=DriftCode.DECLARED_COLUMN_MISSING,
             identifier=identifier,
             column=cause.column,
             severity="high",
@@ -438,9 +439,9 @@ def _member_finding(
             ),
             data=data,
         )
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="schema",
-        code="declared_type_conflict",
+        code=DriftCode.DECLARED_TYPE_CONFLICT,
         identifier=identifier,
         column=cause.column,
         severity="high",
@@ -609,9 +610,9 @@ def _view_finding(view: View, removal: dict[str, Any]) -> DriftFinding:
         if removal["broken_sources"]
         else "",
     ]
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="schema",
-        code="declared_dependency_dropped",
+        code=DriftCode.DECLARED_DEPENDENCY_DROPPED,
         identifier=None,
         severity="medium",
         detail=(

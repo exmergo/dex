@@ -57,6 +57,7 @@ from ..transform.build import shadow_parse
 from ..transform.evidence import FAILED_STATUSES, status_kind
 from ..value_mask import mask_values
 from .drift import DriftFinding, _grain_severity
+from .drift_codes import DriftCode
 
 #: dbt's own run_results.json status strings that mean the node did not build.
 _FAILURE_STATUSES = FAILED_STATUSES
@@ -125,9 +126,9 @@ def compile_failure(result: dict) -> tuple[DriftFinding | None, list[str]]:
     if result["success"]:
         return None, []
     detail = result["messages"][0] if result["messages"] else "dbt parse failed"
-    finding = DriftFinding(
+    finding = DriftFinding.builtin(
         axis="build",
-        code="project_does_not_compile",
+        code=DriftCode.PROJECT_DOES_NOT_COMPILE,
         severity="high",
         detail=detail,
         data={"messages": result["messages"]},
@@ -383,6 +384,28 @@ def read_manifest_target(project_dir: Path) -> str | None:
     return None
 
 
+def failed_ancestor(
+    uid: str, nodes: dict, status_by_uid: dict[str, str], seen: set[str] | None = None
+) -> str | None:
+    # Read from the skipped node's own run: a parent another run failed
+    # did not cause this skip, so no cause is named rather than a wrong one.
+    if seen is None:
+        seen = set()
+    if uid in seen:
+        return None
+    seen.add(uid)
+    node = nodes.get(uid) or {}
+    for dep in (node.get("depends_on") or {}).get("nodes", []):
+        status = status_by_uid.get(dep)
+        if status and status_kind(status) == "failed":
+            return dep
+        if status and status_kind(status) == "skipped":
+            found = failed_ancestor(dep, nodes, status_by_uid, seen)
+            if found:
+                return found
+    return None
+
+
 def build_status_findings(
     project_dir: Path, *, results: NodeResults | None = None
 ) -> tuple[list[DriftFinding], list[str]]:
@@ -431,25 +454,6 @@ def build_status_findings(
         node = nodes.get(uid) or unit_tests.get(uid)
         return manifest_node_label(uid, node if isinstance(node, dict) else None)
 
-    def failed_ancestor(
-        uid: str, seen: set[str], status_by_uid: dict[str, str]
-    ) -> str | None:
-        # Read from the skipped node's own run: a parent another run failed
-        # did not cause this skip, so no cause is named rather than a wrong one.
-        if uid in seen:
-            return None
-        seen.add(uid)
-        node = nodes.get(uid) or {}
-        for dep in (node.get("depends_on") or {}).get("nodes", []):
-            status = status_by_uid.get(dep)
-            if status and status_kind(status) == "failed":
-                return name_of(dep)
-            if status and status_kind(status) == "skipped":
-                found = failed_ancestor(dep, seen, status_by_uid)
-                if found:
-                    return found
-        return None
-
     newest = results.newest
 
     def provenance(run) -> tuple[dict, str]:
@@ -478,13 +482,13 @@ def build_status_findings(
             message = _dbt_message(result, status)
             run_data, said = provenance(run)
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="node_warned",
+                    code=DriftCode.NODE_WARNED,
                     identifier=name,
                     severity="low",
                     detail=f"'{name}' warned rather than failed: {message}{said}",
-                    data={"status": status, "run": run_data},
+                    data={"unique_id": uid, "status": status, "run": run_data},
                 )
             )
             continue
@@ -492,23 +496,24 @@ def build_status_findings(
             message = _dbt_message(result, status)
             run_data, said = provenance(run)
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="node_failed",
+                    code=DriftCode.NODE_FAILED,
                     identifier=name,
                     severity="high",
                     detail=f"'{name}' failed to build: {message}{said}",
-                    data={"status": status, "run": run_data},
+                    data={"unique_id": uid, "status": status, "run": run_data},
                 )
             )
             continue
         if kind == "skipped":
-            cause = failed_ancestor(uid, set(), results.run_statuses(run))
+            ancestor = failed_ancestor(uid, nodes, results.run_statuses(run))
+            cause = name_of(ancestor) if ancestor else None
             run_data, said = provenance(run)
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="node_skipped",
+                    code=DriftCode.NODE_SKIPPED,
                     identifier=name,
                     # A named cause is a definite causal chain; an unnamed one
                     # (a selector exclusion, an upstream error dbt did not
@@ -521,9 +526,9 @@ def build_status_findings(
                     )
                     + said,
                     data=(
-                        {"caused_by": cause, "run": run_data}
+                        {"unique_id": uid, "caused_by": cause, "run": run_data}
                         if cause
-                        else {"run": run_data}
+                        else {"unique_id": uid, "run": run_data}
                     ),
                 )
             )
@@ -621,9 +626,9 @@ def missing_relation_findings(
                 continue
 
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="build",
-                code="no_relation",
+                code=DriftCode.NO_RELATION,
                 identifier=name,
                 severity="high",
                 detail=(
@@ -913,9 +918,9 @@ def column_contract_check(
 
         if missing:
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="column_missing",
+                    code=DriftCode.COLUMN_MISSING,
                     identifier=model,
                     severity="high",
                     detail=(
@@ -941,9 +946,9 @@ def column_contract_check(
             if package_entry:
                 extra_data["package_entry"] = package_entry
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="column_undeclared",
+                    code=DriftCode.COLUMN_UNDECLARED,
                     identifier=model,
                     severity="low",
                     detail=detail,
@@ -952,9 +957,9 @@ def column_contract_check(
             )
         if mismatched:
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="column_type_mismatch",
+                    code=DriftCode.COLUMN_TYPE_MISMATCH,
                     identifier=model,
                     severity="medium",
                     detail=(
@@ -1244,9 +1249,9 @@ def _grain_broken_finding(
         if source == "declaration"
         else f"{_GRAIN_SOURCE_PHRASE[source]} {columns_text} {unique_word}"
     )
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="grain",
-        code="grain_broken",
+        code=DriftCode.GRAIN_BROKEN,
         identifier=model,
         column=columns[0] if len(columns) == 1 else None,
         severity=severity,
@@ -2226,6 +2231,7 @@ def row_population_plan(
     *,
     scope: set[str] | None = None,
     recomputed: Collection[str] = (),
+    skipped: dict[str, str] | None = None,
 ) -> tuple[list[RowPopulationCheck], list[str], list[str]]:
     """Line every buildable model up against the relation it is built from.
 
@@ -2258,12 +2264,18 @@ def row_population_plan(
     project's time spine (a `time_spine:` config, or the `metricflow_time_spine`
     name dbt required before it), or a model generated in SQL. A model that only
     joins one is unaffected.
+
+    ``skipped``, where given, is filled with each model the plan names but does
+    not compare, by label, with a reason code (#1728): ``incremental``,
+    ``microbatch``, ``not_compiled``, ``no_driving_parent``, ``generated_rows``
+    or ``anchored_parent``.
     """
 
     import sqlglot
 
     from .. import sql_shape
 
+    skip = skipped if skipped is not None else {}
     nodes = _manifest_nodes(project_dir)
     if nodes is None:
         return (
@@ -2359,20 +2371,24 @@ def row_population_plan(
                 isinstance(config, dict) and config.get("full_refresh") is False
             ):
                 incremental.append(name)
+                skip[name] = "incremental"
                 continue
             if isinstance(config, dict) and (
                 config.get("incremental_strategy") == "microbatch"
             ):
                 microbatch.append(name)
+                skip[name] = "microbatch"
                 continue
         if not (isinstance(code, str) and code.strip()):
             uncompiled.append(name)
+            skip[name] = "not_compiled"
             continue
 
         try:
             tree = sqlglot.parse_one(code, read=dialect)
         except Exception:
             unfollowable.append(f"{name} (dex could not parse its compiled SQL)")
+            skip[name] = "no_driving_parent"
             continue
         if tree is None:  # pragma: no cover - an empty parse needs empty SQL
             continue
@@ -2384,11 +2400,13 @@ def row_population_plan(
         if table is None:
             if reason == _GENERATED_SQL:
                 generated.append(name)
+                skip[name] = "generated_rows"
                 non_population.setdefault(
                     strip_relation_quoting(relation), _GENERATED_PARENT
                 )
             else:
                 unfollowable.append(f"{name} ({reason})")
+                skip[name] = "no_driving_parent"
             continue
 
         parent_relation, parent = name_of(_table_name(table))
@@ -2468,6 +2486,8 @@ def row_population_plan(
         checks = [
             check for check in checks if check.parent_relation not in non_population
         ]
+        for check in anchored:
+            skip[check.model] = "anchored_parent"
         anchored_note = "row population was not compared for " + ", ".join(
             f"{check.model} (its driving parent '{check.parent}' is "
             f"{non_population[check.parent_relation]}, which supplies anchors "
@@ -2558,9 +2578,9 @@ def row_population_findings(
                 else ""
             )
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="row_population",
-                    code="row_loss",
+                    code=DriftCode.ROW_LOSS,
                     identifier=check.model,
                     severity=(
                         "high" if -fraction >= _ROW_LOSS_HIGH_FRACTION else "medium"
@@ -2590,9 +2610,9 @@ def row_population_findings(
                 data["severity_cap_applied"] = "join_key_unread"
                 cap = _UNREAD_KEY_CAP
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="row_population",
-                code="row_fanout",
+                code=DriftCode.ROW_FANOUT,
                 identifier=check.model,
                 severity=severity,
                 detail=(
@@ -2619,6 +2639,41 @@ def row_population_findings(
             "counting it was not free)"
         )
     return findings, notes
+
+
+def row_population_status(
+    checks: list[RowPopulationCheck],
+    counts: dict[str, int],
+    absent: set[str] | None = None,
+    deferred: set[str] | None = None,
+) -> dict[str, tuple[str, str | None]]:
+    """Each check's model, by label, to whether its counts were compared (#1728).
+
+    ``measured`` where both counts were read and the parent holds rows (so
+    :func:`row_population_findings` judged it, a finding or not);
+    ``not_applicable`` with ``empty_input`` for an empty parent; otherwise
+    ``unchecked`` with ``no_relation``, ``parent_not_built``, ``scan_offered``
+    or ``no_catalog_count``. The same branches that function takes, so a model
+    it silently skipped is never read as one it compared.
+    """
+
+    out: dict[str, tuple[str, str | None]] = {}
+    absent, deferred = absent or set(), deferred or set()
+    for check in checks:
+        relation, parent_relation = check.relations
+        if relation in absent:
+            out[check.model] = ("unchecked", "no_relation")
+        elif {relation, parent_relation} & deferred:
+            out[check.model] = ("unchecked", "scan_offered")
+        elif parent_relation in absent:
+            out[check.model] = ("unchecked", "parent_not_built")
+        elif counts.get(relation) is None or counts.get(parent_relation) is None:
+            out[check.model] = ("unchecked", "no_catalog_count")
+        elif counts.get(parent_relation) == 0:
+            out[check.model] = ("not_applicable", "empty_input")
+        else:
+            out[check.model] = ("measured", None)
+    return out
 
 
 def damp_fanout(
@@ -5253,8 +5308,8 @@ def _judge_coverage(
         {"unmatched_rows": 0}
         if required
         else {
-            "join_zero_overlap": _JOIN_ZERO_OVERLAP_THRESHOLD,
-            "join_orphans": _JOIN_ORPHANS_THRESHOLD,
+            DriftCode.JOIN_ZERO_OVERLAP.value: _JOIN_ZERO_OVERLAP_THRESHOLD,
+            DriftCode.JOIN_ORPHANS.value: _JOIN_ORPHANS_THRESHOLD,
         }
     )
     child = _side_label(
@@ -5343,7 +5398,7 @@ def _judge_coverage(
 
     accounted = policy.unmatched_accounted_for if unmatched_rows else None
     if matched_rows == 0:
-        code = "join_no_match"
+        code = DriftCode.JOIN_NO_MATCH.value
         severity = "low" if policy.declared_optional and not required else "high"
         detail = (
             f"'{model}' joins ({from_key}) to ({to_key}), and none of its "
@@ -5356,9 +5411,9 @@ def _judge_coverage(
             data["declared_optional"] = True
     elif required and unmatched_rows > 0:
         code = (
-            "join_zero_overlap"
+            DriftCode.JOIN_ZERO_OVERLAP.value
             if orphan_fraction >= _JOIN_ZERO_OVERLAP_THRESHOLD
-            else "join_orphans"
+            else DriftCode.JOIN_ORPHANS.value
         )
         severity = "high"
         detail = (
@@ -5367,7 +5422,7 @@ def _judge_coverage(
         )
         data["threshold"] = 0
     elif orphan_fraction >= _JOIN_ZERO_OVERLAP_THRESHOLD:
-        code = "join_zero_overlap"
+        code = DriftCode.JOIN_ZERO_OVERLAP.value
         severity = "medium" if left else "high"
         detail = (
             f"'{model}' joins ({from_key}) to ({to_key}), but {measured}, at or "
@@ -5381,7 +5436,7 @@ def _judge_coverage(
         )
         data["threshold"] = _JOIN_ZERO_OVERLAP_THRESHOLD
     elif orphan_fraction >= _JOIN_ORPHANS_THRESHOLD and not left:
-        code, severity = "join_orphans", "medium"
+        code, severity = DriftCode.JOIN_ORPHANS.value, "medium"
         detail = (
             f"'{model}' joins ({from_key}) to ({to_key}), but {measured}, at or "
             f"above the default {_JOIN_ORPHANS_THRESHOLD:.0%}"
@@ -5395,7 +5450,7 @@ def _judge_coverage(
             record["unmatched_accounted_for"] = dict(accounted)
         return None
 
-    if accounted is not None and code != "join_no_match":
+    if accounted is not None and code != DriftCode.JOIN_NO_MATCH.value:
         # An INNER join used as a filter, and the declaration says so: the
         # rows it drops are the population the model means (#1162). The counts
         # stay on the record, with the finding the default would have raised.
@@ -5405,7 +5460,7 @@ def _judge_coverage(
 
     record["status"] = "contradicted"
     record["finding"] = code
-    return DriftFinding(
+    finding = DriftFinding.builtin(
         axis="join_contract",
         code=code,
         identifier=model,
@@ -5416,6 +5471,8 @@ def _judge_coverage(
         detail=detail,
         data=data,
     )
+    record["finding_id"] = finding.finding_id
+    return finding
 
 
 def _judge_derived_nulls(
@@ -5471,9 +5528,9 @@ def _judge_derived_nulls(
         }
         if _never_null(meta):
             result.findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="join_contract",
-                    code="join_field_all_null",
+                    code=DriftCode.JOIN_FIELD_ALL_NULL,
                     identifier=model,
                     column=column,
                     severity="high",
@@ -5490,9 +5547,9 @@ def _judge_derived_nulls(
         before = (profile or {}).get(column)
         if before is not None and before < 1:
             result.findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="join_contract",
-                    code="join_field_newly_null",
+                    code=DriftCode.JOIN_FIELD_NEWLY_NULL,
                     identifier=model,
                     column=column,
                     severity="medium",

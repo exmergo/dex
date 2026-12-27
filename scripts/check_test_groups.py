@@ -3,19 +3,32 @@
 
 Usage:
     python scripts/check_test_groups.py matrix [--suite engine|evals]
-    python scripts/check_test_groups.py verify REPORT_DIR [--suite engine|evals]
+    python scripts/check_test_groups.py matrix --part engine|orchestration
+    python scripts/check_test_groups.py matrix --pythons [--event EVENT]
+    python scripts/check_test_groups.py verify REPORT_DIR [--event EVENT]
+    python scripts/check_test_groups.py verify REPORT_DIR --suite evals
+    python scripts/check_test_groups.py matrix --suite integration
+    python scripts/check_test_groups.py verify REPORT_DIR --suite integration
 
-Two suites are split this way. ``engine`` (the default) is the engine's unit
+Three suites are split this way. ``engine`` (the default) is the engine's unit
 tests, grouped by packages/dex-core/tests/ci_groups.py; ``evals`` is the eval
-harness's tests, grouped by evals/tests/eval_groups.py.
+harness's tests, grouped by evals/tests/eval_groups.py; ``integration`` is the
+integration workflow's slow jobs, each its own suite, grouped by
+packages/dex-core/tests/integration_groups.py.
 
 ``matrix`` prints the suite's group names as a JSON list, which ci.yml turns
 into its matrix, so a group cannot exist in that file and be missing from CI.
+``matrix --pythons`` prints, as a JSON list, the Pythons the engine's groups run
+on for the GitHub event (``github.event_name``) that started the run: the
+oldest and the newest supported for ``pull_request``, every supported one for
+any other event or none (ci_groups.py's ``pythons_for``).
 
 ``verify`` reads every report a grouped run wrote (``pytest --ci-group NAME
 --ci-group-report PATH``, or ``--eval-group``/``--eval-group-report`` for the
 evals, searched for recursively under REPORT_DIR) and fails
-unless, for every Python version that reported:
+unless, for the engine with ``--event``, every Python the event expects (the
+same set ``matrix --pythons`` prints for it) sent reports, and, for every
+Python version that reported:
 
   - every group reported exactly once, and nothing reported a group that does
     not exist;
@@ -31,6 +44,18 @@ everything it needs installed and is cut test by test rather than file by file:
   - every prefix in eval_groups.py names at least one collected test, so a
     renamed eval cannot leave a group cut around nothing.
 
+The ``integration`` suite is checked job by job rather than Python by Python
+(every job runs one interpreter): ``matrix`` prints one ``JOB=<groups JSON>``
+line per split job, for ``$GITHUB_OUTPUT``, and ``verify`` reads the reports a
+job's groups wrote (``pytest --integration-group JOB/GROUP
+--integration-group-report PATH``) and holds each job to the checks above. A
+report taken by ``--collect-only`` (a job that mints a credential reports before
+minting it) carries no ``ran``, so only the job's own result answers for that.
+With the gate's ``needs`` context in ``NEEDS`` (``toJSON(needs)``), ``verify``
+also fails a split job the gate does not wait for, and a job that succeeded
+without reporting; a skipped job (a fork, where the live jobs do not run) owes
+no report.
+
 Splitting the suite is the one way a test could silently stop running that a
 single ``pytest`` invocation never had; this is the check that it has not.
 Stdlib only, so the job running it installs nothing.
@@ -39,6 +64,7 @@ Stdlib only, so the job running it installs nothing.
 from __future__ import annotations
 
 import json
+import os
 import runpy
 import sys
 from collections import defaultdict
@@ -49,6 +75,10 @@ ROOT = Path(__file__).resolve().parent.parent
 SUITES: dict[str, tuple[Path, bool]] = {
     "engine": (ROOT / "packages" / "dex-core" / "tests" / "ci_groups.py", False),
     "evals": (ROOT / "evals" / "tests" / "eval_groups.py", True),
+    "integration": (
+        ROOT / "packages" / "dex-core" / "tests" / "integration_groups.py",
+        False,
+    ),
 }
 
 
@@ -58,6 +88,12 @@ def _module(suite: str) -> dict:
 
 def _groups(suite: str = "engine") -> list[str]:
     return list(_module(suite)["GROUPS"])
+
+
+def _pythons(event: str | None) -> list[str]:
+    """The Pythons the engine's groups run on for ``event``, oldest first."""
+
+    return list(_module("engine")["pythons_for"](event))
 
 
 def _strict_problems(suite: str, where: str, runs: dict, whole: set[str]) -> list[str]:
@@ -84,7 +120,11 @@ def _sample(ids: set[str], limit: int = 10) -> str:
     return "".join(f"\n      {nodeid}" for nodeid in shown) + more
 
 
-def verify(report_dir: Path, suite_name: str = "engine") -> list[str]:
+def verify(
+    report_dir: Path, suite_name: str = "engine", event: str | None = None
+) -> list[str]:
+    if suite_name == "integration":
+        return _verify_integration(report_dir)
     groups = _groups(suite_name)
     reports = sorted(report_dir.rglob("*.json"))
     if not reports:
@@ -96,68 +136,120 @@ def verify(report_dir: Path, suite_name: str = "engine") -> list[str]:
         by_python[report["python"]][report["group"]].append(report)
 
     problems: list[str] = []
-    for python, by_group in sorted(by_python.items()):
-        where = f"Python {python}"
-        before = len(problems)
+    if suite_name == "engine" and event is not None:
+        # A Python the matrix dropped sends nothing, so the checks below, which
+        # hold each Python that reported, would never see it. A caller that
+        # names no event (the OS canaries, which run one Python of their own)
+        # states no Pythons, and only the ones that reported are checked.
         problems.extend(
-            f"{where}: a report for {group!r}, which is not a group"
-            for group in sorted(set(by_group) - set(groups), key=str)
+            f"Python {python}: no group reported, though a {event!r} run expects"
+            " every group on it"
+            for python in _pythons(event)
+            if python not in by_python
         )
-        for group in groups:
-            count = len(by_group.get(group, []))
-            if count != 1:
+    for python, by_group in sorted(by_python.items()):
+        problems.extend(_verify_runs(f"Python {python}", groups, by_group, suite_name))
+    return problems
+
+
+def _verify_integration(report_dir: Path) -> list[str]:
+    module = _module("integration")
+    jobs: dict[str, dict] = module["JOBS"]
+    by_job: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
+    for path in sorted(report_dir.rglob("*.json")):
+        report = json.loads(path.read_text(encoding="utf-8"))
+        by_job[report.get("job", "")][report["group"]].append(report)
+
+    problems = [
+        f"a report for job {job!r}, which integration_groups.py does not split"
+        for job in sorted(set(by_job) - set(jobs))
+    ]
+    needs = json.loads(os.environ["NEEDS"]) if os.environ.get("NEEDS") else None
+    if needs is not None:
+        problems.extend(
+            f"the gate does not wait for the split job {job!r}"
+            for job in jobs
+            if job not in needs
+        )
+    for job in jobs:
+        result = (needs or {}).get(job, {}).get("result")
+        if job not in by_job:
+            if needs is None or result not in ("skipped", None):
                 problems.append(
-                    f"{where}: group {group!r} reported {count} times, not once"
+                    f"job {job!r} ({result or 'no result'}) reported nothing"
                 )
-        runs = {group: by_group[group][0] for group in groups if by_group.get(group)}
-        if not runs:
             continue
+        problems.extend(
+            _verify_runs(f"job {job}", list(jobs[job]), by_job[job], "integration")
+        )
+    if not by_job and needs is None:
+        problems.append(f"no group reports under {report_dir}")
+    return problems
 
-        suites = {group: set(run["collected"]) for group, run in runs.items()}
-        whole = set().union(*suites.values())
-        for group, suite in suites.items():
-            if suite != whole:
-                problems.append(
-                    f"{where}: group {group!r} collected a different suite; missing:"
-                    + _sample(whole - suite)
-                )
 
-        owner: dict[str, str] = {}
-        for group, run in runs.items():
-            selected = run["selected"]
-            if len(selected) != len(set(selected)):
-                problems.append(f"{where}: group {group!r} selected a test twice")
-            for nodeid in selected:
-                if nodeid in owner:
-                    problems.append(
-                        f"{where}: {nodeid} is in both {owner[nodeid]!r} and {group!r}"
-                    )
-                owner.setdefault(nodeid, group)
-            not_ran = set(selected) - set(run["ran"])
-            if not_ran:
-                problems.append(
-                    f"{where}: group {group!r} selected tests it did not run:"
-                    + _sample(not_ran)
-                )
+def _verify_runs(
+    where: str, groups: list[str], by_group: dict[str, list[dict]], suite_name: str
+) -> list[str]:
+    """Hold one set of runs (a Python version's, or a job's) to the checks."""
 
-        orphans = whole - set(owner)
-        if orphans:
+    problems: list[str] = []
+    problems.extend(
+        f"{where}: a report for {group!r}, which is not a group"
+        for group in sorted(set(by_group) - set(groups), key=str)
+    )
+    for group in groups:
+        count = len(by_group.get(group, []))
+        if count != 1:
             problems.append(
-                f"{where}: {len(orphans)} collected tests are in no group:"
-                + _sample(orphans)
+                f"{where}: group {group!r} reported {count} times, not once"
             )
-        strays = set(owner) - whole
-        if strays:
+    runs = {group: by_group[group][0] for group in groups if by_group.get(group)}
+    if not runs:
+        return problems
+
+    suites = {group: set(run["collected"]) for group, run in runs.items()}
+    whole = set().union(*suites.values())
+    for group, suite in suites.items():
+        if suite != whole:
             problems.append(
-                f"{where}: tests selected that no group collected:" + _sample(strays)
+                f"{where}: group {group!r} collected a different suite; missing:"
+                + _sample(whole - suite)
             )
-        if SUITES[suite_name][1]:
-            problems.extend(_strict_problems(suite_name, where, runs, whole))
-        if len(problems) == before:
-            sizes = ", ".join(f"{g} {len(r['selected'])}" for g, r in runs.items())
-            print(
-                f"{where}: {len(whole)} tests, every one in exactly one group ({sizes})"
+
+    owner: dict[str, str] = {}
+    for group, run in runs.items():
+        selected = run["selected"]
+        if len(selected) != len(set(selected)):
+            problems.append(f"{where}: group {group!r} selected a test twice")
+        for nodeid in selected:
+            if nodeid in owner:
+                problems.append(
+                    f"{where}: {nodeid} is in both {owner[nodeid]!r} and {group!r}"
+                )
+            owner.setdefault(nodeid, group)
+        not_ran = set(selected) - set(run.get("ran", selected))
+        if not_ran:
+            problems.append(
+                f"{where}: group {group!r} selected tests it did not run:"
+                + _sample(not_ran)
             )
+
+    orphans = whole - set(owner)
+    if orphans:
+        problems.append(
+            f"{where}: {len(orphans)} collected tests are in no group:"
+            + _sample(orphans)
+        )
+    strays = set(owner) - whole
+    if strays:
+        problems.append(
+            f"{where}: tests selected that no group collected:" + _sample(strays)
+        )
+    if SUITES[suite_name][1]:
+        problems.extend(_strict_problems(suite_name, where, runs, whole))
+    if not problems:
+        sizes = ", ".join(f"{g} {len(r['selected'])}" for g, r in runs.items())
+        print(f"{where}: {len(whole)} tests, every one in exactly one group ({sizes})")
     return problems
 
 
@@ -165,11 +257,32 @@ def main(argv: list[str]) -> int:
     suite = "engine"
     if len(argv) >= 2 and argv[-2] == "--suite" and argv[-1] in SUITES:
         suite, argv = argv[-1], argv[:-2]
+    # The engine's Pythons depend on the event; the other suites name none.
+    event = None
+    if len(argv) >= 2 and argv[-2] == "--event" and suite == "engine":
+        event, argv = argv[-1], argv[:-2]
+    if argv == ["matrix", "--pythons"] and suite == "engine":
+        print(json.dumps(_pythons(event)))
+        return 0
+    if argv[:2] == ["matrix", "--part"] and len(argv) == 3 and suite == "engine":
+        # One ci.yml job per part: a job's matrix holds at most 256 entries.
+        module = _module(suite)
+        if argv[2] not in module["PARTS"]:
+            print(f"error: no part {argv[2]!r}", file=sys.stderr)
+            return 2
+        part_of = module["part_of"]
+        print(json.dumps([g for g in _groups(suite) if part_of(g) == argv[2]]))
+        return 0
     if argv[:1] == ["matrix"] and len(argv) == 1:
+        if suite == "integration":
+            # One output per split job, for integration.yml's `groups` job.
+            for job, groups in _module(suite)["JOBS"].items():
+                print(f"{job}={json.dumps(list(groups))}")
+            return 0
         print(json.dumps(_groups(suite)))
         return 0
     if argv[:1] == ["verify"] and len(argv) == 2:
-        problems = verify(Path(argv[1]), suite)
+        problems = verify(Path(argv[1]), suite, event)
         for problem in problems:
             print(f"error: {problem}", file=sys.stderr)
         return 1 if problems else 0

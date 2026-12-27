@@ -464,6 +464,7 @@ def test_prod_and_its_target_validate_through_config_validate(tmp_path):
         ("redshift", {"dev": "analytics"}, "analytics"),
         ("clickhouse", {"dev": "analytics"}, "analytics"),
         ("trino", {"dev": "DEV.MARTS"}, "DEV.MARTS"),
+        ("motherduck", {"database": "shopdb", "dev": " analytics "}, "analytics"),
     ],
 )
 def test_dev_is_spelled_in_each_connectors_own_namespace(connector, target, expected):

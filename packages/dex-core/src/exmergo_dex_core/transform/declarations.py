@@ -46,8 +46,11 @@ import yaml
 
 from .. import generated_tests as gt
 from .. import model_versions as mv
+from ..date_formats import accepts as holds_text
+from ..date_formats import parse_format, read_format
 from ..dbt_project import DbtProjectView
 from ..guards.pii_meta import entry_meta
+from ..ranges import read_bounds
 
 # The declaration model and its parser live in a leaf (#927), so a semantic
 # layer's own authoring route can read a declaration without importing the dbt
@@ -627,6 +630,7 @@ def apply_declarations(
     monitors: Any = None,
     monitor_rows: list[dict[str, Any]] | None = None,
     monitor_domains: Any = None,
+    window_targets: list[tuple[str, str, str, str]] | None = None,
 ) -> tuple[list[PlanEdit], list[str]]:
     """Validate ``declarations`` and render them into the plan's edits.
 
@@ -642,6 +646,9 @@ def apply_declarations(
     ``monitors`` and ``monitor_rows`` are the vendor monitors' gate and rows
     (#1482; see :func:`render`); a gate that stays closed adds one warning.
     ``monitor_domains`` reads the dimension columns' domains (#1484).
+    ``window_targets`` collects ``(model, label, SQL path, time column)`` for
+    each file a declaration's own ``partitions`` governs, which
+    :mod:`.partition_window` writes the window into (#1739).
     """
 
     files = post_change_files(view, edits)
@@ -659,7 +666,14 @@ def apply_declarations(
     warnings: list[str] = []
     for declaration in declarations:
         warnings.extend(
-            _check(declaration, files, view, cache=cache, pii_overrides=pii_overrides)
+            _check(
+                declaration,
+                files,
+                view,
+                cache=cache,
+                pii_overrides=pii_overrides,
+                window_targets=window_targets,
+            )
         )
 
     flagged_tests: list[bool] = []
@@ -792,6 +806,8 @@ def post_change_files(view: DbtProjectView, edits: list[PlanEdit]) -> dict[str, 
 
     files = {path: source.content for path, source in view.files.items()}
     for edit in edits:
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            continue  # the orchestration project's file, not this one's (#1721)
         if edit.op is EditOp.DELETE:
             files.pop(edit.path, None)
         elif edit.new_content is not None:
@@ -809,6 +825,7 @@ def _check(
     *,
     cache: Any,
     pii_overrides: Any,
+    window_targets: list[tuple[str, str, str, str]] | None = None,
 ) -> list[str]:
     model = declaration.model
     warnings: list[str] = []
@@ -866,6 +883,7 @@ def _check(
                     "model"
                 )
 
+    warnings.extend(_check_ranges(declaration, files, sql_path, cache))
     for name, column in declaration.columns.items():
         if column.references is not None:
             warnings.extend(
@@ -876,7 +894,7 @@ def _check(
                 f"'{model}.{name}' is a foreign_key with no `references`, so no "
                 "relationships test was written for it"
             )
-        for field in ("freshness", "continuity"):
+        for field in ("freshness", "continuity", "not_future"):
             if getattr(column, field) is not None:
                 _check_time_field(model, name, column, files, field)
             elif (
@@ -899,6 +917,9 @@ def _check(
                 f"'{model}.{name}' declares continuity by itself; `by` names the "
                 "key columns gaps are searched per value of, never the time column"
             )
+    warnings.extend(_check_not_future(declaration, files, sql_path, cache))
+
+    warnings.extend(_check_date_formats(declaration, files, sql_path, cache))
 
     if declaration.population is not None:
         _check_filters(model, declaration.population, cache, pii_overrides)
@@ -915,16 +936,381 @@ def _check(
             )
         )
 
+    partitions = declaration.partitions or _retained_partitions(files, model)
+    if partitions is not None:
+        governed = _check_partitions(
+            declaration, partitions, files, sql_path, produced, cache, warnings
+        )
+        if declaration.partitions is not None and window_targets is not None:
+            # Only a partitions this declaration states is written into the
+            # SQL; one the YAML already holds is left as it is (#1739).
+            window_targets.extend(
+                (model, label, path, column) for label, path, column in governed
+            )
+
     declared_columns = _declared_column_roles(files, declaration.model)
     declared_columns.update(name.lower() for name in declaration.columns)
     warnings.extend(_partial_intent(declaration, produced, declared_columns))
     return warnings
 
 
+def states_date_format(declaration: Declaration, files: Mapping[str, str]) -> bool:
+    """Whether the declaration, or the YAML it is merged into, gives a column a
+    ``date_format`` (#2052), whose type check reads the exploration cache."""
+
+    from .drafting import read_declared
+
+    if any(c.date_format is not None for c in declaration.columns.values()):
+        return True
+    labels = [label for label, _ in _partition_sql_paths(declaration.model, files, "")]
+    return any(
+        "date_format" in fields
+        for label in labels
+        for fields in (read_declared(files, label).get("columns") or {}).values()
+    )
+
+
+def _check_date_formats(
+    declaration: Declaration, files: Mapping[str, str], sql_path: str, cache: Any
+) -> list[str]:
+    """Refuse a ``date_format`` (#2052) on a column known not to hold text, and
+    say so where the type cannot be read. Checked as the plan leaves the
+    project: this declaration's format over the one the YAML already states,
+    against each version's SQL."""
+
+    from sqlglot import exp
+
+    from .drafting import read_declared
+    from .partition_window import _projection, time_column_type
+
+    warnings: list[str] = []
+    model = declaration.model
+    shared = mv.lookup(mv.cached_version_map(files), model)
+    for label, path in _partition_sql_paths(model, files, sql_path):
+        stated: dict[str, tuple[str, Any]] = {
+            name.lower(): (name, fields.get("date_format"))
+            for name, fields in (
+                read_declared(files, label).get("columns") or {}
+            ).items()
+        }
+        for name, column in declaration.columns.items():
+            if shared and label not in mv.column_versions(shared.entry, name):
+                # The version excludes this column or supplies its own entry.
+                continue
+            if column.date_format is not None:
+                stated[name.lower()] = (name, column.date_format)
+        for name, value in stated.values():
+            if value is None:
+                continue
+            try:
+                parse_format(value)
+            except ValueError as exc:
+                raise DeclarationError(
+                    f"'{label}.{name}' states a date_format dex cannot check: {exc}"
+                ) from exc
+            projection = _projection(files.get(path) or "", name)
+            inner = projection.this if isinstance(projection, exp.Alias) else projection
+            if isinstance(inner, exp.Literal) and inner.is_string:
+                continue
+            data_type, source = time_column_type(files, label, path, name, cache)
+            if data_type is not None and holds_text(data_type):
+                continue
+            # The model's own profile is of its last build, which an edited
+            # SELECT may no longer match: it can clear a type, not refuse one.
+            if data_type is None or source.endswith("profile of the model"):
+                warnings.append(
+                    f"'{label}.{name}' declares a date_format, and its type could "
+                    "not be confirmed as text from the plan; the format applies to "
+                    "text only, so on another type its test errors and `maintain "
+                    "verify` reports it not checked"
+                )
+                continue
+            raise DeclarationError(
+                f"'{label}.{name}' declares a date_format, but {source} gives it "
+                f"the type {data_type}; a date_format states how text is written, so "
+                "declare it on the text column, before the cast, or leave it out"
+            )
+    return warnings
+
+
+def _check_ranges(
+    declaration: Declaration, files: Mapping[str, str], sql_path: str, cache: Any
+) -> list[str]:
+    """Check each effective range, including inherited rules on versioned SQL."""
+    from sqlglot import exp
+
+    from .drafting import read_declared
+    from .partition_window import _projection, time_column_type
+
+    warnings = []
+    model = declaration.model
+    shared = mv.lookup(mv.cached_version_map(files), model)
+    for label, path in _partition_sql_paths(model, files, sql_path):
+        prior = read_declared(files, label).get("columns", {})
+        columns = {name.lower(): (name, dict(fields)) for name, fields in prior.items()}
+        for name, column in declaration.columns.items():
+            if shared and label not in mv.column_versions(shared.entry, name):
+                # The version excludes this column or supplies its own entry.
+                continue
+            _, fields = columns.setdefault(name.lower(), (name, {}))
+            if column.range is not None:
+                fields["range"] = column.range.arguments()
+            if column.unit is not None:
+                fields["unit"] = column.unit
+        for name, fields in columns.values():
+            if "range" not in fields:
+                continue
+            bounds = read_bounds(fields["range"])
+            if bounds is None:
+                raise DeclarationError(f"{label}.{name}: invalid declared range")
+            if (
+                str(fields.get("unit")).strip().lower() == "fraction"
+                and not bounds.fits_fraction()
+            ):
+                raise DeclarationError(
+                    f"{label}.{name}: fraction range must lie within 0 to 1"
+                )
+            dtype, source = time_column_type(files, label, path, name, cache)
+            expr = _projection(files.get(path, ""), name)
+            if isinstance(expr, exp.Alias):
+                expr = expr.this
+            if isinstance(expr, exp.Literal):
+                dtype = "VARCHAR" if expr.is_string else "NUMERIC"
+            elif isinstance(expr, exp.Boolean):
+                dtype = "BOOLEAN"
+            elif isinstance(expr, (exp.Cast, exp.TryCast)):
+                dtype = expr.to.sql(dialect="duckdb")
+            elif source == "the exploration cache's profile of the model":
+                # A previous build says nothing about an edited expression.
+                dtype = None
+            if dtype and not bounds.accepts(dtype):
+                raise DeclarationError(
+                    f"{label}.{name}: incompatible range for {dtype}"
+                )
+            if not dtype:
+                warnings.append(
+                    f"{label}.{name}: unknown range column type, checked at runtime"
+                )
+    return warnings
+
+
+def _check_partitions(
+    declaration: Declaration,
+    partitions: Any,
+    files: Mapping[str, str],
+    sql_path: str,
+    produced: set[str] | None,
+    cache: Any = None,
+    warnings: list[str] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Refuse a ``partitions`` (#1738) an orchestrator could not build: on a
+    model dbt does not materialize ``incremental`` (a table or a view rebuilds
+    whole, so a window of partitions would replace it with that window), or
+    with no ``role: time`` column to cut the window on, or with several and
+    none named, or cut on a column the model does not output. Read as the plan
+    leaves the files: the declaration's own ``partitions``, else the one the
+    model's YAML already states, against the roles the declaration leaves.
+    An hour grain on a column whose type is known to be a date is refused too
+    (#1739): an hour's window compared with a date selects no row. Where the
+    type cannot be read, ``warnings`` says so.
+
+    Returns ``(label, SQL path, time column)`` for each file it governs."""
+
+    from .materialization import materialized
+
+    model = declaration.model
+    targets = _partition_sql_paths(model, files, sql_path)
+    for label, path in targets:
+        how = materialized(files, path, label)
+        if how != "incremental":
+            which = "" if label == model else f" (its version {label})"
+            raise DeclarationError(
+                f"'{model}'{which} declares partitions, but dbt materializes it as "
+                f"`{how}`; partitions belong on an incremental model, whose run "
+                "adds one window of rows (set `materialized='incremental'` first, "
+                "or drop `partitions`)"
+            )
+    versioned = not (len(targets) == 1 and targets[0][0] == model)
+    governed: list[tuple[str, str, str]] = []
+    for label, path in targets:
+        # A version's own columns replace the shared ones, so each version is
+        # held to its own time roles and its own SELECT list.
+        which = f" (its version {label})" if versioned and label != model else ""
+        times = _time_columns(declaration, files, label if versioned else None)
+        outputs = (
+            select_columns(files[path]) if versioned and path in files else produced
+        )
+        column = _check_partition_column(
+            model, which, partitions, declaration, files, times, outputs, path
+        )
+        if getattr(partitions.grain, "value", partitions.grain) == "hour":
+            _check_hour_grain(model, which, label, path, column, files, cache, warnings)
+        governed.append((label, path, column))
+    return governed
+
+
+def _check_hour_grain(
+    model: str,
+    which: str,
+    label: str,
+    path: str,
+    column: str,
+    files: Mapping[str, str],
+    cache: Any,
+    warnings: list[str] | None,
+) -> None:
+    """Refuse hourly partitions cut on a date column (#1739): the window an
+    hour's run passes (``YYYY-MM-DD HH:MM:SS``) compared with a date reads as
+    that date, so every hour's window selects no row. Warn where the column's
+    type cannot be read."""
+
+    from .partition_window import time_column_type
+
+    data_type, evidence = time_column_type(files, label, path, column, cache)
+    if data_type is None:
+        if warnings is not None:
+            warnings.append(
+                f"'{model}'{which} declares partitions at an hour grain cut on "
+                f"'{column}', whose type dex could not read (no data_type in its "
+                "YAML, no cast in its SQL, no profile in the exploration cache); "
+                "on a date column every hour's window selects no row"
+            )
+        return
+    upper = data_type.upper()
+    if upper.startswith("DATE") and "TIME" not in upper:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions.grain `hour` cut on '{column}', "
+            f"a `{data_type}` column ({evidence}): an hour's window "
+            "(`YYYY-MM-DD HH:MM:SS`) compared with a date reads as that date, so "
+            "every hour's window selects no row; cut hourly partitions on a "
+            "timestamp column, or declare `grain: day`"
+        )
+
+
+def _check_partition_column(
+    model: str,
+    which: str,
+    partitions: Any,
+    declaration: Declaration,
+    files: Mapping[str, str],
+    times: dict[str, str],
+    produced: set[str] | None,
+    sql_path: str,
+) -> str:
+    named = partitions.column
+    if named is not None:
+        if named.lower() not in times:
+            stated = _role_of(declaration, files, named)
+            role = f"its role is `{stated}`" if stated else "it declares no role"
+            raise DeclarationError(
+                f"'{model}'{which} declares partitions.column '{named}', but "
+                f"{role}; the partitions are cut on a column with role `time`, so "
+                f"declare `role: time` on '{named}' or name the model's time column"
+            )
+        column = named
+    elif not times:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions, but no column of it has role "
+            "`time`; partitions are cut on the model's time column, so declare "
+            "`role: time` on it"
+        )
+    elif len(times) > 1:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions and has several columns with "
+            f"role `time` ({', '.join(sorted(times.values()))}); name the one the "
+            "partitions are cut on as partitions.column"
+        )
+    else:
+        (column,) = times.values()
+    if produced is not None and column.lower() not in produced:
+        raise DeclarationError(
+            f"'{model}'{which} declares partitions cut on '{column}', which its "
+            f"SELECT list in {sql_path} does not produce"
+        )
+    return column
+
+
+def _partition_sql_paths(
+    model: str, files: Mapping[str, str], sql_path: str
+) -> list[tuple[str, str]]:
+    """Each SQL file whose materialization a ``partitions`` on ``model``
+    governs, with the name its config is read under: one version's file for a
+    version's label, every version's for a versioned model's shared entry,
+    else the model's own file."""
+
+    base, version = mv.split_label(model)
+    versioned = mv.lookup(mv.cached_version_map(files), base)
+    if versioned is None:
+        return [(model, sql_path)]
+    items = [versioned.version(version)] if version else list(versioned.versions)
+    return [(item.label, item.file) for item in items if item is not None and item.file]
+
+
+def _retained_partitions(files: Mapping[str, str], model: str) -> Any:
+    """The ``partitions`` the model's YAML already states, which a declaration
+    that leaves the field out keeps: checked against what that declaration
+    changes, as a repeated one would be."""
+
+    from ..semantic_declarations import Partitions
+    from .drafting import read_declared
+
+    raw = read_declared(files, model).get("partitions")
+    if raw is None:
+        return None
+    try:
+        return Partitions.model_validate(raw)
+    except ValueError:
+        return None
+
+
+def _time_columns(
+    declaration: Declaration, files: Mapping[str, str], version: str | None = None
+) -> dict[str, str]:
+    """The model's ``role: time`` columns, lowered to as written: this
+    declaration's roles over the ones its YAML already states, read from one
+    version's effective entry (its own columns replacing the shared ones)
+    where ``version`` names one."""
+
+    out: dict[str, str] = {}
+    entries: list[Any] = []
+    if version is not None:
+        base, v = mv.split_label(version)
+        versioned = mv.lookup(mv.cached_version_map(files), base)
+        item = versioned.version(v) if versioned and v else None
+        if versioned is not None and item is not None:
+            entries = [mv.effective_entry(versioned.entry, item.item)]
+    else:
+        entries = [entry for _label, entry in _entries(files, {declaration.model})]
+    for entry in entries:
+        for item in entry.get("columns") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            column_dex = entry_meta(item).get(DEX_META_KEY)
+            if isinstance(column_dex, dict) and column_dex.get("role") == "time":
+                out[item["name"].lower()] = item["name"]
+    for name, column in declaration.columns.items():
+        if column.role is None:
+            continue
+        if column.role is Role.TIME:
+            out[name.lower()] = name
+        else:
+            out.pop(name.lower(), None)
+    return out
+
+
+def _role_of(
+    declaration: Declaration, files: Mapping[str, str], name: str
+) -> str | None:
+    for declared, column in declaration.columns.items():
+        if declared.lower() == name.lower() and column.role is not None:
+            return column.role.value
+    return _yaml_column_role(files, declaration.model, name)
+
+
 #: Model-level dex keys dbt merges across a version and its shared entry by
 #: concatenating lists and merging mappings, so one stated at both levels is read
 #: back as neither statement.
-_MERGED_KEYS = ("grain", "population", "assumptions", "history")
+_MERGED_KEYS = ("grain", "population", "assumptions", "history", "partitions")
 
 
 def _version_target(
@@ -1396,6 +1782,62 @@ def _check_time_field(
     )
 
 
+def _check_not_future(
+    declaration: Declaration, files: Mapping[str, str], sql_path: str, cache: Any
+) -> list[str]:
+    """Refuse a ``not_future`` (#2053) with no ``timezone`` on a column known to
+    be a date, and warn where the type could not be read. A rule the
+    YAML already states is held to the SQL this plan writes wherever the plan
+    declares the model, on every version."""
+
+    from ..maintain.freshness import temporal_kind
+    from ..semantic_declarations import read_not_future
+    from .drafting import read_declared
+    from .partition_window import time_column_type
+
+    warnings: list[str] = []
+    shared = mv.lookup(mv.cached_version_map(files), declaration.model)
+    for label, path in _partition_sql_paths(declaration.model, files, sql_path):
+        prior = read_declared(files, label).get("columns", {})
+        rules = {
+            name.lower(): (name, read_not_future(fields.get("not_future")))
+            for name, fields in prior.items()
+        }
+        for name, column in declaration.columns.items():
+            if shared and label not in mv.column_versions(shared.entry, name):
+                # The version excludes this column or supplies its own entry.
+                continue
+            if column.not_future is not None:
+                rules[name.lower()] = (name, column.not_future)
+        for name, rule in rules.values():
+            if rule is None or rule.timezone is not None:
+                continue
+            data_type, source = time_column_type(files, label, path, name, cache)
+            # A profile of the last build does not settle what this SQL gives.
+            built = source == "the exploration cache's profile of the model"
+            date = data_type is not None and temporal_kind("", data_type) == "date"
+            if date and not built:
+                raise DeclarationError(
+                    f"'{label}.{name}' declares not_future on a date ({source}) "
+                    "with no timezone, and which day is today depends on it; "
+                    "declare not_future: {timezone: <IANA zone>} (for example "
+                    "'Europe/Rome')"
+                )
+            if date or data_type is None:
+                read = (
+                    f"{source} says it is a date"
+                    if date
+                    else "its type could not be read"
+                )
+                warnings.append(
+                    f"'{label}.{name}' declares not_future with no timezone and "
+                    f"{read}: a date column needs one, or the generated test "
+                    "errors and `maintain verify` leaves the rule unchecked; a "
+                    "timestamp with no zone is read as UTC"
+                )
+    return warnings
+
+
 def _yaml_column_role(files: Mapping[str, str], model: str, column: str) -> str | None:
     """The role the model's YAML already declares for ``column``, if any."""
 
@@ -1519,8 +1961,12 @@ def render(
     ``not_rendered`` with the reason ``column_not_output`` (#1453, #1454).
     ``joins`` is what the plan read of the model's joins
     (:func:`.join_reading.read_model_joins`), which ``dex_join_coverage`` reads
-    (#1456); ``None`` reads none. A generated test already in the YAML is never
-    removed: the switch decides what renders, not what stays. A listed
+    (#1456); ``None`` reads none. A generated test already in the YAML is not
+    removed by the switch: it decides what renders, not what stays. The one
+    removal is a superseded ``dex_freshness``, ``dex_continuity`` or
+    ``dex_not_future`` that is
+    exactly Dex's render and whose replacement is listed, reported ``retired``
+    (#1551; :func:`_retire_stale_column_tests`). A listed
     ``dex_join_coverage`` whose join the model's SQL no longer writes is
     reported ``stale``, with a note, for a reviewer to remove. ``history``
     reads a declared ``history`` block's snapshot for ``dex_temporal_contract``
@@ -1609,14 +2055,19 @@ def render(
         for name, column in declaration.columns.items()
         if column.freshness is not None and column.freshness.max_lag is None
     )
-    for test in (gt.FRESHNESS, gt.CONTINUITY):
-        for row in _stale_column_tests(
-            content,
+    for test in _STALE_REASONS:
+        # Read from the rendered text, not the file as it was: a version that
+        # overrides an inherited column carries the shared entry's tests into
+        # its own entry (#1551), and the test it carried is stale there.
+        stale = _stale_column_tests(
+            text,
             declaration.model,
             planned,
             test,
             cleared=lagless if test == gt.FRESHNESS else frozenset(),
-        ):
+        )
+        text, rows = _retire_stale_column_tests(text, declaration.model, planned, stale)
+        for row in rows:
             if generated is not None:
                 generated.append(row)
             if notes is not None:
@@ -1901,7 +2352,96 @@ def render_referenced_keys(
     return out
 
 
+#: Why a stale generated column test is kept rather than retired (#1551).
+#: ``customized``: it carries something Dex does not render (a severity, a
+#: ``where``, another tag or meta key, a name), so it is someone's to remove.
+#: ``no_replacement``: nothing generated will check the column's current claim
+#: once it goes (the kind is off, the column is not output, a lag was dropped
+#: for a deadline). ``shared_yaml``: the list or the test is shared through a
+#: YAML alias, so removing it would reach another entry. ``unspliceable``: the
+#: list is written in a shape Dex does not splice one item out of.
+KEPT_CUSTOMIZED = "customized"
+KEPT_NO_REPLACEMENT = "no_replacement"
+KEPT_SHARED_YAML = "shared_yaml"
+KEPT_UNSPLICEABLE = "unspliceable"
+
+#: What a reviewer is told about a stale test kept for a reason (#1551).
+_KEPT_NOTES: Mapping[str, str] = {
+    KEPT_CUSTOMIZED: (
+        "dex left it in place because it carries configuration dex did not "
+        "write (or no claim), so it may be someone's; remove it from the YAML "
+        "if it is no longer wanted"
+    ),
+    KEPT_NO_REPLACEMENT: (
+        "dex left it in place because no generated test checks the column's "
+        "current claim once it goes (the kind is off, the column is not output, "
+        "or the claim gives no test); remove it from the YAML if the old check "
+        "is no longer wanted"
+    ),
+    KEPT_SHARED_YAML: (
+        "dex left it in place because its test list is shared through a YAML "
+        "alias, so removing it would reach another entry; give the column its "
+        "own list and remove it there"
+    ),
+    KEPT_UNSPLICEABLE: (
+        "dex left it in place because its test list is not written in a shape "
+        "dex removes one item from; remove it from the YAML by hand"
+    ),
+}
+
+
 def _stale_note(row: Mapping[str, Any]) -> str:
+    if row["test"] == gt.RANGE:
+        return (
+            f"{row['model']}.{row['column']}: superseded dex_range "
+            f"{row['claim']} is {row['status']} {row.get('kept') or ''}"
+        ).strip()
+    if row.get("status") == "retired":
+        what = {
+            gt.FRESHNESS: "lag",
+            gt.CONTINUITY: "grain or `by` columns",
+            gt.DATE_FORMAT: "date format",
+            gt.NOT_FUTURE: "time zone or tolerance",
+        }[row["test"]]
+        return (
+            f"'{row['model']}.{row['column']}': this plan removes the {row['test']} "
+            f"test with claim {row['claim']}, which held the column to its old "
+            f"{what}, and keeps the test that checks the claim declared now "
+            f"(claim {row.get('replaced_by')}); the removed test was exactly as "
+            "dex rendered it"
+            + (
+                f"; only {row['model']} loses it: the shared "
+                f"'{mv.split_label(row['model'])[0]}' entry the other versions "
+                "inherit keeps its own"
+                if mv.split_label(row["model"])[1] is not None
+                else ""
+            )
+        )
+    kept = row.get("kept")
+    if kept in _KEPT_NOTES and row["test"] in _STALE_REASONS:
+        what = {
+            gt.FRESHNESS: (
+                "freshness it no longer declares (its max_lag changed, or was "
+                "dropped for a deadline); it still holds the column to the old lag"
+            ),
+            gt.CONTINUITY: (
+                "continuity it no longer declares (its grain or its `by` columns "
+                "changed); it still searches the old buckets"
+            ),
+            gt.DATE_FORMAT: (
+                "date_format it no longer declares; it still holds the column to "
+                "the old format"
+            ),
+            gt.NOT_FUTURE: (
+                "not_future it no longer declares (its time zone or its tolerance "
+                "changed); it still holds the column to the old limit"
+            ),
+        }[row["test"]]
+        return (
+            f"'{row['model']}.{row['column']}' lists a {row['test']} test (claim "
+            f"{row['claim']}) for a {what}. {_KEPT_NOTES[kept][0].upper()}"
+            f"{_KEPT_NOTES[kept][1:]}"
+        )
     if row["test"] == gt.FRESHNESS:
         return (
             f"'{row['model']}.{row['column']}' lists a {gt.FRESHNESS} test (claim "
@@ -1909,12 +2449,25 @@ def _stale_note(row: Mapping[str, Any]) -> str:
             "changed, or was dropped for a deadline); it still holds the column "
             "to the old lag, so remove it from the YAML"
         )
+    if row["test"] == gt.NOT_FUTURE:
+        return (
+            f"'{row['model']}.{row['column']}' lists a {gt.NOT_FUTURE} test (claim "
+            f"{row['claim']}) for a not_future it no longer declares (its time zone "
+            "or its tolerance changed); it still holds the column to the old "
+            "limit, so remove it from the YAML"
+        )
     if row["test"] == gt.CONTINUITY:
         return (
             f"'{row['model']}.{row['column']}' lists a {gt.CONTINUITY} test (claim "
             f"{row['claim']}) for a continuity it no longer declares (its grain or "
             "its `by` columns changed); it still searches the old buckets, so "
             "remove it from the YAML"
+        )
+    if row["test"] == gt.DATE_FORMAT:
+        return (
+            f"'{row['model']}.{row['column']}' lists a {gt.DATE_FORMAT} test (claim "
+            f"{row['claim']}) for a date_format it no longer declares; it still "
+            "holds the column to the old format, so remove it from the YAML"
         )
     if row["test"] == gt.TEMPORAL_CONTRACT:
         return (
@@ -2067,8 +2620,11 @@ def _listed_entry(content: str | None, model: str) -> Mapping[str, Any] | None:
 
 #: The reason a listed column test is stale, and its cadence, per kind.
 _STALE_REASONS: Mapping[str, tuple[str, str]] = {
+    gt.RANGE: ("range_changed", gt.EVERY_RUN),
     gt.FRESHNESS: ("freshness_changed", gt.EVERY_RUN),
     gt.CONTINUITY: ("continuity_changed", gt.SCHEDULED),
+    gt.DATE_FORMAT: ("date_format_changed", gt.EVERY_RUN),
+    gt.NOT_FUTURE: ("not_future_changed", gt.EVERY_RUN),
 }
 
 
@@ -2081,7 +2637,9 @@ def _stale_column_tests(
 ) -> list[dict[str, Any]]:
     """The ``test`` tests a column lists whose claim the declaration no longer
     gives: a ``dex_freshness`` whose ``max_lag`` changed (#1460), a
-    ``dex_continuity`` whose grain or ``by`` changed (#1461), so the test still
+    ``dex_continuity`` whose grain or ``by`` changed (#1461), a
+    ``dex_date_format`` whose format changed (#2052), a ``dex_not_future``
+    whose zone or tolerance changed (#2053), so the test still
     holds the column to the old fact. Each is a ``data.generated_tests`` row
     with ``status: stale``, a ``reason`` and the kind's cadence
     (:data:`_STALE_REASONS`). Only the
@@ -2132,6 +2690,239 @@ def _stale_column_tests(
     return out
 
 
+def _retire_stale_column_tests(
+    text: str,
+    model: str,
+    planned: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """``text`` with each stale ``rows`` test Dex can provably replace taken
+    out, and the rows as they then stand (#1551).
+
+    A stale ``dex_freshness``, ``dex_continuity`` or ``dex_date_format`` still
+    runs as written, so a loosened lag keeps failing the build on the old one. It
+    is retired, in the same ``schema_yml`` edit that renders its replacement, only
+    where both hold:
+
+    - it is exactly the test Dex renders, claim and all: a claim and nothing
+      else Dex would not write, so it is Dex's and nobody configured it;
+    - the column lists the test the declaration gives now, so the current
+      claim stays checked.
+
+    A retired row reads ``status: retired`` and names the claim that replaces
+    it under ``replaced_by``. Anything else stays listed, ``status: stale``,
+    with ``kept`` saying why (:data:`KEPT_CUSTOMIZED` and the rest), for a
+    reviewer to settle. A hand-written test is never stale to begin with: it
+    carries no cadence tag."""
+
+    if not rows:
+        return text, rows
+    base, version = mv.split_label(model)
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        row = dict(row)
+        replacement = next(
+            (
+                g
+                for g in planned
+                if g["test"] == row["test"]
+                and g["enabled"]
+                and g["column"] is not None
+                and str(g["column"]).lower() == str(row["column"]).lower()
+                and _runs(_listed_test(text, g))
+            ),
+            None,
+        )
+        if version is None:
+            locate = _column_locator(model, row["column"])
+        else:
+            locate = _version_column_locator(base, version, row["column"])
+        kept, text = _retire_one(text, locate, row, replacement)
+        if kept is None:
+            row["status"] = "retired"
+            row["replaced_by"] = replacement["claim"] if replacement else None
+        else:
+            row["kept"] = kept
+        out.append(row)
+    return text, out
+
+
+def _retire_one(
+    text: str,
+    locate: Any,
+    row: Mapping[str, Any],
+    replacement: Mapping[str, Any] | None,
+) -> tuple[str | None, str]:
+    """``(None, text)`` with the stale test ``row`` names spliced out of the
+    located column's list, or ``(why it was kept, text)`` unchanged."""
+
+    root = _compose(text)
+    column = locate(root)
+    found = _child(column, "data_tests") or _child(column, "tests")
+    if found is None:
+        return KEPT_UNSPLICEABLE, text
+    key, listed = found
+    if row["claim"] is None:
+        # No claim: nothing says the test is Dex's render of a fact.
+        return KEPT_CUSTOMIZED, text
+    items = [
+        item
+        for item in _sequence(listed)
+        if claim_of(_node_value(item)) == row["claim"]
+        and _listed_name(_node_value(item)) == row["test"]
+    ]
+    if len(items) != 1:
+        # Two tests under one claim: which one is Dex's is not settled, so
+        # neither goes.
+        return KEPT_CUSTOMIZED, text
+    [item] = items
+    if not _is_exact_render(
+        _node_value(item), row["test"], row["cadence"], row["model"], row["column"]
+    ):
+        return KEPT_CUSTOMIZED, text
+    if replacement is None:
+        return KEPT_NO_REPLACEMENT, text
+    if _carries_anchor(root, listed) or _paths(root, listed) > 1:
+        return KEPT_SHARED_YAML, text
+    from .rewrite import _list_item_removal
+
+    try:
+        removal = _list_item_removal(text, key, listed, item, row["model"])
+    except RewriteError:
+        return KEPT_UNSPLICEABLE, text
+    return None, splice(text, [removal])
+
+
+def _runs(test: Any) -> bool:
+    """Whether a listed test is there and runs: one whose ``enabled`` is
+    anything but a literal true (``false``, or a Jinja expression dbt renders
+    per target) is no replacement for a test that runs (#1551)."""
+
+    if not isinstance(test, Mapping) or len(test) != 1:
+        return False
+    body = next(iter(test.values()))
+    if not isinstance(body, Mapping):
+        return False
+    config = body.get("config")
+    for holder in (config if isinstance(config, Mapping) else {}, body):
+        if "enabled" in holder and holder["enabled"] is not True:
+            return False
+    return True
+
+
+def _is_exact_render(
+    test: Any, name: str, cadence: str, model: str, column: str
+) -> bool:
+    """Whether a listed test is byte for byte what Dex renders for its own claim
+    and arguments: the kind's cadence tag, the sampling flag and the claim, with
+    no key a person added, and arguments that are the ones its claim was
+    derived from, so an edited ``max_lag_seconds`` under the old claim is
+    someone's check, not Dex's render (#1551)."""
+
+    claim = claim_of(test)
+    if claim is None or not isinstance(test, Mapping) or len(test) != 1:
+        return False
+    body = test.get(name)
+    named = f"{name}_{claim}" if name in (gt.RANGE, gt.DATE_FORMAT) else None
+    allowed = {"arguments", "config"} | ({"name"} if named else set())
+    if not isinstance(body, Mapping) or set(body) - allowed:
+        return False
+    arguments = body.get("arguments")
+    if arguments is not None and not isinstance(arguments, Mapping):
+        return False
+    if claim not in _claims_for_arguments(name, model, column, arguments or {}):
+        return False
+    return test == generated_spec(
+        name,
+        cadence=cadence,
+        claim=claim,
+        arguments=arguments or None,
+        test_name=named,
+    )
+
+
+def _claims_for_arguments(
+    name: str, model: str, column: str, arguments: Mapping[str, Any]
+) -> set[str]:
+    """Every claim id Dex derives for a ``dex_freshness``, ``dex_continuity`` or
+    ``dex_date_format`` rendered with ``arguments`` on ``column``: under the
+    model's label and, for a version, under the shared entry's name it may have
+    carried the test from; for freshness under either basis, which is in the claim
+    and not the arguments. Empty where the arguments are not a shape Dex renders."""
+
+    labels = {model, mv.split_label(model)[0]}
+    out: set[str] = set()
+    if name == gt.RANGE:
+        bounds = read_bounds(arguments)
+        if bounds and bounds.arguments() == arguments:
+            return {
+                claim_id(label, "range", [column], {"check": name, **arguments})
+                for label in labels
+            }
+    if name == gt.FRESHNESS:
+        seconds = arguments.get("max_lag_seconds")
+        if set(arguments) != {"max_lag_seconds"} or type(seconds) is not int:
+            return out
+        for label in labels:
+            for basis in ("business", "capture"):
+                out.add(
+                    claim_id(
+                        label,
+                        "freshness",
+                        [column],
+                        {"check": name, "max_lag_seconds": seconds, "basis": basis},
+                    )
+                )
+    elif name == gt.NOT_FUTURE:
+        seconds = arguments.get("tolerance_seconds", 1)
+        zone = arguments.get("timezone", "")
+        if (
+            set(arguments) - {"timezone", "tolerance_seconds"}
+            or type(seconds) is not int
+            or seconds <= 0
+            or not isinstance(zone, str)
+        ):
+            return out
+        for label in labels:
+            out.add(
+                claim_id(label, "not_future", [column], {"check": name, **arguments})
+            )
+    elif name == gt.CONTINUITY:
+        grain = arguments.get("grain")
+        by = arguments.get("by", [])
+        if (
+            not isinstance(grain, str)
+            or set(arguments) - {"grain", "by"}
+            or not isinstance(by, list)
+            or not all(isinstance(key, str) for key in by)
+        ):
+            return out
+        for label in labels:
+            out.add(
+                claim_id(
+                    label,
+                    "continuity",
+                    [column, *sorted(by, key=str.lower)],
+                    {
+                        "check": name,
+                        "grain": grain,
+                        "by": sorted(key.lower() for key in by),
+                    },
+                )
+            )
+    elif name == gt.DATE_FORMAT:
+        stated = read_format(arguments.get("format"))
+        if stated is None or set(arguments) != {"format"}:
+            return out
+        for label in labels:
+            out.add(
+                claim_id(
+                    label, "date_format", [column], {"check": name, "format": [stated]}
+                )
+            )
+    return out
+
+
 def _render(
     content: str | None,
     declaration: Declaration,
@@ -2164,14 +2955,21 @@ def _render(
     for name, column in _rendered_columns(declaration, generated).items():
         text = _ensure_column(text, model, name)
         locate = _column_locator(model, name)
+        prior = _prior_references(text, locate)
         if column["description"] is not None:
             text = _set_key(text, locate, "description", column["description"])
         if column["dex"]:
             text = _set_dex(text, locate, column["dex"])
         if column["tests"]:
+            text, note = _retarget_reference(
+                text, locate, (model,), name, prior, column["tests"], model
+            )
+            if note is not None and notes is not None and note not in notes:
+                notes.append(note)
             text, flagged = _add_tests(text, locate, column["tests"])
             if flagged and flagged_tests is not None:
                 flagged_tests.append(True)
+        _note_disagreement(text, locate, model, name, column, notes)
     model_tests = [g["spec"] for g in generated if g["column"] is None]
     if model_tests:
         text, flagged = _add_tests(text, entry, model_tests)
@@ -2402,14 +3200,23 @@ def _render_version(
                 "carried over, so the declared facts apply to this version only"
             )
         locate = _version_column_locator(base, version, name)
+        prior = _prior_references(text, locate)
         if column["description"] is not None:
             text = _set_key(text, locate, "description", column["description"])
         if column["dex"]:
             text = _set_dex(text, locate, column["dex"])
         if column["tests"]:
+            # A test forked from the shared entry carries the claim it was
+            # rendered with there, under the base model's name.
+            text, note = _retarget_reference(
+                text, locate, (label, base), name, prior, column["tests"], label
+            )
+            if note is not None and notes is not None and note not in notes:
+                notes.append(note)
             text, flagged = _add_tests(text, locate, column["tests"])
             if flagged and flagged_tests is not None:
                 flagged_tests.append(True)
+        _note_disagreement(text, locate, label, name, column, notes)
     model_tests = [g["spec"] for g in generated if g["column"] is None]
     if model_tests:
         text, flagged = _add_tests(text, item, model_tests)
@@ -2584,16 +3391,21 @@ def _rendered_columns(
                 ("aggregation", column.aggregation),
                 ("additivity", column.additivity),
                 ("unit", column.unit),
+                ("date_format", column.date_format),
                 ("references", column.references),
             )
             if value is not None
         }
+        if column.range is not None:
+            entry["dex"]["range"] = column.range.arguments()
         if column.freshness is not None:
             entry["dex"]["freshness"] = column.freshness.model_dump(
                 mode="json", exclude_none=True
             )
         if column.continuity is not None:
             entry["dex"]["continuity"] = column.continuity.model_dump(mode="json")
+        if column.not_future is not None:
+            entry["dex"]["not_future"] = column.not_future.model_dump(mode="json")
         if column.null_rule is not None and column.null_rule.strip().lower() == "never":
             entry["tests"].append(
                 _unsampled(
@@ -2645,6 +3457,10 @@ def _model_dex(declaration: Declaration) -> dict[str, Any]:
     if declaration.history is not None:
         dex["history"] = declaration.history.model_dump(
             mode="json", exclude_none=True, exclude_defaults=True
+        )
+    if declaration.partitions is not None:
+        dex["partitions"] = declaration.partitions.model_dump(
+            mode="json", exclude_none=True
         )
     return dex
 
@@ -3415,6 +4231,302 @@ def _claim_earlier_renders(text: str, locate: Any, specs: list[Any]) -> str:
 
             text = _set_meta(text, body_of, DEX_META_KEY, {CLAIM_KEY: claim})
     return text
+
+
+#: ``ref('p')``, ``ref("p")``, ``ref('pkg', 'p')`` and ``ref('p', v=2)`` (or
+#: ``version=``), read back to the label a ``references`` names.
+_REF_CALL = re.compile(
+    r"""^\s*ref\(\s*(['"])([^'"]+)\1"""
+    r"""(?:\s*,\s*(['"])([^'"]+)\3)?"""
+    r"""(?:\s*,\s*(?:v|version)\s*=\s*(?:(['"])([^'"]*)\5|([0-9.]+)))?"""
+    r"""\s*\)\s*$"""
+)
+
+
+def _ref_label(to: Any) -> str | None:
+    """The model label a ``relationships`` test's ``to:`` names, or ``None``
+    for anything but a plain ``ref()`` (a ``source()``, Jinja, a typo)."""
+
+    if not isinstance(to, str):
+        return None
+    found = _REF_CALL.match(to)
+    if found is None:
+        return None
+    # A package-qualified ref('pkg', 'p') keeps its package, so it never
+    # reads as the project's own `p`, which a `references` renders bare.
+    name = f"{found.group(2)}.{found.group(4)}" if found.group(4) else found.group(2)
+    version = found.group(6) if found.group(5) else found.group(7)
+    return f"{name}.v{version}" if version else name
+
+
+def _reference_of(test: Any) -> str | None:
+    """The ``references`` a listed ``relationships`` test checks, read from its
+    ``to:`` and ``field:`` (``p.id``), or ``None`` where they are not a plain
+    ``ref()`` and a column name."""
+
+    arguments = _arguments_of(test)
+    label = _ref_label(arguments.get("to"))
+    field = arguments.get("field")
+    if label is None or not isinstance(field, str) or not field.strip():
+        return None
+    return f"{label}.{field.strip()}"
+
+
+def _same_reference(left: str | None, right: str | None) -> bool:
+    return (
+        left is not None
+        and right is not None
+        and left.strip().lower() == right.strip().lower()
+    )
+
+
+def _prior_references(text: str, locate: Any) -> str | None:
+    """The ``references`` the located column's YAML states before this
+    declaration is written into it."""
+
+    node = locate(_compose(text))
+    if node is None:
+        return None
+    stated = _dex_of(_plain(node)).get("references")
+    return stated if isinstance(stated, str) else None
+
+
+def _reference_spec(specs: list[Any]) -> Any:
+    return next(
+        (
+            spec
+            for spec in specs
+            if isinstance(spec, Mapping) and _spec_name(spec) == "relationships"
+        ),
+        None,
+    )
+
+
+def _retarget_reference(
+    text: str,
+    locate: Any,
+    models: tuple[str, ...],
+    column: str,
+    prior: str | None,
+    specs: list[Any],
+    label: str,
+) -> tuple[str, str | None]:
+    """``text`` with Dex's own render of a ``references`` the declaration no
+    longer states pointed at the one it does (#1490).
+
+    A listed test is left as written (#1348), with this exception: a
+    ``relationships`` test whose claim (#1448) is the claim of a ``references``
+    on this column other than the one being declared is Dex's render of a fact
+    the declaration has replaced. The old fact is the one the column's YAML
+    stated before this declaration, or the one the test's own ``to:`` and
+    ``field:`` name; ``models`` are the labels its claim may have been derived
+    under (a version's own, and the shared entry it was forked from). Its
+    ``to:``, ``field:`` and claim are rewritten in place, so a severity, a
+    ``where`` or a name the test carries stays. A test with no claim, a claim
+    of any other fact, arguments that are not exactly ``to`` and ``field``, or
+    YAML shared through an alias is left as written, and
+    :func:`_reference_disagreement` names it. So is a stale render beside a
+    test that already checks the declared parent, which the returned note
+    names (``label`` is the model as the note writes it).
+    """
+
+    spec = _reference_spec(specs)
+    new_claim = claim_of(spec)
+    if spec is None or new_claim is None:
+        return text, None
+    declared = spec["relationships"]["arguments"]
+    declared_ref = f"{_ref_label(declared['to'])}.{declared['field']}"
+    root = _compose(text)
+    found = _child(locate(root), "data_tests") or _child(locate(root), "tests")
+    if found is None or not isinstance(found[1], yaml.SequenceNode):
+        return text, None
+    listed = found[1]
+    relationships = [
+        (index, item, _node_value(item))
+        for index, item in enumerate(listed.value)
+        if isinstance(item, yaml.MappingNode)
+        and len(item.value) == 1
+        and _listed_name(_node_value(item)) == "relationships"
+    ]
+    # A test that already checks the declared parent: pointing a second one
+    # there would give dbt two tests of one name (it names a test after its
+    # arguments), so the stale render stays, named for a reviewer.
+    checking = {
+        index
+        for index, _item, value in relationships
+        if _same_reference(_reference_of(value), declared_ref)
+    }
+    rewritten: int | None = None
+    left: list[str] = []
+    for index, item, value in relationships:
+        claim = claim_of(value)
+        if claim is None or claim == new_claim:
+            continue
+        olds = {
+            old.strip()
+            for old in (prior, _reference_of(value))
+            if old is not None and not _same_reference(old, declared_ref)
+        }
+        stale = {
+            claim_id(model, "references", [column], {"references": old})
+            for model in models
+            for old in olds
+        }
+        if claim not in stale:
+            continue
+        # Another test already checking the declared parent (the test itself
+        # may name it, its arguments edited by hand under the old claim).
+        if (checking - {index}) or rewritten is not None:
+            left.append(_reference_of(value) or sorted(olds)[0])
+            continue
+        if _paths(root, item) > 1 or _carries_anchor(root, item):
+            continue
+        updated = _respell_reference(text, locate, index, declared, new_claim)
+        if updated is not None:
+            text, rewritten = updated, index
+    if not left:
+        return text, None
+    return text, (
+        f"'{label}.{column}' lists the relationships test dex rendered for "
+        f"references {', '.join(sorted(set(left)))} beside one that checks "
+        f"{declared_ref}; it was left as written, so the build still tests the "
+        "parent it names: remove it"
+    )
+
+
+def _tests_of(root: Any, locate: Any) -> Any:
+    found = _child(locate(root), "data_tests") or _child(locate(root), "tests")
+    return found[1] if found is not None else None
+
+
+def _respell_reference(
+    text: str, locate: Any, index: int, declared: Mapping[str, str], claim: str
+) -> str | None:
+    """``text`` with the ``to:``, ``field:`` and claim scalars of the located
+    column's ``index``-th test, a ``relationships`` test, replaced, or ``None``
+    where its shape is not the one Dex renders (arguments other than ``to``
+    and ``field``, or a claim it cannot find).
+
+    Each scalar keeps its quoting style; where the new value does not read
+    back as written in that style (a comma in a flow list, a ``: ``), all
+    three are written double-quoted instead."""
+
+    item = _tests_of(_compose(text), locate).value[index]
+    [(_name, body)] = item.value
+    arguments = _child(body, "arguments")
+    if arguments is None or not isinstance(arguments[1], yaml.MappingNode):
+        return None
+    keys = {_scalar_value(k) for k, _v in arguments[1].value}
+    if keys != {"to", "field"}:
+        return None
+    targets: list[tuple[Any, str]] = []
+    for key in ("to", "field"):
+        node = _child(arguments[1], key)[1]  # type: ignore[index]
+        if not isinstance(node, yaml.ScalarNode):
+            return None
+        targets.append((node, declared[key]))
+    claim_node = None
+    for holder in (_child(body, "config"), None):
+        meta = _child(holder[1], "meta") if holder is not None else _child(body, "meta")
+        dex = _child(meta[1], DEX_META_KEY) if meta is not None else None
+        hit = _child(dex[1], CLAIM_KEY) if dex is not None else None
+        if hit is not None and isinstance(hit[1], yaml.ScalarNode):
+            claim_node = hit[1]
+            break
+    if claim_node is None:
+        return None
+    targets.append((claim_node, claim))
+    expected = _node_value(item)
+    [(name, body_value)] = expected.items()
+    body_value["arguments"] = {**body_value["arguments"], **declared}
+    config = body_value.get("config")
+    for meta in (
+        config.get("meta") if isinstance(config, dict) else None,
+        body_value.get("meta"),
+    ):
+        dex = meta.get(DEX_META_KEY) if isinstance(meta, dict) else None
+        if isinstance(dex, dict) and CLAIM_KEY in dex:
+            dex[CLAIM_KEY] = claim
+            break
+    for quoted in (False, True):
+        edits = [
+            (node.start_mark.index, node.end_mark.index, _scalar(new, node, quoted))
+            for node, new in targets
+        ]
+        candidate = splice(text, edits)
+        try:
+            tests = _tests_of(yaml.compose(candidate), locate)
+        except yaml.YAMLError:
+            continue
+        if (
+            tests is not None
+            and index < len(tests.value)
+            and _node_value(tests.value[index]) == {name: body_value}
+        ):
+            return candidate
+    return None
+
+
+def _scalar(value: str, node: Any, quoted: bool) -> str:
+    """``value`` written in the style of the scalar ``node`` it replaces: plain
+    stays plain and single-quoted stays single-quoted unless ``quoted`` asks
+    for a double-quoted scalar, which reads back as written in any context."""
+
+    if quoted or node.style == '"':
+        return json.dumps(value)
+    if node.style == "'":
+        return "'" + value.replace("'", "''") + "'"
+    return value
+
+
+def _note_disagreement(
+    text: str,
+    locate: Any,
+    label: str,
+    column: str,
+    rendered: Mapping[str, Any],
+    notes: list[str] | None,
+) -> None:
+    note = _reference_disagreement(
+        text, locate, label, column, rendered["dex"].get("references")
+    )
+    if note is not None and notes is not None and note not in notes:
+        notes.append(note)
+
+
+def _reference_disagreement(
+    text: str, locate: Any, label: str, column: str, references: str | None
+) -> str | None:
+    """A warning where the located column declares ``references`` and lists a
+    ``relationships`` test that checks another parent and none that checks it
+    (#1490): Dex leaves a test it did not render as written, so dbt would test
+    the parent the test names, not the one declared."""
+
+    if references is None:
+        return None
+    node = locate(_compose(text))
+    listed = _plain(node).get("data_tests") or _plain(node).get("tests") or []
+    tests = [
+        test
+        for test in (listed if isinstance(listed, list) else [])
+        if _listed_name(test) == "relationships"
+    ]
+    if not tests or any(
+        _same_reference(_reference_of(test), references) for test in tests
+    ):
+        return None
+    named = sorted(
+        {_reference_of(test) or "a parent dex cannot read" for test in tests}
+    )
+    return (
+        f"'{label}.{column}' declares references {references}, but the "
+        f"relationships test it lists checks {', '.join(named)}, so the build "
+        f"tests that parent and not {references}; dex rewrites only a test "
+        "carrying the claim of the reference it replaced, and leaves this one as "
+        "written (written by hand, or for another fact): point its `to:` and "
+        "`field:` at the declared parent, or remove it so the next declaration "
+        "renders the test"
+    )
 
 
 def _node_value(node: Any) -> Any:

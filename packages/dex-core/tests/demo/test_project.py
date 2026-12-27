@@ -27,7 +27,6 @@ import json
 import re
 import shlex
 import shutil
-import socket
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -60,7 +59,7 @@ REFERENCE = datetime(2026, 11, 24, 12, 0, 0, tzinfo=UTC)
 # project, the history and the incident they give (the counts below, the tour),
 # then update the value.
 GOLDEN_PROJECT_DIGEST = (
-    "721d5a7c3decde07ca2d130187467af0387a39e172a69a6a4586067d4d72b072"
+    "c969cf5414688b071457098b1caddfa5e997b2cadcf78ea3809e02d348284049"
 )
 GOLDEN_HISTORY_DIGEST = (
     "a115bd32616bd242c2b21f33f0e8557593952e3610718c45198fb978b187aad4"
@@ -103,20 +102,6 @@ def _history(at: datetime = REFERENCE):
 
 def _document(project, path: str) -> dict:
     return json.loads(dict(project.files)[path])
-
-
-@pytest.fixture
-def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Any socket a command opens fails the test: the demo promises none.
-
-    Python's sockets only: a connection made from native code (a DuckDB
-    extension autoload, say) would pass it. The demo loads no extension."""
-
-    def refuse(*_args, **_kwargs):
-        raise AssertionError("the demo opened a network connection")
-
-    monkeypatch.setattr(socket.socket, "connect", refuse)
-    monkeypatch.setattr(socket, "create_connection", refuse)
 
 
 def _run(argv: list[str], capsys) -> dict:
@@ -199,9 +184,17 @@ def test_the_only_clock_the_demo_reads_dates_the_seeded_builds():
             "uuid.uuid",
         ):
             assert forbidden not in source, (module.__name__, forbidden)
+    from exmergo_dex_core.demo import orchestration
+
+    source = Path(orchestration.__file__).read_text(encoding="utf-8")
+    for forbidden in ("date.today", "datetime.now", "datetime.utcnow", "time.time"):
+        assert forbidden not in source, forbidden
     command = Path(demo_commands.__file__).read_text(encoding="utf-8")
     assert command.count("datetime.now(") == 1
-    assert "seeded_runs(datetime.now(UTC))" in command
+    assert "generated_at = datetime.now(UTC)" in command
+    # The seeded runs and the schedule's coming year read the same moment.
+    assert "seeded_runs(generated_at)" in command
+    assert ", generated_at, released_version()" in command
 
 
 # --- the history and the artifacts agree with the data and with each other --------
@@ -284,6 +277,25 @@ def test_the_build_dbt_recorded_is_the_newest_run_elementary_recorded():
     assert run["metadata"]["invocation_started_at"] == newest.started_at.strftime(
         _ISO_FORMAT
     )
+
+
+def test_the_mart_is_skipped_below_a_failed_freshness_test_and_built_otherwise():
+    """``fct_landed_shipments`` reads ``stg_shipments``, whose freshness test failed in
+    the newest build, so that build skipped it, as ``dbt build`` skips a child
+    of a failed error-severity test. Its pair: the same build with the
+    freshness test passing built it."""
+
+    mart = "model.analytics.fct_landed_shipments"
+
+    def status(late_weeks: frozenset[int]) -> str:
+        runs = seeded.seeded_runs(REFERENCE, late_weeks=late_weeks)
+        project = build_project(build_tables(), DEMO_FILENAME, runs)
+        results = _document(project, "target/run_results.json")["results"]
+        [entry] = [r for r in results if r["unique_id"] == mart]
+        return entry["status"]
+
+    assert status(seeded.LATE_WEEKS) == "skipped"
+    assert status(frozenset()) == "success"
 
 
 def test_every_result_names_a_node_the_manifest_holds_and_the_test_reads_one_source():

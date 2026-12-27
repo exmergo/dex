@@ -1,0 +1,16 @@
+{
+  "name": "subset-bigquery-dynamic-sql",
+  "contract": "guarded-subset",
+  "description": "bigquery guarded statement, expecting dynamic_sql.",
+  "payload": {
+    "dialect": "bigquery",
+    "node": "model.demo.orders",
+    "sql": "EXECUTE IMMEDIATE 'select 1'",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "dynamic_sql"
+  }
+}

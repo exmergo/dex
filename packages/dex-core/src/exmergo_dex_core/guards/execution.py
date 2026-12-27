@@ -66,6 +66,7 @@ class GuardedExecution(BaseModel):
     connector: str
     paradigm: Paradigm | None = None
     estimate_quality: EstimateQuality | None = None
+    statement_classification: dict[str, Any] = Field(default_factory=dict)
     binding: bool = False
     controls: list[ProviderControl] = Field(default_factory=list)
     unsupported: list[str] = Field(default_factory=list)
@@ -78,6 +79,7 @@ class GuardedExecution(BaseModel):
             "estimate_quality": (
                 self.estimate_quality.value if self.estimate_quality else None
             ),
+            "statement_classification": self.statement_classification,
             "binding": self.binding,
             "unsupported": self.unsupported,
             "controls": [c.model_dump(exclude_none=True) for c in self.controls],
@@ -178,7 +180,12 @@ def guarded_execution_preflight(
 
     connector = str(getattr(adapter, "name", "") or "")
     paradigm = getattr(adapter, "paradigm", None)
+    from .subset import classification
+
     report = GuardedExecution(
+        statement_classification=classification(
+            connector, getattr(getattr(config, "guards", None), "guarded_subset", False)
+        ),
         connector=connector,
         paradigm=paradigm if isinstance(paradigm, Paradigm) else None,
         estimate_quality=(
@@ -320,6 +327,7 @@ def guarded_statement_verdict(
     *,
     node: str,
     dialect: str,
+    guarded_subset: bool = False,
     approved_functions: frozenset[str] | set[str] | None = None,
 ) -> StatementVerdict:
     """Adjudicate one compiled model statement for a guarded build.
@@ -336,6 +344,19 @@ def guarded_statement_verdict(
     anonymous call, so the check is over exactly those: a dialect builtin is
     modelled and never reaches it, and a project's own UDF does.
     """
+
+    if guarded_subset:
+        from .subset import refusal
+
+        try:
+            reason = refusal(
+                sql, dialect, {name.lower() for name in approved_functions or ()}
+            )
+        except Exception:
+            reason = "not_a_query"
+        return StatementVerdict(
+            node=node, allowed=reason is None, reason=reason, detail=reason
+        )
 
     import sqlglot
     from sqlglot import expressions as exp

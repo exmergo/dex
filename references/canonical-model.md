@@ -72,6 +72,13 @@ informs proposals, never the source of truth:
                   semantic layer and no transformation project still gets a baseline. Written
                   by `maintain snapshot`; the drift detectors diff current reality against it,
                   and warn when the tool_version it records is another engine release.
+                  It records the commit checked out, the project files that commit did not
+                  hold, and a digest of the configuration that decides what a check reads,
+                  each null on a baseline from before they were recorded.
+                  Pinned from the cache it holds each profile's minimum, maximum and value
+                  domain; pinned with `--values-free` it holds none. `--finding` and
+                  `--relation` advance part of it: `advanced` then dates each relation
+                  pinned on its own, and `warehouse_pinned_at` the rest.
   queries.jsonl   the `explore query` audit log: one line per firewall decision (allowed,
                   refused, or failed) with the SQL text and result counts, never result
                   values. A decision that profiled an object on demand first names it

@@ -41,17 +41,28 @@ AUTH = {
         "Use your connection environment; "
         "keep secrets in `TRINO_PASSWORD` or `TRINO_JWT_TOKEN`."
     ),
+    "motherduck": (
+        "Set a read/write token in `MOTHERDUCK_TOKEN`: dbt builds on MotherDuck "
+        "with it, and the profile reads it with `env_var`."
+    ),
 }
 
 
-def managed(document: str, body: str, begin: str, end: str) -> str:
-    """Replace exactly one owned section, or append it preserving every old byte."""
-    section = f"{begin}\n{body.rstrip()}\n{end}"
+def managed(document: str, body: str, begin: str, end: str, newline: str = "\n") -> str:
+    """Replace exactly one owned section, or append it preserving every old byte.
+
+    Only the section takes ``newline``; the lines around it keep whatever
+    endings they were written with, so a mixed file stays mixed.
+    """
+    body = body.replace("\r\n", "\n").rstrip().replace("\n", newline)
+    section = f"{begin}{newline}{body}{newline}{end}"
     if begin not in document and end not in document:
         separator = (
-            "" if not document else ("\n" if document.endswith("\n") else "\n\n")
+            ""
+            if not document
+            else (newline if document.endswith("\n") else newline + newline)
         )
-        return document + separator + section + "\n"
+        return document + separator + section + newline
     if (
         document.count(begin) != 1
         or document.count(end) != 1
@@ -65,8 +76,8 @@ def managed(document: str, body: str, begin: str, end: str) -> str:
     return document[:first] + section + document[last:]
 
 
-def agent_document(document: str) -> str:
-    return managed(document, procedure.text(), procedure.BEGIN, procedure.END)
+def agent_document(document: str, newline: str = "\n") -> str:
+    return managed(document, procedure.text(), procedure.BEGIN, procedure.END, newline)
 
 
 def skills_status(root: Path) -> dict:

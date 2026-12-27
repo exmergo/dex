@@ -44,6 +44,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ..metric_annotations import native_annotations
 from ..project_definitions import (
     DeclaredCompositeKey,
     DeclaredForeignKey,
@@ -438,6 +439,7 @@ def _metric(
         "dimensions": list(groupable),
         "filter": _filter(member.filters),
         "vendor_params": _member_params(member),
+        "annotations": native_annotations(member.raw.get("meta")),
     }
     axis = cube.member(time) if time else None
     timed: dict[str, Any] = {
@@ -662,6 +664,9 @@ def _view(
                     **(source.vendor_params or {}),
                     "source": exposed.source,
                 },
+                # A limit belongs to the measure it is written on, so a view
+                # re-exposing that measure does not declare it a second time.
+                annotations=None,
             )
         )
     if len(times) > 1:

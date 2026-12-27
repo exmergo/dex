@@ -33,8 +33,10 @@ from typing import TYPE_CHECKING, Any
 
 from ..cache import Relationship, RelationshipKind, match_identifier
 from ..envelope import failure_text
+from ..node_ids import NodeIds
 from ..project_definitions import DeclaredForeignKey, ProjectDefinitions
 from .drift import DriftFinding
+from .drift_codes import DriftCode
 
 if TYPE_CHECKING:
     from ..results import ConfirmationRequest
@@ -75,13 +77,17 @@ class ForeignKeyResult:
 
 
 def _placement(
-    definitions: ProjectDefinitions, name: str, stated: str | None
+    definitions: ProjectDefinitions,
+    name: str,
+    stated: str | None,
+    ids: NodeIds | None = None,
 ) -> str | None:
     """Where the format puts ``name``: its built relation (a versioned model's
     bare name read as the version ``ref()`` resolves to), else the relation it
     reads as a source, else the relation the key itself states, else None."""
 
-    label = definitions.version_defaults.get(name, name)
+    ids = ids if ids is not None else NodeIds.from_definitions(definitions)
+    label = ids.for_edge(name).label or name
     return (
         definitions.model_relations.get(label)
         or definitions.source_relations.get(name)
@@ -133,6 +139,7 @@ def plan(
 
     out = ForeignKeyPlan()
     described: dict[str, dict[str, str] | str] = {}
+    ids = NodeIds.from_definitions(definitions)
 
     def columns_of(identifier: str) -> dict[str, str] | str:
         """The relation's columns keyed by lowered name, or why they could not
@@ -159,8 +166,8 @@ def plan(
         if key in seen:
             continue
         seen.add(key)
-        relation = _placement(definitions, fk.model, fk.relation)
-        to_relation = _placement(definitions, fk.to_model, fk.to_relation)
+        relation = _placement(definitions, fk.model, fk.relation, ids)
+        to_relation = _placement(definitions, fk.to_model, fk.to_relation, ids)
         record = _record(fk, relation, to_relation)
 
         if relation is None or to_relation is None:
@@ -370,9 +377,9 @@ def _judge(record: dict, rel: Relationship, counts) -> DriftFinding | None:
     )
     if counts.null_key_rows:
         detail += f"; {counts.null_key_rows} NULL row(s) are not constrained"
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis=CLASS,
-        code="foreign_key_orphans",
+        code=DriftCode.FOREIGN_KEY_ORPHANS,
         identifier=record["model"],
         column=record["column"],
         severity="high",

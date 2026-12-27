@@ -1092,6 +1092,30 @@ def test_each_version_keeps_its_own_relation_and_sources_are_apart(
 
 
 @pytest.mark.parametrize(
+    ("latest", "default"),
+    [(2, "dim_customers.v2"), (1, "dim_customers.v1"), (None, "dim_customers.v2")],
+)
+def test_a_versioned_model_s_default_is_its_latest_else_its_greatest(
+    dbt_project_dir: Path, latest, default
+):
+    """An unversioned ref() reads `latest_version`, and with none stated, the
+    greatest version, as dbt resolves it (#1710)."""
+
+    _versioned_manifest(
+        dbt_project_dir,
+        relationship_to="ref('dim_customers')",
+        depends_on=["model.dex_test.dim_customers.v2", "model.dex_test.fct_orders"],
+    )
+    path = dbt_project_dir / "target" / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for node in manifest["nodes"].values():
+        if node.get("version") is not None:
+            node["latest_version"] = latest
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert definitions(dbt_project_dir).version_defaults == {"dim_customers": default}
+
+
+@pytest.mark.parametrize(
     "to,depends_on,model,relation",
     [
         # A bare ref is the latest version, which dbt has already resolved.

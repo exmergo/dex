@@ -39,6 +39,13 @@ engine as an instance**, mix :class:`StoreFactoryContract` in as well. It routes
 against a store built the way dex would build it, and "the suite is green" keeps
 meaning the backend is both correct and constructable rather than only the first.
 
+**Every backend declares how far its spend lock reaches**, as a ``lock_scope``
+class attribute holding a :class:`~.base.LockScope` (``none`` when it has no lock),
+and every tier's contract fails a backend that declares nothing or claims a reach
+with no lock behind it. A backend that passed before the declaration existed
+fails until it adds one line; set ``expected_lock_scope`` on your subclass to hold
+it to the value you mean as well.
+
 **If your backend serves concurrent requests**, mix :class:`SpendLockContract` in
 too. Skipping it costs correctness rather than convenience: without a lock two
 overlapping billed commands are admitted against the same headroom and the
@@ -71,7 +78,7 @@ import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from itertools import count
-from typing import Any
+from typing import Any, ClassVar
 from uuid import uuid4
 
 import pytest
@@ -79,7 +86,7 @@ import pytest
 from ..cache import CacheProvenance, Dataset, DexCache
 from ..maintain.drift import AxisResult, DriftFinding, DriftReport
 from ..maintain.snapshot import Snapshot, WarehouseBaseline
-from .base import Document, ExploreStore, SpendLock, StoreContext
+from .base import Document, ExploreStore, LockScope, SpendLock, StoreContext
 
 __all__ = [
     "ExploreStoreContract",
@@ -247,11 +254,60 @@ class ExploreStoreContract(_KeyedContract):
             "a conformance subclass must implement make_store(key) -> Store"
         )
 
+    #: The reach your backend means to declare, when you want the suite to hold
+    #: it to that value as well as to a consistent one. ``None`` checks only
+    #: consistency: a :class:`~.base.LockScope`, and ``none`` exactly when there
+    #: is no ``spend_lock``.
+    expected_lock_scope: ClassVar[LockScope | None] = None
+
     @pytest.fixture
     def store(self, _namespaced_keys: None) -> Any:
         # Depends on the keyspace rather than trusting autouse ordering: this is the
         # fixture whose key must be namespaced, so the dependency is stated.
         return self.store_for("primary")
+
+    # --- lock scope -----------------------------------------------------------
+
+    def test_the_store_declares_its_lock_scope(self, store):
+        """How far the spend lock reaches is the store's claim, and it is owed.
+
+        The cumulative ceiling binds within that reach and no further, so a store
+        that says nothing leaves every caller assuming more than it has, and one
+        that claims a reach with no lock behind it is the guard that looks
+        enforced and is not.
+        """
+
+        declared = getattr(store, "lock_scope", None)
+        assert declared is not None, (
+            f"{type(store).__name__} declares no lock_scope. Add a class attribute "
+            "holding an exmergo_dex_core.storage.LockScope: how far your spend "
+            "lock reaches (none, process, host or shared), since the cumulative "
+            "ceiling binds within that reach and no further"
+        )
+        try:
+            scope = LockScope(declared)
+        except ValueError:
+            pytest.fail(
+                f"{type(store).__name__}.lock_scope is {declared!r}, which is not a "
+                f"LockScope; use one of {', '.join(s.value for s in LockScope)}"
+            )
+        has_lock = callable(getattr(store, "spend_lock", None))
+        if has_lock:
+            assert scope is not LockScope.NONE, (
+                f"{type(store).__name__} has a spend_lock and declares lock_scope "
+                "none; declare how far the lock reaches (process, host or shared)"
+            )
+        else:
+            assert scope is LockScope.NONE, (
+                f"{type(store).__name__} declares lock_scope {scope.value} and has "
+                "no spend_lock, so nothing backs the claim. Declare none, or "
+                "implement SpendLock"
+            )
+        if self.expected_lock_scope is not None:
+            assert scope is LockScope(self.expected_lock_scope), (
+                f"{type(store).__name__} declares lock_scope {scope.value}, and "
+                f"this suite expects {LockScope(self.expected_lock_scope).value}"
+            )
 
     # --- documents ------------------------------------------------------------
 
@@ -765,7 +821,10 @@ class SpendLockContract(_KeyedContract):
     whatever its own substrate offers (an advisory file lock, a transaction, a
     conditional write) and this contract cannot see the difference. That gap is
     real, and it is why the two shipped backends carry cross-process assertions
-    of their own in dex's suite rather than relying on this class.
+    of their own in dex's suite rather than relying on this class. What this
+    contract does hold is the declaration: a store with a lock says how far it
+    reaches (``lock_scope``), and :class:`ExploreStoreContract` holds that claim
+    to having a lock behind it.
     """
 
     #: How long an assertion waits for something it expects to *happen* before

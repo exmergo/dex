@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import ci_groups
+import integration_groups
 import pytest
 
 _importorskip = pytest.importorskip
@@ -63,6 +64,21 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "scripts/check_test_groups.py to prove the groups cover the suite"
         ),
     )
+    # The integration workflow's split jobs (tests/integration_groups.py).
+    group.addoption(
+        "--integration-group",
+        choices=integration_groups.choices(),
+        metavar="JOB/GROUP",
+        help="run only the tests tests/integration_groups.py assigns to this group",
+    )
+    group.addoption(
+        "--integration-group-report",
+        metavar="PATH",
+        help=(
+            "write what was collected, selected and run as JSON, for "
+            "scripts/check_test_groups.py to prove the job's groups cover its suite"
+        ),
+    )
 
 
 @pytest.hookimpl(trylast=True)
@@ -70,18 +86,28 @@ def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
     group = config.getoption("--ci-group")
+    integration = config.getoption("--integration-group")
     config.stash[_COLLECTED] = [item.nodeid for item in items]
-    if group is None:
+    if group is None and integration is None:
         return
+    if group is not None and integration is not None:
+        raise pytest.UsageError("--ci-group and --integration-group are exclusive")
+    if integration is not None:
+        job, group = integration.split("/", 1)
+
+        def group_of(nodeid: str) -> str:
+            return integration_groups.group_of(job, nodeid)
+    else:
+        group_of = ci_groups.group_of
     root = config.rootpath
     keep, drop = [], []
     for item in items:
         # The test id relative to the package, wherever pytest put its rootdir,
-        # so a ``file::test`` prefix in ci_groups.py can carve out one test.
+        # so a ``file::test`` prefix in a groups file can carve out one test.
         path = item.path.relative_to(root).as_posix()
         _, sep, rest = item.nodeid.partition("::")
         nodeid = path + sep + rest
-        (keep if ci_groups.group_of(nodeid) == group else drop).append(item)
+        (keep if group_of(nodeid) == group else drop).append(item)
     if drop:
         config.hook.pytest_deselected(items=drop)
     items[:] = keep
@@ -104,22 +130,38 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
         sys.stderr.write(f"\n{_leak_message('the test session', leaked)}\n")
     config = session.config
-    report = config.getoption("--ci-group-report")
-    if not report:
-        return
     collected = config.stash.get(_COLLECTED, [])
-    Path(report).write_text(
-        json.dumps(
-            {
-                "group": config.getoption("--ci-group"),
-                "python": "{}.{}".format(*sys.version_info[:2]),
-                "collected": collected,
-                "selected": config.stash.get(_SELECTED, collected),
-                "ran": _RAN,
-            }
-        ),
-        encoding="utf-8",
-    )
+    report = config.getoption("--ci-group-report")
+    if report:
+        Path(report).write_text(
+            json.dumps(
+                {
+                    "group": config.getoption("--ci-group"),
+                    "python": "{}.{}".format(*sys.version_info[:2]),
+                    "collected": collected,
+                    "selected": config.stash.get(_SELECTED, collected),
+                    "ran": _RAN,
+                }
+            ),
+            encoding="utf-8",
+        )
+    report = config.getoption("--integration-group-report")
+    if report:
+        job, _, group = (config.getoption("--integration-group") or "/").partition("/")
+        written = {
+            "job": job,
+            "group": group,
+            "python": "{}.{}".format(*sys.version_info[:2]),
+            "collected": collected,
+            "selected": config.stash.get(_SELECTED, collected),
+        }
+        # A job holding a credential reports from a --collect-only pass taken
+        # before the credential is minted, since nothing third-party may run
+        # after it (test_ci_hardening.py); that pass runs nothing, so it says
+        # nothing about what ran, and the job's own result answers for that.
+        if not config.option.collectonly:
+            written["ran"] = _RAN
+        Path(report).write_text(json.dumps(written), encoding="utf-8")
 
 
 _COLLECTED = pytest.StashKey[list[str]]()
