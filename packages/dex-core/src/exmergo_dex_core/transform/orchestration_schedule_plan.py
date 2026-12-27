@@ -293,6 +293,7 @@ def derive_schedule(
             ),
             path=path,
             now=settings.now,
+            version_of=after.version_of,
         )
     )
     # The job's next ticks and its per-day price (#1725).

@@ -672,7 +672,10 @@ schedules count separately, even when their runs coincide.
 Set `orchestration.dagster_credit_price_usd` in `.dex/config.yml` to your
 non-negative price per credit to include `estimated_cost` in USD. Without
 a price, the plan reports only the count. This estimate assumes one credit
-per materialization and excludes warehouse costs, shown under `probe_cost`.
+per materialization. If the USD estimate exceeds the numeric range of the
+plan, it reports the count and a warning. The `probe_cost` field covers
+source observation probes only. It excludes warehouse costs for model
+materializations, even when no sources are observed.
 
 ### What the plan shows of the schedule it leaves
 

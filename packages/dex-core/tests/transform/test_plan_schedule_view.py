@@ -11,6 +11,7 @@ clock is pinned: no test reads the wall clock.
 from __future__ import annotations
 
 import itertools
+import json
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -33,6 +34,7 @@ from exmergo_dex_core.orchestration_probe import (
     statement_relations,
 )
 from exmergo_dex_core.orchestration_schedule import load_schedule
+from exmergo_dex_core.results import to_envelope
 from exmergo_dex_core.transform import orchestration_schedule_view as view
 from exmergo_dex_core.transform import probe_cost
 
@@ -1503,6 +1505,57 @@ def test_plan_estimates_credits_for_fifty_daily_models(tmp_path, monkeypatch):
         "materializations_per_month": 1500,
         "estimated_cost": 75.0,
     }
+
+
+def test_plan_keeps_valid_json_when_the_credit_cost_overflows(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {"orders": "select 1 as id\n"},
+        orchestration={"dagster_credit_price_usd": 1e308},
+    )
+    result = plan(root, sql("orders", "select 2 as id\n"))
+    json.dumps(to_envelope(result).model_dump(mode="json"), allow_nan=False)
+    assert result.data()["orchestration"]["credits"] == {
+        "materializations_per_month": 30
+    }
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_plan_counts_only_the_version_bound_by_a_bare_name(
+    tmp_path, monkeypatch, explicit
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"orders_v1": "select 1", "orders_v2": "select 2"})
+    (root / "analytics/models/schema.yml").write_text(
+        """version: 2
+models:
+  - name: orders
+    latest_version: 1
+    versions:
+      - v: 1
+      - v: 2
+""",
+        encoding="utf-8",
+    )
+    schedule = """version: 1
+entries:
+  - model: orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    if explicit:
+        schedule += """  - model: orders.v2
+    trigger: on_cron
+    cron: "0 * * * *"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {
+        "materializations_per_month": 30 + (720 if explicit else 0)
+    }
+    assert report["orphans"] == []
 
 
 def test_plan_counts_a_shared_downstream_model_once_and_ignores_checks(

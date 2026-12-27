@@ -48,7 +48,8 @@ as it stands judged as a hand edit.
 from __future__ import annotations
 
 import bisect
-from collections.abc import Iterator, Mapping, Sequence
+import math
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -136,6 +137,7 @@ def complete(
     *,
     path: str,
     now: datetime,
+    version_of: Callable[[str], str | None] = lambda _name: None,
     hand_kept: set[tuple[str, str]] | None = None,
 ) -> list[str]:
     """Order ``report``'s rows, and add its orphans, its outside-window
@@ -169,14 +171,24 @@ def complete(
     if schedule is not None:
         price = engine.config.orchestration.dagster_credit_price_usd
         credits = estimate_credits(
-            _materialization_jobs(graph, schedule),
+            _materialization_jobs(graph, schedule, version_of),
             start=now,
             unit_price=Decimal(str(price)) if price is not None else None,
         )
-        # The plan envelope holds JSON numbers, not Decimal objects.
+        # Keep the count even when the USD estimate cannot be a JSON number.
+        output: dict[str, int | float] = {
+            "materializations_per_month": int(credits["materializations_per_month"])
+        }
         if "estimated_cost" in credits:
-            credits["estimated_cost"] = float(credits["estimated_cost"])
-        report["credits"] = credits
+            cost = float(credits["estimated_cost"])
+            if math.isfinite(cost):
+                output["estimated_cost"] = cost
+            else:
+                warnings.append(
+                    "Dagster+ credit cost exceeds the JSON number range; "
+                    "the plan reports only the materialization count"
+                )
+        report["credits"] = output
         observed = [
             e
             for e in schedule.sources()
@@ -286,6 +298,7 @@ def written_by_payload(
         text,
         path=path,
         now=settings.now,
+        version_of=after.version_of,
         hand_kept=hand_kept,
     )
     # Not derived over, so the file's job stands as written: one the settings
@@ -408,13 +421,20 @@ def orphans(
     return found, warnings
 
 
-def _materialization_jobs(graph: od.ProjectGraph, schedule: Any) -> list[ScheduledJob]:
+def _materialization_jobs(
+    graph: od.ProjectGraph, schedule: Any, version_of: Callable[[str], str | None]
+) -> list[ScheduledJob]:
     """Group model runs by cron and zone, excluding the file's check jobs.
 
     A downstream model follows the schedules of its consumers. Count it once
     per distinct schedule even when several paths reach the same consumer.
     """
-    entries = _model_entries(schedule, set(graph.models))
+    # Unlike orphan detection, a bare name binds only the default version.
+    entries = {}
+    for entry in schedule.models():
+        name = version_of(entry.name) or entry.name
+        if name in graph.models:
+            entries[name] = entry
     triggers = {
         name: (entry.cron, entry.tz)
         for name, entry in entries.items()
