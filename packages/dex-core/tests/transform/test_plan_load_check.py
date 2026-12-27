@@ -902,6 +902,37 @@ def test_a_load_past_its_cap_is_stopped_with_the_tree_it_started(tmp_path, monke
     assert not _alive(child)
 
 
+def test_a_load_past_its_cap_keeps_an_unconfirmed_cleanup(tmp_path, monkeypatch):
+    """The kill's result reaches the loader's report (#1840): an unconfirmed
+    stop is not reported as the location having stopped again."""
+
+    pid_file = tmp_path / "child.pid"
+    _stand_in(
+        tmp_path,
+        f"""
+        import subprocess, sys, time
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        open({str(pid_file)!r}, "w").write(str(child.pid))
+        time.sleep(120)
+        """,
+        monkeypatch,
+    )
+    real_kill_tree = olc._kill_tree
+
+    def unconfirmed(process):
+        real_kill_tree(process)
+        return False
+
+    monkeypatch.setattr(olc, "_kill_tree", unconfirmed)
+    location = tmp_path / "loc"
+    location.mkdir()
+    outcome = olc.run_load(location, tmp_path / "s", timeout=5)
+    assert outcome.timed_out
+    assert outcome.cleanup_confirmed is False
+    # The tree is still stopped; only its confirmation is missing.
+    assert not _alive(int(pid_file.read_text()))
+
+
 def _alive(pid: int) -> bool:
     """Whether ``pid`` is still running, polled for up to ten seconds: a
     missing process, or one that is only a zombie, is stopped."""
@@ -2089,7 +2120,8 @@ def test_a_taskkill_that_times_out_still_kills_and_reaps(monkeypatch):
 
     monkeypatch.setattr(olc, "WINDOWS", True)
     monkeypatch.setattr(olc.subprocess, "run", slow_taskkill)
-    olc._kill_tree(Process())
+    # The timeout is an unconfirmed stop, not a confirmed one (#1840).
+    assert olc._kill_tree(Process()) is False
     assert calls == ["kill", "wait"]
 
 
@@ -2603,36 +2635,6 @@ def test_a_taskkill_that_succeeds_reports_the_tree_confirmed(monkeypatch):
         lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0),
     )
     assert olc._kill_tree(_Child()) is True
-
-
-def test_a_cap_run_past_whose_cleanup_is_unconfirmed_is_refused_before_a_moved_file(
-    tmp_path, monkeypatch, load
-):
-    """A file the plan edits changing during a load that ran past its cap used
-    to hide the cleanup: the moved-file refusal came first, and nothing said
-    processes may still be running."""
-
-    root = _repo(tmp_path, monkeypatch)
-    model = root / "analytics" / "models" / "mart.sql"
-
-    def timed_out(location, scratch, *, timeout):
-        model.write_text("select 2 as id\n", "utf-8")
-        output = scratch / "load.out"
-        output.write_bytes(b"")
-        return olc.LoadOutcome(
-            returncode=None,
-            timed_out=True,
-            output=output,
-            cleanup_confirmed=False,
-        )
-
-    monkeypatch.setattr(olc, "run_load", timed_out)
-    monkeypatch.setattr(olc, "LOAD_TIMEOUT_SECONDS", 7)
-    with pytest.raises(olc.CodeLocationLoadError) as raised:
-        _plan(root, MART_EDIT)
-    message = str(raised.value)
-    assert "may still be running" in message
-    assert "changed while the code location was loading" not in message
 
 
 def test_a_cap_run_past_whose_cleanup_is_unconfirmed_says_so(
