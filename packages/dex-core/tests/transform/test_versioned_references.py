@@ -607,6 +607,47 @@ class TestRemove:
         assert "models/fct_latest.sql:2" in str(exc.value)
         assert "fct_pinned" not in str(exc.value)
 
+    def test_removing_a_versions_only_documented_column_leaves_an_empty_list(
+        self, project
+    ):
+        """A version's own `columns:` is emptied to `[]`, not left bare (#2120)."""
+
+        _write(
+            project / "models/schema.yml",
+            "version: 2\n"
+            "models:\n"
+            "  - name: dim_teams\n"
+            "    latest_version: 2\n"
+            "    versions:\n"
+            "      - v: 1\n"
+            "        columns:\n"
+            "          - name: team_code\n"
+            "      - v: 2\n"
+            "        columns:\n"
+            "          - name: team_code\n"
+            "          - name: team_id\n",
+        )
+
+        result = propagate(load(project), project, "column", "dim_teams.v1.team_code")
+        schema = _edits(result)["models/schema.yml"]
+
+        assert schema == (
+            "version: 2\n"
+            "models:\n"
+            "  - name: dim_teams\n"
+            "    latest_version: 2\n"
+            "    versions:\n"
+            "      - v: 1\n"
+            "        columns: []\n"
+            "      - v: 2\n"
+            "        columns:\n"
+            "          - name: team_code\n"
+            "          - name: team_id\n"
+        )
+        versions = yaml.safe_load(schema)["models"][0]["versions"]
+        assert versions[0]["columns"] == []
+        assert "team_code" not in _edits(result)["models/dim_teams_v1.sql"]
+
 
 class TestDeclarations:
     """A `meta.dex` declaration follows the version it is written for (#2054)."""
@@ -837,6 +878,56 @@ class TestAVersionWithItsOwnEntry:
         _write(every / "models/schema.yml", yaml.safe_dump({"models": models}))
 
         assert _dbt_tests(every) == sorted(expected)
+
+    def test_dbt_parses_after_the_only_documented_column_is_removed(
+        self, dim, tmp_path
+    ):
+        """The emptied `columns:` lists stay parseable by dbt (#2120)."""
+
+        root = tmp_path / "empty"
+        for name in ("dbt_project.yml", "profiles.yml"):
+            _write(root / name, (dim / name).read_text(encoding="utf-8"))
+        sql = "select 1 as id, 2 as extra\n"
+        _write(root / "models/dim_v1.sql", sql)
+        _write(root / "models/plain.sql", sql)
+        _write(
+            root / "models/schema.yml",
+            "version: 2\n"
+            "models:\n"
+            "  - name: dim\n"
+            "    latest_version: 1\n"
+            "    versions:\n"
+            "      - v: 1\n"
+            "        columns:\n"
+            "          - name: extra\n"
+            "  - name: plain\n"
+            "    columns:\n"
+            "      - name: extra\n",
+        )
+
+        for name, path in (
+            ("dim.v1.extra", "models/dim_v1.sql"),
+            ("plain.extra", "models/plain.sql"),
+        ):
+            result = propagate(
+                load(root),
+                root,
+                "column",
+                name,
+                extra_edits=[
+                    PlanEdit(
+                        path=path,
+                        new_content="select 1 as id\n",
+                        kind=EditKind.MODEL_SQL,
+                    )
+                ],
+            )
+            for edit in result.edits:
+                _write(root / edit.path, edit.new_content)
+
+        schema = (root / "models/schema.yml").read_text(encoding="utf-8")
+        assert schema.count("columns: []\n") == 2
+        assert _dbt_tests(root) == []
 
     @pytest.mark.parametrize("new", ["code2", None], ids=["rename", "remove"])
     @pytest.mark.parametrize(

@@ -1,0 +1,1 @@
+**`transform remove column` leaves `columns: []` when it removes the only column a model documents.** Removing the only entry under a model's `columns:` list, or under a version's own list, left the key bare; dbt read it as `None` and refused to parse the plan. The key now keeps an empty list, as the version `include` and `exclude` lists already do, and the project parses.

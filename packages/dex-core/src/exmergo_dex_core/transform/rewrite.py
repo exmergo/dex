@@ -1336,6 +1336,10 @@ class YamlBlock:
     #: model applies to, and the version it is written under.
     versions: list[str] | None = None
     version: str | None = None
+    #: For a column entry that is the only item of its ``columns:`` list: the
+    #: offset where that list's key ends. Removing the entry has to leave
+    #: ``columns: []`` there, since a bare key is read as ``None`` (#2120).
+    sole_list_key_end: int | None = None
 
 
 def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
@@ -1375,9 +1379,9 @@ def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
                     )
                 parsed = _construct(entry)
                 if not (name and isinstance(parsed, dict) and mv.version_items(parsed)):
-                    found.extend(_column_blocks(content, fields, name))
+                    found.extend(_column_blocks(content, entry, name))
                     continue
-                for block in _column_blocks(content, fields, name):
+                for block in _column_blocks(content, entry, name):
                     block.versions = mv.column_entry_versions(parsed, block.name)
                     found.append(block)
                 if not versions:
@@ -1386,7 +1390,7 @@ def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
                     label = _version_label(name, item)
                     if label is None:
                         continue
-                    for block in _column_blocks(content, dict(_mapping(item)), name):
+                    for block in _column_blocks(content, item, name):
                         block.versions = [label]
                         block.version = label
                         found.append(block)
@@ -1411,7 +1415,7 @@ def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
                                 _entry_span(content, table),
                             )
                         )
-                    found.extend(_column_blocks(content, table_fields, owner))
+                    found.extend(_column_blocks(content, table, owner))
         elif key == "metrics":
             for entry in _sequence(node):
                 name = _scalar_value(dict(_mapping(entry)).get("name"))
@@ -1434,16 +1438,36 @@ def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
     return found
 
 
-def _column_blocks(
-    content: str, fields: dict[str, Any], owner: str | None
-) -> list[YamlBlock]:
+def _pair(mapping: Any, name: str) -> tuple[Any, Any] | None:
+    """The ``(key, value)`` nodes of ``name`` in a mapping node, or ``None``."""
+
+    if not isinstance(mapping, yaml.MappingNode):
+        return None
+    for key, value in mapping.value:
+        if _scalar_value(key) == name:
+            return key, value
+    return None
+
+
+def _column_blocks(content: str, mapping: Any, owner: str | None) -> list[YamlBlock]:
+    pair = _pair(mapping, "columns")
+    if pair is None:
+        return []
+    key, node = pair
+    entries = _sequence(node)
     blocks = []
-    for column in _sequence(fields.get("columns")):
+    for column in entries:
         name = _scalar_value(dict(_mapping(column)).get("name"))
         if name:
+            sole = len(entries) == 1 and not node.flow_style
             blocks.append(
                 YamlBlock(
-                    name, "yaml_column", "column", _entry_span(content, column), owner
+                    name,
+                    "yaml_column",
+                    "column",
+                    _entry_span(content, column),
+                    owner,
+                    sole_list_key_end=key.end_mark.index if sole else None,
                 )
             )
     return blocks

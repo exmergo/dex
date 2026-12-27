@@ -738,6 +738,38 @@ class TestRemoval:
             "      - name: amount\n"
         ), schema.new_content
 
+    def test_removing_the_only_documented_column_leaves_an_empty_list(
+        self, project: Path
+    ):
+        """A bare `columns:` key is read as None, which dbt refuses (#2120)."""
+
+        _write(
+            project / "models/marts/int_orders.sql",
+            "select\n    o.amount\nfrom {{ ref('stg_orders') }} o\n",
+        )
+        _write(
+            project / "models/marts/mart_a.sql",
+            "select\n    amount\nfrom {{ ref('int_orders') }}\n",
+        )
+        _write(
+            project / "models/marts/mart_b.sql",
+            "select\n    amount\nfrom {{ ref('int_orders') }}\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.order_id")
+
+        schema = next(e for e in result.edits if e.path.endswith("schema.yml"))
+        assert schema.new_content == (
+            "version: 2\n"
+            "sources:\n  - name: raw\n    tables:\n      - name: orders\n"
+            "      - name: customers\n"
+            "models:\n"
+            "  - name: stg_orders\n"
+            '    description: "one row per order_id"\n'
+            "    columns: []\n"
+        )
+        assert yaml.safe_load(schema.new_content)["models"][0]["columns"] == []
+
 
 class TestCommandSurface:
     def test_the_command_stores_a_plan_and_reports_the_sites(

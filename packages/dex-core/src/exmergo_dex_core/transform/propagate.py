@@ -52,7 +52,7 @@ from ..dbt_project import (
 )
 from ..errors import RequestError
 from ..references import BUILT_KINDS, KINDS, ReferenceIndex, column_parse_limit
-from ..yaml_spans import with_leading_comments
+from ..yaml_spans import before_trailing_blanks, with_leading_comments
 from .column_scope import ColumnScope, column_scope
 from .materialization import materialized
 from .plans import EditKind, PlanEdit
@@ -985,6 +985,23 @@ class _Builder:
                 elif not self._owned(block.owner, defining=True):
                     continue
             self.sites[block.form] += 1
+            if block.sole_list_key_end is not None:
+                # The last entry of its `columns:` list: splice in `[]` beside
+                # the key, as `_list_item_removal` does, since a key left bare
+                # is read as `None` and dbt refuses it (#2120). A version whose
+                # list already gained an `include: all` / `exclude` element
+                # from `_partial` is not left empty, so it takes the removal
+                # below instead.
+                end = before_trailing_blanks(content, block.span[1])
+                if not any(
+                    start < end and block.sole_list_key_end < stop
+                    for start, stop, _text in self._spans[path]
+                ):
+                    newline = "\n" if content[end - 1 : end] == "\n" else ""
+                    self._spans[path].append(
+                        (block.sole_list_key_end, end, ": []" + newline)
+                    )
+                    continue
             start = with_leading_comments(content, block.span[0])
             self._spans[path].append((start, block.span[1], ""))
 
