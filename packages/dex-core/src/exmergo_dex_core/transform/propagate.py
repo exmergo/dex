@@ -1166,7 +1166,7 @@ class _Builder:
         replacement = self.new
         if self.kind == "column":
             replacement = self._respelled(name.name)
-            if self.sources and getattr(name, "implicit", None):
+            if getattr(name, "implicit", None):
                 # A semantic member named after its column keeps its name, which
                 # metrics and filters read, and states the column instead.
                 at, before = name.implicit

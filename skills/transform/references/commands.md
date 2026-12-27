@@ -543,6 +543,9 @@ a seed header) and stores them as one plan. Kinds: `column`, `var`, `model`,
   SELECT list it cannot read.
 - A bare `select *` is not a refusal: it carries the column through under the new
   name, and `notes` says so.
+- A semantic dimension or entity named after the column keeps its name, which
+  `agg_time_dimension` and metric filters read, and gets an `expr` with the new
+  column.
 - SQL is rewritten by splicing only the identifiers, so comments and formatting
   survive.
 - `data.sites` counts occurrences per reference form, in the same vocabulary as

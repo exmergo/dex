@@ -107,6 +107,73 @@ class TestColumnRename:
 
         assert "models/staging/stg_customers.sql" not in {e.path for e in result.edits}
 
+    def test_a_semantic_member_named_after_the_column_keeps_its_name(
+        self, project: Path
+    ):
+        """`agg_time_dimension` and metric filters name the member, not the column."""
+
+        semantic = (
+            "semantic_models:\n"
+            "  - name: orders\n"
+            "    model: ref('stg_orders')\n"
+            "    defaults:\n      agg_time_dimension: ordered_at\n"
+            "    entities:\n"
+            "      - name: order_id\n        type: primary\n"
+            "    dimensions:\n"
+            "      - name: ordered_at\n        type: time\n"
+            "        type_params:\n          time_granularity: day\n"
+            "      - {name: status, type: categorical}\n"
+            "      - name: placed_at\n        type: time\n"
+            "        expr: ordered_at\n"
+            "        type_params:\n          time_granularity: day\n"
+            "    measures:\n"
+            "      - name: revenue_m\n        agg: sum\n        expr: amount\n"
+            "        agg_time_dimension: ordered_at\n"
+            "metrics:\n"
+            "  - name: revenue\n    label: Revenue\n    type: simple\n"
+            "    type_params:\n      measure: revenue_m\n"
+            "    filter: \"{{ Dimension('order_id__status') }} = 'a'\"\n"
+        )
+        _write(project / "models/semantic.yml", semantic)
+        _write(
+            project / "models/staging/stg_orders.sql",
+            "select order_id, ordered_at, status, amount\n"
+            "from {{ source('raw', 'orders') }}\n",
+        )
+
+        for column, new, edits in (
+            (
+                "ordered_at",
+                "placed_on",
+                [
+                    (
+                        "      - name: ordered_at\n",
+                        "      - name: ordered_at\n        expr: placed_on\n",
+                    ),
+                    ("        expr: ordered_at\n", "        expr: placed_on\n"),
+                ],
+            ),
+            (
+                "order_id",
+                "order_key",
+                [
+                    (
+                        "      - name: order_id\n",
+                        "      - name: order_id\n        expr: order_key\n",
+                    )
+                ],
+            ),
+            ("status", "state", [("{name: status,", "{name: status, expr: state,")]),
+        ):
+            result = _propagate(project, "column", f"stg_orders.{column}", new)
+
+            expected = semantic
+            for before, after in edits:
+                assert before in expected
+                expected = expected.replace(before, after)
+            yml = next(e for e in result.edits if e.path == "models/semantic.yml")
+            assert yml.new_content == expected
+
     def test_prose_that_contains_the_name_is_left_alone(self, project: Path):
         result = _propagate(project, "column", "stg_orders.order_id", "order_key")
 
