@@ -1411,9 +1411,10 @@ def skip_package_install(location: Path) -> list[str]:
     """Give each dbt project component under ``location`` (in the copy)
     ``project.install_deps: false``, so its load parses the packages
     ``dbt_packages/`` holds and fetches none. Returns the files changed,
-    relative to ``location``. A file that does not read, or an
-    ``install_deps`` that is not a boolean, is left as it is, for the load to
-    refuse."""
+    relative to ``location``. A null ``install_deps`` counts as unset, because
+    dagster-dbt passes no value on for it. A file that does not read, or an
+    ``install_deps`` that is neither null nor a boolean, is left as it is, for
+    the load to refuse."""
 
     changed: list[str] = []
     if not location.is_dir():
@@ -1436,14 +1437,15 @@ def skip_package_install(location: Path) -> list[str]:
             if isinstance(project, str):
                 attributes["project"] = {"project_dir": project, "install_deps": False}
                 touched = True
-            elif (
-                isinstance(project, dict) and project.get("install_deps", True) is True
-            ):
-                # Only an absent or ``true`` value is turned off. Any other value
-                # is left as written, so the load checks what apply will write
-                # and a non-boolean value fails with the load's own reason.
-                project["install_deps"] = False
-                touched = True
+            elif isinstance(project, dict):
+                # Only an absent, null or ``true`` value is turned off. Any
+                # other value is left as written, so the load checks what apply
+                # will write and a non-boolean value fails with the load's own
+                # reason.
+                value = project.get("install_deps")
+                if value is None or value is True:
+                    project["install_deps"] = False
+                    touched = True
         if touched:
             path.write_text(
                 yaml.safe_dump_all(documents, sort_keys=False),

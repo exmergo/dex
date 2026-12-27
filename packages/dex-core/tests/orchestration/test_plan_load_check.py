@@ -488,9 +488,12 @@ def test_an_install_deps_that_is_not_a_boolean_is_refused_by_the_load(built, tmp
     ), message
 
 
-def test_an_install_deps_of_true_is_loaded_with_no_dbt_deps(built, tmp_path):
+@pytest.mark.parametrize("value", [True, None], ids=["true", "null"])
+def test_an_install_deps_of_true_or_null_is_loaded_with_no_dbt_deps(
+    built, tmp_path, value
+):
     fixture = _copy(built("packaged"), tmp_path)
-    _install_deps(fixture, True)
+    _install_deps(fixture, value)
     defs = fixture.defs_yaml.read_text("utf-8")
     planned = _plan(fixture, _model("stg_orders_extra", "select 1 as order_id\n"))
     assert planned.orchestration["load"]["status"] == "loaded"
