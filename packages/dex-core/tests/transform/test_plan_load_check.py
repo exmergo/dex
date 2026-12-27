@@ -1666,12 +1666,15 @@ def test_a_cap_run_past_where_a_file_the_plan_edits_changed_names_the_file(
     file, and swapping the two is a decision someone has to make on purpose."""
 
     root = _repo(tmp_path, monkeypatch)
-    model = root / "analytics" / "models" / "mart.sql"
-    load.during = lambda: model.write_text("select 2 as id\n", "utf-8")
-    stand_in = load
+    reads = iter(
+        [
+            {"analytics/models/mart.sql": "before"},
+            {"analytics/models/mart.sql": "after"},
+        ]
+    )
+    monkeypatch.setattr(olc, "_edited_digests", lambda *args, **kwargs: next(reads, {}))
 
     def capped(location, scratch, *, timeout):
-        stand_in(location, scratch, timeout=timeout)
         return olc.LoadOutcome(
             returncode=None,
             timed_out=True,
