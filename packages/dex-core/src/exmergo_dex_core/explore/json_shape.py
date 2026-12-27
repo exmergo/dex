@@ -9,7 +9,9 @@ withheld in both result modes. Two rules find one, and the payload names which:
 - ``identifier_keys``: a key that reads as an identifier (see
   :data:`~..adapters.json_shape.IDENTIFIER_KEY`) is withheld wherever it appears,
   key by key, so one such key beside ordinary field names hides only itself.
-- ``distinct_keys``: an object with more distinct keys than the cap lists none.
+- ``distinct_keys``: an object with more distinct keys than the cap, the identifier
+  keys not counted, lists none. Leaving those out keeps a field such as ``total``
+  listed beside a hundred dates.
 
 The first is settled inside the statement. The second is only known once a read
 has counted the keys, and the shape of the map's values needs the keys merged, so
@@ -162,7 +164,8 @@ def settle(
 def render_path(segments: tuple[str, ...]) -> str:
     """A path as text: ``$.items[].sku``, ``$.by_user.*``, ``$."a.b"``.
 
-    A path with no array and no map in it is one ``JSON_VALUE`` accepts. A key
+    A path with no array, no map and no control character in it is one ``JSON_VALUE``
+    accepts. A key
     that is not a plain name is quoted, so no key can read as an array or a map.
     """
 

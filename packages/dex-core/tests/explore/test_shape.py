@@ -266,3 +266,25 @@ def test_the_published_schema_is_open_and_an_unknown_version_is_refused(tmp_path
         jsonschema.validate(data, json_shape.strict_schema())
     with pytest.raises(ValueError, match="version"):
         json_shape.schema(2)
+
+
+def test_a_small_path_cap_does_not_stop_the_maps_settling(tmp_path):
+    document = {
+        f"o{chr(97 + i // 26)}{chr(97 + i % 26)}": {f"k_{n}": 1 for n in range(101)}
+        for i in range(61)
+    }
+    path = _warehouse(tmp_path / "w.duckdb", (json.dumps(document),))
+    data = _data(path, depth=2, max_paths=1)
+    assert [p["path"] for p in data["paths"]] == ["$"]
+    assert data["scan"]["reads"] == 2
+    assert data["elided"]["beyond_max_paths"] == 122
+
+
+def test_identifier_keys_do_not_count_towards_the_cap(tmp_path):
+    """A named field stays listed beside any number of keys withheld one by one."""
+
+    days = {f"2024-01-{d:02d}": 1 for d in range(1, 29)}
+    path = _warehouse(tmp_path / "w.duckdb", (json.dumps({"d": {**days, "total": 1}}),))
+    found = _by_path(_data(path, map_keys=5))
+    assert found["$.d.*"]["map"] == {"distinct_keys": 28, "rule": "identifier_keys"}
+    assert found["$.d.total"]["present"] == 1

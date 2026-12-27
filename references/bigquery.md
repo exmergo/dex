@@ -298,7 +298,9 @@ already holds tables or views.
 ## The shape of a JSON column
 
 `explore shape <relation> --column <column>` reads a `STRING` or a `JSON` column in one
-statement and bills the bytes of that column alone.
+statement and bills the bytes of that column alone. A map found by its number of keys
+takes one more such read per nested level
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
 
 - Text is parsed with `SAFE.PARSE_JSON` and `wide_number_mode => 'round'`, so a number
   wider than the native type does not make its document count as `invalid`.

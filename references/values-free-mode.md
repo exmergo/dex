@@ -129,7 +129,7 @@ structure, as a column name is.
 A key is a value when the object holding it is a map, so those keys are withheld in
 both modes and `data.withheld_fields` names them (`map_keys`). Two rules find a map: a
 key that reads as an identifier is withheld wherever it appears, and an object with
-more distinct keys than `--map-keys` lists none of them.
+more than `--map-keys` other distinct keys lists none of them.
 
 What the rules do not claim: a small map keyed by words (usernames, product slugs) with
 no more keys than the cap reads as an object with that many fields, and its keys are

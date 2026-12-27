@@ -46,7 +46,7 @@ from ..adapters.base import (
 # Aliased: `QueryResult` here is the explore record, and the adapter's
 # same-named row carrier is only a type hint on one shaping helper.
 from ..adapters.base import QueryResult as AdapterQueryResult
-from ..adapters.json_shape import JsonShapeStatement, row_limit
+from ..adapters.json_shape import ROW_LIMIT, JsonShapeStatement
 from ..cache import (
     CACHE_SCHEMA_VERSION,
     ColumnProfile,
@@ -3615,7 +3615,7 @@ def shape(
             depth=limits.depth,
             map_parents=map_parents,
             key_cap=limits.map_keys,
-            limit=row_limit(limits.max_paths),
+            limit=ROW_LIMIT,
         )
 
     query_estimate = getattr(adapter, "query_estimate", None)
@@ -3632,8 +3632,9 @@ def shape(
         per_table={identifier: estimate},
         notes=[
             "one read of the column. An object with more than "
-            f"{limits.map_keys} distinct keys is a map, and the shape of its values "
-            "takes one more read of the same size per nested level of such maps; "
+            f"{limits.map_keys} keys that do not read as identifiers is a map, and "
+            "the shape of its values takes one more read of the same size per "
+            "nested level of such maps; "
             "those run inside the confirmed budget and are asked for when they do "
             "not fit"
         ],
@@ -3642,7 +3643,7 @@ def shape(
     def run(sql: str) -> list[list[Any]]:
         return adapter.run_query(
             sql,
-            max_rows=row_limit(limits.max_paths),
+            max_rows=ROW_LIMIT,
             timeout_seconds=json_shape_mod.SCAN_TIMEOUT_SECONDS,
         ).cells
 

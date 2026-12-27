@@ -119,11 +119,11 @@ def decode_path(encoded: str) -> tuple[str, ...]:
     return tuple(segments)
 
 
-def row_limit(max_paths: int) -> int:
-    """Rows enough for ``max_paths`` paths: each has a presence row, at most six
-    types and a map count, and the row states come before them."""
-
-    return 8 * max_paths + 8
+#: Rows one read returns at most. Each path has a presence row, at most six types and
+#: a map count, so this holds 5,000 paths and the row states. The same for every
+#: ``--max-paths``: a small path cap must not cut the rows that name the maps, which
+#: is what ends the reads.
+ROW_LIMIT = 8 * 5000 + 8
 
 
 def _digests(map_parents: Sequence[str]) -> str:

@@ -537,7 +537,8 @@ The structure of one text or JSON column that holds JSON documents, over every r
   `valid`, `null`, `empty` and `invalid`.
 - `paths` holds one entry per path, each after its parent. `present` is the rows that
   have the path; compare it with its parent's `present`, or `counts.valid` at the top
-  level, to tell an optional field from a required one.
+  level, to tell an optional field from a required one. It counts rows: below an array
+  or a map, equal counts do not say that every element has the field.
 - `types` counts rows per JSON type. Two types on one path is a column no single cast
   serves. `null` is an explicit JSON null, apart from a missing key.
 - `formats` counts the rows whose every value of that type reads as `integer`,
@@ -549,8 +550,8 @@ The structure of one text or JSON column that holds JSON documents, over every r
   (`map.distinct_keys`) and never listed. Model it as rows, one per key. When
   `map.rule` is `distinct_keys` and the keys are really field names (a very wide
   record), raise `--map-keys`.
-- A path ending in neither `[]` nor `.*`, with none on the way, is one `JSON_VALUE`
-  accepts as it stands.
+- A path with no `[]` and no `.*` in it is one `JSON_VALUE` accepts as it stands,
+  unless a key holds a control character such as a newline, which is shown escaped.
 - `elided.cut_at_depth` counts listed paths that hold something deeper, each marked
   `truncated`; `--depth` (6, at most 12) walks further. `elided.beyond_max_paths`
   counts paths left out; `--max-paths` lists more. Relay both when they are not zero.

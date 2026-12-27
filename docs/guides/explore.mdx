@@ -59,7 +59,9 @@ the documents have, of what type, and in how many rows:
 dex explore shape raw_events --column payload
 ```
 
-Every row is counted, so a field that one row in a thousand carries is in the answer.
+Every row is counted unless you configured sampling for large BigQuery tables, so a
+field that one row in a thousand carries is in the answer. `data.scan` says if a sample
+was read, and `data.elided` counts what the depth and path limits left out.
 No value is returned, and an object used as a map (`$.by_user.*`) is reported without
 its keys. DuckDB and BigQuery.
 
