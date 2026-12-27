@@ -559,6 +559,19 @@ def column_versions(
     return out
 
 
+def column_entry_versions(entry: Mapping[str, Any], column: str) -> list[str]:
+    """The versions a change to the top-level column entry ``column`` reaches:
+    the ones that take it as their own and, where it has tests, the ones that run
+    those tests beside an entry of their own (#2100)."""
+
+    tests = any(
+        _column_tests(top)
+        for top in entry.get("columns") or []
+        if isinstance(top, dict) and top.get("name") == column
+    )
+    return column_versions(entry, column, tests=tests)
+
+
 def versions_inheriting_tests(entry: Mapping[str, Any]) -> list[str]:
     """The versions that take the top-level ``data_tests``/``tests`` as theirs:
     every version that states none of its own."""
