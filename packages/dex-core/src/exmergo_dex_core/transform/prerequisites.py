@@ -414,7 +414,7 @@ def _missing_parent(
             for key in ("database", "schema")
         ]
         for match in re.finditer(
-            rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])",
+            rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])",
             message,
             re.IGNORECASE,
         ):

@@ -677,6 +677,25 @@ def test_clickhouse_unknown_table_expression_identifier_ignores_in_scope_parent(
     assert entry["next"] == "repair: transform plan on rpt"
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Unknown table expression identifier 'dev.stg-other' "
+        "in scope SELECT * FROM dev.stg-other (UNKNOWN_TABLE)",
+        "Unknown table expression identifier 'dev.other-stg' "
+        "in scope SELECT * FROM dev.other-stg (UNKNOWN_TABLE)",
+    ],
+)
+def test_clickhouse_unknown_table_expression_identifier_rejects_hyphenated_names(
+    message,
+):
+    manifest = _manifest()
+    manifest["nodes"][OWN] = _node(OWN, schema="dev")
+    entry = _failed_with(message, manifest)
+    assert "missing_parent" not in entry
+    assert entry["next"] == "repair: transform plan on rpt"
+
+
 def test_dbt_error_header_folder_claims_no_missing_parent():
     message = (
         "Database Error in model rpt (models/stg/rpt.sql)\n"
