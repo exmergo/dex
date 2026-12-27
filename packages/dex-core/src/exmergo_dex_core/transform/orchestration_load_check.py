@@ -629,6 +629,30 @@ def post_plan_copy(
                     f"load reads ({type(error).__name__}); the plan is not "
                     "stored"
                 ) from None
+        dbt_copy_root = dbt_copy.resolve()
+        artifact_dirs: set[Path] = set()
+        with contextlib.suppress(Exception):
+            from .artifact_runtime import shared_target_dir
+
+            artifact_dirs.add(shared_target_dir(dbt_copy).resolve())
+        for folder in manifest_folders(dbt_copy, root / orchestration_relative):
+            with contextlib.suppress(OSError, ValueError):
+                artifact_dirs.add((dbt_copy / folder).resolve())
+        written_files = {
+            (root / PurePosixPath(dbt_relative) / edit.path).resolve()
+            for edit in dbt_edits
+            if edit.op is not EditOp.DELETE
+        }
+        for artifact_dir in artifact_dirs:
+            if artifact_dir == dbt_copy_root or not _inside(
+                artifact_dir, dbt_copy_root
+            ):
+                continue
+            manifest_file = artifact_dir / "manifest.json"
+            if (manifest_file.parent.resolve() / manifest_file.name) in written_files:
+                continue
+            if _is_link(manifest_file) or manifest_file.is_file():
+                manifest_file.unlink()
         yield LoadCopy(
             root=root,
             dbt_dir=dbt_copy,
@@ -1421,6 +1445,8 @@ def _compare(
     copy: LoadCopy,
     schedule_path: str,
     cases_before: Callable[[], PrePlanCases] | None = None,
+    *,
+    not_before_ns: int | None = None,
 ) -> LoadCheck:
     """The comparison after a load that succeeded, or why it was not run, and
     the held-out cases the graph file records read against the plan
@@ -1474,7 +1500,9 @@ def _compare(
     held.report.update(reach.report)
     held.reach = reach.reach
 
-    manifest, reason, why = _copy_manifest(copy.dbt_dir, copy.orchestration_dir)
+    manifest, reason, why = _copy_manifest(
+        copy.dbt_dir, copy.orchestration_dir, not_before_ns=not_before_ns
+    )
     if manifest is None:
         # A disabled model is known from the manifest alone: comparing with
         # none would read an edge into it as one the graphs disagree on.
@@ -1560,11 +1588,12 @@ def manifest_folders(dbt_dir: Path, location: Path) -> list[str]:
 
 
 def _copy_manifest(
-    dbt_dir: Path, location: Path
+    dbt_dir: Path, location: Path, *, not_before_ns: int | None = None
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """The manifest this load wrote inside the copy, or ``None`` with a reason
     code and why. The folders it can be written to are left out of the copy,
-    so a manifest found there is this load's."""
+    and post-plan target folders are cleared before the load, so a manifest
+    found there and not predating the load is this load's."""
 
     folders = manifest_folders(dbt_dir, location)
     if len(folders) > 1:
@@ -1587,6 +1616,20 @@ def _copy_manifest(
                 f"the manifest's folder ({folders[0]}) is outside the copy the load "
                 "ran in, so no manifest there is this load's"
             ),
+        )
+    try:
+        file_stat = path.stat()
+    except OSError:
+        return (
+            None,
+            "manifest_not_written",
+            (f"the load wrote no manifest the comparison can read in {folders[0]}"),
+        )
+    if not_before_ns is not None and file_stat.st_mtime_ns < not_before_ns:
+        return (
+            None,
+            "manifest_not_written",
+            (f"the load wrote no manifest the comparison can read in {folders[0]}"),
         )
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -1622,7 +1665,13 @@ COMPONENT_FILES = ("defs.yaml", "defs.yml", "component.yaml")
 
 
 def _component_files(location: Path) -> list[Path]:
-    return sorted({path for name in COMPONENT_FILES for path in location.rglob(name)})
+    found: list[Path] = []
+    wanted = set(COMPONENT_FILES)
+    for dirpath, dirnames, filenames in os.walk(location):
+        dirnames[:] = sorted(d for d in dirnames if not _skipped(d))
+        base = Path(dirpath)
+        found.extend(base / name for name in filenames if name in wanted)
+    return sorted(found)
 
 
 def skip_package_install(location: Path) -> list[str]:
@@ -1834,6 +1883,10 @@ def check_code_location(
         without_deps = skip_package_install(copy.orchestration_dir)
         scratch = copy.root.parent / "s"
         scratch.mkdir()
+        marker = scratch / ".load_started"
+        marker.write_bytes(b"")
+        started_ns = marker.stat().st_mtime_ns
+        marker.unlink()
         outcome = run_load(
             copy.orchestration_dir, scratch, timeout=LOAD_TIMEOUT_SECONDS
         )
@@ -1857,6 +1910,7 @@ def check_code_location(
             cases_before=lambda: pre_plan_cases(
                 repo_root, dbt_dir, path, schedule_path
             ),
+            not_before_ns=started_ns,
         )
         # The second load (`pre_plan_cases`, run where the graph records a
         # refusable case) opens the same window again: a save during it is
