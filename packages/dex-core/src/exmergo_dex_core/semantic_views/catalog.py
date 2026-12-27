@@ -287,6 +287,19 @@ def _column(
 # --- the read catalog -------------------------------------------------------------
 
 
+def metric_tokens(loaded: LoadResult, resolved: Resolution) -> dict[str, list[str]]:
+    """Each view file's metrics, table and derived, by the token the catalog lists
+    them under."""
+
+    found: dict[str, list[str]] = {}
+    for view in loaded.views:
+        found.setdefault(view.file, []).extend(
+            resolved.token(view, member)
+            for member in (*(m for t in view.tables for m in t.metrics), *view.metrics)
+        )
+    return found
+
+
 def semantic_catalog(
     loaded: LoadResult, resolved: Resolution, *, notes: Sequence[str] = ()
 ) -> SemanticCatalogView:

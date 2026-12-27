@@ -180,6 +180,35 @@ def test_runs_per_day_and_the_next_ticks():
     assert cc.runs_per_day("0 */6 * * *", "UTC", now) == 4
 
 
+@pytest.mark.parametrize(
+    "cron",
+    ["0 0 31 2 *", "0 0 31 2 MON", "0 0 30 2 1-5", "0 0 31 2 */1", "0 0 31 FEB MON"],
+)
+def test_a_february_30th_or_31st_alone_is_refused_as_dagster_refuses_it(cron):
+    # Dagster refuses these when the code location loads, whatever the day of
+    # the week says, so the refusal names that and not a tick that never comes.
+    refusal = cc.impossible_day(cron)
+    assert refusal is not None
+    assert "Dagster refuses a schedule on it" in refusal
+
+
+@pytest.mark.parametrize("cron", ["0 0 31 4 *", "0 0 31 4,6 *", "0 0 30-31 2 *"])
+def test_a_day_that_never_comes_is_refused_without_claiming_dagster_refuses_it(cron):
+    # Dagster accepts these and builds a schedule that never ticks; Dex refuses
+    # them for never firing, and the refusal must not say Dagster refuses them.
+    refusal = cc.impossible_day(cron)
+    assert refusal is not None
+    assert refusal.endswith("so it never fires")
+    assert "Dagster" not in refusal
+
+
+@pytest.mark.parametrize(
+    "cron", ["0 0 31 1-2 *", "0 0 29 2 *", "0 0 31 4 MON", "0 0 * 2 *"]
+)
+def test_a_cron_naming_a_day_that_exists_is_not_refused(cron):
+    assert cc.impossible_day(cron) is None
+
+
 # --- the reader ----------------------------------------------------------------
 
 
@@ -220,6 +249,10 @@ def _file(jobs: str) -> str:
         (
             'jobs:\n  - {name: n, cron: "0 3 31 2 *", tz: UTC, select: x}\n',
             "names no day that exists",
+        ),
+        (
+            'jobs:\n  - {name: n, cron: "0 3 31 2 MON", tz: UTC, select: x}\n',
+            "Dagster refuses a schedule on it",
         ),
     ],
 )
@@ -828,6 +861,34 @@ def test_a_job_zone_not_written_as_listed_is_refused_wherever_zoneinfo_finds_it(
     assert "as the IANA database lists it" in str(raised.value)
     (read,) = load_schedule(_file("jobs:\n" + job % "Europe/Rome")).jobs
     assert read.tz == "Europe/Rome"
+
+
+@pytest.mark.parametrize("tz", ["europe/rome", "utc", "america/new_york"])
+def test_a_model_zone_not_written_as_listed_is_refused_like_a_jobs(tz, monkeypatch):
+    # A model entry is held to the listed spelling a job is, wherever
+    # zoneinfo finds the name: the platform's own lookup set aside, as in
+    # the job test above, the rule alone refuses it and names the entry.
+    from exmergo_dex_core import orchestration_schedule
+
+    monkeypatch.setattr(orchestration_schedule, "valid_timezone", lambda value: value)
+    entry = (
+        "version: 1\nentries:\n  - model: orders\n    trigger: on_cron\n"
+        f'    cron: "0 3 * * *"\n    tz: {tz}\n'
+    )
+    with pytest.raises(ScheduleFileError) as raised:
+        load_schedule(entry)
+    assert "model orders" in str(raised.value)
+    assert "as the IANA database lists it" in str(raised.value)
+
+
+@pytest.mark.parametrize("tz", ["Europe/Rome", "UTC", "America/New_York"])
+def test_a_model_zone_written_as_listed_reads(tz):
+    entry = (
+        "version: 1\nentries:\n  - model: orders\n    trigger: on_cron\n"
+        f'    cron: "0 3 * * *"\n    tz: {tz}\n'
+    )
+    (read,) = load_schedule(entry).entries
+    assert read.tz == tz
 
 
 MARKER_ONLY_YML = """\

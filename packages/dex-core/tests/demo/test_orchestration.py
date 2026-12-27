@@ -789,6 +789,8 @@ def test_dg_dev_falls_back_to_the_dg_on_path(
     assert f" {beside} dev " in dg_dev_command(tmp_path, tmp_path)
 
     found = _fake_dg(tmp_path / "scripts")
+    pending = dg_dev_command(tmp_path, tmp_path, install_pending=True)
+    assert f" {beside} dev " in pending
     command = dg_dev_command(tmp_path, tmp_path)
     assert f" {found} dev " in command
     assert command.startswith(f'PATH={found.parent}:"$PATH" ')

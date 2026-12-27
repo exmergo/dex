@@ -305,30 +305,59 @@ def test_the_bound_is_far_above_a_real_component_file():
 # --- many openings and no closing (#1787's review) -----------------------------------
 
 
-#: Openings, then a span long enough that rereading or copying it once per
-#: opening takes many seconds, while one linear read takes a few hundredths: a
-#: slow runner stays inside :func:`_quick`'s limit and a regression does not.
-OPENINGS = 32_768
-MANY_OPENINGS = "{{" * OPENINGS + "x" * 4_194_304
+#: Many openings make repeated searches or copies exceed a linear character
+#: budget. Count the work directly so the check is independent of runner
+#: speed, with and without a closing delimiter.
+OPENINGS = 2_048
+
+
+class TrackedText(str):
+    def __new__(cls, value):
+        instance = super().__new__(cls, value)
+        instance.copied_chars = 0
+        instance.searched_chars = 0
+        return instance
+
+    def __getitem__(self, key):
+        result = super().__getitem__(key)
+        if isinstance(key, slice):
+            self.copied_chars += len(result)
+        return result
+
+    def find(self, sub, start=None, end=None):
+        found = super().find(sub, start, end)
+        if sub == "}}":
+            low, high, _ = slice(start, end).indices(len(self))
+            stop = high if found < 0 else found + len(sub)
+            self.searched_chars += max(0, stop - low)
+        return found
 
 
 def test_many_unclosed_openings_are_read_in_linear_time():
-    attributes = {"target": MANY_OPENINGS}
-    problems = _quick(lambda: attribute_problems(attributes))
+    text = TrackedText("{{" * OPENINGS)
+    attributes = {"target": text}
+    problems = attribute_problems(attributes)
     assert len(problems) == OPENINGS
     assert set(problems) == {TemplateProblem("target", "unclosed")}
-    assert _quick(lambda: without_allowed_templates(attributes)) == attributes
+    assert without_allowed_templates(attributes) == attributes
+    budget = 4 * len(text)
+    assert text.copied_chars <= budget
+    assert 0 < text.searched_chars <= budget
 
 
 def test_many_openings_one_closing_closes_are_read_in_linear_time():
     # One `}}` closes every opening: each opening is matched in place, never
     # by copying the rest of the span (#1785 and #1787, CodeRabbit's third
     # pass).
-    attributes = {"target": MANY_OPENINGS + "}}"}
-    problems = _quick(lambda: attribute_problems(attributes))
+    text = TrackedText("{{" * OPENINGS + "}}")
+    attributes = {"target": text}
+    problems = attribute_problems(attributes)
     assert len(problems) == OPENINGS
     assert set(problems) == {TemplateProblem("target", "not_allowed")}
-    assert _quick(lambda: without_allowed_templates(attributes)) == attributes
+    assert without_allowed_templates(attributes) == attributes
+    budget = 4 * len(text)
+    assert text.copied_chars <= budget
+    assert 0 < text.searched_chars <= budget
 
 
 def test_closed_and_unclosed_templates_keep_their_verdicts():

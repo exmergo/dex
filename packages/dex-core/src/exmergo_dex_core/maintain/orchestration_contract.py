@@ -34,6 +34,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from .drift import DriftFinding
+from .drift_codes import DriftCode
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
@@ -208,9 +209,9 @@ def _dangling(
         elif entry.name in graph.sources:
             continue
         found.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis=AXIS,
-                code="schedule_entry_dangling",
+                code=DriftCode.SCHEDULE_ENTRY_DANGLING,
                 identifier=entry.name,
                 severity="medium",
                 detail=(
@@ -301,9 +302,9 @@ def _deadlines(
             )
             hh, mm = declaration.deadline or (0, 0)
             found.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis=AXIS,
-                    code="deadline_unreachable",
+                    code=DriftCode.DEADLINE_UNREACHABLE,
                     identifier=name,
                     column=declaration.column,
                     severity="high",
@@ -408,9 +409,9 @@ def _entry_windows(
             )
             continue
         found.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis=AXIS,
-                code="deadline_unreachable",
+                code=DriftCode.DEADLINE_UNREACHABLE,
                 identifier=entry.name,
                 severity="high",
                 detail=(
@@ -451,9 +452,9 @@ def _roots(schedule: Any, graph: Any, derivation: Any, path: str) -> list[DriftF
         if not consumers:
             continue
         found.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis=AXIS,
-                code="root_untriggered",
+                code=DriftCode.ROOT_UNTRIGGERED,
                 identifier=name,
                 severity="high",
                 detail=(
@@ -514,9 +515,9 @@ def _load(engine: DexEngine, out: Contract) -> None:
         )
     except CodeLocationLoadError as error:
         out.findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis=AXIS,
-                code="orchestration_unloadable",
+                code=DriftCode.ORCHESTRATION_UNLOADABLE,
                 identifier=path,
                 severity="high",
                 detail=f"the code location at {path} does not load: {error}",

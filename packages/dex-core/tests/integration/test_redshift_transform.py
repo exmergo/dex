@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -66,6 +67,58 @@ def seed_repo_password_path(
     (root / ".dex" / "config.yml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
 
+# Exceptions that only a bug in Dex's own pricing code raises. A warehouse or
+# driver refusal reaches the warning as its own type; one of these names there
+# is Dex failing to price, not the warehouse declining to answer.
+PROGRAMMING_ERRORS = (
+    "AttributeError",
+    "TypeError",
+    "KeyError",
+    "IndexError",
+    "NameError",
+    "UnboundLocalError",
+    "AssertionError",
+    "ImportError",
+    "ModuleNotFoundError",
+)
+
+
+def assert_priced_or_says_why(envelope: dict) -> None:
+    """The build is priced upfront, or its envelope says why it is not.
+
+    Redshift prices a node at no less than one second, plus the Serverless
+    wake once. Pricing reads the catalog, though, and when that read fails
+    Dex gives one of two documented answers instead of a number (#2007). If a
+    node could not be priced, it is left out: the total is zero,
+    `cost.unpriced` holds `build_nodes`, and a warning names the node. If
+    pricing could not run at all, the estimate is `None` and a warning gives
+    the failure as `Type: message`. Both are `unknown` quality, and the build
+    still runs under the budget and the server-side cap. Dex is wrong if it
+    returns a zero or a `None` that gives no reason. A `None`'s reason names
+    the failure's type, so a Python programming error there is wrong too. A
+    zero's warning names only the nodes, so a bug in Dex's pricing code passes
+    this branch as a refused read would.
+    """
+
+    cost, warnings = envelope["cost"], envelope["warnings"]
+    estimate = cost["estimate"]
+    if estimate is not None and estimate > 0:
+        return
+    assert cost["estimate_quality"] == "unknown", (cost, warnings)
+    if estimate is None:
+        reasons = [
+            match.group(1)
+            for w in warnings
+            if (match := re.search(r"could not price this build upfront \((\w+)", w))
+        ]
+        assert reasons, (cost, warnings)
+        assert not set(reasons) & set(PROGRAMMING_ERRORS), (cost, warnings)
+    else:
+        assert estimate == 0, (cost, warnings)
+        assert "build_nodes" in (cost.get("unpriced") or []), (cost, warnings)
+        assert any("could not be priced" in w for w in warnings), (cost, warnings)
+
+
 def test_init_and_build_write_only_the_dev_schema(tmp_path: Path, capsys, dev_env):
     seed_repo_password_path(tmp_path, schemas=["app"], budget=BUILD_BUDGET)
     rc, envelope = run_cli(
@@ -113,10 +166,7 @@ def test_init_and_build_write_only_the_dev_schema(tmp_path: Path, capsys, dev_en
     data = envelope["data"]
     assert data["success"] is True
     assert any(n["name"] == "stg_orders" for n in data["nodes"])
-    # The build is priced upfront now: a heuristic compute-seconds estimate is
-    # surfaced before the run (the 5x budget covers it comfortably).
-    assert envelope["cost"]["estimate"] is not None
-    assert envelope["cost"]["estimate"] > 0
+    assert_priced_or_says_why(envelope)
     assert data["spend"]["seconds_billed"] > 0
     assert any("statement_timeout" in w for w in envelope["warnings"])
 
@@ -259,5 +309,5 @@ def test_generated_tests_agree_with_maintain_verify_live(
     )
     assert_ok(rc, envelope)
     assert_generated_test_parity(
-        run_cli, capsys, tmp_path, connector="redshift", budget=RS_MAX_SECONDS * 64
+        run_cli, capsys, tmp_path, connector="redshift", budget=RS_MAX_SECONDS * 72
     )

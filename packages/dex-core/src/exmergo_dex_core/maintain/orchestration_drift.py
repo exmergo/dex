@@ -30,10 +30,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from .drift import DriftFinding
+from .drift_codes import DriftCode
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
-    from .snapshot import Snapshot
+    from .snapshot import OrchestrationLayer, Snapshot
 
 __all__ = ["AXIS", "DEADLINE_RUNS", "OrchestrationDrift", "orchestration_drift"]
 
@@ -87,9 +88,9 @@ def _stale(row: dict[str, Any], path: str) -> DriftFinding:
             detail += f"; the probe would now take rung {row['rung']}"
             if row.get("probe_reason"):
                 detail += f" ({row['probe_reason']})"
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis=AXIS,
-        code="orchestration_stale",
+        code=DriftCode.ORCHESTRATION_STALE,
         identifier=row["name"],
         severity="medium",
         detail=detail,
@@ -106,9 +107,9 @@ def _hand(row: dict[str, Any], path: str) -> DriftFinding:
     }[row["reason"]]
     if row.get("fields"):
         what += f" and differs from its derivation in {_fields(row)}"
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis=AXIS,
-        code="schedule_hand_edited",
+        code=DriftCode.SCHEDULE_HAND_EDITED,
         identifier=row["name"],
         severity="low",
         detail=f"{path}: {what}; reconcile keeps it as written",
@@ -138,9 +139,9 @@ def _definitions(
             continue
         change = "added" if old is None else "removed" if new is None else "changed"
         found.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis=AXIS,
-                code="orchestration_definition_changed",
+                code=DriftCode.ORCHESTRATION_DEFINITION_CHANGED,
                 identifier=path,
                 severity="low",
                 detail=f"{path} was {change} since the snapshot",
@@ -148,6 +149,21 @@ def _definitions(
             )
         )
     return found
+
+
+def definition_drift(
+    pinned: OrchestrationLayer, current: OrchestrationLayer
+) -> list[DriftFinding]:
+    """The ``defs.yaml`` files that differ between two fingerprints, less any
+    either side could not read."""
+
+    unread = set(pinned.definitions_unread) | set(current.definitions_unread)
+    return _definitions(
+        {p: h for p, h in pinned.definitions.items() if p not in unread},
+        {p: h for p, h in current.definitions.items() if p not in unread},
+        before_complete=pinned.definitions_complete,
+        after_complete=current.definitions_complete,
+    )
 
 
 def _lag(seconds: int | None) -> str:
@@ -193,9 +209,9 @@ def _risk_finding(engine: DexEngine, risk: Any, path: str) -> DriftFinding:
 
     data = {**risk.to_json(), "schedule": path}
     if not risk.transit.measured:
-        return DriftFinding(
+        return DriftFinding.builtin(
             axis=AXIS,
-            code="deadline_unchecked",
+            code=DriftCode.DEADLINE_UNCHECKED,
             identifier=risk.model,
             severity="low",
             detail=(
@@ -228,9 +244,9 @@ def _risk_finding(engine: DexEngine, risk: Any, path: str) -> DriftFinding:
             f"revisit {_declaration(engine, risk.model)}, or make the run faster"
         )
         data["declaration"] = _declaration(engine, risk.model)
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis=AXIS,
-        code="deadline_at_risk",
+        code=DriftCode.DEADLINE_AT_RISK,
         identifier=risk.model,
         severity=risk.severity,
         detail=detail,
@@ -318,14 +334,7 @@ def _drift(engine: DexEngine, snap: Snapshot) -> OrchestrationDrift:
         current = orchestration_layer(engine.config, engine.repo_root)
         if current is not None:
             unread = set(pinned.definitions_unread) | set(current.definitions_unread)
-            findings.extend(
-                _definitions(
-                    {p: h for p, h in pinned.definitions.items() if p not in unread},
-                    {p: h for p, h in current.definitions.items() if p not in unread},
-                    before_complete=pinned.definitions_complete,
-                    after_complete=current.definitions_complete,
-                )
-            )
+            findings.extend(definition_drift(pinned, current))
             if unread:
                 warnings.append(
                     "orchestration axis: "

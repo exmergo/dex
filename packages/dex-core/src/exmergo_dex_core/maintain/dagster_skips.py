@@ -13,6 +13,7 @@ from ..transform.artifact_runtime import shared_target_dir
 from .coverage_runs import parse_time
 from .dagster_runs import MAX_RESPONSE_BYTES, DagsterRun
 from .drift import DriftFinding
+from .drift_codes import DriftCode
 from .observations import Observation
 from .verify import failed_ancestor
 
@@ -161,13 +162,14 @@ def explain_skips(
                 else None
             )
             if parent:
-                left[uid] = DriftFinding(
+                left[uid] = DriftFinding.builtin(
                     axis="build",
-                    code="node_skipped",
+                    code=DriftCode.NODE_SKIPPED,
                     identifier=name,
                     detail=f"'{name}' was skipped because '{parent}' failed to build "
                     f"(Dagster run {run.run_id})",
                     data={
+                        "unique_id": uid,
                         "caused_by": parent,
                         "run": {
                             "dagster_run_id": run.run_id,

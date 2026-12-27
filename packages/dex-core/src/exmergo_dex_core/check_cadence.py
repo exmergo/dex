@@ -421,26 +421,35 @@ _MONTH_DAYS = {
 
 
 def impossible_day(cron: str) -> str | None:
-    """Why ``cron`` names no day that exists, or ``None``: a day of the month no
-    month it names has (``0 3 31 2 *``, ``0 3 31 4,6 *``), with the day of the
-    week a bare ``*`` (a restricted one fires on its weekdays). Dagster refuses
-    a schedule on the 30th or 31st of February when the code location loads; a
-    cron that names a day that exists but has no tick in the coming year (``0 3
-    29 2 *``) is built, and said to never fire."""
+    """Why ``cron`` names no day that exists, or ``None``, in the two ways the
+    reader refuses one. Dagster refuses a schedule whose month is February
+    alone and whose day of the month is the 30th or the 31st alone when the
+    code location loads, whatever the day of the week says (``0 3 31 2 MON``).
+    A cron naming a day no month it names has (``0 3 31 4 *``, ``0 3 30-31 2
+    *``), with the day of the week a bare ``*`` (a restricted one fires on its
+    weekdays), never fires, which Dagster itself accepts; the refusal says so
+    and does not claim Dagster refuses it. A cron that names a day that exists
+    but has no tick in the coming year (``0 3 29 2 *``) is built, and said to
+    never fire."""
 
     from .transform.orchestration_schedule_view import _CRON_FIELDS, _field
 
     fields = cron.split()
-    if len(fields) != 5 or fields[2] == "*" or fields[4] != "*":
+    if len(fields) != 5 or fields[2] == "*":
         return None
     days = _field(fields[2], *_CRON_FIELDS[2])
     months = _field(fields[3], *_CRON_FIELDS[3])
+    named = f"'{cron}' names no day that exists (day {fields[2]} of month {fields[3]})"
+    if months == {2} and days in ({30}, {31}):
+        return (
+            f"{named}, and Dagster refuses a schedule on it when the code "
+            "location loads"
+        )
+    if fields[4] != "*":
+        return None
     if any(day <= _MONTH_DAYS[month] for day in days for month in months):
         return None
-    return (
-        f"'{cron}' names no day that exists (day {fields[2]} of month "
-        f"{fields[3]}), so it never fires, and Dagster refuses a schedule on it"
-    )
+    return f"{named}, so it never fires"
 
 
 def fires(cron: str, tz: str, now: datetime) -> bool:

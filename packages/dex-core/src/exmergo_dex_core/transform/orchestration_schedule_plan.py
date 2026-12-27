@@ -1034,7 +1034,7 @@ def _reference(
                 reference.update(
                     {
                         (e.kind, e.name): _normalized(e.text)
-                        for e in load_schedule(text).entries
+                        for e in load_schedule(text, recorded=True).entries
                     }
                 )
                 return "last_plan", reference, newest.plan_id

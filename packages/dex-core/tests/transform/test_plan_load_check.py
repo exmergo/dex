@@ -269,6 +269,7 @@ def test_without_the_dagster_extra_the_plan_is_refused_naming_it_and_no_parse(
     with pytest.raises(DagsterDependencyError) as raised:
         _plan(root, MART_EDIT)
     assert "[dagster]" in str(raised.value)
+    assert "exmergo-dex-core[duckdb,dagster]" in str(raised.value)
     assert "--no-parse" in str(raised.value)
     with DexEngine.from_repo(str(root)) as engine:
         assert engine.plans().plans == []

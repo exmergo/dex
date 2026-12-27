@@ -105,7 +105,8 @@ def _stop(server: subprocess.Popen) -> None:
     server.wait(timeout=30)
 
 
-def test_the_printed_dg_dev_runs_after_the_readme_install(tmp_path: Path):
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_the_printed_dg_dev_runs_after_the_readme_install(tmp_path: Path, upgrade):
     uv = shutil.which("uv")
     if uv is None:  # pragma: no cover - uv is the documented toolchain
         pytest.skip("uv is not on PATH")
@@ -123,8 +124,9 @@ def test_the_printed_dg_dev_runs_after_the_readme_install(tmp_path: Path):
         tmp_path,
     )
     (wheel,) = dist.glob("*.whl")
+    extras = "duckdb" if upgrade else "duckdb,dagster"
     _run(
-        [uv, "tool", "install", f"exmergo-dex-core[duckdb] @ {wheel.as_uri()}"],
+        [uv, "tool", "install", f"exmergo-dex-core[{extras}] @ {wheel.as_uri()}"],
         installing,
         tmp_path,
     )
@@ -140,7 +142,22 @@ def test_the_printed_dg_dev_runs_after_the_readme_install(tmp_path: Path):
     work.mkdir()
     demo = json.loads(_run([str(tool_bin / "dex"), "demo"], shell, work))
     commands = [step["command"] for step in demo["data"]["next_steps"]]
-    assert not [c for c in commands if " install " in c], commands
+    installs = [c for c in commands if " install " in c]
+    if upgrade:
+        assert installs == ['uv tool install "exmergo-dex-core[duckdb,dagster]"']
+        # Use the candidate wheel for the printed upgrade, too.
+        _run(
+            [
+                uv,
+                "tool",
+                "install",
+                f"exmergo-dex-core[duckdb,dagster] @ {wheel.as_uri()}",
+            ],
+            installing,
+            tmp_path,
+        )
+    else:
+        assert not installs, commands
     (printed,) = [c for c in commands if " dev --target-path " in c]
 
     port = _free_port()

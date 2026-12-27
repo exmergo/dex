@@ -1,0 +1,1 @@
+**The hour-grain date check now reads the relation and column a model actually reads.** A source declared with `identifier:` whose relation was never profiled no longer falls back to a same-named unrelated table, a cast through a CTE is read as the type the model outputs, and an aliased model or a `ref()` to one is read through its alias.

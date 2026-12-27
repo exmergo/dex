@@ -65,6 +65,11 @@ _VERSION_SEGMENT = re.compile(r"v[0-9][0-9A-Za-z_.\-]*")
 _MODEL_SUFFIXES = (".sql", ".py")
 
 
+#: The node kinds of a project's semantic layer, in the order dbt's manifest
+#: lists their sections.
+SEMANTIC_KINDS = ("semantic_model", "metric")
+
+
 # --- spelling a label -------------------------------------------------------------
 
 
@@ -162,6 +167,45 @@ def manifest_node_label(unique_id: str, node: Mapping[str, Any] | None = None) -
     if parts[0] == "test" and len(parts) > 3:
         return parts[-2]
     return parts[-1]
+
+
+def semantic_id(kind: str, name: str) -> str:
+    """The node id of a semantic model or a metric: ``semantic_model:orders``,
+    ``metric:revenue``. Refuses any other kind, which has an id of its own."""
+
+    if kind not in SEMANTIC_KINDS:
+        raise ValueError(f"{kind!r} is not one of {', '.join(SEMANTIC_KINDS)}")
+    return f"{kind}:{name}"
+
+
+def parse_semantic_id(text: str) -> tuple[str, str] | None:
+    """``metric:revenue`` -> (``metric``, ``revenue``); ``None`` for any id that
+    names no semantic model or metric (a model label, a source)."""
+
+    kind, colon, name = text.partition(":")
+    if not colon or kind not in SEMANTIC_KINDS or not name:
+        return None
+    return kind, name
+
+
+def semantic_id_from_unique_id(unique_id: str) -> str | None:
+    """``metric.shop.revenue`` -> ``metric:revenue``; ``None`` for a unique id of
+    any other resource type."""
+
+    parts = unique_id.split(".")
+    if len(parts) < 3 or parts[0] not in SEMANTIC_KINDS:
+        return None
+    return semantic_id(parts[0], ".".join(parts[2:]))
+
+
+def semantic_unique_id(package: str, node_id: str) -> str | None:
+    """``metric:revenue`` in ``shop`` -> ``metric.shop.revenue``, the manifest
+    unique id; ``None`` where ``node_id`` names no semantic node."""
+
+    parsed = parse_semantic_id(node_id)
+    if parsed is None:
+        return None
+    return f"{parsed[0]}.{package}.{parsed[1]}"
 
 
 def strip_relation_quoting(relation: str) -> str:

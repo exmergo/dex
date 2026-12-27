@@ -1,0 +1,16 @@
+{
+  "name": "subset-bigquery-stored-procedure-or-call",
+  "contract": "guarded-subset",
+  "description": "bigquery guarded statement, expecting stored_procedure_or_call.",
+  "payload": {
+    "dialect": "bigquery",
+    "node": "model.demo.orders",
+    "sql": "CALL refresh_data()",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "stored_procedure_or_call"
+  }
+}

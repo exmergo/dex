@@ -1,0 +1,16 @@
+{
+  "name": "subset-snowflake-write",
+  "contract": "guarded-subset",
+  "description": "snowflake guarded statement, expecting write.",
+  "payload": {
+    "dialect": "snowflake",
+    "node": "model.demo.orders",
+    "sql": "delete from orders",
+    "guarded_subset": true,
+    "approved_functions": []
+  },
+  "expect": {
+    "allowed": false,
+    "reason": "write"
+  }
+}

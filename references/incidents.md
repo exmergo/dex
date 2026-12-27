@@ -560,7 +560,12 @@ and takes each open incident to a cause, or to none.
   after the first failure is `snapshots.after`. A snapshot is placed by when
   its warehouse state was measured: `cache_updated_at` where it was pinned
   from the exploration cache, the earlier snapshot's time where a
-  `--project-only` snapshot carried the block forward. On a project's first day there is
+  `--project-only` snapshot carried the block forward. A relation advanced on its own
+  (`--finding`, `--relation`) is placed by its own time, so the check on one relation
+  can be held to another snapshot than the rest: a loader candidate's
+  `measured_against` names the one it used. The commit a version is
+  listed under is the one that stored the file, not the one the baseline was taken
+  at, which the snapshot records as its `revision`. On a project's first day there is
   no series (`series: none`), and the whole break is a window no recorded state
   of the warehouse covers (`unseen`, `no_snapshot_series`): a check then
   confirms a cause as present now, not when inside the break it entered. With a
@@ -821,11 +826,11 @@ and takes each open incident to a cause, or to none.
   or grouping on a dimension is not traced, nor is a semantic model written
   inline under a model's `models:` entry, which the fingerprint does not read.
   Repo-only: no warehouse query.
-- **Priced.** The incident read prices its own statements first; the checks
-  are then priced together as one handshake before any probe runs, within
-  what the per-command ceiling has left after the read. Checks that do not
-  fit are offered (`scan_offered`, `price.checks.offered`), not asked for
-  again, and `data.spend` sums both phases.
+- **Priced.** The first confirmation quotes the incident read. Once Dex knows
+  which incidents are open, it prices their checks against the remaining command
+  budget. `cost.estimate` adds the estimates for the read and the checks that
+  ran. Checks that exceed the budget are offered (`scan_offered`,
+  `price.checks.offered`). `data.spend` sums what both phases billed.
 
 ## No value crosses into an incident
 

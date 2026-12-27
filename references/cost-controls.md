@@ -375,6 +375,13 @@ every result that the cost guard is unavailable and spend is governed by the dbt
 Cloud environment. Do not present a hosted result as cost-guarded, and do not
 read the absence of an estimate as "it was free".
 
+`maintain verify` computes every metric that declares a limit, and nobody asked for
+those queries one by one. It therefore sends none that only the vendor can run: the
+limit is reported `unchecked` (`cost_not_boundable`) with the query to run.
+`maintain verify --api` sends them, for that run alone, and says on the result that
+no ceiling applied. As on `explore semantic`, that choice is the person's, and Dex
+asks for no `--confirm` it could not back.
+
 The local backend (`--local`) executes through dex's own connector and keeps the
 full handshake. Which axis decides this is in
 [`semantic-layer.md`](semantic-layer.md).
