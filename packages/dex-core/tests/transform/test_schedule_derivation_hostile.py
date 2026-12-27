@@ -1621,32 +1621,26 @@ def test_empty_entries_inline_list_keeps_trailing_comment(tmp_path, monkeypatch)
     text = schedule_text(root)
     assert "entries: # keep\n" in text
     assert "[]" not in text.split("jobs:")[0]
-    assert [e.name for e in load_schedule(text).entries] == ["stg_a"]
-    assert text.endswith("jobs: []\n")
+    schedule = load_schedule(text)
+    assert [e.name for e in schedule.entries] == ["stg_a"]
+    assert "jobs:" in text
+    assert [j.name for j in schedule.jobs] == ["dex_scheduled_checks"]
 
 
 @pytest.mark.parametrize(
-    ("schedule_doc", "expected_header", "expected_tail"),
+    ("schedule_doc", "expected_header", "is_alias"),
     [
-        (
-            "version: 1\nentries: []# keep\njobs: []\n",
-            "entries: # keep\n",
-            "jobs: []\n",
-        ),
-        (
-            "\ufeffentries: []\nversion: 1\njobs: []\n",
-            "\ufeffentries:\n",
-            "jobs: []\n",
-        ),
+        ("version: 1\nentries: []# keep\njobs: []\n", "entries: # keep\n", False),
+        ("\ufeffentries: []\nversion: 1\njobs: []\n", "\ufeffentries:\n", False),
         (
             "version: 1\njobs: &empty []\nentries: *empty # keep\n",
             "entries: # keep\n",
-            None,
+            True,
         ),
     ],
 )
 def test_empty_entries_edge_cases_bom_no_space_comment_and_alias(
-    tmp_path, monkeypatch, schedule_doc, expected_header, expected_tail
+    tmp_path, monkeypatch, schedule_doc, expected_header, is_alias
 ):
     pin_clock(monkeypatch)
     root = repo(tmp_path, {"stg_a": "select 1 as id\n"})
@@ -1654,12 +1648,14 @@ def test_empty_entries_edge_cases_bom_no_space_comment_and_alias(
     apply(root, plan(root, sql("stg_a", "select 2 as id\n")).plan_id)
     text = schedule_text(root)
     assert expected_header in text
-    assert [e.name for e in load_schedule(text).entries] == ["stg_a"]
-    if expected_tail is not None:
-        assert text.endswith(expected_tail)
-    else:
+    schedule = load_schedule(text)
+    assert [e.name for e in schedule.entries] == ["stg_a"]
+    if is_alias:
         assert "jobs: &empty []\n" in text
         assert "*empty" not in text
+    else:
+        assert "jobs:" in text
+        assert [j.name for j in schedule.jobs] == ["dex_scheduled_checks"]
 
 
 @pytest.mark.parametrize(
@@ -1682,5 +1678,7 @@ def test_empty_entries_on_own_line_gains_entry_and_parses(
     text = schedule_text(root)
     assert expected_header in text
     assert "[]" not in text.split("jobs:")[0]
-    assert [e.name for e in load_schedule(text).entries] == ["stg_a"]
-    assert text.endswith("jobs: []\n")
+    schedule = load_schedule(text)
+    assert [e.name for e in schedule.entries] == ["stg_a"]
+    assert "jobs:" in text
+    assert [j.name for j in schedule.jobs] == ["dex_scheduled_checks"]
