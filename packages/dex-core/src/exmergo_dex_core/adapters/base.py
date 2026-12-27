@@ -648,6 +648,26 @@ def is_string_type(data_type: str) -> bool:
     return any(h in upper for h in ("CHAR", "TEXT", "STRING", "VARCHAR"))
 
 
+_PLAIN_TEXT_TYPES = frozenset(
+    {"VARCHAR", "TEXT", "STRING", "CHAR", "BPCHAR", "CHARACTER VARYING", "CHARACTER"}
+)
+
+
+def is_plain_text_type(data_type: str) -> bool:
+    """A scalar text column, whatever its length. Unlike :func:`is_string_type`,
+    a list of text, a struct holding text and an enum are not."""
+
+    return data_type.upper().split("(", 1)[0].strip() in _PLAIN_TEXT_TYPES and (
+        not data_type.endswith("]")
+    )
+
+
+def is_json_type(data_type: str) -> bool:
+    """A native JSON column. Matched whole, so ``ARRAY<JSON>`` is not one."""
+
+    return data_type.upper().strip() in {"JSON", "JSONB"}
+
+
 def is_integer_type(data_type: str) -> bool:
     """``"INT"`` substring after excluding boolean/temporal (``INTERVAL``
     contains ``"INT"``). Deliberately excludes Snowflake's ``"FIXED"`` (its

@@ -20,6 +20,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import ceil
 from typing import Any
 
 from ..config import BigQueryTarget
@@ -27,11 +28,13 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import (
     ConnectorError,
     PrerequisiteError,
+    ShapeRefusedError,
     StatementStage,
     WarehouseQueryError,
 )
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape
 from .base import (
     VALUE_DOMAIN_MIN_ROWS,
     ColumnAggregate,
@@ -47,6 +50,7 @@ from .base import (
     distinct_combination_sql,
     is_blob_type,
     is_integer_type,
+    is_json_type,
     is_string_type,
     json_safe,
     key_shape_aggregate_kwargs,
@@ -77,6 +81,7 @@ _BIGINT_TYPE = "INT64"
 # A remaining budget below it can never cover a statement, so we refuse with
 # the math instead of letting the server fail the job after the fact.
 _MIN_BILLED_BYTES = 10 * 1024 * 1024
+_MIB = 1024 * 1024
 
 # BigQuery's own refusal names the exact byte count it needed (issue #320):
 # "Query exceeded limit for bytes billed: <cap>. <required> or higher
@@ -713,6 +718,43 @@ class BigQueryAdapter:
                 self._read_aggregates(rows[0], plan, sampled=sample_percent is not None)
             )
         return results
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> json_shape.JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``: the whole column, or
+        the block sample ``max_full_profile_bytes`` asks of a profile."""
+
+        if self._unqueryable(identifier):
+            raise ShapeRefusedError(
+                f"'{identifier}' requires a partition filter, and the shape of a "
+                "column is read across every partition, so BigQuery would refuse the "
+                "read. Point the command at a view that filters the partitions",
+                reason_code="partition_filter_required",
+            )
+        percent = self._sampled_percent(identifier)
+        source = self._quote(identifier)
+        if percent is not None:
+            source += f" TABLESAMPLE SYSTEM ({percent} PERCENT)"
+        return json_shape.JsonShapeStatement(
+            json_shape.bigquery_statement(
+                source,
+                _quote_ident(column.name),
+                native=is_json_type(column.data_type),
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+            percent,
+        )
 
     def _unqueryable(self, identifier: str) -> bool:
         table = self._get_table(identifier)
@@ -1401,10 +1443,15 @@ class BigQueryAdapter:
     def query_estimate(self, sql: str) -> float:
         """The dry-run byte estimate for one firewall-approved query, floored to
         what BigQuery will actually bill (the per-referenced-table minimum), so
-        the estimate the agent budgets against is not decorative on small data."""
+        the estimate the agent budgets against is not decorative on small data.
+
+        Rounded up to a whole MiB, which is how BigQuery bills and what it holds
+        ``maximum_bytes_billed`` to: a budget equal to the raw dry run is one the
+        server refuses."""
 
         checked = assert_select_only(sql, dialect=self.dialect)
-        return max(self._typed_dry_run(checked), self._min_billed_floor(checked))
+        billed = float(ceil(self._typed_dry_run(checked) / _MIB) * _MIB)
+        return max(billed, self._min_billed_floor(checked))
 
     def describe_estimate(
         self, estimate: float, per_table: dict[str, float] | None = None

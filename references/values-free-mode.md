@@ -49,6 +49,7 @@ reviewed what it returns:
   threshold expressions stay out. Semantic model entities, dimensions
   and measures expose only names and type or aggregation codes)
 - `explore query`, including several statements, `--sql-file` and `--across`
+- `explore shape` (path names, types and counts; [What `shape` returns](#what-shape-returns))
 - `explore semantic list` (it reads repository metadata, not the warehouse)
 - `maintain coverage` (it reads a parsed dbt manifest and the configured native semantic layer's files: names and counts, a
   generic test named by the test it applies rather than by its node name, which
@@ -118,6 +119,23 @@ cached and copied into `explore map`.
 mode they are stamped, and any profile they scan on the way is cached without
 values. `MapResult.cache`, the cache handed back to a library caller, is a copy
 with every value withheld.
+
+## What `shape` returns
+
+The same payload as outside the mode, because no field of it can carry a value: no
+example, no minimum or maximum, no list of what a path holds. A path name is
+structure, as a column name is.
+
+A key is a value when the object holding it is a map, so those keys are withheld in
+both modes and `data.withheld_fields` names them (`map_keys`). Two rules find a map: a
+key that reads as an identifier is withheld wherever it appears, and an object with
+more distinct keys than `--map-keys` lists none of them.
+
+What the rules do not claim: a small map keyed by words (usernames, product slugs) with
+no more keys than the cap reads as an object with that many fields, and its keys are
+listed. A host that knows its payloads hold such maps lowers `--map-keys`. To count the
+keys of an object, the engine reads a bounded number of them into memory and drops them;
+they reach no result, note, cache or ledger.
 
 ## What `query` accepts
 

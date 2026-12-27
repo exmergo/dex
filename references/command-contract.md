@@ -277,6 +277,10 @@ dex explore query "<SELECT ...>"  -> firewall-approved SELECTs, capped and row-m
                                      outside the source scope is refused naming the namespace and the
                                      flag. A refusal for an uncached relation behind a connection that
                                      cannot open (a locked DuckDB file) says why
+dex explore shape <relation>      -> the structure of one text or JSON column that holds JSON: every path, its
+  --column <column>                  types and the rows that hold it, never a value; an object used as a map is
+  [--depth N] [--max-paths N]        one path with its distinct keys counted and withheld; validates against a
+  [--map-keys N] [--target dev]      shipped JSON schema (schema_version 1); DuckDB and BigQuery
 dex explore cluster <object>      -> k-means over a bounded sample of numeric non-PII non-key columns
                                      (a key is a unique column, a column that joins out, or one named like one);
                                      returns cluster sizes + centroids (means) + silhouette, no rows
@@ -4258,7 +4262,8 @@ Rules the envelope enforces, all of them Tier-2 eval targets:
 
 ### Versioned payloads
 
-A payload Dex publishes a JSON schema for (`explore lineage`'s `data`, and the
+A payload Dex publishes a JSON schema for (the `data` of `explore lineage` and
+`explore shape`, and the
 Dagster entries `dex_diagnosis`, `dex_observation` and `dex_verify`) names its
 contract with `schema` and `schema_version`, and the schema ships in the package
 under `exmergo_dex_core/schemas/`. A version grows only by addition: a new
@@ -4270,13 +4275,14 @@ and treats a code it does not know as unknown. A removal, a rename, a change of
 type or a change of meaning moves the version, and the old schema keeps shipping
 as released.
 
-`explore lineage` follows this from version 2. Its version 1 and the Dagster
-schemas at version 1 were written closed (every object refuses unlisted keys,
-every code refuses unlisted values), so an added field fails a copy of them;
-each moves to an open version at its next change. Dex's own tests hold its
-output to a closed variant of the current schema
-(`exmergo_dex_core.explore.lineage.strict_schema()`), which catches a misspelt
-field or an unlisted code in Dex's output and is no consumer's contract.
+`explore shape` follows this from version 1, and `explore lineage` from version
+2. Lineage's version 1 and the Dagster schemas at version 1 were written closed
+(every object refuses unlisted keys, every code refuses unlisted values), so an
+added field fails a copy of them; each moves to an open version at its next
+change. Dex's own tests hold its output to a closed variant of the current
+schema (`exmergo_dex_core.explore.lineage.strict_schema()`), which catches a
+misspelt field or an unlisted code in Dex's output and is no consumer's
+contract.
 
 ## Why this is the first artifact
 

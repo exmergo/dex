@@ -153,6 +153,17 @@ reads the inventory uses. `explore cluster` prices its profile first and gates
 its sample mid-command, so a budget too small for the sample returns
 `needs_confirmation` with the profile already saved rather than discarding it.
 
+## Pricing the shape of a JSON column
+
+`explore shape` prices one read of the column and confirms it up front. An object with
+more distinct keys than `--map-keys` is only known to be a map once that read is done,
+and the shape of its values takes one more read of the same size per nested level of
+such maps. Those reads run inside the confirmed budget. One that does not fit returns
+`needs_confirmation` (`data.phase: map_values`) with the budget the whole command needs,
+and with no paths, because what was read is not yet the column's shape. Nothing is
+cached, so the re-run reads from the start. Maps whose keys read as identifiers need no
+further read.
+
 ## The spend ledger
 
 `.dex/spend.jsonl` is one JSON object per line, appended and never rewritten.

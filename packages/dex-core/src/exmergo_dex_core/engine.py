@@ -99,6 +99,7 @@ if TYPE_CHECKING:
         SemanticListResult,
         SemanticQueryResult,
         SemanticValuesResult,
+        ShapeResult,
     )
     from .graph_check import GraphCheckResult
     from .maintain.diagnosis_codes import DiagnoseCodesResult
@@ -1251,6 +1252,36 @@ class DexEngine:
             check_cumulative=check_cumulative,
             result_mode=mode,
             target=target,
+        )
+
+    def shape(
+        self,
+        relation: str,
+        *,
+        column: str,
+        depth: int | None = None,
+        max_paths: int | None = None,
+        map_keys: int | None = None,
+        target: str | None = None,
+        result_mode: ResultMode | str | None = None,
+    ) -> ShapeResult:
+        """The structure of one text or JSON column that holds JSON: every path,
+        its types and how many rows hold it, with no value (#2109)."""
+
+        from .explore import commands as explore
+
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            explore.shape,
+            self,
+            relation,
+            column=column,
+            depth=depth,
+            max_paths=max_paths,
+            map_keys=map_keys,
+            target=target,
+            result_mode=mode,
         )
 
     def relationships(
@@ -2514,6 +2545,7 @@ _VALUES_FREE_METHODS = frozenset(
         "map",
         "diagram",
         "lineage",
+        "shape",
         "query",
         "query_batch",
         "query_across",

@@ -37,6 +37,9 @@ def _all_commands() -> list[list[str]]:
                     # A missing repo-root means no .dex cache, so the firewall
                     # refuses cleanly and nothing is written anywhere.
                     argv += ["SELECT 1", "--repo-root", "missing-dex-fixture-dir"]
+                if group == "explore" and sub == "shape":
+                    argv += ["some_table", "--column", "c"]
+                    argv += ["--repo-root", "missing-dex-fixture-dir"]
                 if group == "explore" and sub == "cluster":
                     argv += ["some_table", "--repo-root", "missing-dex-fixture-dir"]
                 if group == "transform" and sub == "references":
@@ -358,6 +361,8 @@ def test_scope_is_accepted_on_every_subcommand():
                 argv.append("t")
             elif group == "explore" and sub == "query":
                 argv.append("select 1")
+            elif group == "explore" and sub == "shape":
+                argv += ["t", "--column", "c"]
             elif group == "transform" and sub == "references":
                 argv.append("some_name")
             elif group == "transform" and sub == "rename":
@@ -796,6 +801,17 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             # Comma-separated and repeatable on the CLI, a list on the engine.
             "across": "targets",
             # The dbt dev target (#1133), not an `--across` dataset.
+            "target": "target",
+        },
+    },
+    ("explore", "shape"): {
+        "method": "shape",
+        "args": {
+            "relation": "relation",
+            "column": "column",
+            "depth": "depth",
+            "max_paths": "max_paths",
+            "map_keys": "map_keys",
             "target": "target",
         },
     },

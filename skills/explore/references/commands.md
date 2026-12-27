@@ -527,6 +527,45 @@ reviewed for the mode (`cluster`, `semantic values`/`query`, every `transform`
 and `maintain` command) refuse with `code: command_not_values_free`. Tell the
 user rather than looking for a way around it.
 
+## `explore shape <relation> --column <column> [--depth N] [--max-paths N] [--map-keys N] [--target dev]`
+
+The structure of one text or JSON column that holds JSON documents, over every row
+(or the block sample a profile of the table would read). No value is in it.
+
+- `content` is the first thing to read: `json`, `scalars` (every value is JSON, none
+  an object or an array), `not_json`, or `empty`. `counts` splits the rows `read` into
+  `valid`, `null`, `empty` and `invalid`.
+- `paths` holds one entry per path, each after its parent. `present` is the rows that
+  have the path; compare it with its parent's `present`, or `counts.valid` at the top
+  level, to tell an optional field from a required one.
+- `types` counts rows per JSON type. Two types on one path is a column no single cast
+  serves. `null` is an explicit JSON null, apart from a missing key.
+- `formats` counts the rows whose every value of that type reads as `integer`,
+  `number`, `iso_date`, `iso_timestamp` or `uuid`. Cast a string to a type only when
+  that count equals the string count. A string with a leading zero (`007`) is neither
+  integer nor number: keep it text.
+- `$.items[]` is an array's elements, all as one path. `$.by_user.*` is the values of
+  an object used as a map (`kind: map`): its keys are values, so they are counted
+  (`map.distinct_keys`) and never listed. Model it as rows, one per key. When
+  `map.rule` is `distinct_keys` and the keys are really field names (a very wide
+  record), raise `--map-keys`.
+- A path ending in neither `[]` nor `.*`, with none on the way, is one `JSON_VALUE`
+  accepts as it stands.
+- `elided.cut_at_depth` counts listed paths that hold something deeper, each marked
+  `truncated`; `--depth` (6, at most 12) walks further. `elided.beyond_max_paths`
+  counts paths left out; `--max-paths` lists more. Relay both when they are not zero.
+- `scan.mode: sample` means a rare path may be missing. Say so.
+- `pii` on the column or a path is a label for the columns you will build. Nothing is
+  refused or hidden because of it.
+- It refuses with `reason_code` `unsupported_on_connector` outside DuckDB and BigQuery
+  (a MotherDuck table works through `dex mirror`), `column_not_found`,
+  `column_not_text_or_json`, or `partition_filter_required` (point it at a view that
+  filters the partitions).
+- On BigQuery one read is priced. A map found by its number of keys takes one more
+  read per nested level, inside the confirmed budget or as a new `needs_confirmation`
+  with no paths. Nothing is cached, so a second call pays again.
+- It runs in values-free mode with the same payload.
+
 ## `explore cluster <object> [--features a,b,c] [-k N]`
 
 Runs k-means over a bounded sample of the object's numeric columns and returns

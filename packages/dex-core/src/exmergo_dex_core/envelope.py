@@ -21,7 +21,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .errors import DexError, StatementStage, WarehouseQueryError
+from .errors import DexError, ShapeRefusedError, StatementStage, WarehouseQueryError
 from .value_mask import mask_values
 from .values_free import ValuesFreeError, error_code
 
@@ -593,6 +593,11 @@ def error_for(
             "reason_code": exc.reason_code,
             "node": exc.node,
             "hook": exc.hook,
+        }
+    elif isinstance(exc, ShapeRefusedError):
+        kwargs["data"] = {
+            **(kwargs.get("data") or {}),
+            "reason_code": exc.reason_code,
         }
     stage = stage_for(exc)
     if stage is not None:

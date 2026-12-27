@@ -218,6 +218,10 @@ class MotherDuckAdapter(DuckDBAdapter):
     #: probe, so a plan reports one as unknown rather than inherit the zero
     #: (#1724).
     metadata_probe_estimate = None
+    #: The JSON shape read is DuckDB's own SQL and is not priced here, so
+    #: ``explore shape`` refuses rather than inherit it unpriced. The local mirror
+    #: is read by the DuckDB adapter and takes it.
+    json_shape_statement = None  # type: ignore[assignment]
 
     def __init__(
         self,

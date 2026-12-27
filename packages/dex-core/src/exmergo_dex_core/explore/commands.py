@@ -35,11 +35,18 @@ from sqlglot import expressions as exp
 from .. import command_args, dbt_project
 from .. import envelope as env
 from ..adapters import get_dialect
-from ..adapters.base import Adapter, ObjectMeta, clip_cell_value, name_list
+from ..adapters.base import (
+    Adapter,
+    ColumnMeta,
+    ObjectMeta,
+    clip_cell_value,
+    name_list,
+)
 
 # Aliased: `QueryResult` here is the explore record, and the adapter's
 # same-named row carrier is only a type hint on one shaping helper.
 from ..adapters.base import QueryResult as AdapterQueryResult
+from ..adapters.json_shape import JsonShapeStatement, row_limit
 from ..cache import (
     CACHE_SCHEMA_VERSION,
     ColumnProfile,
@@ -68,6 +75,7 @@ from ..errors import (
     DexError,
     PrerequisiteError,
     RequestError,
+    ShapeRefusedError,
     WarehouseQueryError,
 )
 from ..guards.cost_guard import (
@@ -113,6 +121,7 @@ from . import cumulative as cumulative_mod
 from . import diagram as diagram_mod
 from . import elementary as elementary_mod
 from . import inventory as inventory_mod
+from . import json_shape as json_shape_mod
 from . import profile as profile_mod
 from . import rank as rank_mod
 from . import relationships as rel_mod
@@ -130,6 +139,7 @@ from .results import (
     QueryStatementResult,
     RankedObject,
     RelationshipsResult,
+    ShapeResult,
 )
 from .summary import (
     MAX_DECLARED_COLUMNS,
@@ -3529,6 +3539,263 @@ def cmd_map(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             use_project=getattr(args, "use_project", False),
             use_hosted_semantic_layer=getattr(args, "use_hosted_semantic_layer", False),
             include_elementary=getattr(args, "include_elementary", False),
+        )
+    )
+
+
+def shape(
+    engine: DexEngine,
+    relation: str,
+    *,
+    column: str,
+    depth: int | None = None,
+    max_paths: int | None = None,
+    map_keys: int | None = None,
+    target: str | None = None,
+    result_mode: ResultMode | None = None,
+) -> ShapeResult:
+    """The structure of one text or JSON column that holds JSON (#2109).
+
+    Reads the column whole, or the block sample a profile of the relation would
+    read, and reports every path with its types and the rows that hold it. The
+    payload is the same in both result modes, because no field of it carries a
+    value; :mod:`.json_shape` states what makes an object a map, whose keys are
+    withheld. Nothing is cached, and no cached profile is needed: the column's name
+    and type come from the live catalog.
+
+    One read is priced and confirmed up front. A map found by its number of keys
+    needs one more read per nested level, admitted against what is left of the
+    confirmed budget, and asked for as ``pending_confirmation`` when it does not
+    fit.
+    """
+
+    command = "explore shape"
+    limits = json_shape_mod.ShapeLimits(
+        depth=json_shape_mod.DEFAULT_DEPTH if depth is None else depth,
+        max_paths=json_shape_mod.DEFAULT_MAX_PATHS if max_paths is None else max_paths,
+        map_keys=json_shape_mod.DEFAULT_MAP_KEYS if map_keys is None else map_keys,
+    )
+    mode = engine.resolve_result_mode(result_mode)
+    notes: list[str] = []
+    if target is not None:
+        from ..transform.build import assert_dev_target
+
+        assert_dev_target(
+            target,
+            engine.config.dbt_target,
+            prod=getattr(engine.config, "dbt_prod_target", None),
+        )
+        adapter, notes = _dev_target_adapter(engine, command)
+    else:
+        adapter = engine._adapter(command)
+    build = getattr(adapter, "json_shape_statement", None)
+    if not callable(build):
+        mirror = (
+            "; `dex mirror` copies the table into a local file this command reads"
+            if adapter.name == "motherduck"
+            else ""
+        )
+        raise ShapeRefusedError(
+            f"`{command}` reads DuckDB and BigQuery, and this connection is "
+            f"{adapter.name}{mirror}",
+            reason_code="unsupported_on_connector",
+        )
+
+    identifiers = _resolve_identifiers(adapter, [relation])
+    if len(identifiers) != 1:
+        raise RequestError(f"`{command}` reads one relation, and one column of it")
+    identifier = identifiers[0]
+    meta = _shape_column(adapter, identifier, column)
+    json_shape_mod.check_column_type(meta.name, meta.data_type)
+
+    def statement(map_parents: list[str]) -> JsonShapeStatement:
+        return build(
+            identifier,
+            meta,
+            depth=limits.depth,
+            map_parents=map_parents,
+            key_cap=limits.map_keys,
+            limit=row_limit(limits.max_paths),
+        )
+
+    query_estimate = getattr(adapter, "query_estimate", None)
+
+    def price(sql: str) -> float:
+        return query_estimate(sql) if query_estimate else 0.0
+
+    first = statement([])
+    estimate = price(first.sql)
+    command_args.billed_handshake(
+        command,
+        adapter,
+        estimate,
+        per_table={identifier: estimate},
+        notes=[
+            "one read of the column. An object with more than "
+            f"{limits.map_keys} distinct keys is a map, and the shape of its values "
+            "takes one more read of the same size per nested level of such maps; "
+            "those run inside the confirmed budget and are asked for when they do "
+            "not fit"
+        ],
+    )
+
+    def run(sql: str) -> list[list[Any]]:
+        return adapter.run_query(
+            sql,
+            max_rows=row_limit(limits.max_paths),
+            timeout_seconds=json_shape_mod.SCAN_TIMEOUT_SECONDS,
+        ).cells
+
+    pending: list[ConfirmationRequest] = []
+
+    def admit(sql: str, number: int) -> bool:
+        ask = command_args.phase_handshake(
+            command,
+            adapter,
+            price(sql),
+            phase="map_values",
+            hint=partial(_map_values_hint, number=number),
+        )
+        if ask is not None:
+            pending.append(ask)
+        return ask is None
+
+    read = json_shape_mod.settle(statement, run, admit, limits)
+
+    flag, overridden = _shape_column_pii(engine, identifier, meta)
+    result = ShapeResult(
+        schema_name=json_shape_mod.SCHEMA,
+        schema_version=json_shape_mod.SCHEMA_VERSION,
+        object=identifier,
+        column=meta.name,
+        column_type=meta.data_type,
+        pii=flag,
+        limits={
+            "depth": limits.depth,
+            "max_paths": limits.max_paths,
+            "map_keys": limits.map_keys,
+        },
+        notes=notes,
+        result_mode=mode,
+    )
+    if overridden:
+        result.notes.append(
+            f"a pii_overrides entry clears the PII flag of column '{meta.name}'"
+        )
+    if read is None:
+        result.pending_confirmation = pending[0]
+        return command_args.stamp_spend(result, adapter)
+
+    result.shape = json_shape_mod.assemble(read, limits)
+    result.scan = {
+        "mode": "full" if read.sample_percent is None else "sample",
+        "sample_percent": read.sample_percent,
+        "reads": read.reads,
+    }
+    if any(entry["kind"] == "map" for entry in result.shape["paths"]):
+        result.withheld_fields = ["map_keys"]
+    result.notes.extend(_shape_notes(result, limits))
+    return command_args.stamp_spend(result, adapter)
+
+
+def _shape_column(adapter: Adapter, identifier: str, column: str) -> ColumnMeta:
+    """The named column from the live catalog, by exact name and then by case."""
+
+    table_columns = getattr(adapter, "table_columns", None)
+    columns = (
+        table_columns(identifier)
+        if table_columns
+        else adapter.table_metadata(identifier)[1]
+    )
+    found = [c for c in columns if c.name == column] or [
+        c for c in columns if c.name.lower() == column.lower()
+    ]
+    if len(found) != 1:
+        raise ShapeRefusedError(
+            f"'{identifier}' has no column '{column}'; it has "
+            f"{name_list([c.name for c in columns])}",
+            reason_code="column_not_found",
+        )
+    return found[0]
+
+
+def _shape_column_pii(
+    engine: DexEngine, identifier: str, meta: ColumnMeta
+) -> tuple[dict[str, Any] | None, bool]:
+    """The column's own flag, as a profile reports it, and whether a reviewed
+    override cleared one. A label: nothing here is gated on it."""
+
+    flag, _ = profile_mod.classify_pii(meta.name, meta.data_type)
+    if flag is None:
+        return None, False
+    cleared = f"{identifier}.{meta.name}".lower() in pii_override_paths(
+        engine.config.pii_overrides
+    )
+    return (None, True) if cleared else (flag.model_dump(mode="json"), False)
+
+
+def _shape_notes(result: ShapeResult, limits: json_shape_mod.ShapeLimits) -> list[str]:
+    """What the payload left out, or read only in part, in words."""
+
+    shape_data = result.shape or {}
+    notes: list[str] = []
+    percent = result.scan["sample_percent"]
+    if percent is not None:
+        notes.append(
+            f"read from a ~{percent}% block sample (the table exceeds "
+            "max_full_profile_bytes): counts describe the sample, and a path rare "
+            "enough to miss it is not listed"
+        )
+    elided = shape_data["elided"]
+    if elided["cut_at_depth"]:
+        notes.append(
+            f"{elided['cut_at_depth']} path(s) hold something below depth "
+            f"{limits.depth} that was not walked; each is marked `truncated`, and "
+            "--depth walks further"
+        )
+    if elided["beyond_max_paths"]:
+        notes.append(
+            f"{elided['beyond_max_paths']} more path(s), the deepest, are not listed; "
+            "--max-paths lists more"
+        )
+    if any(
+        entry.get("map", {}).get("rule") == "distinct_keys"
+        for entry in shape_data["paths"]
+    ):
+        notes.append(
+            f"an object with more than {limits.map_keys} distinct keys is reported as "
+            "a map; if its keys are field names, --map-keys lists them"
+        )
+    return notes
+
+
+def _map_values_hint(
+    cost: float, paradigm: str, budget: int, confirmed: bool = True, *, number: int
+) -> str:
+    condition = (
+        "beyond what remains of the confirmed budget"
+        if confirmed
+        else "and needs confirming"
+    )
+    return (
+        "an object with more keys than --map-keys was found, and the shape of its "
+        f"values takes read {number} of the column, estimated at {cost:.0f} "
+        f"{paradigm} {condition}. Re-run with --confirm --budget {budget}, which "
+        "covers every read so far and this one; a map nested in that one takes one "
+        "more. Nothing is cached, so the re-run reads again from the start"
+    )
+
+
+def cmd_shape(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
+    return to_envelope(
+        shape(
+            engine,
+            args.relation,
+            column=args.column,
+            depth=getattr(args, "depth", None),
+            max_paths=getattr(args, "max_paths", None),
+            map_keys=getattr(args, "map_keys", None),
+            target=getattr(args, "target", None),
         )
     )
 

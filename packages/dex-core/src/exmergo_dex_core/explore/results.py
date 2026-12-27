@@ -517,6 +517,55 @@ class LineageResult(Result):
         return payload
 
 
+class ShapeResult(Result):
+    """The structure of one JSON column (#2109).
+
+    Versioned: ``schema`` and ``schema_version`` name the JSON schema the payload
+    validates against (:func:`~.json_shape.schema`). Paths are a list of records,
+    never an object keyed by path, for the reason :class:`DiagramResult` gives. No
+    field carries a value, so the payload is the same in values-free mode.
+
+    With a ``pending_confirmation`` the read is unfinished, and ``shape`` is
+    ``None``: the paths a first read found are not the column's shape.
+    """
+
+    always_reports_notes: ClassVar[bool] = True
+
+    schema_name: str = ""
+    schema_version: int = 0
+    object: str
+    column: str
+    column_type: str
+    pii: dict[str, Any] | None = None
+    limits: dict[str, int] = Field(default_factory=dict)
+    scan: dict[str, Any] = Field(default_factory=dict)
+    #: ``content``, ``counts``, ``paths`` and ``elided``.
+    shape: dict[str, Any] | None = None
+    withheld_fields: list[str] = Field(default_factory=list)
+
+    def data(self) -> dict[str, Any]:
+        head: dict[str, Any] = {
+            "object": self.object,
+            "column": self.column,
+            "column_type": self.column_type,
+            "pii": self.pii,
+            "limits": dict(self.limits),
+        }
+        if self.shape is None:
+            return head
+        return {
+            "schema": self.schema_name,
+            "schema_version": self.schema_version,
+            **head,
+            "content": self.shape["content"],
+            "counts": self.shape["counts"],
+            "scan": dict(self.scan),
+            "elided": self.shape["elided"],
+            "withheld_fields": list(self.withheld_fields),
+            "paths": self.shape["paths"],
+        }
+
+
 class QueryResult(Result):
     """One firewalled SELECT, capped and returned columnar.
 

@@ -242,6 +242,12 @@ nodes a plan edited and reached and whether each was compared or built. It is
 free and connectionless, and its payload validates against the JSON schema
 `exmergo_dex_core.explore.lineage.schema()` returns.
 
+`explore shape` (`engine.shape(relation, column=...)`) reads a text or JSON column
+that holds JSON documents and returns its structure: every path, its types and how
+many rows hold it, with no value. An object used as a map is reported without its
+keys. It runs on DuckDB and BigQuery, and its payload validates against the JSON
+schema `exmergo_dex_core.explore.json_shape.schema()` returns.
+
 Use `explore query` for ad-hoc SELECTs. Results are capped and returned as
 `columns`, `types`, and `cells`, with `shape: "columnar"`. An unprofiled table is
 profiled on demand before its columns can pass the firewall; on a metered
