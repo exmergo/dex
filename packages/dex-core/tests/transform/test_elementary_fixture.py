@@ -1745,6 +1745,7 @@ PACKAGE_EMPTY_TABLES = (
 )
 
 #: Package columns NULL on every row: ``fully_null_column`` on the grain axis.
+#: ``dbt_run_results.rows_affected`` is not one: dbt-duckdb reports it from 1.12.0.
 PACKAGE_NULL_COLUMNS = (
     ("anomaly_threshold_sensitivity", "column_name"),
     ("data_monitoring_metrics", "column_name"),
@@ -1770,7 +1771,6 @@ PACKAGE_NULL_COLUMNS = (
     ("dbt_models", "group_name"),
     ("dbt_run_results", "group_name"),
     ("dbt_run_results", "query_id"),
-    ("dbt_run_results", "rows_affected"),
     ("dbt_tests", "group_name"),
     ("elementary_test_results", "other"),
     ("elementary_test_results", "result_rows"),
