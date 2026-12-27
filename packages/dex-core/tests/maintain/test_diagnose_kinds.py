@@ -616,6 +616,28 @@ def test_a_model_changed_in_the_range_that_verify_finds_sound_is_ruled_out(
     assert held["check"] == "maintain verify"
 
 
+def test_a_refused_verify_names_only_the_error_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from exmergo_dex_core.errors import DexError
+
+    def refuse(self, objects=None, **kwargs):
+        raise DexError("warehouse secret: hunter2 refused the read")
+
+    monkeypatch.setattr(DexEngine, "verify", refuse)
+    root, warehouse = _build(
+        tmp_path,
+        Shop(edits={"models/fct_orders.sql": "select * from stg_orders -- tidy\n"}),
+    )
+    diagnosis = _one(_diagnose(root, warehouse))
+
+    [held] = _kind(diagnosis, "project_change")
+    assert (held["status"], held["reason"]) == ("not_checked", "verify_refused")
+    # Only the error's type is reported, never its text.
+    assert "hunter2" not in json.dumps(diagnosis)
+    assert "DexError" in held["detail"]
+
+
 def test_a_change_outside_the_lineage_is_ruled_out_without_verify(tmp_path: Path):
     root, warehouse = _build(
         tmp_path,
@@ -762,6 +784,46 @@ def test_with_no_dbt_run_results_the_schedule_is_not_checked(tmp_path: Path):
     assert held["reason"] == "no_run_times"
 
 
+def test_a_run_times_plan_refusal_names_only_the_error_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from exmergo_dex_core.errors import DexError
+    from exmergo_dex_core.maintain import run_times
+
+    def refuse(*args, **kwargs):
+        raise DexError("warehouse secret: hunter2 could not be planned")
+
+    monkeypatch.setattr(run_times, "plan", refuse)
+    root, warehouse = _build(tmp_path, Shop())
+    diagnosis = _one(_diagnose(root, warehouse))
+
+    held = _kind(diagnosis, "built_before_parent")
+    assert held and all(c["reason"] == "no_run_times" for c in held)
+    # Only the error's type is reported, never its text.
+    assert "hunter2" not in json.dumps(diagnosis)
+    assert all("DexError" in c["detail"] for c in held)
+
+
+def test_a_run_times_read_refusal_redacts_the_error_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from exmergo_dex_core.errors import DexError
+    from exmergo_dex_core.maintain import run_times
+
+    def refuse(*args, **kwargs):
+        raise DexError("could not read run times: password=hunter2")
+
+    monkeypatch.setattr(run_times, "read", refuse)
+    root, warehouse = _build(tmp_path, Shop())
+    diagnosis = _one(_diagnose(root, warehouse))
+
+    held = _kind(diagnosis, "built_before_parent")
+    assert held and all(c["reason"] == "no_run_times" for c in held)
+    # The refusal goes through failure_text, so its secret is redacted.
+    assert "hunter2" not in json.dumps(diagnosis)
+    assert all("DexError" in c["detail"] for c in held)
+
+
 # --- two candidates in one range, one confirmed ---------------------------------------
 
 
@@ -880,3 +942,28 @@ def test_a_range_listed_in_part_rules_no_project_change_out(
 
     assert (held["status"], held["reason"]) == ("not_checked", "range_truncated")
     assert held["evidence"]["would_rule_out"] == "not_in_lineage"
+
+
+def test_an_unreadable_history_names_only_the_error_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from exmergo_dex_core.maintain.commit_history import (
+        GitHistory,
+        HistoryUnreadableError,
+    )
+
+    def unreadable(self, *args, **kwargs):
+        raise HistoryUnreadableError(
+            "warehouse secret: hunter2 in the log", code="shallow"
+        )
+
+    monkeypatch.setattr(GitHistory, "touching", unreadable)
+    root, warehouse = _build(tmp_path, Shop())
+    diagnosis = _one(_diagnose(root, warehouse))
+
+    held = _kind(diagnosis, "project_change")
+    assert held and all(c["reason"] == "history_unreadable" for c in held)
+    # Only the error's type and its stable reason code are reported, never
+    # its text.
+    assert "hunter2" not in json.dumps(diagnosis)
+    assert all("HistoryUnreadableError, shallow" in c["detail"] for c in held)
