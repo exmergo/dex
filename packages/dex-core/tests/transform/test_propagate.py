@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.dbt_project import EditOp, load
@@ -173,6 +174,28 @@ class TestColumnRename:
                 expected = expected.replace(before, after)
             yml = next(e for e in result.edits if e.path == "models/semantic.yml")
             assert yml.new_content == expected
+
+    def test_an_added_expr_is_quoted_where_yaml_would_not_read_a_string(
+        self, project: Path
+    ):
+        _write(
+            project / "models/semantic.yml",
+            "semantic_models:\n"
+            "  - name: orders\n"
+            "    model: ref('stg_orders')\n"
+            "    entities:\n"
+            '      - name: "order_id"\n        type: primary\n'
+            "    dimensions:\n"
+            '      - {name: "amount", type: categorical}\n',
+        )
+
+        for column, group in (("order_id", "entities"), ("amount", "dimensions")):
+            result = _propagate(project, "column", f"stg_orders.{column}", "yes")
+
+            yml = next(e for e in result.edits if e.path == "models/semantic.yml")
+            model = yaml.safe_load(yml.new_content)["semantic_models"][0]
+            assert model[group][0]["name"] == column
+            assert model[group][0]["expr"] == "yes"
 
     def test_prose_that_contains_the_name_is_left_alone(self, project: Path):
         result = _propagate(project, "column", "stg_orders.order_id", "order_key")
