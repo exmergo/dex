@@ -539,8 +539,9 @@ a seed header) and stores them as one plan. Kinds: `column`, `var`, `model`,
   and `notes` says so. A version with its own entry of that name still uses a
   top-level entry that has tests, because dbt runs those tests on it too.
   Renaming the column on that version alone is refused while another version
-  uses the top-level entry; the message says what to write instead. A model-level test shared with a version the rename does
-  not reach is refused. `transform remove column` takes the same names.
+  uses the top-level entry; the message says what to write instead. A
+  model-level test shared with a version the rename does not reach is refused.
+  `transform remove column` takes the same names.
 - It refuses on a reference it could not resolve statically, a name an installed
   package also defines, a column handed to a macro as a literal string, and a
   SELECT list it cannot read.

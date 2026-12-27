@@ -1450,7 +1450,13 @@ def _column_blocks(
 
 
 def stop_inheriting_column(
-    content: str, base: str, label: str, column: str, new: str | None
+    content: str,
+    base: str,
+    label: str,
+    column: str,
+    new: str | None,
+    *,
+    copied_from: str | None = None,
 ) -> list[tuple[int, int, str]]:
     """Splices that stop version ``label`` inheriting the top-level ``column``.
 
@@ -1459,7 +1465,9 @@ def stop_inheriting_column(
     version drops it from its ``include`` list, or adds it to its ``exclude``
     list, or gains an ``include: all`` element excluding it. With ``new`` the
     version also declares its own entry, a copy of the top-level one under the
-    new name, so the rename carries its description, tests and meta.
+    new name, so the rename carries its description, tests and meta. The copy is
+    read from ``copied_from`` where it is given: the same file with what else the
+    rename changes inside that entry already changed.
 
     Only block-style YAML is edited. A flow-style entry shares its lines with
     what is not being changed, so it is refused rather than rewritten.
@@ -1482,14 +1490,7 @@ def stop_inheriting_column(
         ),
         None,
     )
-    top = next(
-        (
-            node
-            for node in _sequence(fields.get("columns"))
-            if _scalar_value(dict(_mapping(node)).get("name")) == column
-        ),
-        None,
-    )
+    top = _top_level_column(entry, column)
     if item is None or top is None:
         raise RewriteError(f"{where}: dex could not find the version or the column")
     for node in (entry, fields.get("versions"), item, fields.get("columns")):
@@ -1500,7 +1501,9 @@ def stop_inheriting_column(
             )
     own = None
     if new is not None:
-        copied = _construct(top)
+        if copied_from is not None:
+            entry = _model_entry(yaml.compose(copied_from), base)
+        copied = _construct(_top_level_column(entry, column))
         own = {"name": new, **{k: v for k, v in copied.items() if k != "name"}}
 
     edits: list[tuple[int, int, str]] = []
@@ -1592,6 +1595,19 @@ def _model_entry(root: Any, base: str) -> Any:
             if _scalar_value(dict(_mapping(entry)).get("name")) == base:
                 return entry
     return None
+
+
+def _top_level_column(entry: Any, column: str) -> Any:
+    """The top-level ``columns:`` item named ``column``, or ``None``."""
+
+    return next(
+        (
+            node
+            for node in _sequence(dict(_mapping(entry)).get("columns"))
+            if _scalar_value(dict(_mapping(node)).get("name")) == column
+        ),
+        None,
+    )
 
 
 def _dash_indent(content: str, item: Any, where: str) -> int:

@@ -1028,12 +1028,20 @@ class _Builder:
                 f"split one {what} between versions: give each version its own "
                 f"{what}s, or change the column on every version, and re-run"
             )
-        for label in reached:
-            if self.new is not None:
+        copied_from = None
+        if self.new is not None:
+            for label in reached:
                 self._refuse_second_entry(f"{path}:{line}", found, label, others)
+            copied_from = self._with_related_fields_renamed(content)
+        for label in reached:
             try:
                 spans = stop_inheriting_column(
-                    content, found.owner, label, found.name, self.new
+                    content,
+                    found.owner,
+                    label,
+                    found.name,
+                    self.new,
+                    copied_from=copied_from,
                 )
             except RewriteError as exc:
                 raise PropagationRefusedError(str(exc)) from exc
@@ -1054,24 +1062,55 @@ class _Builder:
         self, where: str, found: Any, label: str, others: list[str]
     ) -> None:
         """Refuse a rename that would give version ``label`` a copy of the shared
-        entry beside an entry it already has under the old or the new name."""
+        entry beside an entry it already has under the old or the new name.
+
+        The new name is judged only where no other version takes the shared entry
+        as its own, which is where the entry would otherwise be renamed in place.
+        """
 
         model = self.index.versions[found.owner]
-        if label not in mv.column_versions(model.entry, found.name):
+        takers = mv.column_versions(model.entry, found.name)
+        if label not in takers:
             raise PropagationRefusedError(
                 f"{where}: '{label}' has its own entry for '{found.name}' and also "
                 f"runs the tests of the top-level one, which {', '.join(others)} "
-                "still uses. dex will not merge the two: exclude "
-                f"'{found.name}' from the columns '{label}' includes, write the "
+                "still uses. dex will not merge the two: take "
+                f"'{found.name}' out of the columns '{label}' includes, write the "
                 "tests it needs in its own entry, and re-run"
             )
+        if set(others) & set(takers):
+            return
         new = self._respelled(found.name).casefold()
         if any(name.casefold() == new for name in _declared_columns(model, label)):
             raise PropagationRefusedError(
                 f"{where}: '{label}' already declares a column '{self.new}' beside "
-                f"'{found.name}', so renaming one would declare it twice. Merge the "
-                "two entries by hand, then re-run"
+                f"'{found.name}', so renaming one would declare it twice. Take "
+                f"'{self.new}' out of the columns '{label}' includes or declares, "
+                "and re-run"
             )
+
+    def _with_related_fields_renamed(self, content: str) -> str:
+        """``content`` with the ``field:`` of each relationship test renamed where
+        the column it names is the one this rename changes, as it is in place."""
+
+        return splice(
+            content,
+            [
+                span
+                for name in yaml_names(content, self.index.versions)
+                if name.form == "yaml_test_column"
+                and name.relation is not None
+                and self._matches(name.name, name.kind)
+                and self._reaches(name)
+                and (span := self._replacement_span(name, content)) is not None
+            ],
+        )
+
+    def _reaches(self, name: Any) -> bool:
+        """Whether the whole of a YAML column occurrence is in the change's scope."""
+
+        scope = self._version_scope(name.versions)
+        return self._owned(name.owner) if scope is None else scope == "all"
 
     def _seed_file(self, path: str, content: str) -> None:
         """A seed's header row, and never a row below it.

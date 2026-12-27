@@ -882,7 +882,7 @@ class TestAVersionWithItsOwnEntry:
     @pytest.mark.parametrize("new", ["code2", None], ids=["rename", "remove"])
     @pytest.mark.parametrize("tests", ["", "        data_tests: []\n"])
     def test_an_entry_with_no_tests_is_changed_in_place(self, dim, tests, new):
-        """The issue's second criterion: v2 takes nothing from it."""
+        """The issue's second criterion: v2 runs nothing from it."""
 
         shared = "        description: shared\n" + tests
         before = _dim(shared=shared)
@@ -924,8 +924,13 @@ class TestAVersionWithItsOwnEntry:
         with pytest.raises(PropagationRefusedError) as exc:
             _rename(dim, "dim.v2.code", "code2")
 
-        assert "'dim.v2' has its own entry for 'code'" in str(exc.value)
-        assert "which dim.v1 still uses" in str(exc.value)
+        message = str(exc.value)
+        assert message.startswith(
+            "models/schema.yml:7: 'dim.v2' has its own entry for 'code'"
+        )
+        assert "which dim.v1 still uses" in message
+        assert "take 'code' out of the columns 'dim.v2' includes" in message
+        assert "write the tests it needs in its own entry" in message
 
     def test_what_that_refusal_asks_for_works(self, dim):
         own = OWN.replace(
@@ -947,6 +952,70 @@ class TestAVersionWithItsOwnEntry:
             _rename(dim, "dim.v1.code", "code2")
 
         assert "'dim.v1' already declares a column 'code2'" in str(exc.value)
+
+    def test_a_name_only_the_other_version_declares_is_not_refused(self, dim):
+        more = "      - name: code2\n        description: other\n"
+        versions = (
+            "      - v: 1\n        columns:\n"
+            "          - include: all\n            exclude: [code2]\n" + OWN
+        )
+        before = _dim(versions, more=more)
+        _write(dim / "models/schema.yml", before)
+
+        after = _entries(self._change(dim, "dim.v1.code", "code2"))
+
+        assert after["dim.v2"] == _entries(before)["dim.v2"]
+        assert after["dim.v1"]["code2"]["description"] == "shared"
+
+    def test_a_plainly_shared_entry_does_not_refuse_the_name(self, dim):
+        """v2 selects `code2`, which the top-level entry describes for it."""
+
+        more = "      - name: code2\n        description: other\n"
+        _write(
+            dim / "models/schema.yml",
+            _dim("      - v: 1\n      - v: 2\n", more=more),
+        )
+
+        after = _entries(self._change(dim, "dim.v1.code", "code2"))
+
+        assert after["dim.v1"]["code2"]["description"] == "shared"
+        assert after["dim.v2"]["code2"]["description"] == "other"
+
+    def test_the_copy_follows_the_column_a_relationship_test_reads(self, dim):
+        """v1's parent renames `code` with it, so the copy cannot name the old
+        column; a test on another parent keeps the name it has there."""
+
+        for name in ("stg", "other"):
+            _write(dim / f"models/{name}.sql", "select 1 as id, 2 as code\n")
+        _write(dim / "models/dim_v1.sql", "select id, code from {{ ref('stg') }}\n")
+        _write(dim / "models/dim_v2.sql", "select id, code from {{ ref('other') }}\n")
+        shared = "        data_tests:\n" + "".join(
+            f"          - relationships: {{to: ref('{parent}'), field: code}}\n"
+            for parent in ("stg", "other")
+        )
+        _write(dim / "models/schema.yml", _dim(shared=shared))
+
+        after = _entries(self._change(dim, "stg.code", "code2"))
+
+        renamed = [
+            {"relationships": {"to": "ref('stg')", "field": "code2"}},
+            {"relationships": {"to": "ref('other')", "field": "code"}},
+        ]
+        assert after["dim.v1"]["code2"]["data_tests"] == renamed
+        assert after["dim.v2"]["code"]["data_tests"] == renamed
+
+    def test_the_copy_follows_a_relationship_to_the_changed_version(self, dim):
+        shared = (
+            "        data_tests:\n"
+            "          - relationships: {to: \"ref('dim', v=1)\", field: code}\n"
+        )
+        _write(dim / "models/schema.yml", _dim(shared=shared))
+
+        after = _entries(self._change(dim, "dim.v1.code", "code2"))
+
+        renamed = [{"relationships": {"to": "ref('dim', v=1)", "field": "code2"}}]
+        assert after["dim.v1"]["code2"]["data_tests"] == renamed
+        assert after["dim.v2"]["code"]["data_tests"] == renamed
 
     def test_a_shared_test_that_names_the_column_is_refused(self, dim):
         shared = (
