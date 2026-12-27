@@ -294,6 +294,7 @@ def derive_schedule(
             path=path,
             now=settings.now,
             version_of=after.version_of,
+            package_models=after.package_models,
         )
     )
     # The job's next ticks and its per-day price (#1725).
@@ -455,6 +456,7 @@ class _Read:
     #: Every model node id the project defines, disabled, ephemeral and
     #: package models included: what an entry may name and still exist.
     known_models: frozenset[str] = frozenset()
+    package_models: frozenset[str] = frozenset()
     #: The version label an entry's model name builds once the plan lands
     #: (a versioned model's bare name, its default version), or ``None``.
     version_of: Callable[[str], str | None] = lambda _name: None
@@ -530,6 +532,11 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
         notes=notes,
         warnings=warnings,
         known_models=known_models,
+        package_models=frozenset(
+            name
+            for name in index.defined_nodes()
+            if (node := index.package_node_kind(name)) and node[0] == "model"
+        ),
         version_of=_version_of(files),
     )
 

@@ -1558,6 +1558,47 @@ entries:
     assert report["orphans"] == []
 
 
+@pytest.mark.parametrize("trigger", ["on_cron", "none", None])
+def test_credit_estimate_warns_only_for_scheduled_package_models(
+    tmp_path, monkeypatch, trigger
+):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {"orders": "select * from {{ ref('inbox', 'messages') }}\n"},
+        orchestration={"dagster_credit_price_usd": 0.5},
+    )
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+    )
+    (package / "models/messages.sql").write_text("select 1 as id", encoding="utf-8")
+    schedule = """version: 1
+entries:
+  - model: orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    if trigger:
+        schedule += f"  - model: messages\n    trigger: {trigger}\n"
+    if trigger == "on_cron":
+        schedule += '    cron: "0 5 * * *"\n    tz: UTC\n'
+    result = plan(root, _schedule_edit(schedule))
+    assert result.data()["orchestration"]["credits"] == {
+        "materializations_per_month": 30,
+        "estimated_cost": 15.0,
+    }
+    warnings = [w for w in result.warnings if "credit estimate is partial" in w]
+    if trigger == "on_cron":
+        (warning,) = warnings
+        assert "messages" in warning
+        assert "installed package" in warning
+    else:
+        assert not warnings
+
+
 def test_plan_counts_a_shared_downstream_model_once_and_ignores_checks(
     tmp_path, monkeypatch
 ):

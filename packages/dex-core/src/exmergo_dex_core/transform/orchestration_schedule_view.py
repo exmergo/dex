@@ -138,6 +138,7 @@ def complete(
     path: str,
     now: datetime,
     version_of: Callable[[str], str | None] = lambda _name: None,
+    package_models: frozenset[str] = frozenset(),
     hand_kept: set[tuple[str, str]] | None = None,
 ) -> list[str]:
     """Order ``report``'s rows, and add its orphans, its outside-window
@@ -169,6 +170,16 @@ def complete(
     divergences.extend(late)
     warnings.extend(said)
     if schedule is not None:
+        omitted = sorted(
+            entry.name
+            for entry in schedule.models()
+            if entry.trigger == "on_cron" and entry.name in package_models
+        )
+        if omitted:
+            warnings.append(
+                "Dagster+ credit estimate is partial: scheduled installed package "
+                "models excluded from the count and cost: " + ", ".join(omitted)
+            )
         price = engine.config.orchestration.dagster_credit_price_usd
         credits = estimate_credits(
             _materialization_jobs(graph, schedule, version_of),
@@ -299,6 +310,7 @@ def written_by_payload(
         path=path,
         now=settings.now,
         version_of=after.version_of,
+        package_models=after.package_models,
         hand_kept=hand_kept,
     )
     # Not derived over, so the file's job stands as written: one the settings
