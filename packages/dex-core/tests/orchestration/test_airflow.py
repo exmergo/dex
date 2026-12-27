@@ -133,8 +133,9 @@ def test_a_named_manifest_outlives_a_newer_one_for_another_target(tmp_path: Path
     assert _tasks(tmp_path, dbt, "deploy/manifest.json") == SCHEDULED
 
 
-def _built(root: Path, dbt: str) -> dict[str, list[str]]:
-    """The models dbt builds for each task, from the flags the task runs with."""
+def _built(root: Path, dbt: str) -> dict[tuple[str, str], list[str]]:
+    """The models dbt builds for each task, by its DAG's cron and its id, from the
+    flags the task runs with."""
 
     project = root / "dbt"
     ls = [dbt, "--quiet", "ls", "--profiles-dir", str(project), "--target", "prod"]
@@ -144,9 +145,11 @@ def _built(root: Path, dbt: str) -> dict[str, list[str]]:
         for task in dag.tasks:
             flags = task.add_global_flags()
             assert "--models" not in flags
-            selected[task.task_id] = flags[flags.index("--select") + 1]
+            key = (dag.timetable.expression, task.task_id)
+            assert key not in selected
+            selected[key] = flags[flags.index("--select") + 1]
     built = {}
-    for task_id, select in selected.items():
+    for key, select in selected.items():
         listed = subprocess.run(  # noqa: S603  (fixture dbt executable)
             [*ls, select],
             cwd=project,
@@ -154,7 +157,7 @@ def _built(root: Path, dbt: str) -> dict[str, list[str]]:
             capture_output=True,
             text=True,
         )
-        built[task_id] = sorted(listed.stdout.split())
+        built[key] = sorted(listed.stdout.split())
     return built
 
 
@@ -174,7 +177,7 @@ def test_versions_snapshots_and_ephemeral_models_keep_their_edges(
     dbt = dbt_executable()
     _repository(tmp_path, dbt)
     # `base` is also a folder: dbt reads the model's name, full or bare, as every
-    # model in it too.
+    # model in it too. dbt reads the brackets in a path as a file pattern.
     _write(
         tmp_path / "dbt",
         {
@@ -193,12 +196,12 @@ def test_versions_snapshots_and_ephemeral_models_keep_their_edges(
                 "{% endsnapshot %}\n"
             ),
             "models/from_history.sql": "select id from {{ ref('history') }}\n",
-            "models/buyers_v1.sql": "select id from {{ ref('base') }}\n",
-            "models/buyers_v2.sql": "select id from {{ ref('base') }}\n",
+            "models/buyers[1].sql": "select id from {{ ref('base') }}\n",
+            "models/sales[2]/buyers_v2.sql": "select id from {{ ref('base') }}\n",
             "models/buyers.yml": (
                 "version: 2\nmodels:\n  - name: buyers\n"
                 f"    latest_version: {latest}\n"
-                "    versions: [{v: 1}, {v: 2}]\n"
+                "    versions: [{v: 1, defined_in: 'buyers[1]'}, {v: 2}]\n"
             ),
         },
     )
@@ -231,9 +234,10 @@ def test_versions_snapshots_and_ephemeral_models_keep_their_edges(
     }
     # What a task runs is dbt's own selection, apart from which tasks there are.
     assert _built(tmp_path, dbt) == {
-        "models.base_run": ["base"],
-        "models.from_shape_run": ["from_shape"],
-        "models.from_history_run": ["from_history"],
-        "models.buyers_v1_run": ["buyers.v1"],
-        "models.buyers_v2_run": ["buyers.v2"],
+        ("0 5 * * *", "models.base_run"): ["base"],
+        ("0 5 * * *", "models.from_shape_run"): ["from_shape"],
+        ("0 5 * * *", "models.from_history_run"): ["from_history"],
+        ("0 5 * * *", f"models.buyers_v{latest}_run"): [f"buyers.v{latest}"],
+        ("30 6 * * *", "models.base_run"): ["base"],
+        ("30 6 * * *", f"models.buyers_v{other}_run"): [f"buyers.v{other}"],
     }

@@ -922,6 +922,19 @@ def test_a_versioned_model_is_pinned_by_its_file():
     assert exact_node_selector(node) == "package:p,fqn:p.marts.dim.v2,file:dim_v2.sql"
 
 
+def test_a_path_that_reads_as_a_file_pattern_is_matched_literally():
+    from exmergo_dex_core.transform.build import exact_node_selector
+
+    node = _node(
+        "model.p.dim.v2",
+        fqn=["p", "marts[1]", "dim", "v2"],
+        original_file_path="models/marts[1]/dim[2].sql",
+    )
+    assert exact_node_selector(node) == (
+        "package:p,fqn:p.marts[[]1].dim.v2,file:dim[[]2].sql"
+    )
+
+
 def test_an_empty_preselected_selection_runs_the_dbt_steps_on_nothing():
     built = _built(Path("p"), edited=("fct_new",))
     built.select_from({"model.p.a"}, _manifest("model.p.a"), None)
