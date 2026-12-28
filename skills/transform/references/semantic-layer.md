@@ -39,9 +39,11 @@ dbt 1.12 nests a semantic model under its model in `models:`, puts entities and
 dimensions on the columns, and drops `type_params`. Edit a file written that way
 as a whole file, with `semantic plan --edits-file`: `define` refuses the names it
 already holds. `--definitions-file` writes the older spelling only and refuses a
-definition nested under a model and one authored in the latest spec. To remove a
-nested definition, send the file without it to `transform plan --edits-file` as
-`schema_yml`: a semantic edit refuses a file left with no definition.
+definition nested under a model, one authored in the latest spec, and one that
+would start the older spelling in such a file. To remove a nested definition, send
+the file without it to `transform plan --edits-file` as `schema_yml`: a semantic
+edit refuses a file left with no definition. A file that already holds both
+spellings is edited as before, in its top-level blocks.
 
 ### Removing a definition
 

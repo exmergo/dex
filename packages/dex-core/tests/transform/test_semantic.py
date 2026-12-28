@@ -2305,6 +2305,43 @@ _OLDER_MODEL = (
 )
 
 
+@pytest.mark.parametrize("extra", [{}, {"path": _LATEST_PATH}], ids=["no path", "path"])
+@pytest.mark.parametrize("top_level", ["", _LATEST_DOUBLED.replace("doubled", "twice")])
+@pytest.mark.parametrize(
+    ("kind", "content"),
+    [("metric", _OLDER_METRIC), ("semantic_model", _OLDER_MODEL)],
+)
+def test_an_older_definition_is_refused_in_a_latest_spec_file(
+    dbt_project_dir: Path,
+    tmp_path: Path,
+    capsys,
+    kind: str,
+    content: str,
+    top_level: str,
+    extra: dict,
+):
+    """dbt parses a file in both spellings, so nothing after this would stop the
+    older block. With no path the file is picked for being the only one."""
+
+    _write_latest(dbt_project_dir, _LATEST_YAML + top_level)
+    rc, envelope = _plan_definitions(
+        tmp_path, capsys, [{"kind": kind, "content": content, **extra}], "older.json"
+    )
+    assert rc == 1, envelope
+    (error,) = envelope["errors"]
+    assert f"{_LATEST_PATH} is written in dbt's latest YAML spec" in error
+    assert "`semantic plan --edits-file`" in error
+
+    # The other way out it names.
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": kind, "content": content, "path": "models/staging/older.yml"}],
+        "elsewhere.json",
+    )
+    assert rc == 0, envelope
+
+
 def test_a_model_file_with_no_semantics_still_takes_an_older_definition(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):

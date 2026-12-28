@@ -124,6 +124,21 @@ def _latest_metrics(parsed: Any) -> _LatestMetrics:
     )
 
 
+def _only_latest_spec(parsed: Any) -> bool:
+    """Whether a document's semantic definitions are all in dbt's latest spec.
+
+    False for one that declares none, and for one that already holds both
+    spellings, which dbt reads.
+    """
+
+    if not isinstance(parsed, dict) or parsed.get("semantic_models"):
+        return False
+    written = parsed.get("metrics") or []
+    if not all(_is_latest_metric(entry) for entry in written):
+        return False
+    return bool(written or latest_spec_entries(parsed))
+
+
 def _check_latest_metrics(path: str, metrics: _LatestMetrics) -> None:
     """The two mistakes about where a latest-spec metric's parts go, each of
     which dbt's parse refuses. Everything else is that parse's to judge."""
@@ -976,7 +991,8 @@ def splice_definitions(
     so a splice that landed in the wrong place cannot reach the plan store.
 
     Writes the older spelling only. A definition nested under a model (dbt's
-    latest YAML spec) and one authored in that spec are each refused, naming the
+    latest YAML spec), one authored in that spec, and one that would put the
+    older spelling into a file written wholly in it are each refused, naming the
     whole-file edit that does write it.
 
     A new definition with no path goes to the one file that declares every
@@ -1079,6 +1095,7 @@ def splice_definitions(
         source = view.files.get(path)
         text = source.content if source is not None else ""
         applied = [d for target_path, d in targets if target_path == path]
+        _refuse_older_in_latest(path, text, applied)
         for definition in applied:
             text = (
                 _remove_entry(path, text, definition)
@@ -1114,6 +1131,29 @@ _WHOLE_FILE_EDIT = "a whole-file edit (`semantic plan --edits-file`)"
 _WHOLE_FILE_REMOVAL = (
     "a whole-file edit (`transform plan --edits-file`, as kind schema_yml)"
 )
+
+
+def _refuse_older_in_latest(
+    path: str, text: str, definitions: Sequence[DefinitionEdit]
+) -> None:
+    """Refuse to start the older spelling in a file written wholly in the latest.
+
+    dbt reads a file holding both, so nothing downstream would stop it. A file
+    that already holds both is edited as it always was.
+    """
+
+    authored = [d for d in definitions if d.op is not EditOp.DELETE]
+    try:
+        latest = _only_latest_spec(yaml.safe_load(text))
+    except yaml.YAMLError:
+        return  # `_reject_unspannable` says where it breaks
+    if authored and latest:
+        names = ", ".join(f"{d.kind} '{d.name}'" for d in authored)
+        raise EditValidationError(
+            f"{path} is written in dbt's latest YAML spec, and this editor would "
+            f"add {names} to it in the older spelling; write it there in the latest "
+            f"spec with {_WHOLE_FILE_EDIT}, or give it a path to another file"
+        )
 
 
 def _reject_unspannable(path: str, text: str) -> None:
