@@ -418,7 +418,8 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
             )
             # mkstemp creates the file owner-only; the written file keeps the
             # target's mode, or a new file's usual mode under the umask.
-            os.fchmod(handle, _mode_for(target))
+            if hasattr(os, "fchmod"):  # absent on Windows before Python 3.13
+                os.fchmod(handle, _mode_for(target))
             with os.fdopen(handle, "wb") as out:
                 out.write((edit.new_content or "").encode("utf-8"))
             temporaries.append((Path(name), target, edit))
