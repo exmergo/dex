@@ -651,6 +651,71 @@ def test_only_a_seed_the_build_selects_is_refreshed(
     )
 
 
+def test_a_failed_cold_seed_refresh_labels_artifacts_against_the_real_project(
+    dbt_project_dir: Path, tmp_path: Path
+):
+    # A --cold-deps build runs dbt in a copied project while its artifacts sit
+    # under the real project. A failed stale-seed refresh must publish the
+    # label relative to the dbt project, not just the copy's final directory
+    # name (#1674).
+    import importlib
+    import subprocess
+
+    build_module = importlib.import_module("exmergo_dex_core.transform.build")
+    cold = tmp_path / "cold"
+    shutil.copytree(dbt_project_dir, cold)
+    (cold / "seeds").mkdir(exist_ok=True)
+    (cold / "seeds" / "brand_terms.csv").write_text("term,property\nacme,web\n")
+    artifacts = dbt_project_dir / "target" / "cold"
+    artifacts.mkdir(parents=True)
+    uid = "seed.dex_test.brand_terms"
+    (artifacts / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    uid: {
+                        "name": "brand_terms",
+                        "resource_type": "seed",
+                        "fqn": ["dex_test", "brand_terms"],
+                        "relation_name": '"dev"."main"."brand_terms"',
+                        "original_file_path": "seeds/brand_terms.csv",
+                        "config": {"delimiter": ","},
+                    }
+                }
+            }
+        )
+    )
+    printed = {
+        "info": {"name": "PrintEvent"},
+        "data": {"msg": json.dumps({"unique_id": uid})},
+    }
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str]):
+        calls.append(argv)
+        if argv[1] == "ls":
+            return subprocess.CompletedProcess(argv, 0, json.dumps(printed), "")
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    summary, _cost = build_module.build(
+        cold,
+        target="dev",
+        confirmed=True,
+        runner=runner,
+        run_cwd=dbt_project_dir,
+        artifact_directory=artifacts,
+        relation_columns=lambda relations: {r: ["other"] for r in relations},
+    )
+    assert [argv[1] for argv in calls] == ["ls", "seed"]
+    assert summary["success"] is False
+    assert summary["full_refresh"] == {
+        "seeds": ["brand_terms"],
+        "success": False,
+    }
+    assert summary["artifact_directory"] == "target/cold"
+    assert summary["artifact_directory_relative_to"] == "dbt_project"
+
+
 def test_dbt_is_asked_even_when_the_last_manifest_shows_no_change(
     dbt_project_dir: Path,
 ):

@@ -89,11 +89,17 @@ class ArtifactProducer:
 _UNSAFE_PATH = re.compile(r"(^|[/\\])(\.env|credentials|secrets)([/\\]|$)", re.I)
 
 
-def sanitize_artifact_directory(path: Path | str, *, project_root: Path | str) -> str:
-    """Return a path label safe for public evidence.
+def artifact_directory_label(
+    path: Path | str, *, project_root: Path | str
+) -> tuple[str, str]:
+    """Return a publishable artifact path label and the base it is relative to.
 
-    Prefer a path relative to ``project_root``. Fall back to the final path
-    component. Refuse credential-like segments.
+    ``project_root`` is the dbt project directory (the directory that holds
+    ``dbt_project.yml``), not the repository root or the process working
+    directory. When the path sits under that directory, the label is relative
+    to it and the base is ``dbt_project``. When it does not, only the final
+    path component is published (the full path is withheld) and the base is
+    ``directory_name``. Refuse credential-like segments.
     """
 
     root = Path(project_root).resolve()
@@ -101,10 +107,23 @@ def sanitize_artifact_directory(path: Path | str, *, project_root: Path | str) -
     try:
         rel = raw.resolve().relative_to(root)
         label = rel.as_posix() or "target"
+        relative_to = "dbt_project"
     except ValueError:
         label = raw.name or "target"
+        relative_to = "directory_name"
     if _UNSAFE_PATH.search(label) or label.startswith(".."):
         raise ValueError("artifact directory label is not publishable")
+    return label, relative_to
+
+
+def sanitize_artifact_directory(path: Path | str, *, project_root: Path | str) -> str:
+    """Return a path label safe for public evidence.
+
+    See :func:`artifact_directory_label` for how the label and its base are
+    chosen. This wrapper returns only the label.
+    """
+
+    label, _relative_to = artifact_directory_label(path, project_root=project_root)
     return label
 
 

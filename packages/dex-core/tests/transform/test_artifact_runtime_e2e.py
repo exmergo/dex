@@ -251,6 +251,35 @@ def test_explicit_artifact_directory_is_passed_as_target_path(
     argv = seen["argv"]
     assert Path(argv[argv.index("--target-path") + 1]) == custom
     assert summary["artifact_directory"] == "ci-artifacts"
+    assert summary["artifact_directory_relative_to"] == "dbt_project"
+    assert summary["nodes"] == []
+
+
+def test_external_artifact_directory_is_labelled_by_directory_name(
+    dbt_project_dir: Path, tmp_path: Path
+):
+    """A target path outside the dbt project must not claim dbt_project (#1674)."""
+
+    external = tmp_path / "elsewhere" / "dbt-artifacts"
+    seen: dict[str, list[str]] = {}
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        seen["argv"] = list(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    summary, _cost = build(
+        dbt_project_dir,
+        target="dev",
+        confirmed=True,
+        runner=runner,
+        artifact_directory=external,
+    )
+
+    argv = seen["argv"]
+    assert Path(argv[argv.index("--target-path") + 1]) == external
+    assert summary["artifact_directory"] == "dbt-artifacts"
+    assert summary["artifact_directory_relative_to"] == "directory_name"
+    assert not (dbt_project_dir / "dbt-artifacts").exists()
     assert summary["nodes"] == []
 
 
