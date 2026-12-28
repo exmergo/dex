@@ -401,7 +401,16 @@ class DeclarationEdits:
             ]
             self._warn_model_meta(placed, profile.name, content)
         entry = self._staged.setdefault(placed.path, _Staged())
-        entry.spans.append((at, at, "".join(lines)))
+        chunk = "".join(lines)
+        # Multiple added columns land at the exact same anchor offset; coalesce
+        # them in insertion order because `splice()` applies equal-offset spans
+        # LIFO, which would otherwise reverse the YAML list relative to SQL.
+        for idx, (start, end, text) in enumerate(entry.spans):
+            if start == at and end == at:
+                entry.spans[idx] = (at, at, text + chunk)
+                break
+        else:
+            entry.spans.append((at, at, chunk))
         entry.columns.setdefault(placed.model, self._declared(content, placed.model))
         entry.columns[placed.model].append(profile.name)
         return None
