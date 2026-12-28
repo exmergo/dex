@@ -640,7 +640,9 @@ def unseparated(logs: Iterable[DeclaredRawLog]) -> dict[str, str]:
     sharing: dict[str, list[DeclaredRawLog]] = {}
     for log in logs:
         if log.raw_log is not None and log.raw_log.loads is not None:
-            sharing.setdefault(log.raw_log.loads.name.lower(), []).append(log)
+            # By the relation and not its name: two sources can name one table.
+            relation = log.loads_relation or log.raw_log.loads.name
+            sharing.setdefault(relation.lower(), []).append(log)
     out: dict[str, str] = {}
     for group in sharing.values():
         if len(group) < 2:

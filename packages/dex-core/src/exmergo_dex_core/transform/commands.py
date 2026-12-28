@@ -1246,25 +1246,33 @@ def _refuse_unseparated_raw_logs(view: Any, edits: list[PlanEdit]) -> None:
 
     import yaml
 
-    from ..raw_log import FIELD, check_separation, document_raw_logs
+    from ..dbt_project import yaml_source_relations
+    from ..raw_log import check_separation, document_raw_logs
     from . import declarations as declarations_mod
 
-    if not any(
-        edit.kind is EditKind.SCHEMA_YML and FIELD in (edit.new_content or "")
-        for edit in edits
-    ):
-        return
-    logs: dict[str, Any] = {}
+    documents: dict[str, dict[str, Any]] = {}
     for path, content in sorted(
         declarations_mod.post_change_files(view, edits).items()
     ):
-        if not path.endswith((".yml", ".yaml")) or FIELD not in content:
-            continue
-        with contextlib.suppress(yaml.YAMLError):
-            for log, _source, _table in document_raw_logs(
-                yaml.safe_load(content), path
-            ):
-                logs.setdefault(log.label, log)
+        if path.endswith((".yml", ".yaml")):
+            with contextlib.suppress(yaml.YAMLError):
+                parsed = yaml.safe_load(content)
+                if isinstance(parsed, dict):
+                    documents[path] = parsed
+    written = {edit.path for edit in edits if edit.kind is EditKind.SCHEMA_YML}
+    if not any(
+        True
+        for path in written & documents.keys()
+        for _log in document_raw_logs(documents[path], path)
+    ):
+        return
+    relations = yaml_source_relations(documents.values())
+    logs: dict[str, Any] = {}
+    for path, parsed in documents.items():
+        for log, _source, _table in document_raw_logs(parsed, path):
+            if log.raw_log is not None and log.raw_log.loads is not None:
+                log.loads_relation = relations.get(log.raw_log.loads.name)
+            logs.setdefault(log.label, log)
     check_separation(logs.values())
 
 

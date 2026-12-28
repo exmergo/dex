@@ -140,7 +140,9 @@ def test_one_load_deep_the_record_key_is_not_reported_as_the_grain(repo: Path, d
     [plain] = dex("explore", "profile", "orders")["datasets"]
     [declared] = dex("explore", "profile", "orders", "--use-project")["datasets"]
     assert plain["grain"] is not None
-    assert declared["grain"] != ["record_key"]
+    assert plain["grain"] == ["record_key"] and declared["grain"] is None
+    assert "nullable_grain_column" in {f["code"] for f in plain["findings"]}
+    assert "nullable_grain_column" not in {f["code"] for f in declared["findings"]}
 
 
 def test_nothing_is_cached_and_no_literal_is_shown(repo: Path, dex):

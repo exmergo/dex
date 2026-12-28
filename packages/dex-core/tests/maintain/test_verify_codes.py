@@ -1100,3 +1100,6 @@ def test_a_logs_staleness_runs_alone_and_the_caller_reads_what_it_billed(
     [settled] = _settlements(root)
     spend = engine.settled_spend()
     assert spend is not None and spend["bytes_billed"] == settled["billed_bytes"] > 0
+    # The next call has nothing to run, and does not answer with this one's bill.
+    assert engine.verify_codes([fresh], cadence=Cadence.MATERIALIZATION) == []
+    assert engine.settled_spend() is None

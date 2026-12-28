@@ -521,3 +521,33 @@ def test_verify_codes_judges_a_log_in_values_free_mode_and_keeps_its_spend(repo)
 
     both = engine.verify_codes([contract, fresh], cadence=Cadence.SCHEDULED)
     assert [entry.status.value for entry in both] == ["passed", "failed"]
+
+
+def test_a_key_with_any_part_missing_is_a_missing_key(tmp_path: Path):
+    log = _log("orders", key=["_dex_key", "_dex_op"])
+    result, _ = _verify(
+        tmp_path,
+        [log],
+        _run_row("orders", 1),
+        "insert into raw.orders values (null, 'upsert', '{}', now(), 'r', 1), "
+        "('k', null, '{}', now(), 'r', 2), ('k', 'upsert', '{}', now(), 'r', 3)",
+    )
+    assert result.records[0]["raw_log"]["null_keys"]["rows"] == 2
+    assert [f.data["null_key_rows"] for f in result.findings] == [1, 1]
+
+
+def test_each_log_runs_only_the_classes_asked_of_it(tmp_path: Path):
+    result, sent = _verify(
+        tmp_path,
+        [_log("orders"), _log("items")],
+        _run_row("items", 1),
+        classes_of={
+            "raw.orders": frozenset({rl.CONTRACT}),
+            "raw.items": frozenset({rl.FRESHNESS}),
+        },
+    )
+    assert [set(r) & set(rl.CLASSES) for r in result.records] == [
+        {rl.CONTRACT},
+        {rl.FRESHNESS},
+    ]
+    assert not any('"items"' in sql for sql in sent)

@@ -2266,7 +2266,11 @@ class ValuesFreeContract:
 
         [block] = [d["raw_log"] for d in profiled["datasets"]]
         assert block["latest_complete_load"]["status"] == "found", block
-        assert block == next(o["raw_log"] for o in mapped["objects"] if "raw_log" in o)
+        shown = next(o["raw_log"] for o in mapped["objects"] if "raw_log" in o)
+        # Each command read the clock for itself.
+        for found in (block, shown):
+            assert found["latest_complete_load"].pop("age_seconds") > 0
+        assert block == shown
         self.assert_no_sentinel(block)
         if mode is not ResultMode.VALUES_FREE:
             return

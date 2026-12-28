@@ -845,6 +845,7 @@ apart from `verify_claims`, whose claims are on models:
 ```python
 from exmergo_dex_core.verify_claims import Cadence, ClaimKind, raw_log_claims
 
+manifest = json.loads((artifacts / "manifest.json").read_text())
 claims = [c for c in raw_log_claims(manifest) if c.kind is ClaimKind.LOAD_FRESHNESS]
 engine = DexEngine.from_repo(".", result_mode="values_free", confirmed=True)
 entries = engine.verify_codes(claims, cadence=Cadence.SCHEDULED, artifacts=artifacts)

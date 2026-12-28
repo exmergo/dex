@@ -2432,6 +2432,7 @@ def verify(
                     # a model's claims never price the logs it happens to read.
                     by_reader=classes is None,
                     classes=raw_logs_mod.CLASSES if classes is None else classes,
+                    classes_of=classes_by_model,
                 )
                 logs.prepare(adapter, [o.identifier for o in live])
                 asks = _combined_scan_handshake(

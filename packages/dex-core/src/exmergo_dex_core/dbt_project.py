@@ -24,7 +24,7 @@ import bisect
 import json
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1726,12 +1726,12 @@ def definitions(
     return defs
 
 
-def _yaml_source_relations(view: DbtProjectView) -> dict[str, str]:
+def yaml_source_relations(documents: Iterable[dict[str, Any]]) -> dict[str, str]:
     """``source.table`` to the relation the YAML spells, one Jinja decides left
     out: its schema is not known before dbt renders it."""
 
     out: dict[str, str] = {}
-    for parsed, _path in sorted(yaml_documents(view), key=lambda d: d[1]):
+    for parsed in documents:
         for source in _list_of(parsed.get("sources")):
             if not isinstance(source, dict) or not isinstance(source.get("name"), str):
                 continue
@@ -1757,9 +1757,11 @@ def raw_logs_from_yaml(
     """The raw logs the schema YAML declares, the repository's current word. A
     relation is the manifest's where it resolved one."""
 
-    relations = {**_yaml_source_relations(view), **defs.source_relations}
+    documents = sorted(yaml_documents(view), key=lambda d: d[1])
+    written = yaml_source_relations(parsed for parsed, _path in documents)
+    relations = {**written, **defs.source_relations}
     found: dict[str, DeclaredRawLog] = {}
-    for parsed, path in sorted(yaml_documents(view), key=lambda d: d[1]):
+    for parsed, path in documents:
         for log, _source, _table in document_raw_logs(parsed, path):
             log.relation = relations.get(log.label)
             if log.raw_log is not None and log.raw_log.loads is not None:

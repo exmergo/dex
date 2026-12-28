@@ -247,7 +247,9 @@ def test_a_plan_refuses_a_bad_declaration_and_writes_nothing(project, capsys):
                 {
                     "path": "models/_sources.yml",
                     "kind": "schema_yml",
-                    "content": yaml.safe_dump(document),
+                    "content": document
+                    if isinstance(document, str)
+                    else yaml.safe_dump(document),
                 }
             ]
         }
@@ -269,6 +271,21 @@ def test_a_plan_refuses_a_bad_declaration_and_writes_nothing(project, capsys):
     shared = _document(_with(loads__match=None))
     shared["sources"] += _document(FULL, schema="z")["sources"]
     assert plan(shared)["data"]["reason_code"] == "loads_not_separated"
+
+    # Another name for the same table, under a key YAML spells with an escape.
+    aliased = _document(_with(loads__match=None, loads__relation="source('b', 'runs')"))
+    aliased["sources"] += [
+        *_document(FULL, schema="z")["sources"],
+        {"name": "b", "schema": "ledger", "tables": [{"name": "runs"}]},
+        {
+            "name": "shop_raw_ledger",
+            "schema": "ledger",
+            "tables": [{"name": "runs"}],
+        },
+    ]
+    spelled = yaml.safe_dump(aliased).replace("raw_log:", '"raw\\u005flog":')
+    assert "raw_log:" not in spelled
+    assert plan(spelled)["data"]["reason_code"] == "loads_not_separated"
 
     good = plan(_document(FULL))
     assert good["status"] == "ok", good
@@ -293,6 +310,10 @@ def test_claims_on_a_log_are_its_own_and_follow_what_it_declares():
     assert verify_claims(manifest(FULL)) == []
     assert (contract.kind, fresh.kind) == (ClaimKind.RAW_LOG, ClaimKind.LOAD_FRESHNESS)
     assert contract.model == "shop_raw.orders"
+
+    cased = raw_log_claims(manifest(_with(loads__complete={"event": "COMMITTED"})))
+    plain = raw_log_claims(manifest(_with(loads__complete={"event": "committed"})))
+    assert cased[1].claim != plain[1].claim
 
     looser = raw_log_claims(manifest(_with(freshness={"max_lag": "48h"})))
     assert looser[0].claim == contract.claim and looser[1].claim != fresh.claim

@@ -113,6 +113,9 @@ def test_a_record_that_starts_to_repeat_has_lost_no_key(repo):
 
     repo.sql("INSERT INTO customers SELECT * FROM customers WHERE id = 1")
     assert lost() == []
+    # One dex cannot read excuses nothing.
+    _declare(repo, "{kee: 1}")
+    assert "id" in lost()
     # The same data with nothing declared is the finding it always was.
     _declare(repo, "null")
     assert "id" in lost()

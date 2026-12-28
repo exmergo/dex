@@ -228,11 +228,18 @@ def raw_log_claims(manifest: Mapping[str, Any]) -> list[VerifyClaim]:
                         log.label,
                         kind.value,
                         [],
-                        {"check": CHECK, **_canonical(content)},
+                        # A digest, so a literal keeps its case: `OK` and `ok`
+                        # compare differently.
+                        {"check": CHECK, "declared": _exact_digest(content)},
                     ),
                 )
             )
     return out
+
+
+def _exact_digest(content: Mapping[str, Any]) -> str:
+    text = json.dumps(content, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _model_claims(

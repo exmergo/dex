@@ -399,7 +399,8 @@ class RawLogCheck:
 
     ``scope`` is the lowered names the command was given, or ``None`` for all: a
     log's own label, or, with ``by_reader``, a model that reads it. ``classes``
-    are the ones to run."""
+    are the ones to run, and ``classes_of`` narrows them for one log, by its lowered
+    label."""
 
     def __init__(
         self,
@@ -409,8 +410,10 @@ class RawLogCheck:
         scope: Iterable[str] | None = None,
         by_reader: bool = True,
         classes: Iterable[str] = CLASSES,
+        classes_of: Mapping[str, frozenset[str]] | None = None,
     ) -> None:
         self.classes = frozenset(classes) & frozenset(CLASSES)
+        self._classes_of = classes_of or {}
         self.read_by = read_by
         wanted = None if scope is None else {name.lower() for name in scope}
 
@@ -452,21 +455,24 @@ class RawLogCheck:
             }
             self._records[log.label] = record
             self.result.records.append(record)
+            wanted = self.classes & self._classes_of.get(
+                log.label.lower(), self.classes
+            )
             declared = log.raw_log
             if declared is None:
                 self.result.warnings.append(
                     f"the raw log declared on {log.label} was not checked: "
                     f"{log.problem}"
                 )
-                for name in sorted(self.classes):
+                for name in sorted(wanted):
                     self._unchecked(log, name, str(log.reason_code), str(log.problem))
                 continue
             record["declaration"] = declared.report()
-            if CONTRACT in self.classes:
+            if CONTRACT in wanted:
                 statement = self._contract(log, columns, dialect)
                 if statement is not None:
                     contracts.append(statement)
-            if FRESHNESS in self.classes and declared.freshness is not None:
+            if FRESHNESS in wanted and declared.freshness is not None:
                 record[FRESHNESS] = {
                     "max_lag": declared.freshness.max_lag,
                     "max_lag_seconds": declared.freshness.max_lag_seconds,
@@ -574,10 +580,17 @@ class RawLogCheck:
         if not counted:
             contract["null_keys"] = {"evidence": "not_null_constraint", "rows": 0}
             return None
-        parts = ["COUNT(*) AS dex_rows"] + [
-            f"COUNT(CASE WHEN {_quote(dialect, live[name.lower()][0])} IS NULL "
-            f"THEN 1 END) AS dex_null_{index}"
-            for index, name in enumerate(counted)
+        missing_in = [
+            f"{_quote(dialect, live[name.lower()][0])} IS NULL" for name in counted
+        ]
+        parts = [
+            "COUNT(*) AS dex_rows",
+            # A row lacks its key where any part of it is missing.
+            f"COUNT(CASE WHEN {' OR '.join(missing_in)} THEN 1 END) AS dex_null_any",
+            *(
+                f"COUNT(CASE WHEN {test} THEN 1 END) AS dex_null_{index}"
+                for index, test in enumerate(missing_in)
+            ),
         ]
         from ..guards.sql_guard import assert_select_only
 
@@ -656,8 +669,9 @@ class RawLogCheck:
             for index, name in enumerate(counted)
         }
         rows = int(row.get("dex_rows") or 0)
+        keyless = int(row.get("dex_null_any") or 0)
         contract["row_count"] = rows
-        contract["null_keys"] = {"evidence": "counted", "rows": max(nulls.values())}
+        contract["null_keys"] = {"evidence": "counted", "rows": keyless}
         for name, count in nulls.items():
             if not count:
                 continue

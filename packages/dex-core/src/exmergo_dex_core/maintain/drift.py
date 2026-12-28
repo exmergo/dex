@@ -1254,12 +1254,13 @@ class JoinCardinalityCheck(NamedTuple):
 def _raw_log_relations(
     definitions: ProjectDefinitions | None, live: list[str]
 ) -> frozenset[str]:
-    """The relations a source declares append-only raw logs (#2112)."""
+    """The relations a source declares append-only raw logs (#2112). One whose
+    declaration cannot be read says nothing yet, and is checked as any table is."""
 
     from .raw_logs import resolve
 
     logs = definitions.raw_logs if definitions is not None else []
-    found = (resolve(log.relation, live) for log in logs)
+    found = (resolve(log.relation, live) for log in logs if log.raw_log is not None)
     return frozenset(identifier for identifier in found if identifier is not None)
 
 

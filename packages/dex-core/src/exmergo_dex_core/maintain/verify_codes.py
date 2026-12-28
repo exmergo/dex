@@ -321,6 +321,9 @@ def verify_codes(
     from ..values_free import reduced_scope, require_allowed
     from .commands import verify
 
+    # A call that returns early billed nothing, and must not answer
+    # `engine.settled_spend()` with what the call before it did.
+    engine._last_spend = None
     chosen = [claim for claim in claims if claim.cadence is cadence]
     if not chosen:
         return []
@@ -385,8 +388,10 @@ def verify_codes(
         try:
             # Kept past the close, so a caller that bounds its own spend reads what
             # this call billed from `engine.settled_spend()` (#2112).
-            spend = engine.settled_spend()
-            engine.close()
+            try:
+                spend = engine.settled_spend()
+            finally:
+                engine.close()
             engine._last_spend = spend
         except Exception as exc:
             _LOG.warning(

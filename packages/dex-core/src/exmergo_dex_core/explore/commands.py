@@ -5209,8 +5209,12 @@ def _read_as_log(dataset: Dataset, declared: RawLog) -> None:
     if dataset.grain and not (
         {name.lower() for name in dataset.grain} & declared.positions()
     ):
-        # One load deep, every record is there once. That is not what a row is.
+        # One load deep, every record is there once. That is not what a row is, so
+        # what was found about that grain goes with it.
         dataset.grain = None
+        dataset.findings = [
+            found for found in dataset.findings if found.code != "nullable_grain_column"
+        ]
 
 
 def _apply_declarations(
