@@ -38,12 +38,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .drift_codes import DriftCode
+
 if TYPE_CHECKING:
     from .declared_facts import DeclaredFactsResult, Prepared, _Probe
     from .drift import DriftFinding
 
 #: The finding code both checks agree on.
-CODE = "freshness_exceeded"
+CODE = DriftCode.FRESHNESS_EXCEEDED.value
 
 #: Why a declared freshness was not measured, as a record's ``reason_code``.
 NOT_TEMPORAL = "not_temporal"
@@ -56,7 +58,7 @@ MAX_LAG = "max_lag"
 DEADLINE = "deadline"
 
 #: The finding a missed daily deadline raises (#1486).
-DEADLINE_CODE = "deadline_missed"
+DEADLINE_CODE = DriftCode.DEADLINE_MISSED.value
 
 #: Why a declared deadline had nothing to judge on this run.
 NOT_SCHEDULED = "not_scheduled"
@@ -745,7 +747,7 @@ def finding(
         data["reason"] = reason
     if not shown:
         data["lag_withheld"] = True
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="declaration",
         code=CODE,
         identifier=model,
@@ -804,7 +806,7 @@ def deadline_finding(
         "reason": reason,
         "rows": rows,
     }
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="declaration",
         code=DEADLINE_CODE,
         identifier=model,

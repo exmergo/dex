@@ -1026,6 +1026,60 @@ def test_the_estimate_names_the_fix_when_the_tail_dominates(tail_600):
     assert "GRANT OPERATE" not in advice
 
 
+def test_an_over_ceiling_refusal_names_the_tail_and_its_remedies(tail_600):
+    """#1672: a refusal whose estimate the idle tail sets says so, with the
+    remedies the cost ask and `connect test` give, and leaves the estimate and
+    the ceiling as they were."""
+
+    from exmergo_dex_core.command_args import billed_handshake
+
+    adapter = make_adapter(tail_600, ceiling=100.0)
+    work = adapter.query_estimate(
+        'SELECT COUNT(*) AS n FROM "SHOP"."PUBLIC"."CUSTOMERS"'
+    )
+    quoted = adapter.warehouse_uptime.quote()
+    with pytest.raises(OverCeilingError) as exc_info:
+        billed_handshake("maintain incidents", adapter, work)
+    message = str(exc_info.value)
+    assert message.startswith(
+        f"estimated cost {work + quoted} exceeds the ceiling 100.0"
+    )
+    assert "600-second AUTO_SUSPEND" in message
+    assert "AUTO_SUSPEND = 60" in message
+    assert "`dex config set snowflake.suspend_after_command true`" in message
+    # Unlike the cost ask, the refusal names the grant up front, as `connect
+    # test` does, and says the setting lowers no estimate until a run that
+    # paid the tail has suspended the warehouse.
+    assert "`GRANT OPERATE ON WAREHOUSE DEX_WH TO ROLE <dex role>`" in message
+    assert "lowers the estimate only after a command whose budget" in message
+    assert exc_info.value.cost.estimate == work + quoted
+    assert exc_info.value.cost.ceiling == 100.0
+
+
+def test_an_over_ceiling_refusal_with_a_breakdown_names_the_tail(tail_600):
+    from exmergo_dex_core.command_args import billed_handshake
+
+    adapter = make_adapter(tail_600, ceiling=100.0)
+    with pytest.raises(OverCeilingError) as exc_info:
+        billed_handshake("maintain incidents", adapter, 2.0, per_table={"probe": 2.0})
+    message = str(exc_info.value)
+    assert "own work is about 2 warehouse-seconds" in message
+    assert "GRANT OPERATE ON WAREHOUSE DEX_WH" in message
+
+
+def test_an_over_ceiling_refusal_the_work_sets_carries_no_tail_note(tail_600):
+    from exmergo_dex_core.command_args import billed_handshake
+
+    adapter = make_adapter(tail_600, ceiling=100.0)
+    with pytest.raises(OverCeilingError) as exc_info:
+        billed_handshake(
+            "maintain incidents", adapter, 5000.0, per_table={"probe": 5000.0}
+        )
+    message = str(exc_info.value)
+    assert "AUTO_SUSPEND" not in message
+    assert "GRANT OPERATE" not in message
+
+
 def _estimate_notes(adapter) -> list[str]:
     work = adapter.query_estimate(
         'SELECT COUNT(*) AS n FROM "SHOP"."PUBLIC"."CUSTOMERS"'

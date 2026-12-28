@@ -1120,6 +1120,22 @@ def is_no_results_query(sql: str | None) -> bool:
     return bool(sql) and _NO_RESULTS.fullmatch(str(sql)) is not None
 
 
+def reaches_history_test(manifest: Mapping[str, Any], test: Mapping[str, Any]) -> bool:
+    """Whether the test reaches one of the package's history tests (#1656).
+
+    The same set :func:`unchecked_tests` reads as ``history_unmeasured``: a
+    test that judges this run against what earlier runs stored in the
+    Elementary schema, so its pass says nothing about this run's rows.
+    ``data_freshness_sla`` and the other tests that read this run's rows are
+    not in :data:`HISTORY_TESTS`, so they do not reach it. A project's own
+    generic test that wraps one of the package's history tests reaches it
+    too, through :func:`_test_macros`.
+    """
+
+    depends = (test.get("depends_on") or {}).get("macros") or []
+    return bool(_test_macros(manifest, [str(m) for m in depends]) & HISTORY_TESTS)
+
+
 def unchecked_tests(
     manifest: Mapping[str, Any], runtime: ElementaryRuntime
 ) -> dict[str, UncheckedReason]:

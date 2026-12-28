@@ -1256,9 +1256,7 @@ def test_prior_model_naming_an_unprofiled_relation_reports_unprofiled_input(
         + "select p.product_id\n"
         + "from {{ source('raw', 'retired_products') }} p\n"
     )
-    (repo / "analytics" / PRODUCTS_PATH).write_text(
-        unprofiled_prior, encoding="utf-8"
-    )
+    (repo / "analytics" / PRODUCTS_PATH).write_text(unprofiled_prior, encoding="utf-8")
     found = _at(_plan(repo, warehouse, TEXT_REPAIR, capsys), "join")
     assert found["identity_reason_code"] == "unprofiled_input", found
     assert "prior identity set could not be read" in found["identity_reason"]

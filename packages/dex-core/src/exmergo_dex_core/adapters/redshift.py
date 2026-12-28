@@ -724,6 +724,17 @@ class RedshiftAdapter:
 
         return self._is_serverless()
 
+    @staticmethod
+    def metadata_probe_estimate(*, serverless: bool = False) -> float:
+        """A ``metadata`` probe's read of one relation's catalog entry (#1724),
+        in seconds, told without a connection: on Serverless a catalog query is
+        billed activity, at least the 60-second minimum each time, so a probe
+        every tick bills it every tick; on a provisioned cluster, whose
+        node-hours bill flat, nothing more, as :meth:`catalog_read_billed`
+        reads it."""
+
+        return _WAKE_MINIMUM_SECONDS if serverless else 0.0
+
     def _is_serverless(self) -> bool:
         return self.compute.get("kind") == "serverless"
 

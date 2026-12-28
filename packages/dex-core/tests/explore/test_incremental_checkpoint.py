@@ -63,6 +63,8 @@ def two_table_client():
             schema=[
                 bigquery.SchemaField("id", "INTEGER", mode="REQUIRED"),
                 bigquery.SchemaField("email", "STRING"),
+                # A reserved word, so a complete profile carries one measured note.
+                bigquery.SchemaField("order", "STRING"),
             ],
             num_rows=100,
             num_bytes=5_000,
@@ -216,6 +218,75 @@ def test_profile_mid_run_exhaustion_saves_partial_cache(
     cache = FilesystemStore(tmp_path).load_cache()
     assert cache is not None and len(cache.datasets) == 1
     assert cache.datasets[0].columns
+    assert cache.datasets[0].grain == ["id"]
+
+
+def _measured(root: Path) -> dict[str, dict]:
+    """What a scan alone decides about each cached dataset, by identifier."""
+
+    fields = {"candidate_keys", "grain", "key_evidence", "data_quality", "findings"}
+    cache = FilesystemStore(root).load_cache()
+    assert cache is not None
+    return {d.identifier: d.model_dump(include=fields) for d in cache.datasets}
+
+
+@pytest.mark.parametrize("use_project", [False, True])
+@pytest.mark.parametrize("subcommand", ["map", "relationships"])
+def test_a_rerun_after_exhaustion_caches_what_one_clean_run_does(
+    two_table_client, tmp_path, subcommand, use_project
+):
+    # The re-run reuses the checkpointed profile as a cache hit and does not
+    # measure it again, so the checkpoint has to carry the whole measurement.
+    clean, resumed = tmp_path / "clean", tmp_path / "resumed"
+    for root in (clean, resumed):
+        (root / "models").mkdir(parents=True)
+        (root / "dbt_project.yml").write_text("name: shop\nmodel-paths: [models]\n")
+        (root / "models" / "customers.sql").write_text("select 1 as id")
+        # The scan measures email as repeating, so this claim adds a note.
+        (root / "models" / "schema.yml").write_text(
+            "models:\n  - name: customers\n    columns:\n"
+            "      - name: email\n        data_tests: [unique]\n"
+        )
+    run = {"subcommand": subcommand, "use_project": use_project}
+    with pytest.MonkeyPatch.context() as patch:
+        _install(patch, two_table_client)
+        assert _dispatch(clean, **run).status.value == "ok"
+    expected = _measured(clean)
+    customers = "test-proj.shop.customers"
+    assert expected[customers]["grain"] == ["id"]
+    notes = expected[customers]["data_quality"]
+    assert sum("reserved words" in note for note in notes) == 1
+
+    with pytest.MonkeyPatch.context() as patch:
+        _install(patch, two_table_client)
+        _raise_on_nth_object(patch, 2)
+        assert _dispatch(resumed, **run).status.value == "error"
+    saved = _measured(resumed)
+    assert list(saved) == [customers]
+    if not use_project:  # a claim is not part of the checkpoint; the re-run adds it
+        assert saved == {customers: expected[customers]}
+
+    with pytest.MonkeyPatch.context() as patch:
+        _install(patch, two_table_client)
+        assert _dispatch(resumed, **run).status.value == "ok"
+    assert _measured(resumed) == expected
+
+
+def test_a_checkpointed_table_no_model_builds_keeps_its_note(
+    two_table_client, monkeypatch, tmp_path
+):
+    # The project builds `orders` and not `customers`, which is scanned first.
+    (tmp_path / "models").mkdir()
+    (tmp_path / "dbt_project.yml").write_text("name: shop\nmodel-paths: [models]\n")
+    (tmp_path / "models" / "orders.sql").write_text("select 1 as id")
+    _install(monkeypatch, two_table_client)
+    _raise_on_nth_object(monkeypatch, 2)
+
+    envelope = _dispatch(tmp_path, subcommand="map", use_project=True)
+
+    assert envelope.status.value == "error"
+    notes = _measured(tmp_path)["test-proj.shop.customers"]["data_quality"]
+    assert any("no dbt source declares this relation" in note for note in notes)
 
 
 # --- 2. first-object failure saves nothing -----------------------------------

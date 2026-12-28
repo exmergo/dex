@@ -158,6 +158,7 @@ _METHOD_NAMES = {
     ("maintain", "semantic"): "semantic_drift",
     ("transform", "init"): "init_project",
     ("transform", "export"): "export_plan",
+    ("transform", "graph-check"): "graph_check",
 }
 
 

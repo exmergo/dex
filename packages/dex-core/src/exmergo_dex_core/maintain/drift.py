@@ -29,7 +29,11 @@ from pydantic import BaseModel, Field
 from ..adapters.base import Adapter, ColumnMeta, TableProbe, distinct_combination_sql
 from ..cache import Dataset, Relationship, RelationshipKind, match_identifier
 from ..dbt_project import ProjectDefinitions
+from ..errors import RequestError
 from ..explore import relationships as rel_mod
+from ..values_free import withheld_type
+from . import finding_identity
+from .drift_codes import DriftCode
 from .snapshot import (
     DeclarationFingerprint,
     SemanticLayer,
@@ -100,10 +104,20 @@ class DriftFinding(BaseModel):
     ``exact`` is the honesty flag: False when the verdict rests on an
     approximate baseline (an unescalated distinct count, an estimated row
     count), so a wobble is never presented as a proof.
+
+    ``finding_id`` says which finding this is, the same on every run while the
+    divergence lasts (#2046). It is computed here unless the producer set it,
+    and a copy keeps it.
     """
+
+    @classmethod
+    def builtin(cls, *, code: str, **fields: Any) -> DriftFinding:
+        """Check producers while keeping stored and third-party codes readable."""
+        return cls(code=DriftCode(code).value, **fields)
 
     axis: str
     code: str
+    finding_id: str = ""
     identifier: str | None = None
     column: str | None = None
     severity: str = "medium"
@@ -112,6 +126,16 @@ class DriftFinding(BaseModel):
     data: dict = Field(default_factory=dict)
     impacted_models: list[str] = Field(default_factory=list)
     impacted_metrics: list[str] = Field(default_factory=list)
+
+    def model_post_init(self, _context: Any) -> None:
+        if not self.finding_id:
+            self.finding_id = finding_identity.finding_id(
+                axis=self.axis,
+                code=self.code,
+                identifier=self.identifier,
+                column=self.column,
+                data=self.data,
+            )
 
 
 class AxisResult(BaseModel):
@@ -149,7 +173,7 @@ def resolve_scope(names: list[str], identifiers: Iterable[str]) -> set[str]:
                 continue
             matches = match_identifier(name, known)
             if not matches:
-                raise ValueError(
+                raise RequestError(
                     f"no object named '{name}' in the snapshot or the warehouse"
                 )
             resolved.update(matches)
@@ -166,6 +190,14 @@ def _rename_similarity(old: str, new: str) -> float:
     elif old in new or new in old:
         score += 0.5
     return score
+
+
+def _same_type(old: str, new: str) -> bool:
+    """Whether two column types are one, where either may have been pinned with
+    the values it spells out replaced by a digest (#2047): a baseline taken in
+    values-free mode is then comparable from outside it."""
+
+    return old == new or withheld_type(old) == withheld_type(new)
 
 
 def schema_drift(
@@ -197,9 +229,9 @@ def schema_drift(
         return scope is None or identifier in scope
 
     findings.extend(
-        DriftFinding(
+        DriftFinding.builtin(
             axis="schema",
-            code="table_added",
+            code=DriftCode.TABLE_ADDED,
             identifier=identifier,
             severity="low",
             detail=f"{identifier} is new since the snapshot",
@@ -208,9 +240,9 @@ def schema_drift(
         if scoped(identifier) and not _built_by_project(identifier, built)
     )
     findings.extend(
-        DriftFinding(
+        DriftFinding.builtin(
             axis="schema",
-            code="table_dropped",
+            code=DriftCode.TABLE_DROPPED,
             identifier=identifier,
             severity="high",
             detail=f"{identifier} is in the snapshot but gone from the warehouse",
@@ -229,9 +261,9 @@ def schema_drift(
             table = identifier.rsplit(".", 1)[-1].lower()
             if table in baseline_backed and table not in current_backed:
                 findings.append(
-                    DriftFinding(
+                    DriftFinding.builtin(
                         axis="schema",
-                        code="orphan_relation",
+                        code=DriftCode.ORPHAN_RELATION,
                         identifier=identifier,
                         severity="medium",
                         detail=(
@@ -259,9 +291,9 @@ def schema_drift(
         added = sorted(new_cols.keys() - old_cols.keys())
         dropped = sorted(old_cols.keys() - new_cols.keys())
         findings.extend(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="schema",
-                code="column_added",
+                code=DriftCode.COLUMN_ADDED,
                 identifier=identifier,
                 column=name,
                 severity="low",
@@ -271,9 +303,9 @@ def schema_drift(
             for name in added
         )
         findings.extend(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="schema",
-                code="column_dropped",
+                code=DriftCode.COLUMN_DROPPED,
                 identifier=identifier,
                 column=name,
                 severity="high",
@@ -292,7 +324,7 @@ def schema_drift(
             same_type = [
                 came
                 for came in added
-                if old_cols[gone].data_type == new_cols[came].data_type
+                if _same_type(old_cols[gone].data_type, new_cols[came].data_type)
             ]
             if not same_type:
                 continue
@@ -320,9 +352,9 @@ def schema_drift(
                 )
                 data = {"renamed_from": gone, "renamed_to": best}
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="schema",
-                    code="possible_rename",
+                    code=DriftCode.POSSIBLE_RENAME,
                     identifier=identifier,
                     column=best,
                     severity="low",
@@ -332,11 +364,11 @@ def schema_drift(
             )
         for name in sorted(old_cols.keys() & new_cols.keys()):
             old, new = old_cols[name], new_cols[name]
-            if old.data_type != new.data_type:
+            if not _same_type(old.data_type, new.data_type):
                 findings.append(
-                    DriftFinding(
+                    DriftFinding.builtin(
                         axis="schema",
-                        code="column_retyped",
+                        code=DriftCode.COLUMN_RETYPED,
                         identifier=identifier,
                         column=name,
                         severity="high",
@@ -352,9 +384,9 @@ def schema_drift(
                 )
             elif old.nullable != new.nullable:
                 findings.append(
-                    DriftFinding(
+                    DriftFinding.builtin(
                         axis="schema",
-                        code="nullability_changed",
+                        code=DriftCode.NULLABILITY_CHANGED,
                         identifier=identifier,
                         column=name,
                         severity="medium",
@@ -396,9 +428,9 @@ def schema_drift(
                 continue
             if not match_identifier(source.table, current_identifiers):
                 findings.append(
-                    DriftFinding(
+                    DriftFinding.builtin(
                         axis="schema",
-                        code="dangling_source",
+                        code=DriftCode.DANGLING_SOURCE,
                         identifier=f"{source.source_name}.{source.table}",
                         severity="high",
                         detail=(
@@ -447,9 +479,9 @@ def transform_drift(
     cur_models = set(current_transform.models)
 
     findings.extend(
-        DriftFinding(
+        DriftFinding.builtin(
             axis="schema",
-            code="model_added",
+            code=DriftCode.MODEL_ADDED,
             identifier=name,
             severity="low",
             detail=f"model '{name}' is new since the baseline",
@@ -457,9 +489,9 @@ def transform_drift(
         for name in sorted(cur_models - base_models)
     )
     findings.extend(
-        DriftFinding(
+        DriftFinding.builtin(
             axis="schema",
-            code="model_removed",
+            code=DriftCode.MODEL_REMOVED,
             identifier=name,
             severity="low",
             detail=f"model '{name}' was removed since the baseline",
@@ -475,9 +507,9 @@ def transform_drift(
         cur_hash = current_transform.files.get(cur_path)
         if base_hash is not None and cur_hash is not None and base_hash != cur_hash:
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="schema",
-                    code="model_changed",
+                    code=DriftCode.MODEL_CHANGED,
                     identifier=name,
                     severity="low",
                     detail=f"model '{name}' changed since the baseline",
@@ -500,10 +532,16 @@ _DECLARATION_WEIGHT = {
     "additivity": "high",
     "unit": "high",
     "aggregation": "high",
+    # Which text counts as a date: DD/MM and MM/DD read one value two ways (#2052).
+    "date_format": "high",
     # How old the newest row may be: a looser lag silences an alert (#1460).
     "freshness": "high",
     # Whether a gap is a failure, and at which grain and key (#1461).
     "continuity": "high",
+    # Whether a value ahead of the clock is a failure, and by how much (#2053).
+    "not_future": "high",
+    # Which window one run builds, and from which day (#1738).
+    "partitions": "high",
     "description": "low",
 }
 
@@ -723,7 +761,7 @@ def _compare_declarations(
         """Record one finding on ``model`` (or one of its columns), tagged."""
 
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="semantic",
                 code=code,
                 identifier=model,
@@ -752,7 +790,7 @@ def _compare_declarations(
     for model in sorted(cur.keys() - base.keys()):
         declared = cur[model]
         finding(
-            "declaration_added",
+            DriftCode.DECLARATION_ADDED.value,
             model,
             None,
             "low",
@@ -769,7 +807,7 @@ def _compare_declarations(
         column_fields = {f for fields in declared.columns.values() for f in fields}
         still_built = model in present
         finding(
-            "declaration_removed",
+            DriftCode.DECLARATION_REMOVED.value,
             model,
             None,
             removed_severity(set(declared.fields) | column_fields),
@@ -796,7 +834,7 @@ def _compare_declarations(
                 continue
             if was is None and now is not None:
                 finding(
-                    "declaration_added",
+                    DriftCode.DECLARATION_ADDED.value,
                     model,
                     column,
                     "low",
@@ -807,7 +845,7 @@ def _compare_declarations(
                 continue
             if now is None and was is not None:
                 finding(
-                    "declaration_removed",
+                    DriftCode.DECLARATION_REMOVED.value,
                     model,
                     column,
                     removed_severity(was),
@@ -830,7 +868,7 @@ def _compare_declarations(
                     change, severity = "changed", _declaration_weight(field)
                     verb = "changed its declared"
                 finding(
-                    "declaration_changed",
+                    DriftCode.DECLARATION_CHANGED.value,
                     model,
                     column,
                     severity,
@@ -1018,9 +1056,9 @@ def volume_drift(
             data["byte_size_before"] = old_ds.byte_size
             data["byte_size_after"] = new_ds.byte_size
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="volume",
-                code="row_count_changed",
+                code=DriftCode.ROW_COUNT_CHANGED,
                 identifier=identifier,
                 severity=severity,
                 detail=detail,
@@ -1163,6 +1201,16 @@ class JoinCardinalityCheck(NamedTuple):
     #: The semantic vendor whose join this is, so the finding says whose
     #: claim the data contradicts (#1293).
     declared_by: str | None = None
+    #: The relations at the join's two ends, where each resolves to one, so a
+    #: stored finding names both and a later run that leaves one out (#1613)
+    #: can drop it, as it drops the baseline's joins.
+    from_dataset: str | None = None
+    to_dataset: str | None = None
+    #: The relations an end matches where it matches more than one, recorded
+    #: instead of guessing one, so a stored finding is still dropped when any
+    #: of them is left out, as the planner skips the join then.
+    from_candidates: tuple[str, ...] = ()
+    to_candidates: tuple[str, ...] = ()
 
 
 def grain_plan(
@@ -1171,6 +1219,7 @@ def grain_plan(
     scope: set[str] | None = None,
     definitions: ProjectDefinitions | None = None,
     semantic: SemanticLayer | None = None,
+    excluded: frozenset[str] = frozenset(),
 ) -> GrainPlan:
     """Survey the grain scans from free metadata, measured and declared.
 
@@ -1191,6 +1240,13 @@ def grain_plan(
     re-verifies those for a layer that is not the transformation project), and
     every join whose declared arity makes one side a key. A layer that captured
     neither (dbt's, whose keys arrive through ``definitions``) adds nothing.
+
+    ``excluded`` is the lowered identifiers a drift command left out (the
+    Elementary package's relations, #1613). The measured passes never see them,
+    since the caller takes them out of ``snap``; a declaration or a semantic
+    join that resolves to one is planned for none of them either, so nothing is
+    priced or scanned there. They still resolve against the full listing, so a
+    declaration naming one is not reported as matching no warehouse object.
     """
 
     described: dict[str, tuple[set[str], int | None]] = {}
@@ -1211,6 +1267,8 @@ def grain_plan(
     _fold_semantic_keys(
         declared_by_identifier, notes, semantic, sorted(current), scope, origins
     )
+    for identifier in [i for i in declared_by_identifier if i.lower() in excluded]:
+        del declared_by_identifier[identifier]
     # A count of None is unknown (no free row count on this connector), not
     # zero: the check is planned, and the scan that runs it supplies the count.
     key_checks: list[tuple[Dataset, list[str], int | None]] = []
@@ -1345,6 +1403,7 @@ def grain_plan(
         describe,
         {_join_key(baseline): (baseline, live) for baseline, live in fanout_pairs},
         notes,
+        excluded,
     )
     joins = [
         rel
@@ -1379,7 +1438,7 @@ def grain_plan(
             null_checks.append((dataset, col_metas, meta.row_count))
 
     cardinality_checks = _join_cardinality_checks(
-        semantic, sorted(current), scope, describe, notes
+        semantic, sorted(current), scope, describe, notes, excluded
     )
     if (
         cardinality_checks
@@ -1548,6 +1607,7 @@ def _join_cardinality_checks(
     scope: set[str] | None,
     describe,
     notes: list[str],
+    excluded: frozenset[str] = frozenset(),
 ) -> list[JoinCardinalityCheck]:
     """The key each declared join's arity implies, as checks to run.
 
@@ -1566,6 +1626,22 @@ def _join_cardinality_checks(
         if rel.cardinality is None:
             unchecked.append(rel.name)
             continue
+        # A join either end of which the caller left out (#1613) is skipped
+        # whole, as the baseline's joins are, before either side is described.
+        ends = [
+            _matched_identifier(models[name], known) if name in models else []
+            for name in (rel.model, rel.to_model)
+        ]
+        if excluded and any(
+            identifier.lower() in excluded for matches in ends for identifier in matches
+        ):
+            continue
+        from_dataset, to_dataset = (
+            matches[0] if len(matches) == 1 else None for matches in ends
+        )
+        from_candidates, to_candidates = (
+            tuple(sorted(matches)) if len(matches) > 1 else () for matches in ends
+        )
         sides: list[tuple[str, list[str]]] = []
         if rel.cardinality in ("many_to_one", "one_to_one"):
             sides.append((rel.to_model, [to for _frm, to in rel.column_pairs]))
@@ -1589,6 +1665,8 @@ def _join_cardinality_checks(
             identifier = matches[0]
             if scope is not None and identifier not in scope:
                 continue
+            if identifier.lower() in excluded:
+                continue  # left out by the caller (#1613): not even described
             live_columns, row_count = describe(identifier)
             missing = [c for c in columns if c not in live_columns]
             if missing:
@@ -1611,6 +1689,10 @@ def _join_cardinality_checks(
                     columns=columns,
                     row_count=row_count,
                     declared_by=semantic.vendor,
+                    from_dataset=from_dataset,
+                    to_dataset=to_dataset,
+                    from_candidates=from_candidates,
+                    to_candidates=to_candidates,
                 )
             )
     if unchecked:
@@ -1731,6 +1813,7 @@ def _declared_join_checks(
     describe,
     paired: dict[tuple, tuple[Relationship, Relationship]],
     notes: list[str],
+    excluded: frozenset[str] = frozenset(),
 ) -> list[DeclaredJoinCheck]:
     """The declared joins to hold to an absolute bound (#1095): those the
     baseline holds no measurement of, and those whose measurement already
@@ -1758,10 +1841,16 @@ def _declared_join_checks(
         key = _join_key(rel)
         if scope is not None and not {rel.from_dataset, rel.to_dataset} & scope:
             continue
+        if {rel.from_dataset.lower(), rel.to_dataset.lower()} & excluded:
+            continue  # left out by the caller (#1613): not even described
         if key in paired:
             before_rel, fanout_live = paired[key]
             before = before_rel.orphan_fraction
             if before is not None and before >= _DECLARED_JOIN_ORPHANS_THRESHOLD:
+                # The warehouse's spelling, as an unmeasured join is given below,
+                # so re-pinning the baseline does not rename the join.
+                rel.from_columns = list(fanout_live.from_columns)
+                rel.to_columns = list(fanout_live.to_columns)
                 checks.append(DeclaredJoinCheck(rel, "measured", before, fanout_live))
             continue
         # Matched without regard to case and rewritten to the warehouse's own
@@ -2423,9 +2512,9 @@ def grain_drift(
                 + ("is still unique" if grain_holds else "is no longer unique either")
             )
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="grain",
-                    code="key_lost_uniqueness",
+                    code=DriftCode.KEY_LOST_UNIQUENESS,
                     identifier=dataset.identifier,
                     column=key,
                     severity=severity,
@@ -2482,9 +2571,9 @@ def grain_drift(
             severity, floor_data, floor_note = _grain_severity(row_count, min_rows)
             joins = _joins_on(plan, dataset.identifier, combo)
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="grain",
-                    code="key_lost_uniqueness",
+                    code=DriftCode.KEY_LOST_UNIQUENESS,
                     identifier=dataset.identifier,
                     column=members,
                     severity=severity,
@@ -2548,9 +2637,9 @@ def grain_drift(
                 for c in claims[1:]
             ]
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="grain",
-                    code="declared_grain_not_unique",
+                    code=DriftCode.DECLARED_GRAIN_NOT_UNIQUE,
                     identifier=dataset.identifier,
                     column=members,
                     severity=severity,
@@ -2625,9 +2714,9 @@ def grain_drift(
         other = check.model if check.side_model == check.to_model else check.to_model
         severity, floor_data, floor_note = _grain_severity(row_count, min_rows)
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="grain",
-                code="join_cardinality_exceeded",
+                code=DriftCode.JOIN_CARDINALITY_EXCEEDED,
                 identifier=check.identifier,
                 column=members,
                 severity=severity,
@@ -2654,6 +2743,16 @@ def grain_drift(
                     "columns": list(check.columns),
                     "distinct_count": count,
                     "row_count": row_count,
+                    **{
+                        key: value
+                        for key, value in (
+                            ("from_dataset", check.from_dataset),
+                            ("to_dataset", check.to_dataset),
+                            ("from_candidates", list(check.from_candidates)),
+                            ("to_candidates", list(check.to_candidates)),
+                        )
+                        if value
+                    },
                     **floor_data,
                 },
             )
@@ -2668,9 +2767,9 @@ def grain_drift(
         if after is None or after <= before:
             continue
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="grain",
-                code="join_orphans_increased",
+                code=DriftCode.JOIN_ORPHANS_INCREASED,
                 identifier=current_rel.from_dataset,
                 column=current_rel.from_columns[0],
                 severity="high" if after >= 0.2 else "medium",
@@ -2682,7 +2781,9 @@ def grain_drift(
                 data={
                     "orphan_fraction_before": before,
                     "orphan_fraction_after": after,
+                    "from_columns": list(current_rel.from_columns),
                     "to_dataset": current_rel.to_dataset,
+                    "to_columns": list(current_rel.to_columns),
                 },
             )
         )
@@ -2690,9 +2791,9 @@ def grain_drift(
     aggregate_columns = getattr(adapter, "column_aggregates", None)
 
     def no_rows(dataset: Dataset) -> DriftFinding:
-        return DriftFinding(
+        return DriftFinding.builtin(
             axis="grain",
-            code="no_rows",
+            code=DriftCode.NO_ROWS,
             identifier=dataset.identifier,
             severity="low",
             detail=(
@@ -2758,9 +2859,13 @@ def grain_drift(
             if fully_null and joins:
                 finding_data["joins"] = joins
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="grain",
-                    code=("fully_null_column" if fully_null else "mostly_null_column"),
+                    code=(
+                        DriftCode.FULLY_NULL_COLUMN.value
+                        if fully_null
+                        else DriftCode.MOSTLY_NULL_COLUMN.value
+                    ),
                     identifier=dataset.identifier,
                     column=aggregate.name,
                     severity=(
@@ -2847,9 +2952,9 @@ def _declared_join_findings(
                 "declaration has not held since it was pinned"
             )
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="grain",
-                code="declared_join_orphans",
+                code=DriftCode.DECLARED_JOIN_ORPHANS,
                 identifier=rel.from_dataset,
                 column=rel.from_columns[0],
                 severity=(
@@ -2958,9 +3063,9 @@ def semantic_free_drift(
 
     for kind, name in sorted(cur_defs.keys() - base_defs.keys()):
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="semantic",
-                code="definition_added",
+                code=DriftCode.DEFINITION_ADDED,
                 severity="low",
                 detail=f"{kind.replace('_', ' ')} '{name}' is new since the baseline",
                 data={"kind": kind, "name": name},
@@ -2968,9 +3073,9 @@ def semantic_free_drift(
         )
     for kind, name in sorted(base_defs.keys() - cur_defs.keys()):
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="semantic",
-                code="definition_removed",
+                code=DriftCode.DEFINITION_REMOVED,
                 severity="low",
                 detail=f"{kind.replace('_', ' ')} '{name}' was removed since baseline",
                 data={"kind": kind, "name": name},
@@ -2983,9 +3088,9 @@ def semantic_free_drift(
             kind, name = key
             if kind == "compiled_only":
                 findings.append(
-                    DriftFinding(
+                    DriftFinding.builtin(
                         axis="semantic",
-                        code="compiled_only_changed",
+                        code=DriftCode.COMPILED_ONLY_CHANGED,
                         severity="medium",
                         detail=(
                             f"compiled-only definition '{name}' changed since "
@@ -3027,9 +3132,9 @@ def semantic_free_drift(
             else:
                 impacted_metrics = []
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="semantic",
-                    code="definition_changed",
+                    code=DriftCode.DEFINITION_CHANGED,
                     identifier=identifier,
                     severity="low",
                     detail=(
@@ -3059,9 +3164,9 @@ def semantic_free_drift(
             and sm.model_ref not in model_names
         ):
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="semantic",
-                    code="dangling_reference",
+                    code=DriftCode.DANGLING_REFERENCE,
                     severity="high",
                     detail=(
                         f"semantic model '{sm.name}' references model "
@@ -3097,9 +3202,9 @@ def semantic_free_drift(
                     else {m for m, c in sm.measures.items() if c == column}
                 )
                 findings.append(
-                    DriftFinding(
+                    DriftFinding.builtin(
                         axis="semantic",
-                        code="dangling_reference",
+                        code=DriftCode.DANGLING_REFERENCE,
                         identifier=matches[0],
                         column=column,
                         severity="high",
@@ -3120,9 +3225,9 @@ def semantic_free_drift(
             if not missing:
                 continue
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="semantic",
-                    code="dangling_reference",
+                    code=DriftCode.DANGLING_REFERENCE,
                     identifier=matches[0],
                     severity="high",
                     detail=(
@@ -3143,9 +3248,9 @@ def semantic_free_drift(
             if left is None or right is None:
                 missing_side = rel.model if left is None else rel.to_model
                 findings.append(
-                    DriftFinding(
+                    DriftFinding.builtin(
                         axis="semantic",
-                        code="broken_relationship",
+                        code=DriftCode.BROKEN_RELATIONSHIP,
                         severity="high",
                         detail=(
                             f"relationship '{rel.name}' names '{missing_side}', "
@@ -3172,9 +3277,9 @@ def semantic_free_drift(
             ]
             if broken:
                 findings.append(
-                    DriftFinding(
+                    DriftFinding.builtin(
                         axis="semantic",
-                        code="broken_relationship",
+                        code=DriftCode.BROKEN_RELATIONSHIP,
                         identifier=left_matches[0],
                         severity="high",
                         detail=(
@@ -3193,9 +3298,9 @@ def semantic_free_drift(
 
     for metric in current.metrics:
         findings.extend(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="semantic",
-                code="dangling_reference",
+                code=DriftCode.DANGLING_REFERENCE,
                 severity="high",
                 detail=(
                     f"metric '{metric.name}' references measure "
@@ -3210,9 +3315,9 @@ def semantic_free_drift(
         # A create_metric measure is addressable as a metric, so measures count
         # as valid metric references here.
         findings.extend(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="semantic",
-                code="dangling_reference",
+                code=DriftCode.DANGLING_REFERENCE,
                 severity="high",
                 detail=(
                     f"metric '{metric.name}' references metric "
@@ -3249,9 +3354,9 @@ def _provenance_change(
 
     vendor = differs("vendor")
     if vendor is not None:
-        return DriftFinding(
+        return DriftFinding.builtin(
             axis="semantic",
-            code="semantic_vendor_changed",
+            code=DriftCode.SEMANTIC_VENDOR_CHANGED,
             severity="medium",
             detail=(
                 f"the baseline's semantic layer was read as {vendor[0]} and the "
@@ -3277,9 +3382,9 @@ def _provenance_change(
     for field, (before, after) in changes.items():
         data[f"{field}_before"] = before
         data[f"{field}_after"] = after
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="semantic",
-        code="semantic_format_changed",
+        code=DriftCode.SEMANTIC_FORMAT_CHANGED,
         severity="medium",
         detail=(
             f"the {current.vendor or 'semantic'} layer was fingerprinted under a "
@@ -3307,9 +3412,9 @@ def _definition_version_changes(
     if not before or not after:
         return []
     return [
-        DriftFinding(
+        DriftFinding.builtin(
             axis="semantic",
-            code="semantic_format_changed",
+            code=DriftCode.SEMANTIC_FORMAT_CHANGED,
             severity="medium",
             detail=(
                 f"{path} declares {current.vendor or 'semantic'} format version "
@@ -3494,9 +3599,9 @@ def cardinality_drift(
             direction = "widened" if after > check.baseline_distinct else "narrowed"
             sm = models_by_name.get(check.semantic_model)
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="semantic",
-                    code="dimension_cardinality_changed",
+                    code=DriftCode.DIMENSION_CARDINALITY_CHANGED,
                     identifier=identifier,
                     column=check.column,
                     severity="medium",
@@ -3566,10 +3671,13 @@ def annotate_impacts(findings: list[DriftFinding], snap: Snapshot) -> None:
 
 def rank_findings(findings: list[DriftFinding]) -> list[DriftFinding]:
     """Blast-radius order: severity first, then how much of the project a
-    finding touches, then a stable name order so reports diff cleanly."""
+    finding touches, then a stable name order so reports diff cleanly.
+
+    Every report passes through here, so this is also where no two of its
+    findings are left sharing a ``finding_id`` (#2046)."""
 
     return sorted(
-        findings,
+        finding_identity.distinct(findings),
         key=lambda f: (
             _SEVERITY_ORDER.get(f.severity, len(_SEVERITY_ORDER)),
             -(len(f.impacted_models) + len(f.impacted_metrics)),

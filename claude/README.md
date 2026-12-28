@@ -136,11 +136,23 @@ repository-level Dex configuration, and onboarding documentation. The dbt projec
 declares the [Elementary](https://github.com/elementary-data/elementary) package,
 disabled on the dev target, so `dex transform deps` (or the first build) fetches it
 from the dbt package hub; `--no-elementary` leaves it out. Reruns preserve
-authored files. The lower-level `dex demo` command creates the warehouse and config
+authored files.
+
+For the complete Dagster tour, start in a fresh directory.
+
+```bash
+uv tool install "exmergo-dex-core[duckdb,dagster]"
+dex demo
+```
+
+The lower-level `dex demo` command creates the warehouse and config
 with a smaller dbt project under `demo_project/` and the seeded history of its builds in Elementary's
 tables, in which one test starts failing, so `dex maintain incidents` and
 `dex maintain diagnose` have an incident to read, and a small semantic layer, one
-semantic model of which is keyed on the failing column. The data comes from a pinned seed.
+semantic model of which is keyed on the failing column. Beside it, under
+`demo_project/orchestration/`, a Dagster project runs that dbt project with the
+schedule its declarations give. The install above includes Dagster, and the
+demo prints the `dg dev` command that starts it, with no network. The data comes from a pinned seed.
 
 `explore map` maps all 7 tables, infers 5 joins, flags 6 columns as personal data,
 and reports 6 data-quality findings. Every command answers with one JSON envelope.
@@ -252,6 +264,7 @@ baseline needed.
 | <img src="https://www.exmergo.com/connectors/redshift.png" width="20" height="20" alt=""> [**Amazon Redshift**](https://docs.exmergo.com/dex/connectors/redshift) | Cloud warehouse, Serverless-first | ❌ | `redshift` | Compute-seconds, with RPU-hours | The AWS credential chain or `REDSHIFT_*` env |
 | <img src="https://www.exmergo.com/connectors/postgresql.png" width="20" height="20" alt=""> [**Postgres**](https://docs.exmergo.com/dex/connectors/postgres) | Operational database | ✅ | `postgres` | Database-seconds | `pg_service.conf`, `DATABASE_URL`, `PG*` env, or a dbt profile<br>Also works with <img src="https://raw.githubusercontent.com/exmergo/dex/main/assets/supabase-logo.png" width="20" height="20" alt=""> [Supabase](https://supabase.com/), <img src="https://raw.githubusercontent.com/exmergo/dex/main/assets/neon-logo.png" width="20" height="20" alt=""> [Neon](https://neon.com/), and [more managed Postgres platforms](https://github.com/exmergo/dex/blob/main/references/postgres.md#managed-postgres-platforms) |
 | <img src="https://www.exmergo.com/connectors/duckdb.png" width="20" height="20" alt=""> [**DuckDB**](https://docs.exmergo.com/dex/connectors/duckdb) | Embedded analytical | ✅ | `duckdb` | Free and local | None, just a file path |
+| <img src="https://raw.githubusercontent.com/exmergo/dex/main/assets/motherduck-logo.png" width="20" height="20" alt=""> [**MotherDuck**](https://docs.exmergo.com/dex/connectors/motherduck) | Hosted DuckDB | ❌ | `motherduck` | Compute-seconds, by instance size | `MOTHERDUCK_TOKEN` in the environment, or a dbt profile (a read/write token for dbt builds) |
 | <img src="https://www.exmergo.com/connectors/clickhouse.png" width="20" height="20" alt=""> [**ClickHouse**](https://docs.exmergo.com/dex/connectors/clickhouse) | Analytical database | ✅ | `clickhouse` | Compute-seconds on Cloud, database-seconds self-hosted | `CLICKHOUSE_URL`, `CLICKHOUSE_*` env, or a dbt profile |
 | <img src="https://www.exmergo.com/connectors/trino.png" width="20" height="20" alt=""> [**Trino**](https://docs.exmergo.com/dex/connectors/trino) | Federated query engine | ✅ | `trino` | Cluster-seconds| `TRINO_URL`, `TRINO_*` env, or a dbt profile<br>Also works with: <img src="https://raw.githubusercontent.com/exmergo/dex/main/assets/mysql-logo.png" width="20" height="20" alt=""> MySQL, <img src="https://raw.githubusercontent.com/exmergo/dex/main/assets/sqlserver-logo.png" width="20" height="20" alt=""> SQL Server, <img src="https://raw.githubusercontent.com/exmergo/dex/main/assets/mongodb-logo.png" width="20" height="20" alt=""> MongoDB, and [more databases through Trino catalogs](https://github.com/exmergo/dex/blob/main/references/trino.md#databases-through-configured-catalogs)  |
 
@@ -261,7 +274,7 @@ recorded in a local ledger ([cost controls](https://docs.exmergo.com/dex/guardra
 Self-hosted databases bill no dollars and are still gated, because an unbounded
 scan on a production Postgres primary is a real cost too.
 
-**Coming next:** MotherDuck, Starburst Galaxy, Microsoft Fabric.
+**Coming next:** Starburst Galaxy, Microsoft Fabric.
 
 ## Semantic layers
 
@@ -342,6 +355,37 @@ incidents, shipments that landed after the run read them and a key the loader
 delivered twice, and diagnosis names the cause of each.
 
 [Dex Telemetry](https://github.com/exmergo/dex/blob/main/references/dex-telemetry.md) · [incidents](https://github.com/exmergo/dex/blob/main/references/incidents.md) · [the film](https://www.youtube.com/watch?v=RBcf9eyZlaU)
+
+## Dex Orchestration
+
+**Ship analytics to production, at the speed of agents.** You and your agents
+can now orchestrate your analytics pipelines: self-hosted, open-source, with
+assets managed on your data platform of choice.
+
+You don't know if something really works until the rubber hits the road. Dex
+Orchestration lets your agent take your analytics and ship them as pipelines to
+prod, on [Dagster](https://github.com/dagster-io/dagster):
+
+- **Say when the data has to be ready.** Declare a deadline such as "ready by
+  07:00" on the model. Dex works out the schedule and builds the tests, in the
+  same plan as the model.
+- **Dry-run it on dev.** `transform build` runs the plan through Dagster on a
+  dev target. Once you approve and deploy it, Dagster runs it in production,
+  and a failing check blocks what depends on it.
+- **Fix what drifts.** When a check fails or a deadline is at risk, Dex reads
+  the run history and proposes the fix as a plan. Nothing changes until you
+  approve it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/exmergo/dex/main/assets/readme/orchestration-dark.png" />
+  <img width="760" height="340" alt="Dex Orchestration: the Emperor declares what must be true of guild_manifest (ready for the Guild by 07:00, runs when spice lands, bad spice should never ship), Dex derives the schedule (when: by 05:00 at the latest, when spice lands; after: spice_landings, then spice_refined; owner: the Guild's data ops; checks: a failing check blocks all downstream updates), and one plan is reviewed once: priced and built on dev, approved, in production today" src="https://raw.githubusercontent.com/exmergo/dex/main/assets/readme/orchestration-light.png" />
+</picture>
+
+The image is an illustrated workflow on synthetic data. Add Dagster to your dbt
+project with `dex transform init --orchestrator dagster`, or try it offline with
+`dex demo`, which prints the `dg dev` command that starts it.
+
+[Dex Orchestration](https://github.com/exmergo/dex/blob/main/references/orchestration.md) · [the film](https://www.youtube.com/watch?v=BGFkTtQWSy8)
 
 ## See it on a real project
 
@@ -426,11 +470,11 @@ data values:
 | File | Commit? | Can it contain data values? |
 | --- | --- | --- |
 | `.dex/config.yml` | Yes | No: connector targets, `pii_overrides` (column names, not values), budgets and limits. Credentials live in environment variables or dbt profiles, never in this file. |
-| `.dex/snapshot.json` | Like a lockfile, where its values may be public; otherwise take a metadata-only baseline or keep it out | Yes: when snapshotted from a cache it pins the cache's datasets wholesale, including each non-PII column's capped value domain and min/max. A metadata-only baseline (no cache) carries schema and volume only. PII-flagged columns never carry value domains. |
+| `.dex/snapshot.json` | Like a lockfile. Where its values may not be public, pin it with `maintain snapshot --values-free` | Yes: when snapshotted from a cache it pins the cache's datasets wholesale, including each non-PII column's capped value domain and min/max. Pinned with `--values-free` it holds names, types, counts and hashes only. A metadata-only baseline (no cache) carries schema and volume only. PII-flagged columns never carry value domains. |
 | `.dex/cache.json` | Only if values may be public | Yes: column profiles with capped value domains (actual values with counts). Never for PII-flagged columns. |
 | `.dex/plans/*.json` | Optional, as an audit trail | No data values: the proposed contents of project files. |
 | `.dex/queries.jsonl` | Optional, as a ledger | SQL text, which may hold literals. |
-| `.dex/drift.json` | No: regenerate with `maintain check` | Aggregates only: counts, names and schema metadata in drift findings. |
+| `.dex/drift.json` | No: regenerate with `maintain check` | Aggregates only: counts, names and schema metadata in drift findings. A column type is one of them, so outside values-free mode an enum's labels are too. |
 
 For a repo that must not publish data values, ignore the rest:
 

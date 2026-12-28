@@ -257,6 +257,28 @@ describes this run. See the
 
 </Accordion>
 
+## Schedule a model with Dagster
+
+When a model has to be ready by a time, say so, and let Dex derive the schedule:
+
+```text
+Use Dex to make sure stg_orders is ready by 7 every morning, Rome time. Show me
+the schedule the plan derives and what observing its sources costs each day.
+```
+
+The agent records a freshness deadline on the model's time column and plans it.
+With `orchestration.vendor: dagster` in `.dex/config.yml`, the plan derives the
+orchestration project's `dex_schedule.yml` from that declaration, prices the
+source probes production will run, and loads the Dagster code location before
+the plan is stored. An entry someone edited by hand stays as they wrote it.
+`dex transform build --target dev --for-plan PLAN_ID` then materializes the plan
+through Dagster on the dev target. Dex never starts a production run.
+
+`dex transform init --orchestrator dagster` writes the Dagster project beside an
+existing dbt project, and `dex demo` writes one you can run with `dg dev`. See
+[orchestration](/dex/reference/orchestration) for the derivation, the schedule
+file and the runtime boundary.
+
 ## Keep it correct
 
 Once the change is verified, [establish a maintenance baseline](/dex/guides/maintain).

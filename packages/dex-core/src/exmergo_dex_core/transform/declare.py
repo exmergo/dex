@@ -359,6 +359,21 @@ def propose(
                     "evidence": "declared facts; declarations.render_tests",
                 },
             }
+        retired = [
+            {k: row[k] for k in ("test", "column", "claim", "replaced_by", "reason")}
+            for row in generated
+            if row["status"] == "retired"
+        ]
+        if retired:
+            # Not a measured fact: the generated tests the declared facts no
+            # longer give, each replaced by the one they give now (#1551).
+            fields = {
+                **fields,
+                "retired_tests": {
+                    "value": retired,
+                    "evidence": "declared facts; declarations.render_tests",
+                },
+            }
         watched = [
             {k: row[k] for k in ("test", "column", "arguments", "field")}
             for row in monitor_rows
@@ -496,7 +511,8 @@ def _owes_generated_tests(
 ) -> bool:
     """Whether the model's declared facts imply a generated test its YAML does
     not list yet, with ``render_tests`` turning it on (#1449): a model declared
-    before the switch was on, which has no fact left to propose."""
+    before the switch was on, which has no fact left to propose. Or one it lists
+    that they no longer give and dex can retire (#1551)."""
 
     if render_tests is False or render_tests == []:
         return False
@@ -520,7 +536,9 @@ def _owes_generated_tests(
         )
     except (RewriteError, DeclarationError):
         return False
-    if any(row["status"] == "added" for row in generated):
+    # A superseded test dex can retire is owed too (#1551): a model whose lag
+    # changed before retirement existed still runs the old test beside the new.
+    if any(row["status"] in ("added", "retired") for row in generated):
         return True
     # What other models' references imply about this one (#1457): a parent
     # declared before the switch was on owes the test on its referenced key.

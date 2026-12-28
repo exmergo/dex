@@ -25,7 +25,14 @@ import yaml  # type: ignore[import-untyped]
 
 from ..adapters.project import PlacingProject
 from ..cache import ColumnProfile
-from ..dbt_project import DbtProjectView, node_name, path_family, yaml_documents
+from ..dbt_project import (
+    DbtProjectView,
+    model_file,
+    node_name,
+    path_family,
+    yaml_documents,
+)
+from ..errors import RequestError
 from ..guards.pii_meta import CONTAINS_PII, entry_meta, says_pii, stamp_lines
 from ..transform.plans import EditKind, PlanEdit
 from ..transform.rewrite import (
@@ -144,6 +151,8 @@ class DeclarationEdits:
         self._placement = placement
         self._staged: dict[str, _Staged] = {}
         self.warnings: list[str] = []
+        #: Files whose staged change could not be written, as `edits` last found.
+        self.refused: set[str] = set()
 
     # --- resolution ----------------------------------------------------------
 
@@ -179,7 +188,7 @@ class DeclarationEdits:
         # Checked before the placed file is trusted: a format that places by
         # content answers with the first file declaring the model, so a second
         # declaration would otherwise go unseen and one of the two be edited.
-        elsewhere = self._declaring(model)
+        elsewhere = self.declared_in(model)
         if len(elsewhere) > 1:
             return Declined(
                 path,
@@ -225,6 +234,17 @@ class DeclarationEdits:
         if len(named) != 1:
             return Declined(path, f"{path} declares no model named '{model}'")
         return Placed(path, model, built)
+
+    def built_path(self, table: str) -> str | None:
+        """The file of the model the project builds as ``table``, or ``None``."""
+
+        model = self._built_model(table)
+        if model is None or self._view is None:
+            return None
+        try:
+            return model_file(self._view, model)
+        except RequestError:
+            return None
 
     def _built_model(self, table: str) -> str | None:
         """The model the project builds as ``table``, or ``None``.
@@ -276,7 +296,7 @@ class DeclarationEdits:
             return None
         return model
 
-    def _declaring(self, model: str) -> list[str]:
+    def declared_in(self, model: str) -> list[str]:
         """Every YAML file in the view with a ``models:`` entry named ``model``."""
 
         if self._view is None:
@@ -437,13 +457,15 @@ class DeclarationEdits:
         *,
         add: tuple[str, ...] = (),
         remove: tuple[str, ...] = (),
-    ) -> str | None:
+    ) -> str | Covered | None:
         """Accumulate what ``column``'s test list should end up saying.
 
         Every contributor mutates one wanted list rather than computing its own
         span, which is what makes a nullability edit and a `unique` test on the
         same column unable to overlap: one span is computed for the list, once,
         when the edits are folded.
+
+        :class:`Covered` when the list already says it and nothing is staged on it.
         """
 
         content = self.content_for(placed.path)
@@ -460,6 +482,13 @@ class DeclarationEdits:
                 f"{placed.path} declares no column '{column}' under a model named "
                 f"'{placed.model}'"
             )
+        staged = self._staged.get(placed.path)
+        if (
+            (staged is None or (placed.model, column) not in staged.tests)
+            and all(name in current.values for name in add)
+            and not any(name in current.values for name in remove)
+        ):
+            return Covered(f"{placed.path} already declares this for '{column}'")
         entry = self._staged.setdefault(placed.path, _Staged())
         wanted = entry.tests.setdefault((placed.model, column), list(current.values))
         for name in add:
@@ -482,6 +511,7 @@ class DeclarationEdits:
         """
 
         built: list[PlanEdit] = []
+        self.refused.clear()
         for path, staged in sorted(self._staged.items()):
             base = staged.whole
             if base is None:
@@ -498,6 +528,7 @@ class DeclarationEdits:
                     "was proposed for that file; make the change by hand or with "
                     "`transform plan`"
                 )
+                self.refused.add(path)
                 continue
             # Only a splice needs proving. A whole-file replacement is content dex
             # generated for a file dex owns, and it is not YAML in the first place
@@ -509,6 +540,7 @@ class DeclarationEdits:
                     f"intended ({detail}), so nothing was proposed for that file; "
                     "make the change by hand or with `transform plan`"
                 )
+                self.refused.add(path)
                 continue
             original = (
                 self._view.files[path].content

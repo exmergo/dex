@@ -141,6 +141,10 @@ class PortablePlan(BaseModel):
     retirement: dict[str, Any] | None = None
     #: The toggle contract (#1113), absent from a plan that has none.
     toggle: dict[str, Any] | None = None
+    #: The schedule derivation the plan records (#1825), absent from a plan
+    #: that derived none: the reference the next plan reads once a checkout
+    #: with a plan store applies the document.
+    orchestration: dict[str, Any] | None = None
 
     def __getitem__(self, key: str) -> Any:
         if key in type(self).model_fields:
@@ -191,6 +195,10 @@ def _canonical(plan: PortablePlan) -> str:
         payload["retirement"] = plan.retirement
     if plan.toggle is not None:
         payload["toggle"] = plan.toggle
+    # The reference the next plan splices against: a changed record would
+    # read a generated entry as a hand edit, or a hand edit as generated.
+    if plan.orchestration is not None:
+        payload["orchestration"] = plan.orchestration
     return json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
@@ -273,6 +281,7 @@ def plan_document(
         edits=edits,
         retirement=stored.retirement,
         toggle=stored.toggle,
+        orchestration=stored.orchestration,
     )
     plan.digest = plan_digest(plan)
     return plan
@@ -350,6 +359,7 @@ def apply_document(
     confirmed: bool = False,
     project_dir: str | None = None,
     semantic_layer: SemanticEditTarget | None = None,
+    orchestration: Any = None,
 ) -> tuple[PortablePlan, ApplyResult]:
     """Apply a plan document in this checkout. Verifies before it writes.
 
@@ -371,7 +381,7 @@ def apply_document(
     """
 
     from ..dbt_project import load, write_edits
-    from .plans import assert_kind_placement
+    from .plans import assert_kind_placement, refuse_orchestration_in_dbt_paths
 
     plan = verify_plan_document(document, expect_digest=expect_digest)
     # A document exported on Windows before `project_dir` was recorded with
@@ -381,6 +391,16 @@ def apply_document(
     project = Path(repo_root) / (project_dir or plan.project_dir).replace("\\", "/")
     edits: list[Edit] = [edit.as_edit() for edit in plan.edits]
 
+    if plan.edit_target == "orchestration" or any(
+        edit.kind is EditKind.ORCHESTRATION_EJECT for edit in plan.edits
+    ):
+        # An eject's surface is the files the stored plan named under the
+        # orchestration project the planning checkout read (#1751); a plan
+        # document carries no orchestration target to re-check them against.
+        raise PlanDocumentError(
+            "this plan ejects an orchestration project; apply it with `dex "
+            "transform apply <plan-id>` in the checkout that made it"
+        )
     if plan.edit_target == "semantic":
         if semantic_layer is None:
             raise PlanDocumentError(
@@ -397,11 +417,27 @@ def apply_document(
             f"no dbt project at '{project}': this plan was authored against "
             f"'{plan.project_dir}' and this checkout does not have it"
         )
-    view = load(project)
+    # The source files alone: no placement or overlap check reads the compiled
+    # manifest, so a corrupt one refuses nothing here.
+    view = load(project, read_manifest=False)
     from ..dbt_project import path_family
+    from .orchestration_edits import dbt_conflicts, write_with_orchestration
 
+    # An orchestration file is held to this checkout's dbt paths, which it may
+    # not overlap, rather than placed by them (#1721).
+    refuse_orchestration_in_dbt_paths(edits, edits, orchestration, project, view)
     for portable in plan.edits:
+        if portable.kind is EditKind.ORCHESTRATION_YML:
+            # Contained by this checkout's orchestration surface instead, as
+            # the writer re-checks it; never placed by dbt's path families.
+            continue
         assert_kind_placement(
             portable.as_edit(), path_family(project, portable.path, view), view
         )
-    return plan, write_edits(edits, project, confirmed=confirmed)
+    return plan, write_with_orchestration(
+        edits,
+        orchestration,
+        confirmed=confirmed,
+        write_rest=lambda rest: write_edits(rest, project, confirmed=confirmed),
+        rest_conflicts=lambda rest: dbt_conflicts(rest, project),
+    )

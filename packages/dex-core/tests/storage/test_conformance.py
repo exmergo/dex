@@ -67,6 +67,9 @@ class DocumentStore:
     have it at all.
     """
 
+    # No spend lock (the gate warns that the ceiling is advisory), and it says so.
+    lock_scope = "none"
+
     _registry: ClassVar[dict[str, dict[str, object]]] = {}
 
     def __init__(self, tenant: str):
@@ -199,6 +202,8 @@ class ExploreOnlyStore:
     the ``ExploreStore`` protocol alone, which is what a host that only explores
     would actually write.
     """
+
+    lock_scope = "none"
 
     _registry: ClassVar[dict[str, dict[str, object]]] = {}
 
@@ -682,3 +687,78 @@ def test_transform_refuses_an_explore_only_store_by_naming_the_tier(tmp_path: Pa
     assert "explore tier" in message
     assert "list_plans" in message
     assert "ExploreStore" in message
+
+
+# --- the lock-scope declaration (#1727) ---------------------------------------
+#
+# Each a pair: a store built to break the claim, which the suite must fail, and
+# one built to hold it, which it must pass. Driven by hand, as the meta-tests
+# above are, so the failure message is asserted and not just the failure.
+
+
+def _check_lock_scope(store, expected=None):
+    contract = ExploreStoreContract()
+    contract.expected_lock_scope = expected
+    contract.test_the_store_declares_its_lock_scope(store)
+
+
+def test_a_store_declaring_no_lock_scope_fails_the_suite():
+    class Undeclared(ExploreOnlyStore):
+        lock_scope = None
+
+    with pytest.raises(AssertionError) as failure:
+        _check_lock_scope(Undeclared("silent"))
+    assert "declares no lock_scope" in str(failure.value)
+
+
+def test_a_store_declaring_a_scope_its_lock_backs_passes_the_suite():
+    class Locked(ExploreOnlyStore):
+        lock_scope = "process"
+
+        def __init__(self, tenant: str):
+            super().__init__(tenant)
+            self._lock = threading.RLock()
+
+        def spend_lock(self, *, timeout: float = 30.0):
+            return self._lock
+
+    _check_lock_scope(Locked("held"), expected="process")
+    _check_lock_scope(ExploreOnlyStore("lockless"), expected="none")
+
+
+def test_a_reach_claimed_with_no_lock_behind_it_fails_the_suite():
+    class Overclaiming(ExploreOnlyStore):
+        lock_scope = "host"
+
+    with pytest.raises(AssertionError) as failure:
+        _check_lock_scope(Overclaiming("claims"))
+    assert "nothing backs the claim" in str(failure.value)
+
+
+def test_a_lock_declared_as_reaching_nothing_fails_the_suite():
+    from contextlib import nullcontext
+
+    class Understated(ExploreOnlyStore):
+        lock_scope = "none"
+
+        def spend_lock(self, *, timeout: float = 30.0):
+            return nullcontext()
+
+    with pytest.raises(AssertionError) as failure:
+        _check_lock_scope(Understated("modest"))
+    assert "declare how far the lock reaches" in str(failure.value)
+
+
+def test_a_scope_that_is_not_one_fails_and_names_the_ones_that_are():
+    class Misspelled(ExploreOnlyStore):
+        lock_scope = "cluster"
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _check_lock_scope(Misspelled("typo"))
+    assert "none, process, host, shared" in str(failure.value)
+
+
+def test_the_expected_scope_is_held_when_a_suite_names_one():
+    with pytest.raises(AssertionError) as failure:
+        _check_lock_scope(ExploreOnlyStore("lockless"), expected="host")
+    assert "this suite expects host" in str(failure.value)

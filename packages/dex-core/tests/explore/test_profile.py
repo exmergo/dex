@@ -184,6 +184,92 @@ def test_snowflake_fixed_type_reads_as_numeric():
     assert is_numeric_type("FIXED") is True
 
 
+@pytest.mark.parametrize(
+    "data_type",
+    [
+        "ARRAY<INT64>",
+        "INTEGER[]",
+        "STRUCT<x INT64>",
+        "MAP<STRING, INT64>",
+        "ARRAY<STRING>",
+        "DECIMAL(10,2)[]",
+        "NUMERIC(10,2)[]",
+        "INTEGER[3]",
+        "int4range",
+        "numrange",
+        "tstzrange",
+        "row(x integer)",
+        "Tuple(Int64, Int64)",
+        "Array(Int64)",
+        "Nullable(Array(Int64))",
+    ],
+)
+def test_composite_types_do_not_read_as_numeric(data_type):
+    """A list, struct, map, range, row, or tuple spelling is not a scalar
+    numeric type, even when an element spelling carries a numeric hint: the
+    hint match must not see through the container, nor through a
+    ``Nullable(...)`` or ``LowCardinality(...)`` wrapper around one."""
+
+    from exmergo_dex_core.explore.profile import is_numeric_type
+
+    assert is_numeric_type(data_type) is False
+
+
+@pytest.mark.parametrize(
+    "data_type",
+    ["DECIMAL(10,2)", "DOUBLE PRECISION", "INT64", "Nullable(Int64)"],
+)
+def test_scalar_numeric_spellings_still_read_as_numeric(data_type):
+    """Parameters, multi-word spellings, and a ``Nullable(...)`` wrapper
+    around a scalar are still numeric: only the container is rejected,
+    never the scalar underneath it."""
+
+    from exmergo_dex_core.explore.profile import is_numeric_type
+
+    assert is_numeric_type(data_type) is True
+
+
+@pytest.mark.parametrize(
+    "data_type",
+    ["int_price_range", "numeric_range", "decimal_price_range"],
+)
+def test_a_numeric_domain_named_after_a_range_still_reads_as_numeric(data_type):
+    """A Postgres domain over a numeric type carries a name the user chose
+    (``CREATE DOMAIN int_price_range AS integer``), and the adapter reads
+    that name (``format_type``), so the ``RANGE`` suffix alone must not make
+    the spelling a container: the number reads behind ``maintain verify``'s
+    unit checks, ``explore profile``'s min/max and the clustering verdict
+    need the column to still read as a number."""
+
+    from exmergo_dex_core.explore.profile import is_numeric_type
+
+    assert is_numeric_type(data_type) is True
+
+
+@pytest.mark.parametrize(
+    "data_type",
+    ["ARRAY<INT64>", "STRUCT<x INT64>", "DECIMAL(10,2)[]", "INTEGER[3]"],
+)
+def test_composite_types_are_not_min_max_safe(data_type):
+    """The profile-side min/max gate shares the flaw: a min/max over an
+    array or struct value is not a scalar extreme, so it is not surfaced."""
+
+    assert is_min_max_safe(data_type, None) is False
+
+
+@pytest.mark.parametrize(
+    "data_type",
+    ["DATE[]", "TIMESTAMP[]", "ARRAY<DATE>", "ARRAY<TIMESTAMP>", "ARRAY<BOOL>"],
+)
+def test_temporal_or_boolean_lists_are_not_min_max_safe(data_type):
+    """The composite guard in `is_min_max_safe` only matters here: a numeric
+    element is already rejected by `is_numeric_type`, and a string element
+    carries no temporal or boolean hint, so only a temporal or boolean
+    element would read as min/max safe through the hint match without it."""
+
+    assert is_min_max_safe(data_type, None) is False
+
+
 # --- envelope: the Airbnb-shaped session --------------------------------------
 
 

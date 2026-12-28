@@ -489,6 +489,12 @@ class TestSplice:
     def test_edits_apply_right_to_left_so_offsets_stay_valid(self):
         assert splice("abcdef", [(0, 1, "AAA"), (4, 5, "EEE")]) == "AAAbcdEEEf"
 
+    @pytest.mark.parametrize("order", [1, -1])
+    def test_an_insertion_lands_before_a_range_that_starts_where_it_does(self, order):
+        edits = [(2, 2, "+"), (2, 4, "")][::order]
+
+        assert splice("abcdef", edits) == "ab+ef"
+
 
 class TestOutputColumns:
     def test_a_star_is_unknown_not_empty(self):

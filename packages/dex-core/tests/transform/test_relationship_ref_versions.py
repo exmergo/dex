@@ -174,3 +174,65 @@ def test_yaml_relationship_mixed_versions_default_is_alphabetical(
     )
     (fk,) = definitions(dbt_project_dir).foreign_keys
     assert fk.to_model == "dim_teams.v2"
+
+
+def _write_two_arg_project(root: Path, *, to: str) -> None:
+    """The #1789 vector: a relationships test naming its model two-arg style."""
+    models = root / "models"
+    models.mkdir(parents=True, exist_ok=True)
+    (models / "dim_date.sql").write_text("select 1 as date\n", encoding="utf-8")
+    (models / "fact_sessions.sql").write_text(
+        "select 1 as session_id, 1 as date\n", encoding="utf-8"
+    )
+    (models / "schema.yml").write_text(
+        "version: 2\n"
+        "models:\n"
+        "  - name: dim_date\n"
+        "  - name: fact_sessions\n"
+        "    columns:\n"
+        "      - name: date\n"
+        "        data_tests:\n"
+        "          - relationships:\n"
+        f"              to: {json.dumps(to)}\n"
+        "              field: date\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(
+    "to",
+    [
+        "ref('my_package', 'dim_date')",
+        'ref("my_package", "dim_date")',
+        "ref('my_package','dim_date')",
+    ],
+)
+def test_yaml_relationship_two_arg_ref_reads_model_not_package(
+    dbt_project_dir: Path, to: str
+):
+    """dbt's ref('package', 'model') names the model, not the package (#1789)."""
+    _write_two_arg_project(dbt_project_dir, to=to)
+    (fk,) = definitions(dbt_project_dir).foreign_keys
+    assert (fk.model, fk.to_model, fk.to_column) == (
+        "fact_sessions",
+        "dim_date",
+        "date",
+    )
+
+
+@pytest.mark.parametrize(
+    ("to", "expected"),
+    [
+        ("ref('my_package', 'dim_teams')", "dim_teams.v2"),
+        ("ref('my_package', 'dim_teams', v=1)", "dim_teams.v1"),
+        ("ref('my_package', 'dim_teams', v=2)", "dim_teams.v2"),
+        ("ref('my_package', 'dim_teams', version=2)", "dim_teams.v2"),
+    ],
+)
+def test_yaml_relationship_two_arg_ref_keeps_version_label(
+    dbt_project_dir: Path, to: str, expected: str
+):
+    """A two-arg ref keeps the version rules of the one-arg form (#1789)."""
+    _write_versioned_project(dbt_project_dir, to=to)
+    (fk,) = definitions(dbt_project_dir).foreign_keys
+    assert fk.to_model == expected

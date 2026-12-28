@@ -10,8 +10,8 @@ checker and the workflow:
   readable file.
 - integration.yml runs each fixture file in a step that sets the variable on
   the step and then checks that step's own JUnit report with the checker; the
-  general Postgres suite leaves the file to that step; and the workflow has no
-  pull request trigger.
+  general Postgres suite leaves the file to that step; and the workflow runs
+  once per day, never on a pull request or a push.
 - scripts/check_elementary_release.py, the weekly watch for a new release
   (#1446), reads the engine's TESTED_RELEASES as the engine holds them, passes
   when the hub's newest release is the newest slot, fails naming a newer one,
@@ -182,11 +182,11 @@ def test_the_general_postgres_suite_leaves_the_elementary_file_to_its_step(
     assert f"--ignore={FILES[0]}" in suite["run"]
 
 
-def test_the_workflow_never_runs_on_a_pull_request(workflow: dict):
+def test_the_workflow_runs_daily_never_on_a_pull_request_or_push(workflow: dict):
     # PyYAML reads the bare key `on` as True.
     triggers = workflow.get("on", workflow.get(True))
-    assert set(triggers) == {"push", "schedule", "workflow_dispatch"}
-    assert triggers["push"]["branches"] == ["main"]
+    assert set(triggers) == {"schedule", "workflow_dispatch"}
+    assert triggers["schedule"] == [{"cron": "17 5 * * *"}]
 
 
 # --- the watch for a new Elementary release (#1446) ------------------------------

@@ -59,6 +59,7 @@ from ..edits import (
     content_hash,
 )
 from ..errors import ProjectError
+from ..semantic_companions import companion_of, refuse_companions, updated_metrics
 
 if TYPE_CHECKING:
     from ..transform.plans import PlanEdit
@@ -98,7 +99,7 @@ def load_edit_view(layer: SemanticViewSemanticLayer) -> SemanticDocumentView:
 
     root = _root(layer)
     files: dict[str, SemanticSourceFile] = {}
-    for name in editing_surface(layer):
+    for name in (*editing_surface(layer), *companion_surface(layer)):
         target = _target(root, name)
         if not target.is_file():
             continue
@@ -124,6 +125,26 @@ def editing_surface(layer: SemanticViewSemanticLayer) -> list[str]:
     return list(layer.files)
 
 
+def companion_surface(layer: SemanticViewSemanticLayer) -> list[str]:
+    """The companion file beside each configured file, whether or not it exists:
+    where a limit on one of its metrics is written (:mod:`..semantic_companions`)."""
+
+    return [companion_of(name) for name in layer.files]
+
+
+def metrics_by_file(
+    layer: SemanticViewSemanticLayer, loaded: LoadResult
+) -> dict[str, list[str]]:
+    """Each view file's metrics, named as ``explore semantic list`` names them."""
+
+    from .catalog import metric_tokens, resolution
+
+    # A file left declaring no view still has its companion judged, or a limit
+    # would outlive the metric it was written for.
+    found = metric_tokens(loaded, resolution(loaded, layer.connector))
+    return {name: found.get(name, []) for name in layer.files}
+
+
 def validate_plan(
     layer: SemanticViewSemanticLayer, edits: list[PlanEdit], mode: str
 ) -> SemanticEditValidation:
@@ -140,7 +161,8 @@ def validate_plan(
             "more than one edit for: " + ", ".join(duplicates)
         )
     surface = editing_surface(layer)
-    if outside := [p for p in paths if p not in surface]:
+    beside = companion_surface(layer)
+    if outside := [p for p in paths if p not in surface and p not in beside]:
         raise ValueError(
             "semantic snowflake authoring edits only the Semantic View YAML files "
             "listed under semantic.snowflake.files, named relative to the "
@@ -151,6 +173,16 @@ def validate_plan(
     current = {
         name: source.content for name, source in load_edit_view(layer).files.items()
     }
+    companions = {name: current.pop(name) for name in beside if name in current}
+    annotated = {e.path: e.new_content or "" for e in edits if e.path in beside}
+    edits = [edit for edit in edits if edit.path not in beside]
+    paths = [edit.path for edit in edits]
+    if mode == "define" and annotated and not edits:
+        raise ValueError(
+            "semantic snowflake define adds views, and this plan only annotates "
+            "metrics that already exist; use `semantic snowflake update` or "
+            "`semantic snowflake plan`"
+        )
     prospective: dict[str, str | None] = {name: current.get(name) for name in surface}
     for edit in edits:
         prospective[edit.path] = edit.new_content
@@ -171,6 +203,13 @@ def validate_plan(
             "the Semantic Views this plan would leave are invalid, so no plan was "
             f"stored:\n  {listed}"
         )
+
+    # Every companion is held to the views this plan would leave, not only an
+    # edited one: dropping a metric here would strand the limit declared on it.
+    metrics = metrics_by_file(layer, validated)
+    left = {**companions, **annotated}
+    refuse_companions(left, metrics)
+    limits = updated_metrics(companions, left, metrics)
 
     before = elements_of(current)
     before_views = {view for view, _element in before}
@@ -222,7 +261,7 @@ def validate_plan(
     )
     return SemanticEditValidation(
         defined=defined,
-        updated=updated,
+        updated=sorted({*updated, *limits}),
         unchanged=unchanged,
         notes=[VALIDATED_BY],
         warnings=warnings,
@@ -293,13 +332,14 @@ def write_edits(
     conflicts: list[Conflict] = []
     diffs: list[dict[str, Any]] = []
     current: dict[str, str] = {}
-    for name in surface:
+    beside = companion_surface(layer)
+    for name in (*surface, *beside):
         target = _target(root, name)
         if target.is_file():
             current[name] = _read(target)
 
     for edit in edits:
-        if edit.path not in surface:
+        if edit.path not in surface and edit.path not in beside:
             raise ProjectError(
                 f"'{edit.path}' is not listed under semantic.snowflake.files; "
                 "Semantic View apply writes only configured files"
@@ -333,18 +373,24 @@ def write_edits(
 
     prospective = dict(current)
     prospective.update({edit.path: edit.new_content or "" for _, edit in staged})
+    companions = {name: prospective.pop(name) for name in beside if name in prospective}
     if missing := sorted(set(surface) - set(prospective)):
         raise ProjectError(
             "configured Semantic View files are missing at apply time, so nothing "
             "was written: " + ", ".join(missing)
         )
-    _validated, refusals = refusals_for(prospective, {e.path for _, e in staged})
+    validated, refusals = refusals_for(prospective, {e.path for _, e in staged})
     if refusals:
         listed = "\n  ".join(d.render() for d in refusals)
         raise ProjectError(
             "the Semantic Views this apply would leave are invalid, so nothing was "
             f"written:\n  {listed}"
         )
+
+    try:
+        refuse_companions(companions, metrics_by_file(layer, validated))
+    except ValueError as exc:
+        raise ProjectError(str(exc)) from exc
 
     written = _write_all(staged)
     return ApplyResult(

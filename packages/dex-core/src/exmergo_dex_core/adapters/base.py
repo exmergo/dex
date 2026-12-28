@@ -1189,6 +1189,21 @@ class Adapter(Protocol):
       metadata bills (Redshift Serverless wakes its workgroup, with a 60-second
       minimum), so a plan reports a production size as unknown rather than
       spend unasked. Absent reads as free.
+    - ``metadata_probe_estimate(*, serverless)``: a static method, read off
+      the class with no connection: what one ``metadata`` probe of an observed
+      source (one relation's catalog entry, no row) costs per tick, in the
+      paradigm's unit (#1724). ``0.0`` only where the connector's catalog read
+      is free; ``serverless`` says whether the deployment is a serverless one,
+      where a catalog query is billed activity. Absent, a plan reports the
+      rung's cost as unknown (``rung_cost_unknown``), never as zero.
+    - ``last_modified(identifier)``: when the relation's data last changed,
+      read from catalog metadata a ``metadata`` probe reads (#1729), a
+      timezone-aware ``datetime``, or ``None`` where the catalog keeps none for
+      it; ``LookupError`` where there is no such relation. Offered only where
+      the read bills nothing and reads no row (BigQuery's ``tables.get``).
+      Absent, a source observation sensor reads a ``metadata`` probe through
+      the ``scan`` statement on a connector that bills nothing, and records it
+      ``unchecked`` (``metadata_unavailable``) on one that bills.
     """
 
     #: Stable connector name, e.g. "duckdb", "snowflake".

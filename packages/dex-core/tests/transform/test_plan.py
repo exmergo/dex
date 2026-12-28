@@ -2501,3 +2501,76 @@ def test_plan_id_distinguishes_whitespace_in_project_dir():
     pid1 = _plan_id("intent", edits, project_dir="analytics")
     pid2 = _plan_id("intent", edits, project_dir=" analytics")
     assert pid1 != pid2
+
+
+def _plan_on_demo(tmp_path: Path, capsys, path: str) -> tuple[int, dict]:
+    pytest.importorskip("duckdb")
+    assert main(["--repo-root", str(tmp_path), "demo"]) == 0
+    capsys.readouterr()
+    payload = tmp_path / "edits.json"
+    payload.write_text(
+        json.dumps(
+            {
+                "edits": [
+                    {
+                        "path": path,
+                        "kind": "model_sql",
+                        "content": "select 1 as order_id, 2 as placed_week\n",
+                    }
+                ],
+                "declarations": [
+                    {"model": "stg_orders", "columns": {"placed_week": {}}}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "transform",
+            "plan",
+            "add placed_week",
+            "--edits-file",
+            str(payload),
+            "--no-parse",
+        ],
+        capsys,
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "demo_project/dbt/models/staging/stg_orders.sql",
+        "./demo_project/dbt/models/staging/stg_orders.sql",
+        "demo_project\\dbt\\models\\staging\\stg_orders.sql",
+    ],
+)
+def test_an_edit_path_from_the_repo_root_is_refused_naming_the_project_dir(
+    tmp_path: Path, capsys, path: str
+):
+    """#1668: the demo's project sits at demo_project/dbt, so an edit path written
+    from the repository root names an existing model from the wrong place. The
+    refusal names that mistake before the declaration check reads the model's
+    unedited SQL and blames its SELECT list instead."""
+
+    rc, envelope = _plan_on_demo(tmp_path, capsys, path)
+    assert rc != 0
+    assert envelope["reason"] == "request"
+    [error] = envelope["errors"]
+    assert f"edit path '{path}' is written from the repository root" in error
+    assert "dbt project directory demo_project/dbt/" in error
+    assert "write it as 'models/staging/stg_orders.sql'" in error
+    assert "does not produce" not in error
+
+
+def test_a_project_relative_edit_path_is_not_taken_for_one_from_the_repo_root(
+    tmp_path: Path, capsys
+):
+    """#1668: the same edit addressed from the project is planned."""
+
+    rc, envelope = _plan_on_demo(tmp_path, capsys, "models/staging/stg_orders.sql")
+    assert rc == 0, envelope["errors"]
+    assert envelope["status"] == "ok"

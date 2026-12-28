@@ -173,18 +173,19 @@ class DuckDBAdapter:
 
     def list_objects(self, *, include_views: bool = True) -> list[ObjectMeta]:
         # One catalog round-trip, no table scans. estimated_size is DuckDB's own
-        # row estimate; column_count is catalog metadata. Both are free.
+        # row estimate; column_count is catalog metadata. Both are free. The
+        # `_dex_mirror` schema is a mirror's own bookkeeping (#1793), never data.
         sql = """
             SELECT database_name, schema_name, table_name,
                    estimated_size, column_count, 'table' AS object_type
-            FROM duckdb_tables() WHERE NOT internal
+            FROM duckdb_tables() WHERE NOT internal AND schema_name <> '_dex_mirror'
         """
         if include_views:
             sql += """
             UNION ALL
             SELECT database_name, schema_name, view_name,
                    NULL, column_count, 'view'
-            FROM duckdb_views() WHERE NOT internal
+            FROM duckdb_views() WHERE NOT internal AND schema_name <> '_dex_mirror'
             """
         sql += " ORDER BY schema_name, table_name"
         rows = self._run_select(sql)
@@ -270,6 +271,13 @@ class DuckDBAdapter:
 
     def size_estimate(self, byte_sizes: Sequence[int]) -> float:
         """Nothing bills on DuckDB (#1462): every statement is free."""
+
+        return 0.0
+
+    @staticmethod
+    def metadata_probe_estimate(*, serverless: bool = False) -> float:
+        """A ``metadata`` probe's read of one relation's catalog entry (#1724):
+        free, since nothing bills on DuckDB."""
 
         return 0.0
 
