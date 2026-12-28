@@ -656,6 +656,20 @@ def test_a_plan_takes_a_defs_yaml_with_a_few_aliases(repo):
     assert _plan(repo, _edit(DEFS, _aliased(5))).plan_id
 
 
+def test_a_plan_stores_a_2000_model_schedule_without_aliases(repo):
+    entries = "".join(
+        f"  - model: m_{i}\n"
+        "    trigger: on_cron\n"
+        '    cron: "0 5 * * *"\n'
+        "    tz: Europe/Rome\n"
+        for i in range(2_000)
+    )
+    schedule = f"version: 1\nentries:\n{entries}"
+    planned = _plan(repo, _edit(SCHEDULE, schedule))
+    assert planned.plan_id
+    assert planned.paths == [SCHEDULE]
+
+
 def test_classify_reads_an_aliased_component_file_without_expanding_it():
     result = _within_a_second(lambda: classify_content(_aliased(22), path=DEFS))
     assert result.artifact_class is ArtifactClass.EXECUTABLE

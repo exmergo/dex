@@ -26,6 +26,7 @@ from exmergo_dex_core.orchestration_templates import (
     component_file_problems,
     credential_name,
     expansion_problem,
+    load_documents,
     without_allowed_templates,
 )
 
@@ -407,3 +408,38 @@ def test_a_chain_within_the_depth_bound_is_read_as_any_value():
     assert expansion_problem(document) is None
     assert attribute_problems(attributes) == []
     assert without_allowed_templates(attributes) == attributes
+
+
+# --- load_documents: MAX_EXPANDED_VALUES applies only when aliases are used (#2133) ---
+
+
+def _schedule_entries(count: int) -> str:
+    entries = "".join(
+        f"  - model: m_{i}\n"
+        "    trigger: on_cron\n"
+        '    cron: "0 5 * * *"\n'
+        "    tz: Europe/Rome\n"
+        for i in range(count)
+    )
+    return f"version: 1\nentries:\n{entries}"
+
+
+def test_load_documents_admits_a_large_schedule_without_aliases():
+    [(document, problem)] = _quick(lambda: load_documents(_schedule_entries(2_000)))
+    assert problem is None
+    assert len(document["entries"]) == 2_000
+
+
+def test_load_documents_refuses_an_alias_after_a_large_plain_section():
+    text = _schedule_entries(2_000) + "shared: &s [x, x]\ncopy: *s\n"
+    [(document, problem)] = _quick(lambda: load_documents(text))
+    assert problem == TemplateProblem("", "too_large")
+    assert document["entries"] is None
+
+
+def test_load_documents_refuses_alias_free_nesting_past_the_depth_bound():
+    depth = MAX_NESTING_DEPTH + 10
+    text = "a: " + "[" * depth + "]" * depth + "\n"
+    [(document, problem)] = _quick(lambda: load_documents(text))
+    assert problem == TemplateProblem("", "too_deep")
+    assert document == {"a": None}
