@@ -167,6 +167,20 @@ def test_every_group_runs_every_eval_file_and_a_gate_verifies_them(jobs):
     )
 
 
+def test_a_failed_report_upload_is_tried_once_more(jobs):
+    _, job = _grouped_job(jobs)
+    first, second = [
+        step for step in job["steps"] if "upload-artifact" in step.get("uses", "")
+    ]
+    assert first["if"] == "always()"
+    assert first["continue-on-error"] is True
+    assert second["if"] == f"always() && steps.{first['id']}.outcome != 'success'"
+    # The last try, so its failure fails the job.
+    assert "continue-on-error" not in second
+    assert second["uses"] == first["uses"]
+    assert second["with"] == {**first["with"], "overwrite": True}
+
+
 # --- the proof -------------------------------------------------------------------
 
 
