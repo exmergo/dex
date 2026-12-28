@@ -270,6 +270,35 @@ def test_accepting_a_path_leaves_another_branch_that_became_a_map_as_it_was():
     assert again.changes == [] and again.became_maps == ["$.by"]
 
 
+def test_a_map_inside_an_accepted_one_keeps_its_own_change_outstanding():
+    before = _shape(
+        {
+            "$.by": {"object": 1000},
+            "$.by.ann": {"object": 900},
+            "$.by.ann.other": {"number": 900},
+            "$.by.ann.inner": {"object": 900},
+            "$.by.ann.inner.x": {"number": 900},
+        }
+    )
+    after = _shape(
+        {
+            "$.by": {"object": 1000},
+            "$.by.*": {"object": 900},
+            "$.by.*.other": {"string": 900},
+            "$.by.*.inner": {"object": 900},
+            "$.by.*.inner.*": {"string": 900},
+        },
+        maps=["$.by", "$.by.*.inner"],
+    )
+    found = {"$.by.*.other": "retyped", "$.by.*.inner.*": "retyped"}
+    assert _changes(before, after) == found
+    pinned = sd.accept(before, after, ["$.by.*.other"])
+    assert pinned.maps == ["$.by"]
+    assert _changes(pinned, after) == {"$.by.*.inner.*": "retyped"}
+    pinned = sd.accept(pinned, after, ["$.by.*.inner.*"])
+    assert _changes(pinned, after) == {}
+
+
 def test_accepting_a_change_inside_a_new_map_takes_the_map_with_it():
     before = _shape({"$.by": {"object": 1000}, "$.by.ann": {"number": 900}})
     after = _shape({"$.by": {"object": 1000}, "$.by.*": {"string": 900}}, maps=["$.by"])

@@ -102,7 +102,9 @@ change with `dex maintain snapshot --finding <finding_id>` and the rest stay out
 On BigQuery the read scans the column, so both commands price it first. The first
 `dex maintain snapshot` returns `ok` with the shape `not_pinned` and the price under
 `data.offer`. Review it and run `dex maintain snapshot --confirm --budget <bytes>` to pin
-the shape; until then there is nothing to compare with. DuckDB and BigQuery only.
+the shape; until then there is nothing to compare with. If the column's `reason_code` in
+`data.shape_coverage` is `over_ceiling`, there is no offer: raise the ceiling its `reason`
+names, then run the snapshot again. DuckDB and BigQuery only.
 
 ## 4. Review and verify a repair
 

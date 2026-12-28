@@ -170,8 +170,10 @@ knows needs no second read. Where one is needed and does not fit, that column is
 puts the reads in its one offer. An unconfirmed `maintain snapshot` never waits on them:
 it writes everything else, carries the pinned shapes forward and says so. The priced scan
 is under `data.offer`, except where it does not fit the ceiling: then there is no offer,
-and the column's `reason_code` is `over_ceiling`. A snapshot confirmed with a budget the
-scan does not fit is refused, and nothing is written.
+and the column's `reason_code` is `over_ceiling`. A snapshot confirmed with a budget
+below its estimate is refused, and nothing is written. Where the estimate fits and a map
+then needs more, the snapshot is written and that column is left as it was, with
+`budget_exhausted`.
 
 ## Pricing a raw log's loads
 

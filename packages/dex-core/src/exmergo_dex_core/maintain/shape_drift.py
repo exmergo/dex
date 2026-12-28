@@ -25,7 +25,7 @@ can hide one: it is counted as unchecked and not reported.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -256,13 +256,16 @@ def _below(tree: Iterable[Path], path: Path) -> list[Path]:
     return sorted(p for p in tree if len(p) > len(path) and p[: len(path)] == path)
 
 
-def _merged(pinned: PayloadShape, current: PayloadShape) -> dict[Path, PathShape]:
+def _merged(
+    pinned: PayloadShape, current: PayloadShape, maps: Iterable[str] | None = None
+) -> dict[Path, PathShape]:
     """``pinned``'s paths with the keys of every object that has become a map since
-    merged, as the current read merges them."""
+    merged, as the current read merges them, or only of those in ``maps``."""
 
     tree = pinned.tree()
     now = current.tree()
-    for text in sorted(set(current.maps) - set(pinned.maps), key=len):
+    became = set(current.maps) - set(pinned.maps) if maps is None else set(maps)
+    for text in sorted(became, key=len):
         parent = parse_path(text)
         size = len(parent)
         merged: dict[Path, PathShape] = {}
@@ -569,7 +572,7 @@ def repinned(
 def accept(
     pinned: PayloadShape,
     current: PayloadShape,
-    paths: Iterable[str],
+    paths: Collection[str],
     *,
     append_only: bool = False,
 ) -> PayloadShape:
@@ -580,10 +583,23 @@ def accept(
         render_path(c.path): c
         for c in compare(pinned, current, append_only=append_only).changes
     }
-    tree = _merged(pinned, current)
+    # Only a map an accepted path is in is accepted with it. Any other object that
+    # became one keeps its keys here, and the next check says again that it did.
+    touched = {
+        moved
+        for text in paths
+        if (change := changes.get(text)) is not None
+        for moved in (change.path, *change.below)
+    }
+    maps = {
+        text
+        for text in set(current.maps) - set(pinned.maps)
+        for parent in (parse_path(text),)
+        if any(p[: len(parent)] == parent for p in touched)
+    }
+    tree = _merged(pinned, current, maps)
     now = current.tree()
     new = pinned.model_copy(deep=True)
-    touched: set[Path] = set()
     for text in sorted(paths):
         change = changes.get(text)
         if change is None:
@@ -597,7 +613,6 @@ def accept(
                 entry.of = _holders(pinned, tree, child)
             tree[child] = entry
         for moved in (path, *change.below):
-            touched.add(moved)
             if moved in now:
                 tree[moved] = now[moved].model_copy(deep=True)
             else:
@@ -606,19 +621,7 @@ def accept(
             tree[path].of = _holders(current, now, path)
             if change.basis == "added_rows":
                 tree[path].rate = _new_rate(change)
-    # An object that became a map elsewhere in the column was not accepted: its keys
-    # stay in the baseline, and the next check says again that it became one.
-    earlier = pinned.tree()
-    maps = set(pinned.maps)
-    for text in sorted(set(current.maps) - maps, key=len):
-        parent = parse_path(text)
-        if any(p[: len(parent)] == parent for p in touched):
-            maps.add(text)
-            continue
-        for path in _below(tree, parent):
-            del tree[path]
-        tree.update({p: earlier[p] for p in _below(earlier, parent)})
-    new.maps = sorted(maps)
+    new.maps = sorted({*pinned.maps, *maps})
     new.paths = {render_path(p): tree[p] for p in sorted(tree)}
     return new
 
