@@ -2470,14 +2470,12 @@ class ValuesFreeContract:
         }
         self.assert_no_sentinel(pinned, drift, partial)
         self.assert_no_sentinel(*store.saved_baselines, *store.saved_reports)
-        assert {
-            command: _unknown_paths(command, to_envelope(result).data)
-            for command, result in (
-                ("snapshot", pinned),
-                ("shape_drift", drift),
-                ("snapshot", partial),
-            )
-        } == {"snapshot": [], "shape_drift": []}
+        for command, result in (
+            ("snapshot", pinned),
+            ("shape_drift", drift),
+            ("snapshot", partial),
+        ):
+            assert _unknown_paths(command, to_envelope(result).data) == []
 
     def test_a_shape_refusal_carries_no_value(self, engine) -> None:
         for relation, column in ((SENTINEL_TABLE, "visits"), (SENTINEL_TABLE, "gone")):

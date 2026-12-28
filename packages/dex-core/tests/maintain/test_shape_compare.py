@@ -255,6 +255,29 @@ def test_accepting_a_parent_keeps_the_change_below_it_outstanding():
     assert _changes(pinned, after) == {}
 
 
+def test_accepting_a_path_leaves_another_branch_that_became_a_map_as_it_was():
+    before = _shape(
+        {"$.by": {"object": 1000}, "$.by.ann": {"number": 9}, "$.by.bob": {"number": 9}}
+    )
+    after = _shape(
+        {"$.by": {"object": 1000}, "$.by.*": {"number": 900}, "$.new": {"string": 5}},
+        maps=["$.by"],
+    )
+    pinned = sd.accept(before, after, ["$.new"])
+    assert {"$.by.ann", "$.by.bob", "$.new"} <= set(pinned.paths)
+    assert pinned.maps == [] and "$.by.*" not in pinned.paths
+    again = sd.compare(pinned, after)
+    assert again.changes == [] and again.became_maps == ["$.by"]
+
+
+def test_accepting_a_change_inside_a_new_map_takes_the_map_with_it():
+    before = _shape({"$.by": {"object": 1000}, "$.by.ann": {"number": 900}})
+    after = _shape({"$.by": {"object": 1000}, "$.by.*": {"string": 900}}, maps=["$.by"])
+    assert _changes(before, after) == {"$.by.*": "retyped"}
+    pinned = sd.accept(before, after, ["$.by.*"])
+    assert pinned.maps == ["$.by"] and _changes(pinned, after) == {}
+
+
 def test_accepting_every_change_leaves_none():
     before = _shape(
         {

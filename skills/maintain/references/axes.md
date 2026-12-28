@@ -299,9 +299,10 @@ with the shape the snapshot pinned.
   path that had only held `null` got its first value) and
   `payload_path_presence_fell` (`medium`). Each is at the outermost path that explains
   it, with the paths that came or went with it in `data.paths_below`.
-- `data.basis: added_rows` means old rows still hold the path and the rows added since do
-  not: relay it as "the source stopped sending it", which the counts suggest and do not
-  prove (`exact: false`).
+- `data.basis: added_rows` judges the rows added since the baseline, while old rows still
+  hold the path. On `payload_path_dropped` none of them hold it: relay that the source
+  seems to have stopped sending it. On `payload_path_presence_fell` some do: relay that it
+  arrives less often. The counts suggest either and prove neither (`exact: false`).
 - Map keys are never compared. An object listed under `became_maps` crossed the cap on
   keys: its fields are no longer compared one by one. If they are field names, declare a
   higher `map_keys` and pin again.

@@ -99,8 +99,10 @@ stored or returned. `data.shape_coverage` says of each declared column whether i
 compared: a shape that was never pinned is reported as such, not as unchanged. Accept one
 change with `dex maintain snapshot --finding <finding_id>` and the rest stay outstanding.
 
-On BigQuery the read scans the column, so both commands price it first. DuckDB and
-BigQuery only.
+On BigQuery the read scans the column, so both commands price it first. The first
+`dex maintain snapshot` returns `ok` with the shape `not_pinned` and the price under
+`data.offer`. Review it and run `dex maintain snapshot --confirm --budget <bytes>` to pin
+the shape; until then there is nothing to compare with. DuckDB and BigQuery only.
 
 ## 4. Review and verify a repair
 

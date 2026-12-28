@@ -880,6 +880,10 @@ def test_a_relation_named_but_not_confirmed_keeps_its_shape_findings(watched, tm
     assert advance["still_reported"][0]["reason"] == "evidence_not_refreshed"
     assert any("--finding" in w for w in envelope.warnings)
     assert envelope.data["offer"]["axes"] == ["shape"]
+    # Run again as it is, it completes this selection and not a whole snapshot.
+    assert envelope.data["offer"]["command"] == (
+        f"maintain snapshot --relation {_CUSTOMERS}"
+    )
 
 
 @pytest.mark.parametrize(("budget", "pinned"), [(20, 1), (30, 2)])
@@ -912,6 +916,29 @@ def test_an_extra_read_never_spends_what_the_next_column_needs(
     assert [r["status"] for r in records].count("pinned") == pinned, records
     left = [r for r in records if r["status"] != "pinned"]
     assert all(f"--budget {30 * MB}" in r["reason"] for r in left)
+
+
+def test_check_keeps_the_budget_of_the_scans_after_the_shapes(watched, tmp_path):
+    _dispatch(tmp_path, "snapshot", confirm=True, budget=float(10 * MB))
+    store = FilesystemStore(tmp_path)
+    snap = store.load_snapshot()
+    [customers] = [d for d in snap.warehouse.datasets if d.identifier == _CUSTOMERS]
+    customers.candidate_keys = [["id"]]
+    store.save_snapshot(snap)
+    offer = _dispatch(tmp_path, "check").data["offer"]
+    budget = sum(offer["per_table_bytes"].values())
+    assert set(offer["axes"]) == {"grain", "shape"}
+
+    def resolve(sql):
+        if "total_paths" in sql:
+            return _shape_answer("a", over=True)
+        return _aggregate_response(sql, distinct=90)
+
+    watched.row_resolver = resolve
+    watched.result_billed_bytes = 10 * MB
+    done = _dispatch(tmp_path, "check", confirm=True, budget=float(budget))
+    assert done.data["shape_coverage"][0]["reason_code"] == "budget_exhausted"
+    assert "key_lost_uniqueness" in {f["code"] for f in done.data["findings"]}
 
 
 def test_a_second_read_that_does_not_fit_leaves_the_column_unchecked(watched, tmp_path):

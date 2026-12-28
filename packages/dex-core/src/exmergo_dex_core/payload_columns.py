@@ -55,7 +55,8 @@ class DeclaredPayload(BaseModel):
     """One watched column as the project states it.
 
     ``problem`` says why a declaration could not be read. ``relation`` is the physical
-    relation where the project resolves one. ``append_only`` is what a raw log states
+    relation where the project resolves one, and for a model no manifest resolves the
+    bare name it builds under. ``append_only`` is what a raw log states
     about its table, and changes how much growth the check needs before it judges the
     rows added since the baseline.
     """
@@ -145,6 +146,19 @@ def node_payloads(
         yield found
 
 
+def _built_as(entry: Mapping[str, Any], label: str) -> str:
+    """The name dbt builds a model under, read from its YAML alone: its configured
+    ``alias``, else its name, or ``<name>_v<v>`` for a version. Only a manifest says
+    its schema, or what an overridden ``generate_alias_name`` makes of it."""
+
+    config = entry.get("config")
+    alias = config.get("alias") if isinstance(config, Mapping) else None
+    if isinstance(alias, str) and alias:
+        return alias
+    version = entry.get("version")
+    return label if version is None else f"{entry.get('name')}_v{version}"
+
+
 def document_payloads(
     parsed: Any, source_relations: Mapping[str, str], model_relations: Mapping[str, str]
 ) -> Iterator[DeclaredPayload]:
@@ -161,7 +175,8 @@ def document_payloads(
                 yield from node_payloads(table, label, source_relations.get(label))
     for raw in _entries(parsed, "models"):
         for label, entry in entry_variants(raw):
-            yield from node_payloads(entry, label, model_relations.get(label), "model")
+            relation = model_relations.get(label) or _built_as(entry, label)
+            yield from node_payloads(entry, label, relation, "model")
 
 
 def with_raw_logs(

@@ -583,6 +583,7 @@ def accept(
     tree = _merged(pinned, current)
     now = current.tree()
     new = pinned.model_copy(deep=True)
+    touched: set[Path] = set()
     for text in sorted(paths):
         change = changes.get(text)
         if change is None:
@@ -596,6 +597,7 @@ def accept(
                 entry.of = _holders(pinned, tree, child)
             tree[child] = entry
         for moved in (path, *change.below):
+            touched.add(moved)
             if moved in now:
                 tree[moved] = now[moved].model_copy(deep=True)
             else:
@@ -604,7 +606,19 @@ def accept(
             tree[path].of = _holders(current, now, path)
             if change.basis == "added_rows":
                 tree[path].rate = _new_rate(change)
-    new.maps = sorted({*pinned.maps, *current.maps})
+    # An object that became a map elsewhere in the column was not accepted: its keys
+    # stay in the baseline, and the next check says again that it became one.
+    earlier = pinned.tree()
+    maps = set(pinned.maps)
+    for text in sorted(set(current.maps) - maps, key=len):
+        parent = parse_path(text)
+        if any(p[: len(parent)] == parent for p in touched):
+            maps.add(text)
+            continue
+        for path in _below(tree, parent):
+            del tree[path]
+        tree.update({p: earlier[p] for p in _below(earlier, parent)})
+    new.maps = sorted(maps)
     new.paths = {render_path(p): tree[p] for p in sorted(tree)}
     return new
 
@@ -634,12 +648,13 @@ class Watched:
 def _resolve(declared: DeclaredPayload, live: Sequence[str]) -> str | None:
     from .raw_logs import resolve
 
-    if declared.relation is not None:
+    if declared.relation is not None and "." in declared.relation:
         return resolve(declared.relation, live)
     if declared.kind == "source":
         return None  # its schema is decided when dbt renders it
     # A model no manifest resolves, by the name dbt would build it under.
-    found = match_identifier(declared.declared_on.replace(".v", "_v"), list(live))
+    name = declared.relation or declared.declared_on
+    found = match_identifier(name, list(live))
     return found[0] if len(found) == 1 else None
 
 
@@ -830,10 +845,21 @@ class ShapeReads:
             self.settle_record(job, "unchecked", code, why)
         self.jobs = []
 
-    def run(self, command: str) -> None:
+    def compared_shapes(self) -> list[PayloadShape]:
+        """The readings a comparison was made on. One that settled nothing must not
+        stand in for the reading an open finding was made on."""
+
+        return [
+            self.read[c.key]
+            for c in self.columns
+            if c.record.get("status") == "compared" and c.key in self.read
+        ]
+
+    def run(self, command: str, *, reserved: float = 0.0) -> None:
         """Read each column. The first read of each was admitted with the command; one
         a map needs after it runs inside the same budget, and a column whose read does
-        not fit is left out whole."""
+        not fit is left out whole. ``reserved`` is what the command was also admitted
+        for and has not run yet."""
 
         from .. import command_args
         from ..guards.cost_guard import CostGuardError
@@ -864,9 +890,9 @@ class ShapeReads:
                 is None
             )
 
-        # What the columns still to come were admitted for: an extra read is priced on
+        # What the scans still to come were admitted for: an extra read is priced on
         # top of it, or it would spend what they need.
-        waiting = sum(job.estimate for job in self.jobs)
+        waiting = reserved + sum(job.estimate for job in self.jobs)
         for job in self.jobs:
             waiting -= job.estimate
             try:

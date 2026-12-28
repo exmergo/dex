@@ -950,7 +950,10 @@ def _pin_shapes(
 
 
 def _read_or_offer(
-    engine: DexEngine, reads: shape_mod.ShapeReads, adapter: Any
+    engine: DexEngine,
+    reads: shape_mod.ShapeReads,
+    adapter: Any,
+    named: Collection[str] = (),
 ) -> ConfirmationRequest | None:
     """Read the shapes a snapshot pins where that is free or confirmed, else price it
     and leave them. A ceiling the scan does not fit never refuses the snapshot, unless
@@ -963,7 +966,8 @@ def _read_or_offer(
     estimate, per_table = reads.cost()
     try:
         offer = command_args.confirmation_request(
-            "maintain snapshot",
+            # What to run again: over a selection, only its relations.
+            "maintain snapshot" + "".join(f" --relation {n}" for n in sorted(named)),
             adapter,
             estimate,
             per_table=per_table,
@@ -1371,7 +1375,8 @@ def _advanced_shapes(
             declared, list(held.values()), pinning=True, values_free=values_free
         )
         reads.prepare(adapter, live, named)
-        out = _collected(reads, _read_or_offer(engine, reads, adapter), adapter)
+        offer = _read_or_offer(engine, reads, adapter, named)
+        out = _collected(reads, offer, adapter)
         held |= {shape.key: shape for shape in out.shapes}
     answered = out.read | gone
     accepted |= {
@@ -2015,7 +2020,7 @@ def _record_shapes(
         snap,
         connector,
         {shape_mod.AXIS: (found, scope_names)},
-        shapes=list(reads.read.values()),
+        shapes=reads.compared_shapes(),
     )
 
 
@@ -3943,6 +3948,7 @@ def check(
     # for the estimate and the run alike.
     batched = drift_mod.batched_probes(adapter, plan, checks)
     offer: ConfirmationRequest | None = None
+    grain_total = card_total = 0.0
     if scans_needed and command_args.cost_gate(adapter) is not None:
         grain_total, grain_per = drift_mod.grain_estimate(adapter, plan, batched)
         card_total, card_per = drift_mod.cardinality_estimate(adapter, checks, batched)
@@ -4026,7 +4032,8 @@ def check(
         result.shape_coverage = reads.records or None
         return _left_out(result, left, "maintain check")
 
-    reads.run("maintain check")
+    # The grain and cardinality scans below were admitted with these reads.
+    reads.run("maintain check", reserved=grain_total + card_total)
     shape_findings = _shape_findings(reads, snap)
     warnings.extend(reads.say())
     probes = drift_mod.run_batched_probes(adapter, batched)
@@ -4067,7 +4074,7 @@ def check(
         connector,
         {a: (f, scope_names) for a, f in by_axis.items()},
         left=left,
-        shapes=list(reads.read.values()),
+        shapes=reads.compared_shapes(),
     )
     result = _drift_result(
         engine,
@@ -5527,6 +5534,8 @@ def _record_axes(
     report.snapshot_created_at = snap.created_at
     run_at = datetime.now(UTC).isoformat()
     current: dict[str, drift_mod.AxisResult] = {}
+    held_shapes = report.axes.get(shape_mod.AXIS)
+    earlier = held_shapes.findings if held_shapes is not None else []
     for axis, (findings, scope_names) in results.items():
         current[axis] = drift_mod.AxisResult(
             run_at=run_at, scope=scope_names or None, findings=findings
@@ -5539,6 +5548,16 @@ def _record_axes(
                 kept.findings = left.findings(kept.findings)
     if shapes:
         fresh = {shape.key: shape for shape in shapes}
+        # A column this run did not compare keeps its open findings with the reading
+        # they were made on, so each can still be accepted.
+        report.axes[shape_mod.AXIS] = current[shape_mod.AXIS].model_copy(
+            update={
+                "findings": [
+                    *current[shape_mod.AXIS].findings,
+                    *(f for f in earlier if (f.identifier, f.column) not in fresh),
+                ]
+            }
+        )
         kept_shapes = [s for s in report.shapes if s.key not in fresh]
         report.shapes = sorted([*kept_shapes, *fresh.values()], key=lambda s: s.key)
     store.save_drift(report)

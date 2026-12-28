@@ -339,6 +339,37 @@ def test_a_column_that_cannot_be_read_says_why(events, declared, code):
     assert rc == 0 and _coverage(payload["data"])["reason_code"] == code
 
 
+def test_a_check_that_compared_nothing_of_a_column_keeps_its_open_finding(events):
+    events.repo.sql("CREATE TABLE other AS SELECT * FROM events")
+    events.repo.edit(
+        _SOURCES,
+        _yaml() + "      - name: other\n        columns:\n          - name: payload\n"
+        "            config: {meta: {dex: {payload: true}}}\n",
+    )
+    events.snapshot()
+    events.land([_document(1, extra=1)])
+    [finding] = events.shape()["findings"]
+    # Another column alone, then this one emptied: neither answers the finding.
+    assert events.shape("main.other")["findings"] == []
+    events.repo.sql("DELETE FROM events")
+    events.shape()
+    advance = events.snapshot("--finding", finding["finding_id"])["advance"]
+    assert advance["accepted_findings"] == [finding["finding_id"]]
+
+
+def test_an_aliased_model_is_read_where_it_is_built(events):
+    events.repo.edit(_SOURCES, "version: 2\n")
+    events.repo.edit(
+        "models/staging/landed.yml",
+        "version: 2\nmodels:\n  - name: landed\n    config: {alias: events}\n"
+        "    columns:\n      - name: payload\n"
+        "        meta: {dex: {payload: true}}\n",
+    )
+    assert _coverage(events.snapshot())["relation"].endswith(".events")
+    events.repo.sql("CREATE TABLE landed (payload VARCHAR)")
+    assert _coverage(events.snapshot())["relation"].endswith(".events")
+
+
 def test_an_emptied_table_is_not_every_path_dropped(events):
     events.snapshot()
     events.repo.sql("DELETE FROM events")

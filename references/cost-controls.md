@@ -167,9 +167,11 @@ further read.
 `maintain shape` prices one such read per watched column. A map the baseline already
 knows needs no second read. Where one is needed and does not fit, that column is
 `unchecked` with `budget_exhausted` and the others are still compared. `maintain check`
-puts the reads in its one offer. `maintain snapshot` never waits on them: unconfirmed, or
-under a ceiling they do not fit, it writes everything else, carries the pinned shapes
-forward and says so, with the priced scan under `data.offer`.
+puts the reads in its one offer. An unconfirmed `maintain snapshot` never waits on them:
+it writes everything else, carries the pinned shapes forward and says so. The priced scan
+is under `data.offer`, except where it does not fit the ceiling: then there is no offer,
+and the column's `reason_code` is `over_ceiling`. A snapshot confirmed with a budget the
+scan does not fit is refused, and nothing is written.
 
 ## Pricing a raw log's loads
 

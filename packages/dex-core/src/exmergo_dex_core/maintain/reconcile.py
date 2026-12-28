@@ -575,9 +575,9 @@ def _advisory(
             f"{finding.finding_id}`",
         ),
         "payload_path_added": (
-            "nothing reads this path yet: add a column for it with `transform plan` if "
-            "it is wanted, and accept it with `maintain snapshot --finding "
-            f"{finding.finding_id}`"
+            "check whether a model already reads this path, add a column for it with "
+            "`transform plan` if it is wanted, and accept it with `maintain snapshot "
+            f"--finding {finding.finding_id}`"
         ),
         "payload_path_presence_fell": (
             "check whether the source changed when it sends this field; if the new "
