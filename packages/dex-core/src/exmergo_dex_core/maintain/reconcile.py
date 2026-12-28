@@ -1336,9 +1336,9 @@ def _drop_empty_proposals(
         if set(proposal.paths) & written:
             if stopped:
                 proposal.action += (
-                    f". dex could not write that into {', '.join(stopped)} predictably, "
-                    "so this plan does not answer the finding in full: make that "
-                    "change by hand or with `transform plan`"
+                    f". dex could not write that into {', '.join(stopped)} "
+                    "predictably, so this plan does not answer the finding in full: "
+                    "make that change by hand or with `transform plan`"
                 )
             continue
         if stopped:

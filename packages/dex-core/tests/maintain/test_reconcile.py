@@ -1608,7 +1608,7 @@ def test_a_contradicted_primary_key_names_the_vendor_route():
 
 
 def test_two_added_columns_on_one_table_keep_order_and_emit_yaml_edit():
-    """Coalescing equal-offset insertions keeps YAML column order matching caller order (#2147)."""
+    """Coalescing equal-offset insertions keeps YAML column order aligned (#2147)."""
     import yaml
 
     from exmergo_dex_core.cache import ColumnProfile
@@ -1634,8 +1634,14 @@ def test_two_added_columns_on_one_table_keep_order_and_emit_yaml_edit():
     placed = edits.resolve("sessions")
     assert isinstance(placed, Placed), placed
 
-    assert edits.add_column(placed, ColumnProfile(name="country", data_type="VARCHAR")) is None
-    assert edits.add_column(placed, ColumnProfile(name="device", data_type="VARCHAR")) is None
+    assert (
+        edits.add_column(placed, ColumnProfile(name="country", data_type="VARCHAR"))
+        is None
+    )
+    assert (
+        edits.add_column(placed, ColumnProfile(name="device", data_type="VARCHAR"))
+        is None
+    )
 
     built = edits.edits()
     assert edits.refused == set()
@@ -1669,7 +1675,10 @@ def test_disagreement_still_refuses_dropped_or_renamed_column():
     edits = DeclarationEdits(view, None)
     placed = edits.resolve("sessions")
     assert isinstance(placed, Placed), placed
-    assert edits.add_column(placed, ColumnProfile(name="country", data_type="VARCHAR")) is None
+    assert (
+        edits.add_column(placed, ColumnProfile(name="country", data_type="VARCHAR"))
+        is None
+    )
 
     staged = edits._staged[path]
     dropped = content.replace("      - name: user_id\n", "") + "      - name: country\n"
@@ -1699,8 +1708,9 @@ def test_partial_refusal_reports_finding_is_not_answered_in_full():
 
 
 def test_two_added_columns_reconcile_emits_both_files_in_matching_order(maintain_repo):
-    """Two `column_added` findings on one table edit SQL and YAML in one order (#2147)."""
+    """Two `column_added` findings on one table edit SQL & YAML in order (#2147)."""
     import re
+
     import yaml
 
     maintain_repo.dex("explore", "map")
@@ -1728,12 +1738,15 @@ def test_two_added_columns_reconcile_emits_both_files_in_matching_order(maintain
         sql_added = [
             re.search(r"\b(device|country)\b", line).group(1)
             for line in diffs["models/staging/stg_orders.sql"]["unified"].splitlines()
-            if line.startswith("+") and not line.startswith("+++") and re.search(r"\b(device|country)\b", line)
+            if line.startswith("+")
+            and not line.startswith("+++")
+            and re.search(r"\b(device|country)\b", line)
         ]
         yml_added = [
             re.search(r"-\s*name:\s*(device|country)\b", line).group(1)
             for line in diffs["models/staging/stg_orders.yml"]["unified"].splitlines()
-            if line.startswith("+") and re.search(r"-\s*name:\s*(device|country)\b", line)
+            if line.startswith("+")
+            and re.search(r"-\s*name:\s*(device|country)\b", line)
         ]
         assert sql_added == yml_added
         assert set(yml_added) == {"device", "country"}
@@ -1753,6 +1766,7 @@ def test_two_added_columns_reconcile_emits_both_files_in_matching_order(maintain
         (maintain_repo.root / "models" / "staging" / "stg_orders.yml").read_text()
     )
     cols = [c["name"] for c in parsed["models"][0]["columns"]]
-    assert cols[-2:] == [
-        c for c in cols if c in {"device", "country"}
-    ] and len({c for c in cols if c in {"device", "country"}}) == 2
+    assert (
+        cols[-2:] == [c for c in cols if c in {"device", "country"}]
+        and len({c for c in cols if c in {"device", "country"}}) == 2
+    )
