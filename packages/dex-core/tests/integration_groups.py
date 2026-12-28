@@ -258,10 +258,7 @@ JOBS: dict[str, dict[str, tuple[str, ...]]] = {
     "redshift": {
         # These two run with the dbt_dev password (integration.yml).
         "parity": (_parity("redshift"),),
-        "transform": (
-            f"{_I}test_redshift_transform.py",
-            f"{_I}test_json_shape_live.py",
-        ),
+        "transform": (f"{_I}test_redshift_transform.py",),
         CATCH_ALL: (),
     },
 }

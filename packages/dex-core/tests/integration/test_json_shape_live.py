@@ -1,6 +1,7 @@
 """Live `explore shape` on every connector but DuckDB (the unit suite runs it) and
 BigQuery (test_bigquery_explore.py): each shared case written to a scratch table and
-read back through the engine.
+read back through the engine. Redshift's is in
+test_redshift_transform.py, the one suite CI gives a user that may write there.
 
 The unit suite cannot see any of this. Its fakes never run SQL, so how a warehouse
 parses a document, walks it and matches a pattern is only proven here. A run writes
@@ -28,7 +29,6 @@ from exmergo_dex_core.storage import MemoryStore
 from .conftest import (
     CH_MAX_SECONDS,
     DBX_MAX_SECONDS,
-    RS_MAX_SECONDS,
     SF_MAX_SECONDS,
     TRINO_MAX_SECONDS,
     trino_client,
@@ -52,7 +52,7 @@ def _literal(connector: str, text: str | None, text_type: str) -> str:
     return f"CAST('{text}' AS {text_type})"
 
 
-def _run_every_case(
+def run_every_case(
     connector: str,
     execute: Callable[[str], Any],
     namespace: str,
@@ -124,7 +124,7 @@ def test_postgres(pg_dsn: str, pg_dev_password: str | None, monkeypatch):
     dsn = urlunsplit(parts._replace(netloc=netloc))
     monkeypatch.setenv("DATABASE_URL", dsn)
     with psycopg.connect(dsn, autocommit=True) as writer:
-        _run_every_case(
+        run_every_case(
             "postgres",
             writer.execute,
             "dbt_dev",
@@ -150,7 +150,7 @@ def test_clickhouse(ch_dsn: str, ch_dev_password: str, monkeypatch):
         password=ch_dev_password,
     )
     try:
-        _run_every_case(
+        run_every_case(
             "clickhouse",
             writer.command,
             "dbt_dev",
@@ -178,7 +178,7 @@ def test_trino(trino_url: str, trino_dev_user: str, monkeypatch):
 
     try:
         execute("CREATE SCHEMA IF NOT EXISTS memory.dbt_dev")
-        _run_every_case(
+        run_every_case(
             "trino",
             execute,
             "memory.dbt_dev",
@@ -209,7 +209,7 @@ def test_snowflake(
         execute = writer.cursor().execute
         execute(f'USE WAREHOUSE "{sf_warehouse}"')
         execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
-        _run_every_case(
+        run_every_case(
             "snowflake",
             execute,
             schema,
@@ -257,7 +257,7 @@ def test_databricks(tmp_path: Path, dbx_warehouse, dbx_scratch_catalog):
     try:
         execute = writer.cursor().execute
         execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
-        _run_every_case(
+        run_every_case(
             "databricks",
             execute,
             schema,
@@ -273,38 +273,3 @@ def test_databricks(tmp_path: Path, dbx_warehouse, dbx_scratch_catalog):
             writer.cursor().execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         finally:
             writer.close()
-
-
-@pytest.mark.redshift
-def test_redshift(rs_host, rs_database, rs_dev_password, monkeypatch):
-    import redshift_connector
-
-    from exmergo_dex_core.config import RedshiftTarget
-
-    if not rs_host or not rs_database or not rs_dev_password:
-        pytest.skip(
-            "set DEX_TEST_REDSHIFT_HOST, DEX_TEST_REDSHIFT_DATABASE, and "
-            "DEX_TEST_REDSHIFT_DEV_PASSWORD (a user that writes dbt_dev)"
-        )
-    user = os.environ.get("DEX_TEST_REDSHIFT_DEV_USER") or "dbt_dev"
-    monkeypatch.setenv("REDSHIFT_HOST", rs_host)
-    monkeypatch.setenv("REDSHIFT_DATABASE", rs_database)
-    monkeypatch.setenv("REDSHIFT_USER", user)
-    monkeypatch.setenv("REDSHIFT_PASSWORD", rs_dev_password)
-    writer = redshift_connector.connect(
-        host=rs_host, database=rs_database, user=user, password=rs_dev_password
-    )
-    writer.autocommit = True
-    try:
-        _run_every_case(
-            "redshift",
-            writer.cursor().execute,
-            "dbt_dev",
-            RedshiftTarget(schemas=["dbt_dev"]),
-            budget=RS_MAX_SECONDS * 5,
-            text_type="VARCHAR(4000)",
-            native="JSON_PARSE(c)",
-            readers=4,
-        )
-    finally:
-        writer.close()
