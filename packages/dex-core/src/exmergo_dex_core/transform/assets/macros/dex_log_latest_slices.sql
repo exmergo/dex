@@ -58,28 +58,20 @@ select dex_load_id, dex_slice
             where dex_read = 1
 {%- endmacro %}
 
-{#- Removes what earlier loads of a window left. A load can complete after the model read
-    `loads` and before this runs. Its window is then left as it is, for the next run to
-    replace: the window's newest load has rows in the log, and the model holds none.
-    One that is empty, or holds only deletes, empties its window. -#}
-{% macro dex_log_drop_superseded(model, log, load, loads, load_id, started_at, window, complete, slice='load_window', gone=none) -%}
-{%- set reads = dex_log_slice_loads(loads, load_id, started_at, window, complete) -%}
+{#- Removes what earlier loads of a window left. It takes the arguments the model gives
+    `dex_log_latest_slices`. A load can complete after the model read `loads` and before
+    this runs. Where the next run would take rows from it, its window is left as it is
+    for that run to replace. A newest load that leaves no rows, because it is empty or
+    all its keys were deleted, empties its window. -#}
+{% macro dex_log_drop_superseded(model, log, key, order, columns, load, loads, load_id, started_at, window, complete, slice='load_window', settle={}, arrival=[], gone=none) -%}
 delete from {{ model }}
 where {{ load }} not in (
     select dex_load_id from (
-            {{ reads }}
+            {{ dex_log_slice_loads(loads, load_id, started_at, window, complete) }}
     ) as dex_reads
 )
 and {{ slice }} not in (
-    select dex_slice from (
-            {{ reads }}
-    ) as dex_newer
-    where dex_load_id in (
-            select {{ load }} from {{ log }}
-            where {{ load }} is not null and {{ dex_log_gone(gone) }} = 0
-        )
-        and dex_load_id not in (
-            select {{ load }} from {{ model }} where {{ load }} is not null
-        )
+    select {{ slice }}
+    from {{ dex_log_latest_slices(log, key, order, columns, load, loads, load_id, started_at, window, complete, slice, settle, arrival, gone, model) }} as dex_waiting
 )
 {%- endmacro %}

@@ -522,6 +522,20 @@ def test_a_model_declared_in_another_file_keeps_its_payload_and_unit_tests(
         project.build()
 
 
+def test_a_project_with_no_test_path_still_scaffolds(project: Project):
+    _start(project, "orders")
+    project.declare(h.sources("shop_raw", logs=["orders"]))
+    settings = project.dbt / "dbt_project.yml"
+    settings.write_text(settings.read_text() + "test-paths: []\n")
+    project.profile()
+    assert "staging_recipes" in project.plan("orders")["data"]
+    (project.dbt / "models/schema.yml").write_text(
+        "version: 2\nmodels:\n  - name: stg_orders\n"
+    )
+    planned = project.plan("orders")
+    assert any("no test of the payload" in w for w in planned["warnings"])
+
+
 def test_a_source_moved_by_the_same_plan_is_read_where_it_goes(project: Project):
     from exmergo_dex_core.dbt_project import load
     from exmergo_dex_core.transform.plans import EditKind, PlanEdit
@@ -607,6 +621,16 @@ def test_only_a_column_added_or_dropped_is_kept_from_the_splice():
         finding("column_dropped", "body"),
     ]
     assert _log_recipe_columns(sql, kept) == kept[1:]
+    # Whatever the order of the arguments, and by the list the macro returns: a word
+    # in a comment or in the order is not a column.
+    sql = """-- the newest region of each record
+    select body from {{ dex_log_newest(key=['id'], order=['region'],
+        columns=['id', "\\"Body\\""], log=source('a', 'b')) }}"""
+    assert _log_recipe_columns(sql, kept) == kept[1:]
+    reflected = [finding("column_added", "id"), finding("column_dropped", "gone")]
+    assert _log_recipe_columns(sql, reflected) == []
+    by_hand = "select body from {{ dex_log_newest(source('a', 'b'), cols) }}"
+    assert _log_recipe_columns(by_hand, kept) == kept[1:]
     assert _log_recipe_columns("select body from x", kept) == []
 
 
@@ -664,12 +688,35 @@ def test_a_delete_takes_the_version_one_earlier_row_had():
     assert _rows(read, log, three, newer) == [("u", 2, 2)]
 
 
+def test_a_delete_that_arrived_with_a_live_row_is_the_newer():
+    rows = _macros("duckdb").dex_log_newest(
+        "log",
+        key=["id"],
+        order=["dex_settled_1", "seen"],
+        columns=["id", "v", "op", "seen"],
+        settle={"version_v": "v"},
+        arrival=["seen"],
+        gone="op = 'delete'",
+    )
+    log = "create table log(id int, v int, op varchar, seen int)"
+    read = f"select op, version_v from {rows} as r"  # noqa: S608
+    live, gone = "(1, 5, 'u', 1)", "(1, null, 'delete', 1)"
+    for pair in (f"{live}, {gone}", f"{gone}, {live}"):
+        landed = f"insert into log values {pair}"  # noqa: S608
+        assert _rows(read, log, landed) == [("delete", 5)]
+
+
 @pytest.mark.parametrize(
     ("newer", "left"),
     [
         # It landed rows after the model read the ledger: the next run takes them.
-        ("insert into log values ('x', 'L2', 'upsert')", [("x", "L1")]),
-        ("insert into log values ('x', 'L2', 'delete')", []),
+        ("insert into log values ('x', 'L2', 'upsert', 1)", [("x", "L1")]),
+        ("insert into log values ('x', 'L2', 'delete', 1)", []),
+        # Added and deleted in one load: no row of it is left to take.
+        (
+            "insert into log values ('x', 'L2', 'upsert', 1), ('x', 'L2', 'delete', 2)",
+            [],
+        ),
         ("select 1", []),
     ],
 )
@@ -679,6 +726,9 @@ def test_the_clean_up_waits_for_a_load_the_model_has_not_taken(
     drop = _macros("duckdb").dex_log_drop_superseded(
         "held",
         log="log",
+        key=["k"],
+        order=["seq"],
+        columns=["k", "run", "op", "seq"],
         load="run",
         loads="runs",
         load_id="id",
@@ -689,8 +739,8 @@ def test_the_clean_up_waits_for_a_load_the_model_has_not_taken(
     )
     with duckdb.connect() as con:
         for sql in (
-            "create table log(k varchar, run varchar, op varchar)",
-            "insert into log values ('x', 'L1', 'upsert')",
+            "create table log(k varchar, run varchar, op varchar, seq int)",
+            "insert into log values ('x', 'L1', 'upsert', 1)",
             "create table runs(id varchar, began int, part varchar, done boolean)",
             "insert into runs values ('L1', 1, 'w', true), ('L2', 2, 'w', true)",
             "create table held as select 'x' k, 'L1' run, 'w' load_window",
@@ -879,6 +929,6 @@ def test_every_recipe_is_one_statement_on_every_dialect(dialect: str):
         sql = f"select * from {statement} as dex_log"  # noqa: S608
         assert len(sqlglot.parse(sql, dialect=dialect)) == 1, sql
     dropped = macros.dex_log_drop_superseded(
-        "held", log="log", **loads, window="part", complete="done"
+        "held", "log", **common, **loads, window="part", complete="done"
     )
     assert len(sqlglot.parse(dropped, dialect=dialect)) == 1

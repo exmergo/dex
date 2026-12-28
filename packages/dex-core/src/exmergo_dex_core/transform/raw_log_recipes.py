@@ -840,21 +840,15 @@ def _choose(log: _Log, common: dict[str, str | None], taken: set[str]) -> _Plan:
     complete = _jinja(log.loads_where(loads.match, loads.complete) or "true")
     name = _free("load_window", taken)
     reads = {**ledger, "window": window, "complete": complete}
-    cleanup = {"log": log.source, **reads, "slice": f"'{name}'", "gone": gone_argument}
-    hook_arguments = ", ".join(f"{k}={v}" for k, v in cleanup.items() if v)
+    arguments = {**common, **reads, "slice": f"'{name}'", "gone": gone_argument}
+    hook_arguments = ", ".join(f"{k}={v}" for k, v in arguments.items() if v)
     return _Plan(
         "latest_slices",
         "incremental",
         ["dex_log_versions", "dex_log_latest_slices"],
         _call(
             "dex_log_latest_slices",
-            {
-                **common,
-                **reads,
-                "slice": f"'{name}'",
-                "gone": gone_argument,
-                "existing": _EXISTING,
-            },
+            {**arguments, "existing": _EXISTING},
         ),
         [
             f"The latest complete load of each window of {label}. A run reads the",
@@ -1203,7 +1197,7 @@ def _beside_entry(
     unit_test: list[str] | None,
 ) -> list[PlanEdit]:
     out = []
-    if parsed:
+    if parsed and view.test_paths:
         payload = log.name(log.raw.payload or "")
         out.append(
             PlanEdit(

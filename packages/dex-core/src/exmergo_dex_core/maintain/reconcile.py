@@ -787,7 +787,10 @@ def _rename_example(finding: DriftFinding) -> str:
 
 
 #: A staging recipe's call (#2113), which names the log's columns a second time.
-_LOG_RECIPE = re.compile(r"\bdex_log_\w+\(\s*log\s*=")
+_LOG_RECIPE = re.compile(
+    r"\bdex_log_(?:newest|latest_load|still_present|latest_slices)\s*\("
+)
+_LOG_COLUMNS = re.compile(r"\bcolumns\s*=\s*\[(.*?)\]", re.DOTALL)
 
 
 def _log_recipe_columns(sql: str, written: list[DriftFinding]) -> list[DriftFinding]:
@@ -797,7 +800,13 @@ def _log_recipe_columns(sql: str, written: list[DriftFinding]) -> list[DriftFind
 
     if not _LOG_RECIPE.search(sql):
         return []
-    named = {word.lower() for word in re.findall(r"\w+", sql)}
+    listed = _LOG_COLUMNS.search(sql)
+    if listed is None:  # rewritten by hand: nothing says what the macro returns
+        return [f for f in written if f.code in ("column_added", "column_dropped")]
+    named = {
+        name.strip("\\\"`'").lower()
+        for name in re.findall(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", listed.group(1))
+    }
     return [
         finding
         for finding in written

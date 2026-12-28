@@ -503,8 +503,15 @@ def plan(
         )
         kept = {edit.path for edit in generated}
         for path, instead in scaffolded.beside_entry.items():
-            if path not in kept:
-                generated.extend(instead)
+            if path in kept:
+                continue
+            generated.extend(instead)
+            if not any(edit.kind is EditKind.TEST_SQL for edit in instead):
+                scaffold_notes.append(
+                    f"no test of the payload was written for {Path(path).stem}: its "
+                    "YAML entry is in another file and the project has no test path. "
+                    "Add `dex_payload_parsed` to its parsed column, where it has one"
+                )
         scaffold_notes = scaffold_notes + scaffolded.notes
         staging_recipes = scaffolded.recipes or None
         # What a recipe's model means follows from its log's declaration. One the

@@ -14,7 +14,8 @@
   - `arrival`: the columns that say in which order rows arrived, the strongest first.
     With none, such a row takes the newest value the key has.
 
-  Between two versions nothing tells apart, a delete is the newer one.
+  Between two versions nothing tells apart, and two rows that arrived together, a
+  delete is the newer one.
 -#}
 
 {% macro dex_log_versions(rows, key, order, columns, settle=0, arrival=[], carry=[], prefer=none) -%}
@@ -53,7 +54,7 @@ select
             max(dex_value_{{ step }}) over (
                 partition by {{ key | join(', ') }}{% for n in range(1, step) %}, dex_settled_{{ n }}{% endfor %}
                 {%- if arrival %}
-                order by {% for by in arrival %}{{ by }} asc nulls first{{ ', ' if not loop.last }}{% endfor %}
+                order by {% for by in arrival %}{{ by }} asc nulls first, {% endfor %}dex_gone asc
                 rows between unbounded preceding and current row
                 {%- endif %}
             )
