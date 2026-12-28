@@ -10,6 +10,7 @@ connection.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Sequence
 from typing import Any, NamedTuple
 
@@ -237,13 +238,19 @@ def test_enabled(test: dict[str, Any]) -> bool:
     return (test.get("config") or {}).get("enabled") is not False
 
 
+#: The source a test is declared on, in the ``model`` argument dbt writes:
+#: ``{{ get_where_subquery(source('shop', 'orders')) }}``.
+_SOURCE_CALL = re.compile(r"""\bsource\(\s*(['"])(.+?)\1\s*,\s*(['"])(.+?)\3\s*\)""")
+
+
 def generic_test_targets(test: dict[str, Any]) -> list[str]:
     """The resources a generic test is attached to.
 
     ``attached_node`` names it on a model, a seed or a snapshot. A test on a
     source carries none: it is the source's when the source is its only
     dependency, or the only source among several (a ``relationships`` test on a
-    source column also reads the model it points at).
+    source column also reads the model it points at). Where it reads several
+    sources, its ``model`` argument names the one it is declared on.
     """
 
     attached = test.get("attached_node")
@@ -255,6 +262,12 @@ def generic_test_targets(test: dict[str, Any]) -> list[str]:
     # A source column's `relationships` test reads the source and the model
     # it points at; it is the source's test.
     sources = [uid for uid in reads if str(uid).startswith("source.")]
+    if len(sources) > 1:
+        kwargs = (test.get("test_metadata") or {}).get("kwargs") or {}
+        declared = _SOURCE_CALL.search(str(kwargs.get("model") or ""))
+        name = f"{declared[2]}.{declared[4]}" if declared else None
+        # `source.<package>.<source>.<table>`
+        sources = [uid for uid in sources if uid.split(".", 2)[-1] == name]
     return sources if len(sources) == 1 else []
 
 
