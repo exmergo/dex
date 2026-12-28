@@ -1813,7 +1813,19 @@ default, or a filter or operator after it is refused. A key naming a location
 - `transform plan` also accepts `--scaffold <table>` (repeatable): a
   deterministic staging skeleton (`stg_<table>.sql` plus per-model YAML with key
   tests under `data_tests:` and PII flags in model and column `config.meta`)
-  generated from the `.dex/` cache.
+  generated from the `.dex/` cache. A table whose source is declared a raw log
+  (`meta.dex.raw_log`, on disk or in the same payload) gets the staging model its
+  delete rule calls for and the shipped macros it reads the log with (#2113).
+  `data.staging_recipes` has one entry per such table: `table`, `declared_on`,
+  `model`, `recipe` (`newest_version`, `latest_load`, `still_present` or
+  `latest_slices`), `deletes`, `materialized`, `unique_key`, `macros`,
+  `payload_columns`, `payload_paths_unmapped`, `payload_shape` (`baseline` or
+  `not_pinned`), `incremental_unit_test` (`written`, `owed` or `not_applicable`)
+  and, where deletes are flagged, `deleted_flag`. A declaration the recipes cannot
+  serve is refused with `data.reason_code` and stores no plan:
+  `declaration_unreadable`, `declared_column_missing`, `payload_path_unsupported`,
+  `column_name_reserved`, `source_relation_unresolved`, `loads_relation_undeclared` or `loads_not_separated`. From Python the refusal is
+  `RawLogRecipeError`.
 - `transform plan` leaves out an edit whose content is identical to the
   file already on disk (#1415): it is not in the diffs, `data.paths`, the
   comparison offer or `transform compare`'s seed and snapshot check, and one

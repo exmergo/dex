@@ -52,6 +52,16 @@ def _parity(connector: str) -> str:
     )
 
 
+def _raw_log(connector: str) -> str:
+    """The staging recipes' live case (#2113): six builds, of ``dex_parity_*``
+    relations, so it can run beside the transform suite."""
+
+    return (
+        f"{_I}test_{connector}_transform.py::"
+        "test_the_raw_log_recipes_hold_their_rows_live"
+    )
+
+
 def _cases(file: str, test: str, *params: str) -> tuple[str, ...]:
     """Exact ids of the parameterized cases ``params`` of ``file::test``."""
 
@@ -218,6 +228,7 @@ JOBS: dict[str, dict[str, tuple[str, ...]]] = {
     # the tests that only read ---------------------------------------------------
     "bigquery": {
         "parity": (_parity("bigquery"),),
+        "raw-log": (_raw_log("bigquery"),),
         # The transform suite lists the scratch dataset, so the explore and
         # SLayer fixtures that write tables into it run beside it, not against it.
         "transform": (
@@ -251,6 +262,7 @@ JOBS: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "databricks": {
         "parity": (_parity("databricks"),),
+        "raw-log": (_raw_log("databricks"),),
         "transform": (
             f"{_I}test_databricks_transform.py",
             f"{_I}test_json_shape_live.py",

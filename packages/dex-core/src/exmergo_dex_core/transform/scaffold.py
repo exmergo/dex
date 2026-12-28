@@ -21,8 +21,11 @@ shipped version.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -134,6 +137,32 @@ MACRO_ASSETS: dict[str, str] = {
         "snapshot's versions and the declared policy give, never a key; a "
         "declaration plan adds it where the project lacks it"
     ),
+    "dex_log_versions": (
+        "the versions of each key of a declared raw log numbered from the newest, a "
+        "delete with no version of its own included; the other dex_log macros read "
+        "a log through it"
+    ),
+    "dex_log_newest": (
+        "the newest version of each key of a declared raw log whose keys are never "
+        "gone or are marked deleted; the staging scaffold adds it"
+    ),
+    "dex_log_latest_load": (
+        "the rows of the latest complete load of a declared raw log every load "
+        "rewrites in full; the staging scaffold adds it"
+    ),
+    "dex_log_still_present": (
+        "the newest version of each key of a declared raw log seen since its latest "
+        "complete full load started; the staging scaffold adds it"
+    ),
+    "dex_log_latest_slices": (
+        "the latest complete load of each window of a declared raw log, and the "
+        "delete that removes the rows earlier loads left; the staging scaffold adds it"
+    ),
+    "dex_payload": (
+        "a JSON text payload parsed without losing the row to a wide number, one path "
+        "of it as a typed value, and the test that no payload failed to parse; the "
+        "staging scaffold of a declared raw log adds it"
+    ),
 }
 
 
@@ -177,7 +206,37 @@ class SourcesFileError(ScaffoldError, ConfigurationError):
 def scaffold_edits(
     tables: list[str], store: ExploreStore, project_dir: Path | None = None
 ) -> list[PlanEdit]:
+    """The edits :func:`scaffold` gives, for a caller that reads nothing else."""
+
+    return scaffold(tables, store, project_dir).edits
+
+
+@dataclass
+class Scaffolded:
+    """What a scaffold writes, and what it chose for each declared raw log."""
+
+    edits: list[PlanEdit]
+    recipes: list[dict[str, Any]] = field(default_factory=list)
+    declarations: list[dict[str, Any]] = field(default_factory=list)
+    #: By the YAML path a recipe writes, what stands in for it where the project
+    #: already has an entry for the model.
+    beside_entry: dict[str, list[PlanEdit]] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+
+def scaffold(
+    tables: list[str],
+    store: ExploreStore,
+    project_dir: Path | None = None,
+    *,
+    authored: Sequence[PlanEdit] = (),
+) -> Scaffolded:
     """Build the plan edits that scaffold staging models for the named tables.
+
+    A table whose source declares it an append-only raw log gets the model its
+    delete rule calls for (:mod:`.raw_log_recipes`) and the macros it calls, written
+    where the project defines none. ``authored`` are the plan's other edits, so a
+    declaration written in the same plan is read.
 
     ``project_dir``, when given, lets the shared sources file be merged with
     whatever it already declares (see `_sources_edit`) rather than reprinted
@@ -203,15 +262,68 @@ def scaffold_edits(
 
     connector = cache.provenance.connector
     view = _project_view(project_dir)
-    _refuse_model_collisions(datasets, view, connector)
-    existing = view.files.get(_SOURCES_FILE) if view is not None else None
-    sources_edit = _sources_edit(
-        datasets, existing.content if existing is not None else None, connector
+    from . import raw_log_recipes as recipes_mod
+
+    logs = recipes_mod.declared_logs(view, authored)
+    live = [d.identifier for d in cache.datasets]
+    declared = {
+        dataset.identifier: log
+        for dataset in datasets
+        if (log := recipes_mod.log_of(dataset, logs, live)) is not None
+    }
+    _refuse_model_collisions(
+        datasets,
+        view,
+        connector,
+        {name: (log.source_name, log.table) for name, log in declared.items()},
     )
-    edits = [sources_edit] if sources_edit is not None else []
+    # A declared log's source is where it is declared, so it is not added again.
+    plain = [d for d in datasets if d.identifier not in declared]
+    existing = view.files.get(_SOURCES_FILE) if view is not None else None
+    sources_edit = (
+        _sources_edit(
+            plain, existing.content if existing is not None else None, connector
+        )
+        if plain
+        else None
+    )
+    out = Scaffolded([sources_edit] if sources_edit is not None else [])
+    macros: list[str] = []
     for dataset in datasets:
-        edits.extend(model_edits(dataset, connector))
-    return edits
+        log = declared.get(dataset.identifier)
+        if log is None or view is None:
+            out.edits.extend(model_edits(dataset, connector))
+            continue
+        recipe = recipes_mod.build(
+            dataset,
+            log,
+            logs=logs,
+            datasets=cache.datasets,
+            view=view,
+            edits=authored,
+            store=store,
+            connector=connector,
+        )
+        out.edits.extend(recipe.edits)
+        out.recipes.append(recipe.report)
+        out.declarations.append(recipe.declaration)
+        out.beside_entry[f"models/staging/{recipe.report['model']}.yml"] = (
+            recipe.beside_entry
+        )
+        out.notes.extend(recipe.notes)
+        macros.extend(m for m in recipe.macros if m not in macros)
+    if view is not None:
+        # Judged with the authored edits beside them, and those handed back as given.
+        given = [*authored, *out.edits]
+        for name in macros:
+            given = with_shipped_test(view, given, name)
+        out.edits = given[len(authored) :]
+        if given[: len(authored)] != list(authored):
+            raise ScaffoldError(
+                "this plan writes a macro file of dex's own beside a scaffold that "
+                "needs a definition the file lacks; plan the macro file first"
+            )
+    return out
 
 
 def macro_edit(name: str, macro_dir: str) -> PlanEdit:
@@ -461,7 +573,10 @@ def _project_view(project_dir: Path | None) -> DbtProjectView | None:
 
 
 def _refuse_model_collisions(
-    datasets: list[Dataset], view: DbtProjectView | None, connector: str | None
+    datasets: list[Dataset],
+    view: DbtProjectView | None,
+    connector: str | None,
+    sources: Mapping[str, tuple[str, str]] | None = None,
 ) -> None:
     """Refuse a scaffold that would turn one relation's model into another's.
 
@@ -469,7 +584,8 @@ def _refuse_model_collisions(
     different schemas or catalogs map to one file. Re-scaffolding the relation a
     model already reads is an update; replacing it with a different relation
     would silently repoint every model downstream, so it is refused with both
-    named.
+    named. ``sources`` gives the source and table a relation is declared under, where
+    that is not the one a scaffold would name.
     """
 
     by_table: dict[str, str] = {}
@@ -491,7 +607,10 @@ def _refuse_model_collisions(
         if current is None:
             continue
         reads = _SOURCE_CALL.findall(current.content)
-        wanted = (_source_location(dataset.identifier, connector)[0], table)
+        wanted = (sources or {}).get(
+            dataset.identifier,
+            (_source_location(dataset.identifier, connector)[0], table),
+        )
         if reads and wanted not in reads:
             named = ", ".join(f"source('{s}', '{t}')" for s, t in reads)
             raise ScaffoldError(

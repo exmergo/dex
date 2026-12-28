@@ -530,6 +530,32 @@ def assert_generated_test_parity(
     return report
 
 
+def assert_raw_log_recipes(
+    run_cli,
+    capsys,
+    root: Path,
+    *,
+    connector: str,
+    schema: str,
+    database: str,
+    budget: float | None,
+) -> None:
+    """Each staging recipe of a declared raw log (#2113) on one live warehouse, held
+    through three rounds of loads to the rows it owes on DuckDB."""
+
+    from transform.raw_log_harness import run_live
+
+    _parity_threads(root, connector)
+    run_live(
+        lambda argv: run_cli(argv, capsys),
+        root,
+        connector=connector,
+        schema=schema,
+        database=database,
+        budget=budget,
+    )
+
+
 #: The dbt threads the parity build runs with on a metered warehouse. `transform
 #: init` renders one thread there (BigQuery four), which is right for a user's
 #: project and leaves the harness's ~170 tiny, independent fixture models to
@@ -551,7 +577,7 @@ def beside_parity(names):
 
     def parity(item) -> bool:
         name = item[-1] if isinstance(item, tuple) else item
-        return str(name).lower().startswith("dex_parity_")
+        return str(name).lower().startswith(("dex_parity_", "stg_dex_parity_"))
 
     return {item for item in names if not parity(item)}
 

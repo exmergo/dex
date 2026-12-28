@@ -8,7 +8,9 @@ Lookup detail for the transform subcommands. What you must and must not do is in
 Validates the edits and returns them as diffs with a plan id; nothing is applied.
 `--scaffold <table>` (repeatable) generates a staging skeleton (`stg_<table>.sql`
 plus per-model YAML with key tests and PII meta) from the `.dex/` cache, instead
-of or on top of hand-authored edits.
+of or on top of hand-authored edits. A table declared a raw log gets the model its
+delete rule calls for instead, reported under `data.staging_recipes`: see
+[the staging model it calls for](declarations.md#the-staging-model-it-calls-for).
 
 An edit whose content is identical to the file already on disk is left out
 of the plan, its diffs, `data.paths`, the comparison offer and `transform

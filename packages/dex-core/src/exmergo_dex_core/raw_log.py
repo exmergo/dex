@@ -18,6 +18,7 @@ the table does not state, so the project states them on the source table, under
                   order:
                     - {payload_path: updated_at, type: timestamp}
                     - _dex_observed_at
+                  observed_at: _dex_observed_at
                   load: _dex_run_id
                   loads:
                     relation: source('shop_raw_ledger', 'runs')
@@ -326,6 +327,9 @@ class RawLog(_Strict):
     deletes: DeleteRule
     payload: str | None = None
     operation: Operation | None = None
+    #: When the loader saw the row, by the warehouse's clock. ``order`` cannot say
+    #: it: its first column may be the source's own version time.
+    observed_at: str | None = None
     load: str | None = None
     loads: Loads | None = None
     freshness: LoadFreshness | None = None
@@ -341,7 +345,7 @@ class RawLog(_Strict):
             raise ValueError("a key column is named twice")
         return tuple(names)
 
-    @field_validator("payload", "load", mode="before")
+    @field_validator("payload", "observed_at", "load", mode="before")
     @classmethod
     def _name(cls, value: Any) -> str:
         return _column(value)
@@ -369,16 +373,18 @@ class RawLog(_Strict):
         if self.operation is not None:
             out.append(("operation", self.operation.column))
         out += [("order", step.column) for step in self.order if step.column]
+        if self.observed_at is not None:
+            out.append(("observed_at", self.observed_at))
         if self.load is not None:
             out.append(("load", self.load))
         return out
 
     def positions(self) -> frozenset[str]:
-        """The lowered columns that say where a row sits in the log: its load, and
-        what orders it. Every other column belongs to the record, and repeats with
-        each of its versions."""
+        """The lowered columns that say where a row sits in the log: its load, when
+        it was observed, and what orders it. Every other column belongs to the record,
+        and repeats with each of its versions."""
 
-        names = [self.load, *(step.column for step in self.order)]
+        names = [self.load, self.observed_at, *(step.column for step in self.order)]
         return frozenset(name.lower() for name in names if name)
 
     def report(self) -> dict[str, Any]:
@@ -395,6 +401,8 @@ class RawLog(_Strict):
             out["payload"] = self.payload
         if self.operation is not None:
             out["operation"] = self.operation.column
+        if self.observed_at is not None:
+            out["observed_at"] = self.observed_at
         if self.load is not None:
             out["load"] = self.load
         if self.loads is not None:
@@ -423,7 +431,7 @@ class RawLog(_Strict):
 
         out = self.model_dump(mode="json", exclude_none=True)
         out["key"] = sorted(name.lower() for name in self.key)
-        for field in ("payload", "load"):
+        for field in ("payload", "observed_at", "load"):
             if field in out:
                 out[field] = out[field].lower()
         for step in out["order"]:

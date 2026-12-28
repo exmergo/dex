@@ -21,6 +21,7 @@ writes to the project and human edits stay authoritative at apply time.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -406,6 +407,23 @@ def build(
                 for finding in written
             )
             continue
+        log_columns = _log_recipe_columns(view.files[model_path].content, written)
+        proposals.extend(
+            _schema_advisory(
+                identifier,
+                finding,
+                f"stg_{table} reads its log through a dex_log macro, whose `columns` "
+                f"list and the final select both have to "
+                f"{'gain' if finding.code == 'column_added' else 'lose'} "
+                f"{finding.column}, and an incremental model then needs a "
+                "--full-refresh",
+                AdvisoryCode.COLUMN_READ_BY_LOGIC,
+            )
+            for finding in log_columns
+        )
+        written = [finding for finding in written if finding not in log_columns]
+        if not written:
+            continue
         _splice_model(
             declarations,
             view,
@@ -766,6 +784,35 @@ def _rename_example(finding: DriftFinding) -> str:
     several = len(finding.data.get("candidates") or []) > 1
     new = "<new column>" if several else finding.data.get("renamed_to")
     return f"{finding.identifier}.{finding.data.get('renamed_from')}={new}"
+
+
+#: A staging recipe's call (#2113), which names the log's columns a second time.
+_LOG_RECIPE = re.compile(
+    r"\bdex_log_(?:newest|latest_load|still_present|latest_slices)\s*\("
+)
+_LOG_COLUMNS = re.compile(r"\bcolumns\s*=\s*\[(.*?)\]", re.DOTALL)
+
+
+def _log_recipe_columns(sql: str, written: list[DriftFinding]) -> list[DriftFinding]:
+    """The drifted columns a staging recipe's SQL does not reflect yet. A line added
+    to or taken from its final select alone would name a column the macro does not
+    return, or leave it reading one that is gone."""
+
+    if not _LOG_RECIPE.search(sql):
+        return []
+    listed = _LOG_COLUMNS.search(sql)
+    if listed is None:  # rewritten by hand: nothing says what the macro returns
+        return [f for f in written if f.code in ("column_added", "column_dropped")]
+    named = {
+        name.strip("\\\"`'").lower()
+        for name in re.findall(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", listed.group(1))
+    }
+    return [
+        finding
+        for finding in written
+        if finding.code in ("column_added", "column_dropped")
+        and (str(finding.column).lower() in named) != (finding.code == "column_added")
+    ]
 
 
 def _schema_advisory(
