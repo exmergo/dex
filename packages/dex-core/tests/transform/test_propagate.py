@@ -1184,3 +1184,57 @@ def test_emptying_a_column_list_keeps_what_surrounds_it(
     assert kept in written.new_content
     assert "extra" not in written.new_content
     yaml.safe_load(written.new_content)
+
+
+def _remove_extra(root: Path, schema: str) -> str:
+    _write(root / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(root / "models/dim.sql", "select 1 as id, 2 as extra\n")
+    _write(root / "models/other.sql", "select 1 as extra\n")
+    _write(root / "models/schema.yml", schema)
+    new_sql = PlanEdit(
+        path="models/dim.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+    result = _propagate(root, "column", "dim.extra", extra_edits=[new_sql])
+    return next(e for e in result.edits if e.path == "models/schema.yml").new_content
+
+
+def test_a_columns_key_inside_meta_is_not_a_column_list(tmp_path: Path):
+    written = _remove_extra(
+        tmp_path,
+        "models:\n  - name: dim\n    columns:\n"
+        "      - {name: extra, config: {meta: {columns: [id]}}}\n"
+        "      - name: id\n",
+    )
+
+    assert yaml.safe_load(written)["models"][0]["columns"] == [{"name": "id"}]
+
+
+def test_emptying_a_flow_list_keeps_its_anchor(tmp_path: Path):
+    written = _remove_extra(
+        tmp_path, "models:\n  - name: dim\n    columns: &cols [{name: extra}]\n"
+    )
+
+    assert "columns: &cols []\n" in written
+
+
+@pytest.mark.parametrize(
+    "shared",
+    ["&cols\n      - name: extra\n", "&cols [{name: extra}]\n"],
+    ids=["block", "flow"],
+)
+@pytest.mark.parametrize("names", [("dim", "other"), ("other", "dim")])
+def test_emptying_a_shared_column_list_is_refused(
+    tmp_path: Path, shared: str, names: tuple[str, str]
+):
+    """Emptying it would also change the model that only aliases it."""
+
+    owner, reader = names
+    schema = (
+        f"models:\n  - name: {owner}\n    columns: {shared}"
+        f"  - name: {reader}\n    columns: *cols\n"
+    )
+
+    with pytest.raises(PropagationRefusedError, match="YAML alias"):
+        _remove_extra(tmp_path, schema)

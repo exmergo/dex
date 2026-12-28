@@ -990,7 +990,10 @@ class _Builder:
             start = with_leading_comments(content, block.span[0])
             emptied = None
             if block.kind == "column":
-                emptied = sole_column_removal(content, block.span, start)
+                try:
+                    emptied = sole_column_removal(content, block.span, start)
+                except RewriteError as exc:
+                    raise PropagationRefusedError(f"{path}: {exc}") from exc
             removal = (start, block.span[1], "")
             self._spans[path].append(removal)
             if emptied:
