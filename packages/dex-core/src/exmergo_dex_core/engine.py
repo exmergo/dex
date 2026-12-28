@@ -306,6 +306,11 @@ class DexEngine:
         self._emitted_connection_warnings: int = 0
         self._adapter_instance: Adapter | None = None
         self._last_spend: dict[str, Any] | None = None
+        # Whether the held adapter's gate was handed out for the call now
+        # running. A query call clears it before its firewall speaks, and
+        # `_adapter` sets it, so a statement refused before it asks for the
+        # adapter does not read the last statement's spend as its own (#2142).
+        self._gate_is_current = True
         # The dev namespace the last command's adapter was told to read, kept
         # only so provenance can show it; `_adapter` is what sets and clears it.
         self._dev_target_read: str | None = None
@@ -500,6 +505,9 @@ class DexEngine:
                     confirmed=confirmed,
                     command=command,
                 )
+        # Only once the gate is this call's: a rebuild that raised leaves the
+        # last statement's gate in place, and its spend is not this call's.
+        self._gate_is_current = True
 
         # After opening, because nothing resolves a scope at open time, and on
         # every call, so a command that does not ask clears what the last one
@@ -851,7 +859,7 @@ class DexEngine:
 
         adapter = self._adapter_instance
         gate = None if adapter is None else command_args.cost_gate(adapter)
-        if adapter is None or gate is None:
+        if adapter is None or gate is None or not self._gate_is_current:
             return None
         spend = command_args.settled_spend(adapter)
         # Nothing billed, nothing to report: a refusal that stopped before the
@@ -1360,6 +1368,7 @@ class DexEngine:
 
         from .explore import commands as explore
 
+        self._start_query_call()
         mode = self.resolve_result_mode(result_mode)
         return call_withholding(
             mode,
@@ -1370,6 +1379,19 @@ class DexEngine:
             result_mode=mode,
             target=target,
         )
+
+    def _start_query_call(self) -> None:
+        """Begin a query call with no spend to report (#2142).
+
+        ``settled_spend()`` falls back on the held adapter's gate, which keeps
+        the last statement's spend until the next ``_adapter`` call replaces
+        it. A statement the firewall or the values-free shape check refuses
+        never asks for the adapter, so without this its call would report the
+        previous statement's spend as its own.
+        """
+
+        self._last_spend = None
+        self._gate_is_current = False
 
     def query_batch(
         self,
@@ -1388,6 +1410,7 @@ class DexEngine:
 
         from .explore import commands as explore
 
+        self._start_query_call()
         mode = self.resolve_result_mode(result_mode)
         return call_withholding(
             mode,
@@ -1417,6 +1440,7 @@ class DexEngine:
 
         from .explore import commands as explore
 
+        self._start_query_call()
         mode = self.resolve_result_mode(result_mode)
         return call_withholding(
             mode,

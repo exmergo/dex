@@ -1347,9 +1347,17 @@ def _drop_empty_proposals(
     """
 
     for index, proposal in enumerate(proposals):
-        if proposal.kind != "mechanical" or set(proposal.paths) & written:
+        if proposal.kind != "mechanical":
             continue
         stopped = sorted(set(proposal.paths) & refused)
+        if set(proposal.paths) & written:
+            if stopped:
+                proposal.action += (
+                    f". dex could not write that into {', '.join(stopped)} "
+                    "predictably, so this plan does not answer the finding in full: "
+                    "make that change by hand or with `transform plan`"
+                )
+            continue
         if stopped:
             proposal.action += (
                 f". dex could not write that into {', '.join(stopped)} predictably, so "
