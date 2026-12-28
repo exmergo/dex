@@ -288,7 +288,9 @@ def freshness_policy(source: dict[str, Any]) -> str | None:
 # parses it, and must stay connectionless. So the fingerprint is taken from
 # what both manifests carry identically: a model's SQL as written (``raw_code``)
 # and each test's definition, never compiled SQL. A change in a macro the model
-# calls, or in a parent's SQL, does not change it.
+# calls, or in a parent's SQL, does not change it. What a generic test's macros
+# say is a digest of its own (#2145), so the test's definition keeps its digest
+# across an upgrade.
 
 #: The test config keys that change which rows a data test fails on.
 _TEST_CONFIG_KEYS = ("severity", "where", "limit", "warn_if", "error_if", "fail_calc")
@@ -343,6 +345,40 @@ def test_digest(test: dict[str, Any]) -> str:
     )
 
 
+def test_macro_digest(manifest: dict, test: dict[str, Any]) -> str | None:
+    """The bodies of the macro a generic test resolves to and of all it calls.
+
+    It changes when the project rewrites a generic test, or defines one that
+    dbt uses in place of a built-in, neither of which `test_digest` sees
+    (#2145). ``None`` for a singular or unit test, which resolves to no macro,
+    and where the manifest does not carry a body.
+
+    Only the test's own macro is taken from the node: dbt adds to that list
+    what it calls while it runs the test, so a run's manifest names more macros
+    there than a parse of the same project.
+    """
+
+    name = (test.get("test_metadata") or {}).get("name")
+    macros = manifest.get("macros") or {}
+    bodies: dict[str, str] = {}
+    pending = [
+        unique_id
+        for unique_id in (test.get("depends_on") or {}).get("macros") or ()
+        if name and str(unique_id).endswith(f".test_{name}")
+    ]
+    while pending:
+        unique_id = str(pending.pop())
+        if unique_id in bodies:
+            continue
+        macro = macros.get(unique_id) or {}
+        body = macro.get("macro_sql")
+        if not body:
+            return None
+        bodies[unique_id] = str(body).strip()
+        pending.extend((macro.get("depends_on") or {}).get("macros") or ())
+    return _digest(bodies) if bodies else None
+
+
 def test_node(manifest: dict, unique_id: str) -> dict[str, Any] | None:
     """A test or unit test node by unique id, from either manifest table."""
 
@@ -352,14 +388,10 @@ def test_node(manifest: dict, unique_id: str) -> dict[str, Any] | None:
     return node
 
 
-def own_tests_digest(manifest: dict, node: dict[str, Any]) -> str:
-    """The set of tests attached to the model, each with its definition.
+def _own_tests(manifest: dict, node: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The enabled tests attached to the model, by unique id."""
 
-    Enabled tests only, keyed by unique id: a test added, removed, disabled or
-    rewritten changes it.
-    """
-
-    entries = {}
+    own = {}
     for unique_id in attached_tests(manifest, node):
         test = test_node(manifest, unique_id)
         if test is None or not test_enabled(test):
@@ -367,5 +399,28 @@ def own_tests_digest(manifest: dict, node: dict[str, Any]) -> str:
         units = manifest.get("unit_tests") or {}
         if unique_id in units and not covers(units[unique_id], node):
             continue
-        entries[unique_id] = test_digest(test)
-    return _digest(entries)
+        own[unique_id] = test
+    return own
+
+
+def own_tests_digest(manifest: dict, node: dict[str, Any]) -> str:
+    """The set of tests attached to the model, each with its definition.
+
+    Enabled tests only, keyed by unique id: a test added, removed, disabled or
+    rewritten changes it.
+    """
+
+    own = _own_tests(manifest, node)
+    return _digest({unique_id: test_digest(test) for unique_id, test in own.items()})
+
+
+def own_tests_macro_digest(manifest: dict, node: dict[str, Any]) -> str:
+    """The same tests, each with the digest of the macros it resolves to."""
+
+    own = _own_tests(manifest, node)
+    return _digest(
+        {
+            unique_id: test_macro_digest(manifest, test)
+            for unique_id, test in own.items()
+        }
+    )

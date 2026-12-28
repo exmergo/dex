@@ -727,7 +727,10 @@ it refreshes stale and missing mutation scores, and that runs dbt (see below).
 
 A generic test is named by the test it applies (`not_null`,
 `dbt_utils.unique_combination_of_columns`) and its column, never by its node
-name: dbt names an `accepted_values` test after the values it accepts.
+name: dbt names an `accepted_values` test after the values it accepts. Its
+`macro_digest` changes when the SQL of a macro it resolves to changes, also when
+the project defines a test that replaces a built-in one. It is `null` where the
+manifest does not carry a macro's SQL.
 
 Lists are capped (25 resources per section with untested ones first, 12 tests
 and 12 column names per resource, 10 downstream names, 25 excluded resources),
@@ -758,7 +761,8 @@ one coverage number.
   `transform test --mutate` recorded. `fresh` means the model's SQL as written and its own tests
   are what the run measured, and every downstream test it ran still reads the
   same. `stale` lists what `changed` (`model_sql`, `own_tests`,
-  `downstream_tests`); its score is shown with its age and is not current.
+  `downstream_tests`); its score is shown with its age and is not current. A test
+  counts as changed when its definition or its `macro_digest` did.
   `missing` has no record, and `untestable` has no test, own or downstream, so
   `--mutate` would refuse it. `score` (the model's own tests) and
   `score_with_downstream` stay apart, and `complete: false` marks a run the
