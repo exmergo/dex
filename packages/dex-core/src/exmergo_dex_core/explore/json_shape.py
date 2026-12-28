@@ -123,15 +123,19 @@ def check_column_type(adapter: Any, column: str, data_type: str) -> None:
         )
 
 
-def quote(adapter: Any, identifier: str, sql: str) -> float:
-    """What the first read of a column costs, with the small statement a connector
-    whose catalog does not say how big a table is learns that from."""
+def price(adapter: Any, sql: str) -> float:
+    """What one read costs, and nothing on a connector that prices no query."""
 
-    price = getattr(adapter, "query_estimate", None)
-    extra = getattr(adapter, "json_shape_probe_estimate", None)
-    return (float(price(sql)) if price is not None else 0.0) + (
-        extra(identifier) if extra is not None else 0.0
-    )
+    estimate = getattr(adapter, "query_estimate", None)
+    return float(estimate(sql)) if estimate is not None else 0.0
+
+
+def probe_price(adapter: Any, identifier: str) -> float:
+    """What the small statement costs that tells how big a table is, on a connector
+    whose catalog does not say. Owed once per table, whatever is read of it."""
+
+    estimate = getattr(adapter, "json_shape_probe_estimate", None)
+    return float(estimate(identifier)) if estimate is not None else 0.0
 
 
 def probe(adapter: Any, identifier: str) -> None:

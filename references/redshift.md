@@ -232,7 +232,7 @@ the shared builder.
 - On Serverless, reading the catalog wakes the workgroup. So an unconfirmed `maintain
   snapshot` neither prices nor pins the shape of a declared column, and says
   `metadata_read_billed`. Run it with `--confirm --budget <n>`, where the budget covers
-  the 60 second wake and the read.
+  the 60 second wake and the read. A smaller one is refused before Dex connects.
 
 ## dbt builds
 

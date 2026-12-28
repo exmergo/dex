@@ -49,8 +49,9 @@ from ..explore.json_shape import (
     ShapeRead,
     check_column_type,
     parse_path,
+    price,
     probe,
-    quote,
+    probe_price,
     render_path,
     settle,
 )
@@ -644,6 +645,8 @@ class Watched:
     limits: ShapeLimits = field(default_factory=ShapeLimits)
     known: tuple[str, ...] = ()
     estimate: float = 0.0
+    #: What the read said of itself, such as a sample it could not take.
+    notes: tuple[str, ...] = ()
     record: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -809,7 +812,10 @@ class ShapeReads:
             watched.known = tuple(encode_path(parse_path(m)) for m in pinned.maps)
         try:
             sql = self._statement(watched, list(watched.known)).sql
-            watched.estimate = quote(adapter, watched.relation, sql)
+            watched.estimate = price(adapter, sql)
+            # Two columns of one table share the statement that sizes it.
+            if all(job.relation != watched.relation for job in self.jobs):
+                watched.estimate += probe_price(adapter, watched.relation)
         except CostGuardError:
             raise
         except ShapeRefusedError as exc:
@@ -871,7 +877,6 @@ class ShapeReads:
         from .declared_facts import _refusal
 
         adapter = self._adapter
-        price = getattr(adapter, "query_estimate", None)
         short: list[int] = []
 
         def execute(sql: str) -> list[list[Any]]:
@@ -888,7 +893,7 @@ class ShapeReads:
                 command_args.phase_handshake(
                     command,
                     adapter,
-                    (price(sql) if price is not None else 0.0) + waiting,
+                    price(adapter, sql) + waiting,
                     phase="map_values",
                     hint=hint,
                 )
@@ -928,6 +933,7 @@ class ShapeReads:
                 )
                 continue
             shape = from_read(job.relation or "", job.column, read, job.limits)
+            job.notes = read.notes
             self.read[job.key] = shape
             self.settle_record(job, "pinned" if self.pinning else "compared")
             job.record |= {
@@ -976,8 +982,11 @@ class ShapeReads:
         """The warnings every report of these columns owes."""
 
         said: list[str] = []
-        for record in self.records:
+        for watched in self.columns:
+            if not (record := watched.record):
+                continue
             where = f"{record['relation'] or record['declared_on']}.{record['column']}"
+            said.extend(f"{where}: {note}" for note in watched.notes)
             status = record["status"]
             if status == "not_pinned" and not self.pinning:
                 said.append(

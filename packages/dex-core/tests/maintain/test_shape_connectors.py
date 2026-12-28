@@ -52,6 +52,60 @@ def test_a_databricks_column_is_quoted_with_its_probe_and_pinned(fake_databricks
     [record] = reads.records
     assert record["status"] == "pinned"
     assert record["path_count"] == 1
+    assert reads.say() == []
+
+
+def test_two_columns_of_one_table_pay_for_its_size_once(fake_databricks):
+    from adapters.test_connect_databricks import make_adapter
+
+    adapter = make_adapter(fake_databricks)
+    one = _watch(adapter, "email")
+    table = one.jobs[0].relation
+    declared = [
+        DeclaredPayload(declared_on="shop.customers", column=c, relation=table)
+        for c in ("email", "id")
+    ]
+    adapter.json_column_kind = lambda data_type: "text"
+    both = ShapeReads(declared, [], pinning=True)
+    both.prepare(adapter, [table])
+    assert len(both.jobs) == 2
+    probe = adapter.json_shape_probe_estimate(table)
+    assert probe > 0
+    assert both.cost()[0] == 2 * one.cost()[0] - probe
+
+
+def test_a_size_that_could_not_be_learned_is_said(fake_databricks):
+    from adapters.test_connect_databricks import make_adapter
+
+    fake_databricks.connection.row_resolver = lambda sql: _rows()
+    fake_databricks.connection.detail_error = True
+    adapter = make_adapter(fake_databricks, ceiling=100_000.0)
+    reads = _watch(adapter, "email")
+    reads.run("maintain snapshot")
+    assert reads.records[0]["status"] == "pinned"
+    assert any("sampling is not applied" in said for said in reads.say())
+
+
+@pytest.mark.parametrize("budget", [None, 30.0, 90.0])
+def test_a_catalog_read_is_admitted_before_anything_connects(budget):
+    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.guards.cost_guard import CostGuardError
+    from exmergo_dex_core.maintain.commands import _admit_catalog_read
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        connector="redshift",
+        config=DexConfig(connector="redshift"),
+        store=MemoryStore(),
+        confirmed=True,
+        budget=budget,
+    )
+    if budget == 90.0:
+        _admit_catalog_read(engine, "redshift")
+        return
+    with pytest.raises(CostGuardError):
+        _admit_catalog_read(engine, "redshift")
 
 
 def test_a_depth_redshift_cannot_plan_is_said_and_scans_nothing(
@@ -92,6 +146,11 @@ def test_a_catalog_that_bills_is_read_only_by_a_confirmed_snapshot(
     from exmergo_dex_core.maintain import stale_profiles
 
     monkeypatch.setattr(stale_profiles, "metadata_read_billed", lambda *a: True)
+    admitted: list[str] = []
+    monkeypatch.setattr(
+        "exmergo_dex_core.maintain.commands._admit_catalog_read",
+        lambda engine, connector: admitted.append(connector),
+    )
     maintain_repo.sql("CREATE TABLE events AS SELECT '{\"a\": 1}' AS payload")
     maintain_repo.edit(
         "models/staging/_events.yml",
@@ -102,6 +161,7 @@ def test_a_catalog_that_bills_is_read_only_by_a_confirmed_snapshot(
     flags = ("--confirm", "--budget", "60") if confirmed else ()
     _rc, payload = maintain_repo.dex("maintain", "snapshot", *flags)
     assert payload["status"] == "ok", payload
+    assert len(admitted) == (1 if confirmed else 0)
     [record] = payload["data"]["shape_coverage"]
     assert record["status"] == ("pinned" if confirmed else "not_pinned")
     assert record.get("reason_code") == (None if confirmed else "metadata_read_billed")

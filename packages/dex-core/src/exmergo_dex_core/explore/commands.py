@@ -3641,12 +3641,9 @@ def shape(
             limit=ROW_LIMIT,
         )
 
-    query_estimate = getattr(adapter, "query_estimate", None)
-
-    def price(sql: str) -> float:
-        return query_estimate(sql) if query_estimate else 0.0
-
-    estimate = json_shape_mod.quote(adapter, identifier, statement([]).sql)
+    estimate = json_shape_mod.price(
+        adapter, statement([]).sql
+    ) + json_shape_mod.probe_price(adapter, identifier)
     command_args.billed_handshake(
         command,
         adapter,
@@ -3676,7 +3673,7 @@ def shape(
         ask = command_args.phase_handshake(
             command,
             adapter,
-            price(sql),
+            json_shape_mod.price(adapter, sql),
             phase="map_values",
             hint=partial(_map_values_hint, number=number),
         )
