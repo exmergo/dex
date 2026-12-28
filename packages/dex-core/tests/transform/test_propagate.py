@@ -1238,3 +1238,28 @@ def test_emptying_a_shared_column_list_is_refused(
 
     with pytest.raises(PropagationRefusedError, match="YAML alias"):
         _remove_extra(tmp_path, schema)
+
+
+def test_a_sole_entry_makes_way_for_the_exclude_added_beside_it(tmp_path: Path):
+    """`dim.v1` also runs the shared entry's test, so it gains an `exclude`."""
+
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    for model in ("dim_v1", "dim_v2"):
+        _write(tmp_path / f"models/{model}.sql", "select 1 as id, 2 as extra\n")
+    _write(
+        tmp_path / "models/schema.yml",
+        "models:\n  - name: dim\n    latest_version: 1\n    columns:\n"
+        "      - name: extra\n        data_tests: [not_null]\n    versions:\n"
+        "      - v: 1\n        columns:\n          - name: extra\n      - v: 2\n",
+    )
+    new_sql = PlanEdit(
+        path="models/dim_v1.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+
+    result = _propagate(tmp_path, "column", "dim.v1.extra", extra_edits=[new_sql])
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    version = yaml.safe_load(written.new_content)["models"][0]["versions"][0]
+    assert version["columns"] == [{"include": "all", "exclude": ["extra"]}]
