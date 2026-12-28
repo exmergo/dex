@@ -851,6 +851,15 @@ def _cte_is_recursive(cte: exp.CTE) -> bool:
     parent = cte.parent
     if not isinstance(parent, exp.With) or not parent.args.get("recursive"):
         return False
+    # Only a UNION body can recurse: its right side is the recursive member.
+    # Any other body (a plain SELECT, EXCEPT, INTERSECT) does not recurse, so a
+    # reference to the CTE's own name there reads a table of that name, and the
+    # CTE takes the ordinary path, which resolves that table.
+    body = cte.this
+    while isinstance(body, exp.Subquery):
+        body = body.this
+    if not isinstance(body, exp.Union):
+        return False
     name = cte.alias_or_name.lower()
     return any(
         (table.name or "").lower() == name
@@ -979,48 +988,24 @@ def _recursive_cte_seed(
     """A derived-source placeholder so the recursive member can resolve the
     CTE name before the body has been fully evaluated.
 
-    Column names and initial taint come from the anchor (the leftmost
-    set-operation member), which must not itself refer to the CTE. When the
-    body is not a set operation, the declared column list is used with empty
-    taint. The placeholder is then replaced by a fixpoint of the body: the
-    body is re-evaluated until no column's taint grows, so a value moved
-    from one column to another on a later iteration is still flagged.
+    Column names and initial taint come from the UNION's whole left side, the
+    non-recursive term, evaluated while the CTE's name is still unbound. A
+    reference to the CTE's own name there reads a table of that name, not the
+    CTE, so it is resolved (and refused or tainted) as that table. The
+    placeholder is then replaced by a fixpoint of the body: the body is
+    re-evaluated until no column's taint grows, so a value moved from one
+    column to another on a later iteration is still flagged.
     """
 
     body = cte.this
     while isinstance(body, exp.Subquery):
         body = body.this
-    if (
-        isinstance(body, _QUERY_ROOTS)
-        and not isinstance(body, exp.Select)
-        and getattr(body, "left", None) is not None
-    ):
-        # A WITH on the body (or on a nested set operation on the way down)
-        # is in scope for the anchor, so register it as the full evaluation
-        # of the body will.
-        anchor: exp.Expression = body
-        scope = env
-        while True:
-            while isinstance(anchor, exp.Subquery):
-                anchor = anchor.this
-            if not (
-                isinstance(anchor, _QUERY_ROOTS)
-                and not isinstance(anchor, exp.Select)
-                and getattr(anchor, "left", None) is not None
-            ):
-                break
-            scope = _register_ctes(anchor, scope, known, tables, dialect)
-            anchor = anchor.left
-        return _declared_columns(
-            cte, _query_outputs(anchor, scope, known, tables, dialect)
-        )
-    alias = cte.args.get("alias")
-    columns = alias.args.get("columns") if alias is not None else None
-    if columns:
-        return {
-            identifier.name.lower(): set() for identifier in columns if identifier.name
-        }
-    return {}
+    # A WITH on the body is in scope for its left side, so register it as the
+    # full evaluation of the body will.
+    scope = _register_ctes(body, env, known, tables, dialect)
+    return _declared_columns(
+        cte, _query_outputs(body.left, scope, known, tables, dialect)
+    )
 
 
 def _query_outputs(

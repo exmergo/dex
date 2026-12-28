@@ -642,6 +642,127 @@ def test_deeply_nested_recursive_ctes_are_refused_not_inspected_forever(
     assert "too deeply" in _refusal(sql, cache)
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # A plain SELECT body does not recurse, so the inner name is the table.
+        "WITH RECURSIVE RAW_HOSTS AS (SELECT * FROM RAW_HOSTS) SELECT * FROM RAW_HOSTS",
+        "WITH RECURSIVE RAW_HOSTS AS ((SELECT * FROM RAW_HOSTS)) "
+        "SELECT * FROM RAW_HOSTS",
+        # Neither does an EXCEPT or INTERSECT body.
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "SELECT 9, 'y' EXCEPT SELECT id, name FROM RAW_HOSTS"
+        ") SELECT name FROM RAW_HOSTS",
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "SELECT 9, 'y' INTERSECT SELECT id, name FROM RAW_HOSTS"
+        ") SELECT name FROM RAW_HOSTS",
+    ],
+)
+def test_non_union_recursive_cte_named_like_a_pii_table_is_refused(
+    sql: str, cache: DexCache
+):
+    """Under WITH RECURSIVE a body that is not a UNION does not recurse, so a
+    reference to the CTE's own name reads the table of that name."""
+
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # The table is read by the middle branch, on the left of the outer UNION.
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "SELECT 0, 'x' UNION ALL SELECT id, name FROM RAW_HOSTS UNION ALL "
+        "SELECT 9, 'y') SELECT name FROM RAW_HOSTS",
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "SELECT 0, 'x' UNION SELECT id, name FROM RAW_HOSTS UNION "
+        "SELECT 9, 'y') SELECT name FROM RAW_HOSTS",
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "(SELECT 0, 'x' UNION ALL SELECT id, name FROM RAW_HOSTS) UNION ALL "
+        "SELECT 9, 'y') SELECT name FROM RAW_HOSTS",
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS (("
+        "SELECT 0, 'x' UNION ALL SELECT id, name FROM RAW_HOSTS UNION ALL "
+        "SELECT 9, 'y')) SELECT name FROM RAW_HOSTS",
+        # The table is read by the leftmost branch.
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "SELECT id, name FROM RAW_HOSTS UNION ALL SELECT 9, 'y' UNION ALL "
+        "SELECT 8, 'z') SELECT name FROM RAW_HOSTS",
+    ],
+)
+def test_same_name_table_on_the_unions_left_side_is_refused(sql: str, cache: DexCache):
+    """The UNION's left side is the non-recursive term, so a reference to the
+    CTE's own name there reads the table of that name, wherever on that left
+    side it sits."""
+
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH RECURSIVE customers AS (SELECT * FROM customers) SELECT * FROM customers",
+        "WITH RECURSIVE customers AS (SELECT 1 AS id EXCEPT SELECT * FROM customers) "
+        "SELECT * FROM customers",
+        "WITH RECURSIVE customers(id, name) AS ("
+        "SELECT 0, 'x' UNION ALL SELECT id, name FROM customers UNION ALL "
+        "SELECT 9, 'y') SELECT name FROM customers",
+    ],
+)
+def test_same_name_table_missing_from_the_cache_is_refused(sql: str, cache: DexCache):
+    """A table that is not in the cache is refused the same way when a CTE of
+    the same name under WITH RECURSIVE reads it."""
+
+    assert "not in the exploration cache" in _refusal(sql, cache)
+
+
+def test_legitimate_recursive_ctes_still_resolve_as_derived_sources(
+    cache: DexCache,
+):
+    """A self-reference in the recursive member still binds to the CTE, for
+    UNION ALL, UNION, a parenthesized body, and a three-branch UNION ALL."""
+
+    queries = [
+        _RECURSIVE_SPINE,
+        """
+        WITH RECURSIVE chain(id) AS (
+          SELECT ID FROM RAW_LISTINGS WHERE ID = 1
+          UNION
+          SELECT l.ID FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = c.id
+        )
+        SELECT * FROM chain
+        """,
+        """
+        WITH RECURSIVE chain AS ((
+          SELECT ID AS id FROM RAW_LISTINGS WHERE ID = 1
+          UNION ALL
+          SELECT l.ID FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = c.id
+        ))
+        SELECT * FROM chain
+        """,
+        """
+        WITH RECURSIVE chain(id) AS (
+          SELECT ID FROM RAW_LISTINGS WHERE ID = 1
+          UNION ALL
+          SELECT ID FROM RAW_LISTINGS WHERE ID = 2
+          UNION ALL
+          SELECT c.id + 1 FROM chain c WHERE c.id < 3
+        )
+        SELECT * FROM chain
+        """,
+    ]
+    for sql in queries:
+        assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+    tainted = """
+    WITH RECURSIVE chain(name) AS (
+      SELECT NAME FROM RAW_HOSTS WHERE ID = 1
+      UNION ALL
+      SELECT c.name FROM chain c
+    )
+    SELECT * FROM chain
+    """
+    assert "PII-flagged" in _refusal(tainted, cache)
+
+
 # --- refused: value-carrying paths from flagged columns -------------------------
 
 
