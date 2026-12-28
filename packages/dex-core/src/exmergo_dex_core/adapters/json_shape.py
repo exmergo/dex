@@ -70,13 +70,29 @@ _DATE = "[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
 #: with their separators (an id, a phone number, a year and month), a UUID, 16 or
 #: more hexadecimal characters, a date with anything after it, an email. RE2, and
 #: free of backslashes and quotes, so every dialect takes it as it stands.
-IDENTIFIER_KEY = (
-    "^([+-]?[0-9][0-9 ().:/_-]*"
+_EMAIL = "[^@ ]+@[^@ ]+[.][^@ ]+"
+_IDENTIFIERS = (
+    "[+-]?[0-9][0-9 ().:/_-]*"
     f"|{_UUID}"
     "|[0-9a-fA-F]{16,}"
     "|[0-9]{4}-[0-9]{2}-[0-9]{2}.*"
-    "|[^@ ]+@[^@ ]+[.][^@ ]+)$"
 )
+IDENTIFIER_KEY = f"^({_IDENTIFIERS}|{_EMAIL})$"
+
+
+def identifier_key_where_dollar_skips_a_newline(matches: str, no_newline: str) -> str:
+    """:data:`IDENTIFIER_KEY` for a dialect whose ``$`` also matches before a newline
+    that ends the text. ``matches`` has a ``{}`` for the pattern, and ``no_newline``
+    holds where the key has none.
+
+    Only an email may hold a newline and still be an identifier, so only the others
+    are refused one: refusing it to both would list such an email as a field name.
+    """
+
+    others = matches.replace("{}", f"^({_IDENTIFIERS})$")
+    email = matches.replace("{}", f"^{_EMAIL}$")
+    return f"(({others} AND {no_newline}) OR {email})"
+
 
 #: What a string's text reads as. ``integer`` and ``number`` leave out a leading
 #: zero (``007``), which a cast would drop.

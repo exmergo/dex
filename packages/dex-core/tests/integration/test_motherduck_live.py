@@ -140,5 +140,5 @@ def test_the_shape_of_a_text_column_is_priced_and_settled(repo: Path, capsys):
     assert len(_settled(repo)) == settled
     ran = _cli(capsys, *args, "--confirm", "--budget", "60")
     assert ran["status"] == "ok", ran["errors"]
-    assert sum(ran["data"]["counts"][s] for s in ("valid", "null", "empty", "invalid"))
+    assert ran["data"]["scan"] == {"mode": "full", "sample_percent": None, "reads": 1}
     assert len(_settled(repo)) > settled

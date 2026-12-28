@@ -30,6 +30,7 @@ from .json_shape import (
     STRING_FORMATS,
     digests,
     final_select,
+    identifier_key_where_dollar_skips_a_newline,
 )
 
 #: What each node says of itself. The formats, then whether it holds something below
@@ -349,10 +350,10 @@ def redshift_statement(
     forced = (
         f"SHA2(parent, 256) IN ({digests(map_parents)})" if map_parents else "FALSE"
     )
-    # `$` also matches before a newline that ends the text.
-    is_map = (
-        f"({forced} OR (raw_key ~ '{IDENTIFIER_KEY}' AND STRPOS(raw_key, CHR(10)) = 0))"
+    identifier = identifier_key_where_dollar_skips_a_newline(
+        "raw_key ~ '{}'", "STRPOS(raw_key, CHR(10)) = 0"
     )
+    is_map = f"({forced} OR {identifier})"
 
     wide = "VARCHAR(65535)"
     walk = f"""lv0 AS (
@@ -398,7 +399,7 @@ lv{level} AS (
     )
     more = (
         f"depth = {int(depth)} AND CASE t WHEN 'object' "
-        "THEN JSON_SERIALIZE(node) <> '{}' "
+        "THEN JSON_SIZE(node) > 2 "
         "WHEN 'array' THEN GET_ARRAY_LENGTH(node) > 0 ELSE FALSE END"
     )
     return f"""
@@ -558,11 +559,10 @@ def trino_statement(
         if map_parents
         else "FALSE"
     )
-    # `$` also matches before a newline that ends the text.
-    is_map = (
-        f"({forced} OR (regexp_like(e[1], '{IDENTIFIER_KEY}') "
-        "AND strpos(e[1], chr(10)) = 0))"
+    identifier = identifier_key_where_dollar_skips_a_newline(
+        "regexp_like(e[1], '{}')", "strpos(e[1], chr(10)) = 0"
     )
+    is_map = f"({forced} OR {identifier})"
     segment = f"CASE WHEN {is_map} THEN '{MAP_VALUES}' ELSE '{KEY}' || e[1] END"
     row = "node JSON, pc VARCHAR, parent VARCHAR, raw_key VARCHAR, mapped INTEGER"
     member = (

@@ -292,12 +292,13 @@ over an array or map column and over `CAST(json_parse(c) AS ARRAY(JSON))` or
 ([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
 
 - Text is parsed with `json_parse`, which keeps the last of a key an object repeats.
-- The quote comes from the row count in the free plan. A catalog that keeps no count
-  gives a flat 60 seconds.
-- The walk builds arrays in memory on the workers. The query's own memory stays small
-  whatever the table holds, but a worker with a few hundred megabytes of heap per
-  core can run short. Set `trino.max_full_profile_bytes` there.
-- `trino.max_full_profile_bytes` reads a row sample, as for a profile.
+- The quote comes from the row count and the bytes in the free plan, whichever says
+  more. A catalog that keeps neither gives a flat 60 seconds.
+- The walk builds arrays in memory on the workers, so one with a few hundred megabytes
+  of heap per core can run short. The counting holds one entry per distinct path, and one
+  per distinct key of a map: it grows with those and not with the rows.
+- `trino.max_full_profile_bytes` reads a row sample, as for a profile, and eases both.
+  It takes effect only where the free plan gives the bytes of the scan.
 
 ## dbt builds
 

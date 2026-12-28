@@ -1032,10 +1032,11 @@ def validate_edit(
 
             warnings.extend(validate_semantic_yaml(edit.path, parsed))
         elif edit.kind is EditKind.SCHEMA_YML:
-            from ..raw_log import check_document
+            from .. import payload_columns, raw_log
 
             assert_no_doubled_keys(edit.path, parsed)
-            check_document(edit.path, parsed)
+            raw_log.check_document(edit.path, parsed)
+            payload_columns.check_document(edit.path, parsed)
         elif edit.kind is EditKind.PACKAGES_YML and not (
             parsed.get("packages") or parsed.get("dependencies")
         ):

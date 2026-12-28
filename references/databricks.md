@@ -175,7 +175,8 @@ note when the remainder cannot cover it.
   `invalid`, as it does everywhere else.
 - The catalog holds no size for most tables, so the quote is a floor plus one
   `DESCRIBE DETAIL`. That statement runs inside the confirmed budget, and the read is
-  priced again from what it learns.
+  priced again from what it learns. Where it is refused or does not fit, the quote stays
+  at the floor, nothing is sampled, and a note says so.
 - `databricks.max_full_profile_bytes` applies as it does to a profile.
 
 ## Testing

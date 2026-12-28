@@ -913,7 +913,11 @@ dex maintain snapshot [--project-only] [--finding <id>...] [--relation <name>...
                                      check reads (data.baseline.revision|configuration), which every
                                      drift command compares with now;
                                      --finding and --relation advance only what they name, carry the
-                                     rest forward and report both under data.advance
+                                     rest forward and report both under data.advance;
+                                     pins the shape of each JSON column declared a payload
+                                     (data.shape_coverage), a scan: on a billed connector the rest is
+                                     written, the scan is under data.offer, and until it is confirmed
+                                     a shape already pinned is carried forward
 dex maintain check                -> sweep every drift axis vs the snapshot; ranked report (read-only;
                                      two-phase on billed connectors: free axes now, one estimate for scans)
   [<objects>]                        narrows every axis; a relation named here is checked whatever it is
@@ -941,6 +945,13 @@ dex maintain grain [<objects>]    -> cardinality/identity drift: lost key unique
                                      baseline never measured, or measured already over the bound,
                                      held to a 20% orphan bound (declared_join_orphans)
                                      (aggregates; gated by --confirm --budget on billed connectors)
+dex maintain shape [<objects>]    -> shape drift of a JSON column: a path added, dropped, retyped, or held by
+                                     far fewer rows (payload_path_*), against the shape a snapshot pinned;
+                                     for each column declared meta.dex.payload or a raw log's payload;
+                                     data.shape_coverage says which were compared, not_pinned or
+                                     unchecked; never a value, and allowed in values-free mode
+                                     (scans the column; gated by --confirm --budget on billed
+                                     connectors)
 dex maintain semantic [<objects>] -> definition drift and dangling refs (free) + declaration drift
                                      (declaration_added|removed|changed naming the model, column and
                                      field, population/grain/additivity/unit ranked above a description;
@@ -3580,6 +3591,7 @@ whole:
 | `model` | a model's file and its declaration | a `model_*` or `declaration_*` finding |
 | `definition` | one semantic definition and its declaration | a `definition_*`, `compiled_only_changed` or native `declaration_*` finding |
 | `orchestration_definition` | one `defs.yaml` | an `orchestration_definition_changed` finding |
+| `payload_path` | one path of a watched JSON column, with the paths its finding lists below it | a `payload_path_*` finding |
 
 - **Everything else is carried forward unchanged**, and its findings stay in
   `.dex/drift.json`, measured against the new baseline. The accepted ones leave it.
@@ -3600,6 +3612,11 @@ whole:
     advance together, with `--project-only`.
 
   When no selected finding would clear, the command refuses and writes nothing.
+- **A payload path is accepted as it was reported.** `--finding` pins it from the reading
+  the finding was made on, so it scans nothing and the column's other findings stay
+  outstanding. `--relation` reads the relation's watched columns again and accepts
+  everything on them; where that scan is billed and not confirmed, their findings are
+  `still_reported` as `evidence_not_refreshed` and the scan is under `data.offer`.
 - **Each part has its own age.** `created_at` in the baseline is when the document was
   written. `warehouse_pinned_at` is when the part carried forward was pinned, and
   `advanced` maps each relation pinned since to when its columns and counts were read.
@@ -3614,6 +3631,53 @@ whole:
   catalog wakes a billed Redshift Serverless workgroup, as `maintain schema` does.
 - Two runs of `maintain snapshot` on one baseline are not serialized: a host that
   advances several findings runs them one after another.
+
+### The shape of a JSON column
+
+`maintain shape` (`DexEngine.shape_drift`) compares each JSON column the project declares
+as a payload with the shape `maintain snapshot` pinned. A column is declared with
+`meta.dex.payload` on the column of a source table or a model, or by a raw log's
+`payload`. `data.shape_coverage` holds one record per declared column, on `maintain
+shape`, on `maintain check` and `maintain snapshot` where one is declared:
+
+| `status` | On | Meaning |
+|---|---|---|
+| `compared` | `shape`, `check` | Held to its pinned shape. `paths_unchecked` counts the paths a sample or the cap on paths could have hidden, `became_maps` names objects whose keys are no longer listed, and `limits_changed` says the declaration sets other limits than the shape was pinned with |
+| `not_pinned` | all | No shape was ever pinned. Never read it as unchanged |
+| `unchecked` | `shape`, `check` | A shape is pinned and was not compared; `reason_code` says why |
+| `pinned` | `snapshot` | Read now |
+| `carried_forward` | `snapshot` | Not read now, so the shape pinned at `pinned_at` stands |
+
+`reason_code` is `not_confirmed`, `over_ceiling`, `budget_exhausted`,
+`metadata_read_billed`, `invalid_declaration`, `relation_not_resolved`,
+`column_not_found`, `column_not_text_or_json`, `columns_unreadable`,
+`unsupported_on_connector`, `partition_filter_required`, `engine_version_unsupported`,
+`depth_unsupported`, `query_refused`, `no_documents` or `connection_unavailable`. New ones can be added. `axes_run` names `shape` only where at
+least one column was compared.
+
+A finding names the relation, the column and `data.path`, spelled as `explore shape`
+spells it, and is made at the outermost path that explains the change:
+`data.paths_below` lists up to 50 paths that came or went with it and
+`data.paths_below_count` counts them all. `types_before` and `types_after` map each JSON
+type to its rows, `present_before` and `present_after` count the rows holding the path,
+and `rows_before` and `rows_after` the rows that could: those where its parent is an
+object, or an array for elements. `null` alone joining a path's types is no finding.
+
+`data.basis` says what the finding rests on:
+
+- **`column`**: every row now, against every row then.
+- **`added_rows`**: the pinned counts taken from the current ones. An append-only table
+  keeps its old rows, so a field its source stopped sending never leaves the column, and
+  this is what shows it. `data.expected` is how many of the added rows would have held
+  the path at its earlier share. `payload_path_dropped` needs 10 expected and none found,
+  and `payload_path_presence_fell` 50 expected and at most half found. These carry
+  `exact: false`. A table not declared a raw log may have been rewritten instead, so
+  there the shortfall also has to exceed what two samples would differ by.
+
+Keys of an object used as a map are never compared; the types of its values are. A map
+under the cap keyed by plain words reads as an object (see
+[what `shape` returns](values-free-mode.md#what-shape-returns)), so a new key is a new
+path, and its keys are in the baseline: lower `map_keys` for such a column.
 
 ### Finding identity
 
@@ -3851,6 +3915,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | `decision` | `declaration_unconfirmed` | A declared rule changed since the baseline. Confirm it or revert it. |
 | `decision` | `baseline_not_comparable` | The semantic layer cannot be compared with the baseline. Review the change before accepting a new baseline. |
 | `decision` | `column_read_by_logic` | The staging model's own logic depends on the column or the row grain. Decide what that logic becomes. |
+| `decision` | `payload_path_undecided` | The shape of a watched JSON column moved. Decide what the models that read the path become. |
 | `decision` | `schedule_undecided` | An orchestration definition was changed by a person. Keep it or hand it back to Dex. |
 | `decision` | `deadline_undecided` | Moving the trigger cannot meet the deadline. Revisit the deadline or the run. |
 | `decision` | `finding_unreviewed` | Dex has no specific repair for this finding. Review it. |
@@ -3886,6 +3951,10 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Schema and volume | `column_dropped` | A relation lost a column. | `identifier`, `column` |
 | Schema and volume | `possible_rename` | A dropped column has a plausible replacement. | `identifier`, `data.renamed_from` |
 | Schema and volume | `column_retyped` | A column's reported type changed. | `identifier`, `column` |
+| Schema and volume | `payload_path_added` | A path appeared in a watched JSON column. | `identifier`, `column`, `data.path` |
+| Schema and volume | `payload_path_dropped` | A path of a watched JSON column is gone, or none of the rows added since the baseline hold it. | `identifier`, `column`, `data.path` |
+| Schema and volume | `payload_path_retyped` | The JSON types at a path of a watched column changed. | `identifier`, `column`, `data.path` |
+| Schema and volume | `payload_path_presence_fell` | A path of a watched JSON column is held by half the rows expected, or fewer. | `identifier`, `column`, `data.path` |
 | Schema and volume | `nullability_changed` | A column's nullability changed. | `identifier`, `column` |
 | Schema and volume | `dangling_source` | A dbt source no longer resolves in the warehouse. | `identifier` |
 | Schema and volume | `model_added` | A dbt model appeared. | `identifier` |

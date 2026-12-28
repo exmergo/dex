@@ -229,6 +229,10 @@ the shared builder.
   `integer` format.
 - Every row is read: Redshift has no `TABLESAMPLE`. A read takes seconds to plan before
   it scans anything, and the quote includes that.
+- On Serverless, reading the catalog wakes the workgroup. So an unconfirmed `maintain
+  snapshot` neither prices nor pins the shape of a declared column, and says
+  `metadata_read_billed`. Run it with `--confirm --budget <n>`, where the budget covers
+  the 60 second wake and the read.
 
 ## dbt builds
 

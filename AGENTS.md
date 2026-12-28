@@ -543,6 +543,7 @@ meaning from its name.
 | `maintain schema [<objects>] [--include-elementary]` | structural drift: columns and tables added, dropped, retyped, renamed; free |
 | `maintain volume [<objects>] [--include-elementary]` | row counts that collapsed, emptied or spiked; free metadata |
 | `maintain grain [<objects>] [--include-elementary]` | lost key uniqueness, changed grain, join fanout and orphans; scans, gated on billed connectors |
+| `maintain shape [<objects>]` | paths added, dropped, retyped or fallen in each JSON column declared a payload, against the shape the snapshot pinned, never a value; scans, gated on billed connectors |
 | `maintain semantic [<objects>]` | definition and declaration drift and dangling refs (free), plus dimension cardinality change (offered) |
 | `maintain reconcile [<class>] [--finding <id>] [--relation <name>] [--rename <relation>.<old>=<new>]` | the edits that reconcile detected drift, or the selected findings of it, as a stored plan of diffs tagged mechanical or advisory, each advisory with the `reason_code` it holds no edit for; `--rename` hands back a rename a person confirmed |
 | `maintain verify [<selector>] [--local\|--api]` | whether the project is correct right now, with no baseline: build status, column contract, row population, grain, joins, declared facts, metric limits |
@@ -553,7 +554,7 @@ meaning from its name.
 Skill-to-subcommand mapping: `explore` fronts `demo`/`mirror`/`connect`/`config`/`explore`;
 `transform` fronts `transform` and `semantic`; `maintain` fronts the whole
 `maintain` group. `config`, `procedure` and `feedback` are run by every skill.
-Within `maintain`, detection (`check`, `schema`, `volume`, `grain`, `semantic`)
+Within `maintain`, detection (`check`, `schema`, `volume`, `grain`, `shape`, `semantic`)
 and the `verify`, `coverage`, `incidents` and `diagnose` reports are read-only;
 only `reconcile` emits diffs, and applying them is `transform apply`. Read-only
 is not free: `grain` and the dimension-cardinality half of `semantic` scan and go

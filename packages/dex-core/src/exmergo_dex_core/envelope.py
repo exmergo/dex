@@ -22,6 +22,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .errors import DexError, ShapeRefusedError, StatementStage, WarehouseQueryError
+from .payload_columns import PayloadDeclarationError
 from .raw_log import RawLogError
 from .value_mask import mask_values
 from .values_free import ValuesFreeError, error_code
@@ -595,7 +596,7 @@ def error_for(
             "node": exc.node,
             "hook": exc.hook,
         }
-    elif isinstance(exc, ShapeRefusedError | RawLogError):
+    elif isinstance(exc, ShapeRefusedError | RawLogError | PayloadDeclarationError):
         kwargs["data"] = {
             **(kwargs.get("data") or {}),
             "reason_code": exc.reason_code,

@@ -284,6 +284,17 @@ CASES: tuple[Case, ...] = (
         formats={("$.i", "string"): {}, ("$.d", "string"): {}},
     ),
     Case(
+        name="email-keys-that-hold-a-newline",
+        rows=_docs({"m": {f"{MARKER}\n@a.test": 1}}, {"m": {f"{MARKER}@b.test\n": 1}}),
+        content="json",
+        paths={
+            "$": (2, {"object": 2}),
+            "$.m": (2, {"object": 2}),
+            "$.m.*": (2, {"number": 2}),
+        },
+        maps={"$.m.*": (2, "identifier_keys")},
+    ),
+    Case(
         name="formats",
         rows=(
             '{"n": 1, "i": "12", "d": "2024-01-02", "z": "007", "l": ["1", "2"]}',

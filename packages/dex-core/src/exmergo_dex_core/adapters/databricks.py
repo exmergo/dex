@@ -87,6 +87,9 @@ _MIN_STATEMENT_SECONDS = 5.0
 # holds a moment of a running warehouse.
 _DETAIL_SECONDS = 2.0
 
+# How a note on a size that could not be learned starts.
+_PROBE_NOTE = "size probe"
+
 # Startup floors, charged once per command when the pinned warehouse is not
 # RUNNING: serverless warehouses come up in seconds, classic clusters in
 # minutes, and that time bills to whichever statement caused it.
@@ -997,7 +1000,7 @@ class DatabricksAdapter:
         if not self.cost_gate.try_charge(_DETAIL_SECONDS + self._startup_floor()):
             self._note(
                 identifier,
-                "size probe skipped: the remaining budget could not cover "
+                f"{_PROBE_NOTE} skipped: the remaining budget could not cover "
                 "DESCRIBE DETAIL; estimates for this table stay at the floor",
             )
             return
@@ -1009,7 +1012,7 @@ class DatabricksAdapter:
         except Exception:
             self._note(
                 identifier,
-                "size probe unavailable (DESCRIBE DETAIL was refused for this "
+                f"{_PROBE_NOTE} unavailable (DESCRIBE DETAIL was refused for this "
                 "table); estimates stay at the floor and sampling is not applied",
             )
             return
@@ -1420,6 +1423,9 @@ class DatabricksAdapter:
                 limit=limit,
             ),
             percent,
+            # A size that could not be learned leaves the quote at its floor and the
+            # sampling setting without effect, and the caller has to know.
+            tuple(n for n in self.table_notes(identifier) if n.startswith(_PROBE_NOTE)),
         )
         self._walk_seconds[statement.sql] = walk_seconds(
             self.name,

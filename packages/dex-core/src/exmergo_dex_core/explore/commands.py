@@ -3646,12 +3646,7 @@ def shape(
     def price(sql: str) -> float:
         return query_estimate(sql) if query_estimate else 0.0
 
-    # A connector whose catalog does not say how big a table is learns it with one
-    # small statement of its own, inside the budget and so part of the quote.
-    probe = getattr(adapter, "json_shape_probe", None)
-    estimate = price(statement([]).sql)
-    if probe is not None:
-        estimate += adapter.json_shape_probe_estimate(identifier)
+    estimate = json_shape_mod.quote(adapter, identifier, statement([]).sql)
     command_args.billed_handshake(
         command,
         adapter,
@@ -3666,8 +3661,7 @@ def shape(
             "not fit"
         ],
     )
-    if probe is not None:
-        probe(identifier)
+    json_shape_mod.probe(adapter, identifier)
 
     def run(sql: str) -> list[list[Any]]:
         return adapter.run_query(

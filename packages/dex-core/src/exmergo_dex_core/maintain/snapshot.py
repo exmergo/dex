@@ -56,6 +56,7 @@ from ..raw_log import FIELD as RAW_LOG_FIELD
 from ..raw_log import document_raw_logs
 from ..values_free import COLUMN_VALUE_FIELDS, withheld_type
 from .provenance import ConfigurationStamp, Revision
+from .shape_drift import PayloadShape
 
 if TYPE_CHECKING:
     from ..project_graph import ProjectGraph
@@ -174,6 +175,10 @@ class WarehouseBaseline(BaseModel):
     #: Pinned in values-free mode (#2047), so it holds no value read from a
     #: table. ``False`` on every baseline pinned before the field existed.
     values_withheld: bool = False
+    #: The shape of each watched JSON column (#2111): paths, types and counts, never a
+    #: value, so values-free mode keeps it. A declared column with none here was never
+    #: pinned, which every check says.
+    shapes: list[PayloadShape] = Field(default_factory=list)
 
     def holds_values(self) -> bool:
         """Whether any column holds a value: a minimum, a maximum, a value
@@ -196,6 +201,7 @@ class WarehouseBaseline(BaseModel):
                 for rel in self.relationships
             ],
             values_withheld=True,
+            shapes=self.shapes,
         )
 
     def without_column_detail(self) -> list[str]:

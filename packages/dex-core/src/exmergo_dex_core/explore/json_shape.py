@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from importlib import resources
 from typing import Any
@@ -123,20 +123,42 @@ def check_column_type(adapter: Any, column: str, data_type: str) -> None:
         )
 
 
+def quote(adapter: Any, identifier: str, sql: str) -> float:
+    """What the first read of a column costs, with the small statement a connector
+    whose catalog does not say how big a table is learns that from."""
+
+    price = getattr(adapter, "query_estimate", None)
+    extra = getattr(adapter, "json_shape_probe_estimate", None)
+    return (float(price(sql)) if price is not None else 0.0) + (
+        extra(identifier) if extra is not None else 0.0
+    )
+
+
+def probe(adapter: Any, identifier: str) -> None:
+    """Run that small statement, where the connector has one. Only once the read is
+    admitted: it bills inside the same budget."""
+
+    learn = getattr(adapter, "json_shape_probe", None)
+    if learn is not None:
+        learn(identifier)
+
+
 def settle(
     statement: Callable[[list[str]], JsonShapeStatement],
     run: Callable[[str], list[list[Any]]],
     admit: Callable[[str, int], bool],
     limits: ShapeLimits,
+    known: Sequence[str] = (),
 ) -> ShapeRead | None:
     """Read until every object over the cap is known to be a map.
 
     ``statement`` builds the read for the maps known so far, ``run`` executes one,
     and ``admit`` is asked before each read after the first, with its SQL and its
-    number. ``None`` means a read was not admitted.
+    number. ``None`` means a read was not admitted. ``known`` are maps an earlier
+    read settled, as encoded paths: they stay maps, and cost no read to find again.
     """
 
-    parents: list[str] = []
+    parents: list[str] = list(known)
     # One read more than the levels there are to settle. Only a block sample can
     # reach the end: each read draws its own, so an object near the cap can cross
     # it late.
@@ -183,6 +205,31 @@ def render_path(segments: tuple[str, ...]) -> str:
             plain = _PLAIN_KEY.match(key) is not None
             text += f".{key if plain else json.dumps(key, ensure_ascii=False)}"
     return text
+
+
+_SEGMENT = re.compile(
+    r'\[\]|\.\*|\.(?P<plain>[A-Za-z_][A-Za-z0-9_]*)|\.(?P<quoted>"(?:[^"\\]|\\.)*")',
+    re.DOTALL,
+)
+
+
+def parse_path(text: str) -> tuple[str, ...]:
+    """The segments of a rendered path: the inverse of :func:`render_path`."""
+
+    segments: list[str] = []
+    at = 1
+    while at < len(text):
+        found = _SEGMENT.match(text, at)
+        if not text.startswith("$") or found is None:
+            raise ValueError("not a payload path")
+        if found["plain"] is not None:
+            segments.append(KEY + found["plain"])
+        elif found["quoted"] is not None:
+            segments.append(KEY + json.loads(found["quoted"]))
+        else:
+            segments.append(ELEMENTS if found[0] == "[]" else MAP_VALUES)
+        at = found.end()
+    return tuple(segments)
 
 
 def content_of(counts: dict[str, int], root_types: set[str]) -> str:

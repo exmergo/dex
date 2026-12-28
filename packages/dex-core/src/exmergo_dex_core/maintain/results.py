@@ -97,6 +97,10 @@ class SnapshotResult(Result):
     #: relations (#2049). ``None`` on a whole one, which leaves the key out. Its
     #: ``carried_forward`` is complete here and capped in the payload.
     advance: Advance | None = None
+    #: One record per watched JSON column (#2111): ``pinned``, ``carried_forward`` or
+    #: ``not_pinned``, with why. ``None`` where none is declared, which leaves the key
+    #: out.
+    shape_coverage: list[dict[str, Any]] | None = None
 
     def _orchestration_data(self) -> dict[str, Any] | None:
         """The orchestration layer pinned (#1736), as counts: ``None`` where
@@ -150,6 +154,11 @@ class SnapshotResult(Result):
             ),
             "orchestration_layer": self._orchestration_data(),
             **({"advance": self.advance.data()} if self.advance is not None else {}),
+            **(
+                {"shape_coverage": self.shape_coverage}
+                if self.shape_coverage is not None
+                else {}
+            ),
         }
 
 
@@ -206,6 +215,10 @@ class DriftResult(Result):
     #: name a finding here and do not (#646).
     acknowledged: list[Acknowledged] = Field(default_factory=list)
     acknowledgements_not_applied: list[NotApplied] = Field(default_factory=list)
+    #: One record per watched JSON column (#2111): ``compared``, ``not_pinned`` or
+    #: ``unchecked`` with a ``reason_code``. ``None`` on a command that does not look,
+    #: and on ``maintain check`` where none is declared, which leaves the key out.
+    shape_coverage: list[dict[str, Any]] | None = None
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -236,6 +249,8 @@ class DriftResult(Result):
             payload["declaration_drift"] = self.declaration_drift
         if self.excluded is not None:
             payload["excluded"] = self.excluded.model_dump(mode="json")
+        if self.shape_coverage is not None:
+            payload["shape_coverage"] = self.shape_coverage
         return payload
 
 

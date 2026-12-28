@@ -296,6 +296,40 @@ def test_the_price_of_a_walk():
     assert price("databricks", None, None, unsized=0.0) == 3
 
 
+@pytest.mark.parametrize("name", ["redshift", "trino"])
+def test_a_newline_excuses_every_identifier_but_an_email(name):
+    """``$`` matches before a final newline there, so `12\\n` would read as a number.
+    An email that holds a newline is still one, and its key is still a value."""
+
+    sql = _statement(name)
+    email = f"'^{json_shape._EMAIL}$'"
+    others = f"'^({json_shape._IDENTIFIERS})$'"
+    assert email in sql
+    assert f"'{json_shape.IDENTIFIER_KEY}'" not in sql
+    for at in range(len(sql)):
+        if sql.startswith(others, at):
+            assert "10)) = 0" in sql[at : at + len(others) + 45]
+        if sql.startswith(email, at):
+            assert "10)) = 0" not in sql[at : at + len(email) + 45]
+
+
+def test_redshift_never_writes_an_object_out_to_see_if_it_is_empty():
+    # The text of one over the VARCHAR limit fails the statement.
+    assert "JSON_SERIALIZE" not in _statement("redshift")
+
+
+def test_databricks_says_when_a_size_could_not_be_learned(adapter_of, fake_databricks):
+    fake_databricks.connection.detail_error = RuntimeError("refused")
+    adapter, table = adapter_of("databricks")
+    column = _column(data_type="STRING")
+    built = adapter.json_shape_statement(table, column, map_parents=[], **_SHALLOW)
+    assert built.notes == ()
+    adapter.json_shape_probe(table)
+    built = adapter.json_shape_statement(table, column, map_parents=[], **_SHALLOW)
+    assert len(built.notes) == 1
+    assert "sampling is not applied" in built.notes[0]
+
+
 def test_live_motherduck_reads_duckdbs_statement_at_its_own_price(tmp_path):
     import duckdb
     from adapters.test_connect_motherduck import DATABASE, _adapter

@@ -567,6 +567,23 @@ def _advisory(
             "plans the staging model and the references; until then it is treated "
             "as a drop and an add"
         ),
+        **dict.fromkeys(
+            ("payload_path_dropped", "payload_path_retyped"),
+            "find the models that read this path and decide what they return now: a "
+            "column cast from it is NULL or fails. Then plan the change with "
+            "`transform plan`, and accept the path with `maintain snapshot --finding "
+            f"{finding.finding_id}`",
+        ),
+        "payload_path_added": (
+            "check whether a model already reads this path, add a column for it with "
+            "`transform plan` if it is wanted, and accept it with `maintain snapshot "
+            f"--finding {finding.finding_id}`"
+        ),
+        "payload_path_presence_fell": (
+            "check whether the source changed when it sends this field; if the new "
+            "share is expected, accept it with `maintain snapshot --finding "
+            f"{finding.finding_id}`"
+        ),
         "row_count_changed": (
             "check the load or pipeline; if the new volume is expected, re-run "
             "`explore map` and `maintain snapshot` to accept it"
