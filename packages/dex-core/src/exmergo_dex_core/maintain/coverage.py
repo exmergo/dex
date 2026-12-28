@@ -67,7 +67,15 @@ DOWNSTREAM_CAP = 10
 
 #: A test's status in the latest run results (#1285); ``not_run`` where the
 #: run did not include it.
-RUN_STATUSES = ("pass", "fail", "warn", "error", "skipped", "not_run")
+RUN_STATUSES = (
+    "pass",
+    "fail",
+    "warn",
+    "error",
+    "skipped",
+    "not_run",
+    "before_deadline",
+)
 
 #: What a recorded mutation score is called against the project (#1284).
 STRENGTH_STATUSES = ("fresh", "stale", "missing", "untestable")
@@ -486,7 +494,7 @@ def inventory(
     if statuses is not None:
         by_status = dict.fromkeys(RUN_STATUSES, 0)
         for status in summary_statuses.values():
-            by_status[status] += 1
+            by_status[status] = by_status.get(status, 0) + 1
         summary["tests"]["by_last_run"] = by_status
     if records is not None:
         summary["models"]["strength"] = _strength_summary(
@@ -649,7 +657,7 @@ def _record(
         counted = [t["last_run"] for t in resource.tests if "last_run" in t]
         record["last_run"] = dict.fromkeys(RUN_STATUSES, 0)
         for status in counted:
-            record["last_run"][status] += 1
+            record["last_run"][status] = record["last_run"].get(status, 0) + 1
     record["downstream_tests"] = {
         "count": len(resource.downstream),
         "on": sorted(resource.downstream_via),
