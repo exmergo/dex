@@ -421,7 +421,9 @@ def test_pricing_a_build_leaves_no_trace_in_the_dev_warehouse(
 ):
     """The pricing compile runs in the real project, where the package's hooks
     fire (#1651). It adds no row, even where the project scopes `edr_cli_run`
-    off for the package, and a plain compile shows the census would see one."""
+    off for the package. Neither do the seed check's `ls` and the parse behind
+    `maintain coverage`, which run no hooks and so pass no vars. A plain compile
+    shows the census would see a row."""
 
     from exmergo_dex_core.transform.build import compile_estimate
 
@@ -446,6 +448,10 @@ def test_pricing_a_build_leaves_no_trace_in_the_dev_warehouse(
     assert priced.per_node
     assert footprint(before, duckdb_census(warehouse)) == {}
     assert _rows(warehouse, "command", "dbt_invocations") == [("build",)]
+
+    dbt("ls", *args, cwd=project)
+    dbt("parse", *args, cwd=project)
+    assert footprint(before, duckdb_census(warehouse)) == {}
 
     dbt("compile", *args, cwd=project)
     change = footprint(before, duckdb_census(warehouse))
