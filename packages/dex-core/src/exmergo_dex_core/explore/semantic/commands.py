@@ -203,7 +203,7 @@ def semantic_list(
             notes.append(
                 f"no metric matched {', '.join(terms)}, so this catalog is empty. "
                 "A search resolves to the metrics it touches, so a term matching "
-                "only an element no metric reads answers nothing queryable; list "
+                "only an element no metric reads is left out; list "
                 "without --search for the whole layer"
             )
         elif len(catalog.metrics) < total:

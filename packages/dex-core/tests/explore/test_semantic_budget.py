@@ -260,6 +260,8 @@ def test_a_search_that_matches_nothing_at_all_says_the_catalog_is_empty(listed):
     named = next(note for note in payload["notes"] if "revnue" in note)
     assert "still answered" not in named
     assert any("this catalog is empty" in note for note in payload["notes"])
+    # Some backends can query an element without a metric.
+    assert not any("queryable" in note for note in payload["notes"])
 
 
 def _keep_metrics(backend, monkeypatch, *names: str) -> None:
