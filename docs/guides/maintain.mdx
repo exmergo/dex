@@ -37,6 +37,12 @@ For relations built only on dev, use `--target dev`. Review both findings and
 suppressed checks. A missing baseline does not prevent this check, but missing
 build evidence or unmeasured relations can limit what it proves.
 
+A raw table that only ever gains rows can go stale quietly: a loader that stopped
+and a source with nothing new look the same. Declare such a table as a raw log in
+its dbt source, with the relation that records its loads and how old the latest
+complete one may be, and `dex maintain verify` reports it when loading stops. See
+the [command reference](https://docs.exmergo.com/dex/reference/command-reference).
+
 ## 2. Save a baseline you trust
 
 After reviewing and fixing the current state:

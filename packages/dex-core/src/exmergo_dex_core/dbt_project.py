@@ -24,7 +24,7 @@ import bisect
 import json
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -71,6 +71,8 @@ from .project_definitions import (
 from .project_definitions import (
     DeclaredHistoryTime as DeclaredHistoryTime,
 )
+from .raw_log import DeclaredRawLog, document_raw_logs
+from .raw_log import declare as declare_raw_log
 from .semantic_catalog import (
     DIMENSIONS_PER_DECLARATION,
     DIMENSIONS_PER_QUERYABLE_PATH,
@@ -1718,7 +1720,111 @@ def definitions(
         _flag_stale_manifest(view, defs)
     if not defs.manifest_loaded or defs.manifest_stale:
         _declarations_from_yaml(view, defs)
+        defs.raw_logs = raw_logs_from_yaml(view, defs)
+    else:
+        defs.raw_logs = raw_logs_from_manifest(view.manifest or {})
     return defs
+
+
+def yaml_source_relations(documents: Iterable[dict[str, Any]]) -> dict[str, str]:
+    """``source.table`` to the relation the YAML spells, one Jinja decides left
+    out: its schema is not known before dbt renders it."""
+
+    out: dict[str, str] = {}
+    for parsed in documents:
+        for source in _list_of(parsed.get("sources")):
+            if not isinstance(source, dict) or not isinstance(source.get("name"), str):
+                continue
+            for table in _list_of(source.get("tables")):
+                if not isinstance(table, dict) or not isinstance(
+                    table.get("name"), str
+                ):
+                    continue
+                parts = [
+                    source.get("database"),
+                    source.get("schema") or source["name"],
+                    table.get("identifier") or table["name"],
+                ]
+                relation = ".".join(str(part) for part in parts if part)
+                if "{" not in relation:
+                    out.setdefault(f"{source['name']}.{table['name']}", relation)
+    return out
+
+
+def raw_logs_from_yaml(
+    view: DbtProjectView, defs: ProjectDefinitions
+) -> list[DeclaredRawLog]:
+    """The raw logs the schema YAML declares, the repository's current word. A
+    relation is the manifest's where it resolved one."""
+
+    documents = sorted(yaml_documents(view), key=lambda d: d[1])
+    written = yaml_source_relations(parsed for parsed, _path in documents)
+    relations = {**written, **defs.source_relations}
+    found: dict[str, DeclaredRawLog] = {}
+    for parsed, path in documents:
+        for log, _source, _table in document_raw_logs(parsed, path):
+            log.relation = relations.get(log.label)
+            if log.raw_log is not None and log.raw_log.loads is not None:
+                loads = log.raw_log.loads
+                log.loads_relation = (
+                    defs.model_relations.get(
+                        defs.version_defaults.get(loads.name, loads.name)
+                    )
+                    if loads.names_a_model
+                    else relations.get(loads.name)
+                )
+            found.setdefault(log.label, log)
+    return [found[label] for label in sorted(found)]
+
+
+def raw_logs_from_manifest(manifest: Mapping[str, Any]) -> list[DeclaredRawLog]:
+    """The raw logs a compiled manifest's sources declare, with every relation they
+    name resolved from it, so a reader holding the manifest alone needs nothing
+    else."""
+
+    relations: dict[str, str] = {}
+    models: dict[str, str] = {}
+    for node in (manifest.get("nodes") or {}).values():
+        if not isinstance(node, dict) or node.get("resource_type") != "model":
+            continue
+        # An unversioned ref() reads the latest version.
+        current = node.get("version") in (None, node.get("latest_version"))
+        name, relation = node.get("name"), node.get("relation_name")
+        if current and isinstance(name, str) and isinstance(relation, str):
+            models[name] = strip_relation_quoting(relation)
+    found: dict[str, DeclaredRawLog] = {}
+    for node in (manifest.get("sources") or {}).values():
+        if not isinstance(node, dict):
+            continue
+        source_name, table = node.get("source_name"), node.get("name")
+        if not (isinstance(source_name, str) and isinstance(table, str)):
+            continue
+        relation = node.get("relation_name")
+        relation = (
+            strip_relation_quoting(relation)
+            if isinstance(relation, str) and relation
+            else None
+        )
+        if relation is not None:
+            relations[f"{source_name}.{table}"] = relation
+        log = declare_raw_log(
+            node,
+            source_name,
+            table,
+            relation=relation,
+            path=node.get("original_file_path")
+            if isinstance(node.get("original_file_path"), str)
+            else None,
+            source="manifest",
+        )
+        if log is not None:
+            found.setdefault(log.label, log)
+    for log in found.values():
+        if log.raw_log is not None and log.raw_log.loads is not None:
+            loads = log.raw_log.loads
+            named = models if loads.names_a_model else relations
+            log.loads_relation = named.get(loads.name)
+    return [found[label] for label in sorted(found)]
 
 
 def _declarations_from_yaml(view: DbtProjectView, defs: ProjectDefinitions) -> None:

@@ -127,6 +127,7 @@ leaves the warehouse):
 | `date_format` on a text column | `date_format_mismatch`, with the count of values that are not dates written that way |
 | `additivity: additive` on a running total | `additivity_contradicted` |
 | `not_future` on a time column | `future_values`, with the count of rows later than the warehouse's clock |
+| a `raw_log` on a source table (`maintain verify` only) | `raw_log_column_missing`, `raw_log_key_null`, and `raw_log_load_stale` when its latest complete load is older than declared |
 | `history` on a snapshot-derived model | the temporal contract findings, as entity counts |
 
 A change to an existing model is also read against its declaration before it

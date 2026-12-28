@@ -120,6 +120,11 @@ mode they are stamped, and any profile they scan on the way is cached without
 values. `MapResult.cache`, the cache handed back to a library caller, is a copy
 with every value withheld.
 
+Under `--use-project`, `profile` and `map` report a source declared a raw log
+(`raw_log`) as they do outside the mode, without the sentence saying why one could not
+be read. It names columns, never the literals the declaration compares them with, and
+gives the latest complete load as an age in seconds and a count.
+
 ## What `shape` returns
 
 The same payload as outside the mode, because no field of it can carry a value: no
@@ -348,3 +353,7 @@ The reduced `DexEngine.verify_codes` API returns a constrained warehouse
 identifier in `relation` for measured claims. Free text is withheld
 (`invalid_identifier`). Unchecked and inapplicable claims carry null.
 See [checking production](host-integration.md#check-production-from-a-host-application).
+
+`verify_codes` also judges a declared raw log in the mode, with the claims
+`raw_log_claims` lists: see
+[checking raw log freshness](host-integration.md#check-raw-log-freshness-on-every-run).

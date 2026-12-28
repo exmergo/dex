@@ -325,6 +325,9 @@ class Dataset(BaseModel):
     #: copies ``explore --use-project`` returns and excluded from every dump, so
     #: the cache document never carries it.
     declaration: DatasetDeclaration | None = Field(default=None, exclude=True)
+    #: The raw log a source declares this relation to be (#2112), under the same
+    #: rule: only on a returned copy, never in the cache. Names and counts alone.
+    raw_log: dict[str, Any] | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def _withhold_elementary_values(self) -> Dataset:

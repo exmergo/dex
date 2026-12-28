@@ -152,6 +152,12 @@ column named `window`, which DuckDB reserves and dbt must quote).
   malformed part is left out and named in `notes`, never raised. Where a dbt
   model and a layer declare one relation, the dbt declaration is reported whole,
   and `notes` names both and any grain they disagree on.
+- With `--use-project`, a relation a source declares an append-only raw log carries
+  `raw_log`: its record `key`, `order`, delete rule and, where the project names the
+  relation that records its loads, `latest_complete_load`. Its key repeats by design, so
+  read the newest version of each record, and never join to the log as it is. On a
+  billed connector with everything cached, the load is `not_confirmed` and its price is
+  under `data.offer`.
 - `--target dev` also reads the dev namespace for this one command, as
   `maintain verify --target dev` does. Use it when a model's only build is the
   dev one and the source allowlist does not reach the namespace dbt writes into:

@@ -228,6 +228,8 @@ JOBS: dict[str, dict[str, tuple[str, ...]]] = {
             f"{_I}test_bigquery_explore.py::"
             "test_key_value_shapes_ignore_short_codes_and_still_catch_mixed_ids",
             f"{_I}test_bigquery_explore.py::test_shape_answers_every_shared_case",
+            f"{_I}test_bigquery_explore.py::"
+            "test_a_declared_raw_log_is_judged_by_its_own_loads",
             f"{_I}test_slayer_query.py::test_bigquery_answers_a_governed_slayer_query",
         ),
         # Explore over public data, connect, and the refactor comparison's

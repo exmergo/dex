@@ -460,6 +460,25 @@ class DriftCode(StrEnum):
         "`not_future`.",
         ("identifier", "column"),
     )
+    RAW_LOG_COLUMN_MISSING = (
+        "raw_log_column_missing",
+        "Declared facts and history",
+        "A declared raw log names a column its relation does not have.",
+        ("identifier", "column", "data.field"),
+    )
+    RAW_LOG_KEY_NULL = (
+        "raw_log_key_null",
+        "Declared facts and history",
+        "Rows of a declared raw log have no record key.",
+        ("identifier", "column"),
+    )
+    RAW_LOG_LOAD_STALE = (
+        "raw_log_load_stale",
+        "Declared facts and history",
+        "A raw log's latest complete load is older than its declared limit, or it "
+        "has none.",
+        ("identifier",),
+    )
     TEMPORAL_TRANSITION_COUNT_MISMATCH = (
         "temporal_transition_count_mismatch",
         "Declared facts and history",

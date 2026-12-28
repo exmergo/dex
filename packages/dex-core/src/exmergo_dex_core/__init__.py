@@ -143,6 +143,7 @@ _EXPORTS = {
     "Relationship": "cache",
     "RepoRootRequiredError": "errors",
     "RequestError": "errors",
+    "RawLogError": "raw_log",
     "ShapeRefusedError": "errors",
     "UndeclaredPopulationChangeError": "errors",
     "Result": "results",
@@ -260,6 +261,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .orchestration_schedule import ScheduleFileError
     from .orchestration_templates import DexComponentError
     from .ossie.loader import OssieDependencyError
+    from .raw_log import RawLogError
     from .results import (
         BudgetExhaustedError,
         ConfirmationRequest,
@@ -404,6 +406,7 @@ __all__ = [
     "ProjectError",
     "QueryNotAllowedError",
     "QueryRefusedError",
+    "RawLogError",
     "Relationship",
     "RepairRefusedError",
     "RepoRootRequiredError",
