@@ -327,9 +327,10 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
             handle, name = tempfile.mkstemp(
                 dir=target.parent, prefix=f".{target.name}.", suffix=".dex"
             )
+            # Listed before anything can fail, so the cleanup below reaches it.
+            temporaries.append((Path(name), target, edit))
             with os.fdopen(handle, "wb") as out:
                 out.write(edit.new_content.encode("utf-8"))
-            temporaries.append((Path(name), target, edit))
     except OSError:
         for temporary, _, _ in temporaries:
             with contextlib.suppress(OSError):
