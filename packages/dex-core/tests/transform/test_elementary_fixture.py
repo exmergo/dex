@@ -26,11 +26,17 @@ from .elementary_fixture import (
     ELEMENTARY_SCHEMA,
     LEGACY_VERSIONS,
     MATERIALIZATION_LINE,
+    MONITOR_ROWS,
     OLDEST_DUCKDB_VERSION,
     ORCHESTRATOR_ENV,
     TEMP_TABLE_LINE,
     VARIANTS,
     VERSIONS,
+    MonitoredBuild,
+    build_monitored,
+    check_monitor_row,
+    check_sla_row,
+    check_where_row,
     dbt,
     duckdb_census,
     elementary_project,
@@ -1954,3 +1960,50 @@ def test_maintain_check_include_elementary_reports_the_package_s_own_relations(
         axis: sides["project"] for axis, sides in run.reading_included.items()
     }
     assert project_included == project, (project, project_included)
+
+
+# --- the monitors Dex writes, against the real package (#1663) --------------------
+
+
+@pytest.fixture(scope="session")
+def monitored(
+    tmp_path_factory: pytest.TempPathFactory,
+    elementary_installs: Callable[[str], Path],
+) -> Callable[[str], MonitoredBuild]:
+    """``build(version)``: the monitored model, written and built once a session
+    per release, for every row's test to read."""
+
+    cache: dict[str, MonitoredBuild] = {}
+
+    def build(version: str) -> MonitoredBuild:
+        if version not in cache:
+            tmp_path = tmp_path_factory.mktemp(f"monitored-{version}")
+            cache[version] = build_monitored(tmp_path, elementary_installs(version))
+        return cache[version]
+
+    return build
+
+
+@requires_elementary
+@pytest.mark.parametrize("row", sorted(MONITOR_ROWS))
+@pytest.mark.parametrize("version", VERSIONS)
+def test_each_anomaly_row_dex_writes_builds_against_the_real_package(
+    monitored: Callable[[str], MonitoredBuild], version: str, row: str
+):
+    check_monitor_row(monitored(version), row)
+
+
+@requires_elementary
+@pytest.mark.parametrize("version", VERSIONS)
+def test_the_deadline_row_builds_where_the_release_ships_it_and_is_withheld_below(
+    monitored: Callable[[str], MonitoredBuild], version: str
+):
+    check_sla_row(monitored(version))
+
+
+@requires_elementary
+@pytest.mark.parametrize("version", VERSIONS)
+def test_every_monitor_dex_writes_measures_under_the_population_filter(
+    monitored: Callable[[str], MonitoredBuild], version: str
+):
+    check_where_row(monitored(version))
