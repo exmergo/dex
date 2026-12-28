@@ -146,8 +146,8 @@ def declared_logs(
     # the new YAML puts it.
     before = yaml_source_relations(parsed for parsed, _path in yaml_documents(view))
     now = yaml_source_relations(parsed for parsed, _path in yaml_documents(changed))
-    for label, relation in now.items():
-        if before.get(label) != relation:
+    for label in before.keys() | now.keys():
+        if before.get(label) != now.get(label):
             defs.source_relations.pop(label, None)
     return raw_logs_from_yaml(changed, defs)
 
@@ -394,7 +394,8 @@ class _Log:
     def order(self, taken: set[str]) -> _Order:
         """The declared order as the macros take it. A step a row can lack is settled
         (``dex_log_versions``): every step before the one that says when the row was
-        observed, or, where the log does not say, a payload path or a first column."""
+        observed, or, where the log does not say, a first column, and always a payload
+        path, which a delete with no payload lacks."""
 
         steps = self.raw.order
         observed = (self.raw.observed_at or "").lower()
@@ -404,7 +405,7 @@ class _Log:
         out = _Order()
         for index, step in enumerate(steps):
             if at is not None:
-                settled = index < at
+                settled = index < at or step.column is None
             elif observed:
                 settled = True
             else:
@@ -422,6 +423,10 @@ class _Log:
             )
             name = _free(f"version_{_column_name(keys)}", taken)
             out.settle[name] = value
+            if (at is not None and index < at) or at is None:
+                out.outranks |= step.column is None or step.column.lower() not in {
+                    key.lower() for key in self.raw.key
+                }
             out.settled[name] = step
             out.steps.append(f"'dex_settled_{len(out.settle)}'")
         if observed and at is None:
@@ -474,6 +479,9 @@ class _Order:
     settle: dict[str, str] = field(default_factory=dict)
     settled: dict[str, OrderBy] = field(default_factory=dict)
     arrival: list[str] = field(default_factory=list)
+    #: Whether something that changes between a record's versions comes before when it
+    #: was observed, so an older version can be observed later.
+    outranks: bool = False
 
 
 def _lower(step: OrderBy) -> str | None:
@@ -490,6 +498,13 @@ def _path_keys(step: OrderBy, label: str) -> list[str]:
             reason_code=RecipeReason.PAYLOAD_PATH_UNSUPPORTED,
         )
     return keys
+
+
+def _plain(name: str) -> str:
+    """``name`` as one every warehouse reads bare."""
+
+    out = re.sub(r"\W", "_", name, flags=re.ASCII)
+    return f"_{out}" if out[:1].isdigit() else out
 
 
 def _free(name: str, taken: set[str]) -> str:
@@ -559,11 +574,7 @@ def build(
             _free("is_deleted", taken),
             f"case when {gone} then true else false end",
         )
-    parsed = (
-        _free(re.sub(r"\W", "_", raw.payload, flags=re.ASCII) + "_json", taken)
-        if raw.payload
-        else None
-    )
+    parsed = _free(_plain(raw.payload) + "_json", taken) if raw.payload else None
     mapping = _mapping(store, dataset, raw.payload, taken) if parsed else _Mapping()
 
     sql = _model_sql(plan, named, [*columns, *settled], deleted, parsed, mapping)
@@ -1343,12 +1354,18 @@ def _unit_test(
             out[log.name(held.name)] = (json.dumps(body), held.data_type)
         if raw.operation:
             held = log.columns[raw.operation.column.lower()]
-            value = _value(held.data_type, 1)
+            deletes = {str(marker).lower() for marker in raw.operation.delete}
+            kept = (_value(held.data_type, n) for n in range(1, len(deletes) + 2))
+            value = next((v for v in kept if str(v).lower() not in deletes), None)
             out[log.name(held.name)] = (value, held.data_type)
         return out
 
+    # By the column's own name: dbt quotes it where the warehouse needs it.
     expected: dict[str, Any] = {
-        log.name(n): _value(log.columns[n.lower()].data_type, 1) for n in raw.key
+        json.dumps(log.columns[n.lower()].name): _value(
+            log.columns[n.lower()].data_type, 1
+        )
+        for n in raw.key
     }
     if plan.recipe == "newest_version":
         observed = (raw.observed_at or "").lower()
@@ -1359,8 +1376,7 @@ def _unit_test(
             out = row(record, 2)
             for name, step in order.settled.items():
                 if step.column is not None:
-                    kind = log.columns[step.column.lower()].data_type
-                    out[name] = (_value(kind, 2), kind)
+                    out[name] = out[log.name(step.column)]
                 else:
                     said = step.type.value if step.type else "string"
                     out[name] = (
@@ -1372,7 +1388,7 @@ def _unit_test(
             return out
 
         # The older version is observed last where something else says it is older.
-        late = {observed: 3} if order.settled else {}
+        late = {observed: 3} if order.outranks else {}
         given = [
             *_given(log.source, [row(1, 3), row(2, 1, **late)]),
             *_given("this", [held(1), held(2)]),

@@ -501,6 +501,47 @@ def test_a_payload_path_after_observed_at_and_a_payload_with_a_space(
     assert project.rows("stg_notes", ["id", read]) == [(1, "2"), (2, None)]
 
 
+@pytest.mark.parametrize(
+    ("columns", "declared", "row"),
+    [
+        # The delete marker is the first value an integer example would take, the
+        # payload starts with a digit, and a payload path follows observed_at.
+        (
+            'id integer, "1body" varchar, op integer, seen timestamp',
+            {
+                "key": "id",
+                "payload": "1body",
+                "operation": {"column": "op", "delete": 3},
+                "order": ["seen", {"payload_path": "n", "type": "integer"}],
+            },
+            [(1, '{"n": 2}', 1, h.at(1)), (1, None, 3, h.at(1))],
+        ),
+        # A reserved key, and an order that starts with the key itself.
+        (
+            '"order" integer, op varchar, seen timestamp',
+            {"key": "order", "operation": "op", "order": ["order", "seen"]},
+            [(1, "upsert", h.at(1)), (1, "delete", h.at(2))],
+        ),
+    ],
+)
+def test_the_unit_test_of_the_next_run_passes_on_a_correct_model(
+    project: Project, columns: str, declared: dict[str, Any], row: list[tuple[Any, ...]]
+):
+    with project.connect() as con:
+        con.execute(f"create table shop_raw.feed ({columns})")
+        marks = ", ".join("?" for _ in row[0])
+        con.executemany(f"insert into shop_raw.feed values ({marks})", row)  # noqa: S608
+    full = {**declared, "observed_at": "seen", "deletes": "tombstone"}
+    project.declare(h.sources("shop_raw", logs=["feed"], declare=lambda _log: full))
+    project.profile()
+    recipe = project.plan("feed")["data"]["staging_recipes"][0]
+    assert recipe["incremental_unit_test"] == "written"
+    project.dex("transform", "apply")
+    project.build()
+    project.build()
+    assert project.rows("stg_feed", ["is_deleted"]) == [(1,)]
+
+
 # --- around the scaffold ---
 
 
@@ -567,6 +608,32 @@ def test_a_source_moved_by_the_same_plan_is_read_where_it_goes(project: Project)
     view = load(project.dbt)
     assert declared_logs(view)[0].relation.endswith("old_raw.orders")
     assert declared_logs(view, [moved])[0].relation == "new_raw.orders"
+
+
+def test_a_source_the_same_plan_leaves_to_jinja_is_no_longer_where_it_was(
+    project: Project,
+):
+    from exmergo_dex_core.dbt_project import load
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+    from exmergo_dex_core.transform.raw_log_recipes import declared_logs
+
+    project.declare(h.sources("old_raw", logs=["orders"]))
+    source = {
+        "resource_type": "source",
+        "source_name": "shop_raw",
+        "name": "orders",
+        "relation_name": '"w"."old_raw"."orders"',
+    }
+    (project.dbt / "target").mkdir()
+    (project.dbt / "target/manifest.json").write_text(
+        json.dumps({"nodes": {}, "sources": {"source.shop.shop_raw.orders": source}})
+    )
+    moved = PlanEdit(
+        path="models/staging/sources.yml",
+        kind=EditKind.SCHEMA_YML,
+        new_content=h.sources("{{ target.schema }}_raw", logs=["orders"]),
+    )
+    assert declared_logs(load(project.dbt), [moved])[0].relation is None
 
 
 def test_a_source_whose_schema_only_dbt_knows_is_refused(project: Project):

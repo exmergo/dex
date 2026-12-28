@@ -62,6 +62,11 @@
 
 {% macro dex_payload_value(payload, path, type='string') -%}
     {%- set keys = [path] if path is string else path -%}
+    {%- if '"' in (keys | join('')) or '\\' in (keys | join('')) -%}
+        {{ exceptions.raise_compiler_error(
+            "dex_payload_value: a key holding a double quote or a backslash is spelled differently on each warehouse; read it with the warehouse's own function"
+        ) }}
+    {%- endif -%}
     {%- set text = adapter.dispatch('dex_payload_text')(payload, keys) | trim -%}
     {%- if type == 'string' -%}
         {{- text -}}

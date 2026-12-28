@@ -30,14 +30,14 @@ select
         order by {% for step in order %}{{ step }} desc nulls last, {% endfor %}dex_gone desc{{ ', ' ~ prefer ~ ' desc' if prefer }}
     ) as dex_version
 from (
-    {{ dex_log_settled(rows, key, columns + carry, settle, settle, arrival) }}
+    {{ dex_log_settled(rows, key, order, columns + carry, settle, settle, arrival) }}
 ) as dex_settled
 {%- endmacro %}
 
 {#- `rows` with the first `step` values settled, one layer each. A value is looked for
-    among the rows whose earlier steps settled alike, so a row takes the version one
+    among the rows alike in every earlier step of the order, so a row takes the version one
     earlier row had and never a mix of two. -#}
-{% macro dex_log_settled(rows, key, columns, step, settle, arrival) -%}
+{% macro dex_log_settled(rows, key, order, columns, step, settle, arrival) -%}
 {%- if step == 0 -%}
 {{ rows }}
 {%- else -%}
@@ -52,7 +52,7 @@ select
         coalesce(
             dex_value_{{ step }},
             max(dex_value_{{ step }}) over (
-                partition by {{ key | join(', ') }}{% for n in range(1, step) %}, dex_settled_{{ n }}{% endfor %}
+                partition by {{ (key + order[:order.index('dex_settled_' ~ step)]) | join(', ') }}
                 {%- if arrival %}
                 order by {% for by in arrival %}{{ by }} asc nulls first, {% endfor %}dex_gone asc
                 rows between unbounded preceding and current row
@@ -61,7 +61,7 @@ select
         ) as dex_settled_{{ step }},
         dex_gone
     from (
-        {{ dex_log_settled(rows, key, columns, step - 1, settle, arrival) }}
+        {{ dex_log_settled(rows, key, order, columns, step - 1, settle, arrival) }}
     ) as dex_rows
 {%- endif -%}
 {%- endmacro %}
