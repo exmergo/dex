@@ -139,21 +139,49 @@ def _only_latest_spec(parsed: Any) -> bool:
     return bool(written or latest_spec_entries(parsed))
 
 
-def _check_latest_metrics(path: str, metrics: _LatestMetrics) -> None:
-    """The two mistakes about where a latest-spec metric's parts go, each of
-    which dbt's parse refuses. Everything else is that parse's to judge."""
+def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
+    """What dex reads out of the latest spec has to be there to read: names, a
+    list of inputs, and each metric's parts where dbt takes them. dbt's parse
+    refuses every one of these too; the rest of the shape is left to it."""
 
-    for entry in metrics.nested:
-        if "type_params" in entry:
+    models = parsed.get("models")
+    nested: list[Any] = []
+    for model in models if isinstance(models, list) else []:
+        if not isinstance(model, dict):
+            continue
+        semantic = model.get("semantic_model")
+        named = semantic.get("name") if isinstance(semantic, dict) else None
+        if named is not None and not isinstance(named, str):
+            raise EditValidationError(
+                f"{path}: the semantic_model of '{model.get('name')}' needs a name "
+                f"that is text, not {named!r}"
+            )
+        written = model.get("metrics")
+        nested.extend(written if isinstance(written, list) else [])
+    top_level = _latest_metrics(parsed).top_level
+
+    for entry in [*(e for e in nested if isinstance(e, dict)), *top_level]:
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            raise EditValidationError(
+                f"{path}: metric entry needs a name that is text, got {name!r}"
+            )
+        for key in ("input_metrics", "metrics"):
+            if entry.get(key) is not None and not isinstance(entry[key], list):
+                raise EditValidationError(
+                    f"{path}: metric '{name}': {key} must be a list of metrics"
+                )
+    for entry in nested:
+        if isinstance(entry, dict) and "type_params" in entry:
             raise EditValidationError(
                 f"{path}: metric '{entry['name']}' is nested under a model and "
                 "carries type_params, which dbt's latest YAML spec does not have; "
                 "write its keys on the metric itself"
             )
-    for entry in metrics.top_level:
+    for entry in top_level:
         if "agg" in entry:
             raise EditValidationError(
-                f"{path}: metric '{entry.get('name')}' aggregates a column, so in "
+                f"{path}: metric '{entry['name']}' aggregates a column, so in "
                 "dbt's latest YAML spec it goes under its model's metrics:, not in "
                 "the top-level metrics:"
             )
@@ -167,6 +195,7 @@ def validate_semantic_yaml(path: str, parsed: dict[str, Any]) -> list[str]:
     gets a structural check and a warning that says dbt's parse is its validator.
     """
 
+    _check_latest_spec(path, parsed)
     semantic_models = parsed.get("semantic_models") or []
     written = parsed.get("metrics") or []
     metrics = [entry for entry in written if not _is_latest_metric(entry)]
@@ -182,7 +211,6 @@ def validate_semantic_yaml(path: str, parsed: dict[str, Any]) -> list[str]:
 
     warnings: list[str] = []
     if has_latest:
-        _check_latest_metrics(path, latest)
         warnings.append(
             f"{path}: MetricFlow's schemas do not cover dbt's latest YAML spec, so "
             "what this file writes in it got a structural check only; dbt's own "
@@ -326,20 +354,24 @@ class SemanticDefinitions(NamedTuple):
 def _definition_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
     """A document's definitions in both spellings, as they compare to each other.
 
-    The reader lists a latest-spec simple metric as a measure of its semantic
-    model too, for lineage. Compared with it, a semantic model would read as
-    changed whenever a metric beside it is.
+    Two things about a latest-spec entry differ from what the reader returns. A
+    metric carries the model it sits under, since moving it changes what it
+    measures. A semantic model drops the measures the reader lists for lineage,
+    or it would read as changed whenever a metric beside it is.
     """
 
     latest = latest_spec_entries(parsed)
-    entries = document_semantic_entries(parsed)  # the latest spec's come last
-    return [
-        *entries[: len(entries) - len(latest)],
-        *(
-            (kind, {key: value for key, value in entry.items() if key != "measures"})
-            for kind, entry in latest
-        ),
-    ]
+    entries = document_semantic_entries(parsed)
+    entries = entries[: len(entries) - len(latest)]  # the latest spec's come last
+    owner = None
+    for kind, entry in latest:
+        if kind == "semantic_model":
+            owner = entry["model"]  # its metrics follow it
+            entry = {key: value for key, value in entry.items() if key != "measures"}
+        else:
+            entry = {**entry, "model": owner}
+        entries.append((kind, entry))
+    return entries
 
 
 def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
@@ -499,6 +531,7 @@ def check_mode(
     for path, parsed in parsed_edits:
         if not isinstance(parsed, dict):
             continue
+        _check_latest_spec(path, parsed)
         for kind, entry in _definition_entries(parsed):
             name = entry["name"]
             if scope is not None and (kind, name) not in scope:
@@ -1023,11 +1056,15 @@ def splice_definitions(
                     else f"change it there with {_WHOLE_FILE_EDIT}"
                 )
             )
-        if definition.kind == "metric" and _is_latest_metric(definition.parsed):
+        if (
+            _is_latest_metric(definition.parsed)
+            if definition.kind == "metric"
+            else "semantic_model" in definition.parsed
+        ):
             raise EditValidationError(
-                f"metric '{definition.name}' is authored in dbt's latest YAML spec "
-                "(its keys on the metric, no type_params), and this editor writes "
-                f"only the older spelling; write it with {_WHOLE_FILE_EDIT}"
+                f"{definition.kind} '{definition.name}' is authored in dbt's latest "
+                "YAML spec, and this editor writes only the older spelling; write "
+                f"it with {_WHOLE_FILE_EDIT}"
             )
         if definition.op is EditOp.DELETE:
             if current is None:
@@ -1144,10 +1181,18 @@ def _refuse_older_in_latest(
 
     authored = [d for d in definitions if d.op is not EditOp.DELETE]
     try:
-        latest = _only_latest_spec(yaml.safe_load(text))
+        parsed = yaml.safe_load(text)
     except yaml.YAMLError:
         return  # `_reject_unspannable` says where it breaks
-    if authored and latest:
+    if authored and _only_latest_spec(parsed):
+        held = {entry.get("name") for entry in _latest_metrics(parsed).top_level}
+        for definition in authored:
+            if definition.kind == "metric" and definition.name in held:
+                raise EditValidationError(
+                    f"metric '{definition.name}' is written in dbt's latest YAML "
+                    f"spec in {path}, and this editor would rewrite it in the older "
+                    f"spelling; change it there with {_WHOLE_FILE_EDIT}"
+                )
         names = ", ".join(f"{d.kind} '{d.name}'" for d in authored)
         raise EditValidationError(
             f"{path} is written in dbt's latest YAML spec, and this editor would "

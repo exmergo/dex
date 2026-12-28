@@ -1044,7 +1044,7 @@ def validate_edit(
             warnings.extend(validate_semantic_yaml(edit.path, parsed))
             if latest_spec_entries(parsed):
                 # dbt's latest spec writes the layer in its models' own
-                # properties file, so the file answers to that kind's checks too.
+                # properties file, so the checks below read this one too.
                 _check_properties(edit.path, parsed)
         elif edit.kind is EditKind.SCHEMA_YML:
             _check_properties(edit.path, parsed)

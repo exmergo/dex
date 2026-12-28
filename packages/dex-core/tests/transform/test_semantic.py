@@ -2076,7 +2076,7 @@ def _write_latest(dbt_project_dir: Path, content: str = _LATEST_YAML) -> Path:
 
 
 def _plan_latest(
-    tmp_path: Path, capsys, content: str, mode: str = "plan"
+    tmp_path: Path, capsys, content: str, mode: str = "plan", no_parse: bool = True
 ) -> tuple[int, dict]:
     payload = tmp_path / "latest-file.json"
     payload.write_text(
@@ -2084,7 +2084,8 @@ def _plan_latest(
         encoding="utf-8",
     )
     argv = ["--repo-root", str(tmp_path), "semantic", mode, "latest spec"]
-    return _run([*argv, "--edits-file", str(payload), "--no-parse"], capsys)
+    argv += ["--edits-file", str(payload), *(["--no-parse"] if no_parse else [])]
+    return _run(argv, capsys)
 
 
 def _land_latest(tmp_path: Path, capsys, definitions: list[dict], name: str) -> None:
@@ -2151,6 +2152,94 @@ def test_a_nested_metric_that_moved_reads_as_updated_alone(
     assert rc == 0, envelope
     assert envelope["data"]["updated"] == ["revenue"]
     assert "orders" in envelope["data"]["unchanged"]
+
+
+def test_a_metric_moved_to_another_model_reads_as_updated(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """Its body says nothing of its model, and the same `agg` and `expr` measure
+    another table there."""
+
+    revenue = (
+        "      - name: revenue\n        type: simple\n        agg: sum\n"
+        "        expr: amount\n"
+    )
+    other = (
+        "  - name: stg_customers\n    semantic_model: {enabled: true}\n"
+        "    columns:\n      - {name: id, entity: primary}\n    metrics:\n"
+        "      - {name: people, type: simple, agg: count, expr: id}\n"
+    )
+    _write_latest(dbt_project_dir, _LATEST_YAML + other)
+    moved = _changed(_LATEST_YAML, revenue, "") + other + revenue
+    rc, envelope = _plan_latest(tmp_path, capsys, moved)
+    assert rc == 0, envelope
+    assert envelope["data"]["updated"] == ["revenue"]
+
+
+@pytest.mark.parametrize("no_parse", [True, False])
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (_LATEST_YAML + "      - {type: simple, agg: sum}\n", "needs a name"),
+        ("metrics:\n  - {type: derived, expr: x}\n", "needs a name"),
+        (_LATEST_YAML + "      - {name: 2024, agg: sum}\n", "got 2024"),
+        (
+            _changed(_LATEST_YAML, "      name: orders", "      name: 2024"),
+            "the semantic_model of 'stg_orders' needs a name",
+        ),
+        (
+            _LATEST_YAML
+            + "      - {name: x, type: derived, expr: aov, input_metrics: aov}\n",
+            "metric 'x': input_metrics must be a list",
+        ),
+        (
+            "metrics:\n  - {name: x, type: derived, expr: aov, metrics: 5}\n",
+            "metric 'x': metrics must be a list",
+        ),
+    ],
+    ids=["nested", "top-level", "number", "model number", "text input", "number input"],
+)
+def test_a_malformed_latest_spec_entry_is_refused_by_name(
+    dbt_project_dir: Path,
+    tmp_path: Path,
+    capsys,
+    content: str,
+    message: str,
+    no_parse: bool,
+):
+    """Ahead of the classification, which sorts names and reads inputs."""
+
+    rc, envelope = _plan_latest(tmp_path, capsys, content, no_parse=no_parse)
+    assert rc == 1, envelope
+    assert message in envelope["errors"][0]
+
+
+def test_dbt_parses_a_latest_spec_plan(dbt_project_dir: Path, tmp_path: Path, capsys):
+    """The warning says dbt's parse is what validates the file, so it has to run:
+    dbt takes the file, and refuses an aggregation dex does not check."""
+
+    models = dbt_project_dir / "models"
+    (models / "spine.sql").write_text(
+        "select cast('2026-01-01' as date) as date_day\n", encoding="utf-8"
+    )
+    (models / "spine.yml").write_text(
+        "models:\n  - name: spine\n"
+        "    time_spine: {standard_granularity_column: date_day}\n"
+        "    columns: [{name: date_day, granularity: day}]\n",
+        encoding="utf-8",
+    )
+    (models / "staging" / "stg_orders.sql").write_text(
+        "select 1 as order_id, 2.0 as amount, current_date as ordered_at\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_latest(tmp_path, capsys, _LATEST_YAML, no_parse=False)
+    assert rc == 0, envelope
+    assert not any("dbt parse skipped" in w for w in envelope["warnings"])
+
+    unknown = _changed(_LATEST_YAML, "agg: sum", "agg: summ")
+    rc, envelope = _plan_latest(tmp_path, capsys, unknown, no_parse=False)
+    assert rc == 1
+    assert envelope["errors"][0].startswith("dbt parse failed")
 
 
 def test_the_mode_guards_read_a_latest_spec_file(
@@ -2279,8 +2368,8 @@ def test_a_file_of_cross_model_metrics_alone_is_a_latest_spec_file():
 def test_a_latest_spec_file_answers_to_the_properties_checks(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):
-    """The layer sits in its models' own properties file, so a semantic edit of
-    it is held to what a schema_yml edit of the same bytes is."""
+    """The layer sits in its models' own properties file, so `validate_edit`
+    makes the same checks of it as of a schema_yml edit."""
 
     rc, envelope = _plan_latest(
         tmp_path,
@@ -2373,6 +2462,22 @@ def test_a_target_that_does_not_parse_is_named_as_broken(
     assert "the file does not parse as YAML" in envelope["errors"][0]
 
 
+def test_an_older_body_for_a_top_level_latest_metric_is_refused(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """It exists there, so another file is no way out: that would declare it twice."""
+
+    _write_latest(dbt_project_dir, _LATEST_YAML + _LATEST_DOUBLED)
+    rc, envelope = _plan_definitions(
+        tmp_path, capsys, [{"kind": "metric", "content": _OLDER_METRIC}], "over.json"
+    )
+    assert rc == 1, envelope
+    (error,) = envelope["errors"]
+    assert "would rewrite it in the older spelling" in error
+    assert "`semantic plan --edits-file`" in error
+    assert "another file" not in error
+
+
 def test_a_definition_authored_in_the_latest_spec_is_refused(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):
@@ -2380,14 +2485,15 @@ def test_a_definition_authored_in_the_latest_spec_is_refused(
     that a whole file may hold such an entry, the definition unit says why."""
 
     _write_latest(dbt_project_dir)
-    for body in (
-        "name: max_order\ntype: simple\nagg: max\nexpr: amount\n",
-        "name: doubled\ntype: derived\nexpr: revenue * 2\ninput_metrics: [revenue]\n",
+    for kind, body in (
+        ("metric", "name: max_order\ntype: simple\nagg: max\nexpr: amount\n"),
+        ("metric", "name: x\ntype: derived\nexpr: aov\ninput_metrics: [aov]\n"),
+        ("semantic_model", "name: customers\nsemantic_model: {enabled: true}\n"),
     ):
         rc, envelope = _plan_definitions(
             tmp_path,
             capsys,
-            [{"kind": "metric", "content": body, "path": "models/staging/new.yml"}],
+            [{"kind": kind, "content": body, "path": "models/staging/new.yml"}],
             "latest-body.json",
         )
         assert rc == 1, envelope
