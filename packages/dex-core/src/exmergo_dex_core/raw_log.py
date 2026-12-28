@@ -417,19 +417,34 @@ class RawLog(_Strict):
         return out
 
     def canonical(self) -> dict[str, Any]:
-        """The declaration by field, in the one form its fingerprint is taken
-        from: two spellings of one statement read the same."""
+        """The declaration by field, in the one form its fingerprint and its claims
+        are taken from: two spellings of one statement read the same. A column is
+        found whatever its case, so its case says nothing. A literal keeps its own."""
 
         out = self.model_dump(mode="json", exclude_none=True)
-        out["key"] = sorted(self.key)
+        out["key"] = sorted(name.lower() for name in self.key)
+        for field in ("payload", "load"):
+            if field in out:
+                out[field] = out[field].lower()
+        for step in out["order"]:
+            if "column" in step:
+                step["column"] = step["column"].lower()
         if self.operation is not None:
-            out["operation"]["delete"] = _unordered(self.operation.delete)
+            out["operation"] = {
+                "column": self.operation.column.lower(),
+                "delete": _unordered(self.operation.delete),
+            }
         if self.loads is not None:
+            loads = out["loads"]
+            for field in ("id", "started_at", "window"):
+                if field in loads:
+                    loads[field] = loads[field].lower()
             for field in ("match", "complete", "full"):
                 condition = getattr(self.loads, field)
                 if isinstance(condition, dict):
-                    out["loads"][field] = {
-                        name: _unordered(values) for name, values in condition.items()
+                    loads[field] = {
+                        name.lower(): _unordered(values)
+                        for name, values in condition.items()
                     }
         return out
 
@@ -637,12 +652,17 @@ def unseparated(logs: Iterable[DeclaredRawLog]) -> dict[str, str]:
     """Each log, by label, that shares a loads relation and does not say which
     loads are its own, with why. Left alone it would be judged by another's."""
 
-    sharing: dict[str, list[DeclaredRawLog]] = {}
+    sharing: dict[tuple[str, str], list[DeclaredRawLog]] = {}
     for log in logs:
         if log.raw_log is not None and log.raw_log.loads is not None:
             # By the relation and not its name: two sources can name one table.
-            relation = log.loads_relation or log.raw_log.loads.name
-            sharing.setdefault(relation.lower(), []).append(log)
+            # One nothing resolved is known by its name alone, which is no relation.
+            shared = (
+                ("relation", log.loads_relation.lower())
+                if log.loads_relation
+                else ("name", log.raw_log.loads.name.lower())
+            )
+            sharing.setdefault(shared, []).append(log)
     out: dict[str, str] = {}
     for group in sharing.values():
         if len(group) < 2:

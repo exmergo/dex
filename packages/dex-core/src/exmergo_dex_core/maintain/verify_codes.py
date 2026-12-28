@@ -322,7 +322,14 @@ def verify_codes(
     from .commands import verify
 
     # A call that returns early billed nothing, and must not answer
-    # `engine.settled_spend()` with what the call before it did.
+    # `engine.settled_spend()` with what the command before it did, held in the
+    # figure kept or in the connection's own gate.
+    try:
+        engine.close()
+    except Exception as exc:
+        _LOG.warning(
+            "verify_codes: settling the earlier command failed (%s)", type(exc).__name__
+        )
     engine._last_spend = None
     chosen = [claim for claim in claims if claim.cadence is cadence]
     if not chosen:
@@ -389,10 +396,9 @@ def verify_codes(
             # Kept past the close, so a caller that bounds its own spend reads what
             # this call billed from `engine.settled_spend()` (#2112).
             try:
-                spend = engine.settled_spend()
+                engine._last_spend = engine.settled_spend()
             finally:
                 engine.close()
-            engine._last_spend = spend
         except Exception as exc:
             _LOG.warning(
                 "verify_codes: settling the checks' spend failed (%s); the "

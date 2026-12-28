@@ -200,6 +200,10 @@ def test_logs_that_share_a_loads_relation_have_to_say_which_loads_are_theirs():
 
     assert unseparated(logs(None)) == {}
     check_separation(logs({"stream": "a"}, {"stream": "b"}))
+    # A name nothing resolved is not the relation another one resolved to.
+    resolved, unresolved = logs(None, None)
+    resolved.loads_relation = "shop_raw_ledger.runs"
+    assert unseparated([resolved, unresolved]) == {}
     # An empty match says every load writes this log.
     check_separation(logs({}, {}))
     with pytest.raises(RawLogError) as refused:
@@ -314,6 +318,9 @@ def test_claims_on_a_log_are_its_own_and_follow_what_it_declares():
     cased = raw_log_claims(manifest(_with(loads__complete={"event": "COMMITTED"})))
     plain = raw_log_claims(manifest(_with(loads__complete={"event": "committed"})))
     assert cased[1].claim != plain[1].claim
+
+    upper = raw_log_claims(manifest(_with(key="_DEX_KEY", loads__id="RUN_ID")))
+    assert [c.claim for c in upper] == [contract.claim, fresh.claim]
 
     looser = raw_log_claims(manifest(_with(freshness={"max_lag": "48h"})))
     assert looser[0].claim == contract.claim and looser[1].claim != fresh.claim

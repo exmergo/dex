@@ -1103,3 +1103,12 @@ def test_a_logs_staleness_runs_alone_and_the_caller_reads_what_it_billed(
     # The next call has nothing to run, and does not answer with this one's bill.
     assert engine.verify_codes([fresh], cadence=Cadence.MATERIALIZATION) == []
     assert engine.settled_spend() is None
+    # Nor with that of a command whose connection is still open.
+    engine.budget = float(500 * MB)
+    held = engine._adapter("explore query")
+    held.run_query(
+        "SELECT COUNT(*) FROM `test-proj`.`raw`.`items`", max_rows=1, timeout_seconds=5
+    )
+    assert engine.settled_spend() is not None
+    assert engine.verify_codes([fresh], cadence=Cadence.MATERIALIZATION) == []
+    assert engine.settled_spend() is None
