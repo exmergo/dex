@@ -39,8 +39,8 @@ by the same code and never stops a read.
 delete marker hold values of the data, so :meth:`RawLog.report` names their
 columns alone.
 
-A leaf: pydantic and dex's errors, so the read model
-(:mod:`.project_definitions`) can hold one.
+A leaf: pydantic and dex's errors, so the YAML reader, the plan's validation and the
+envelope all read it without importing one another.
 """
 
 from __future__ import annotations
