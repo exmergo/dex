@@ -145,7 +145,7 @@ def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
     refuses every one of these too; the rest of the shape is left to it."""
 
     models = parsed.get("models")
-    nested: list[Any] = []
+    nested: list[dict[str, Any]] = []
     for model in models if isinstance(models, list) else []:
         if not isinstance(model, dict):
             continue
@@ -156,11 +156,25 @@ def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
                 f"{path}: the semantic_model of '{model.get('name')}' needs a name "
                 f"that is text, not {named!r}"
             )
-        written = model.get("metrics")
-        nested.extend(written if isinstance(written, list) else [])
+        # The reader passes over what it cannot read, so an entry of any other
+        # shape would leave the plan with nothing said.
+        if semantic and not isinstance(model.get("name"), str):
+            raise EditValidationError(
+                f"{path}: a model with a semantic_model needs a name that is text, "
+                f"got {model.get('name')!r}"
+            )
+        written = model.get("metrics") or []
+        if not isinstance(written, list) or not all(
+            isinstance(entry, dict) for entry in written
+        ):
+            raise EditValidationError(
+                f"{path}: metrics under model '{model.get('name')}' must be a list "
+                "of metric entries"
+            )
+        nested.extend(written)
     top_level = _latest_metrics(parsed).top_level
 
-    for entry in [*(e for e in nested if isinstance(e, dict)), *top_level]:
+    for entry in [*nested, *top_level]:
         name = entry.get("name")
         if not isinstance(name, str) or not name:
             raise EditValidationError(
@@ -172,7 +186,7 @@ def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
                     f"{path}: metric '{name}': {key} must be a list of metrics"
                 )
     for entry in nested:
-        if isinstance(entry, dict) and "type_params" in entry:
+        if "type_params" in entry:
             raise EditValidationError(
                 f"{path}: metric '{entry['name']}' is nested under a model and "
                 "carries type_params, which dbt's latest YAML spec does not have; "

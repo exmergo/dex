@@ -2196,8 +2196,30 @@ def test_a_metric_moved_to_another_model_reads_as_updated(
             "metrics:\n  - {name: x, type: derived, expr: aov, metrics: 5}\n",
             "metric 'x': metrics must be a list",
         ),
+        (
+            _LATEST_YAML + "  - semantic_model: true\n",
+            "a model with a semantic_model needs a name",
+        ),
+        (
+            _LATEST_YAML + "  - {name: a, metrics: {name: b, agg: count}}\n",
+            "metrics under model 'a' must be a list of metric entries",
+        ),
+        (
+            _LATEST_YAML + "      - aov\n",
+            "metrics under model 'stg_orders' must be a list of metric entries",
+        ),
     ],
-    ids=["nested", "top-level", "number", "model number", "text input", "number input"],
+    ids=[
+        "nested",
+        "top-level",
+        "number",
+        "model number",
+        "text input",
+        "number input",
+        "nameless model",
+        "metrics mapping",
+        "metric text",
+    ],
 )
 def test_a_malformed_latest_spec_entry_is_refused_by_name(
     dbt_project_dir: Path,
