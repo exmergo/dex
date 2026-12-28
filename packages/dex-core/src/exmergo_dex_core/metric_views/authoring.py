@@ -410,6 +410,7 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
     """
 
     temporaries: list[tuple[Path, Path, PlanEdit]] = []
+    written: list[str] = []
     try:
         for target, edit in staged:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -424,15 +425,14 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
                 os.fchmod(handle, _mode_for(target))
             with os.fdopen(handle, "wb") as out:
                 out.write((edit.new_content or "").encode("utf-8"))
+        for temporary, target, edit in temporaries:
+            temporary.replace(target)
+            written.append(edit.path)
     except OSError:
         for temporary, _, _ in temporaries:
             with contextlib.suppress(OSError):
                 temporary.unlink()
         raise
-    written: list[str] = []
-    for temporary, target, edit in temporaries:
-        temporary.replace(target)
-        written.append(edit.path)
     return written
 
 
