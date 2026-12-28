@@ -731,6 +731,13 @@ def test_a_successful_apply_leaves_no_backup_copy(tmp_path):
     assert not list((tmp_path / "views").glob(".*.dex*"))
 
 
+def test_a_write_and_its_backup_work_where_python_has_no_fchmod(tmp_path, monkeypatch):
+    """Windows before Python 3.13."""
+
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    test_a_successful_apply_leaves_no_backup_copy(tmp_path)
+
+
 # --- a metric's declared limit, in the companion file (#2055) ----------------------
 
 BESIDE = "views/shop.dex.yaml"
