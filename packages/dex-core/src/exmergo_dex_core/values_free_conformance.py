@@ -58,6 +58,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -68,6 +69,8 @@ from .demo.warehouse import DemoTable, generate_fixture_warehouse
 from .engine import DexEngine
 from .errors import ShapeRefusedError, WarehouseQueryError
 from .maintain.withheld import SAFE_KEYS, TYPE_KEYS
+from .payload_columns import DeclaredPayload
+from .project_definitions import ProjectDefinitions
 from .results import Result, to_envelope
 from .storage import MemoryStore
 from .value_mask import VALUE_WITHHELD
@@ -1239,6 +1242,54 @@ def _drift_fields(axis: str) -> frozenset[str]:
 
 KNOWN_FIELDS["schema_drift"] = _drift_fields("schema")
 KNOWN_FIELDS["volume_drift"] = _drift_fields("volume")
+#: What becomes of each watched JSON column (#2111): names, counts, limits and codes.
+_SHAPE_COVERAGE = _under(
+    "shape_coverage",
+    "",
+    "[]",
+    *(
+        f"[].{key}"
+        for key in (
+            "relation",
+            "column",
+            "declared_on",
+            "declared_by",
+            "status",
+            "reason_code",
+            "reason",
+            "pinned_at",
+            "path_count",
+            "paths_unchecked",
+            "became_maps",
+            "became_maps[]",
+            "limits_changed",
+            "limits_changed[]",
+            *(
+                f"rows{k}"
+                for k in ("", ".read", ".valid", ".null", ".empty", ".invalid")
+            ),
+            *(f"limits{k}" for k in ("", ".depth", ".max_paths", ".map_keys")),
+            *(f"scan{k}" for k in ("", ".mode", ".sample_percent", ".reads")),
+        )
+    ),
+)
+_SHAPE_DATA = tuple(
+    f"[].data.{key}"
+    for key in (
+        "paths_below[]",
+        *(
+            f"types_{side}.{name}"
+            for side in ("before", "after")
+            for name in ("object", "array", "string", "number", "boolean", "null")
+        ),
+    )
+)
+KNOWN_FIELDS["shape_drift"] = (
+    _drift_fields("shape")
+    | _SHAPE_COVERAGE
+    | _under("findings", *_SHAPE_DATA)
+    | _under("axes.shape.findings", *_SHAPE_DATA)
+)
 #: ``maintain snapshot`` returns counts and names; the baseline itself is in the
 #: store, which the suite searches beside this payload.
 KNOWN_FIELDS["snapshot"] = (
@@ -1337,6 +1388,7 @@ KNOWN_FIELDS["snapshot"] = (
         ".unread",
     )
     | frozenset({"snapshot_path"})
+    | _SHAPE_COVERAGE
 )
 
 
@@ -2323,19 +2375,23 @@ class ValuesFreeContract:
         warehouse.unlink()
         generate_fixture_warehouse(warehouse, (people, orders, members))
 
-    def _with_documents(self, warehouse: Path) -> None:
+    def _with_documents(self, warehouse: Path, *, changed: bool = False) -> None:
         """The fixture written again with a table of JSON documents beside it. Keys
         that are values are maps by each of the two rules, and every leaf is a
-        sentinel; ``visits`` and the other field names are not."""
+        sentinel; ``visits`` and the other field names are not. ``changed`` moves
+        every map key, turns ``visits`` into text and adds ``zone``."""
+
+        shift = 500 if changed else 0
 
         documents = [
             json.dumps(
                 {
-                    "visits": 9_404_401 + i,
+                    "visits": f"zq7x{i}" if changed else 9_404_401 + i,
                     "seen_at": f"1911-03-17T13:37:{i:02d}",
                     "by_email": {f"zq7x.person{i}@sentinel.test": {"note": "zq7x"}},
                     "by_phone": {f"+1-415-555-{7000 + i}": 27182.5},
-                    "by_slug": {f"zq7x-page-{i}": {"tags": ["ZQ7X_GOLD"]}},
+                    "by_slug": {f"zq7x-page-{i + shift}": {"tags": ["ZQ7X_GOLD"]}},
+                    **({"zone": "zq7x"} if changed else {}),
                 }
             )
             for i in range(_ROWS)
@@ -2373,6 +2429,55 @@ class ValuesFreeContract:
         assert payload["counts"]["invalid"] == 1
         assert _unknown_paths("shape", payload) == []
         self.assert_no_sentinel(result, *store.saved_caches, store.ledger_rows)
+
+    def test_the_drift_of_a_json_columns_shape_carries_no_value(
+        self, warehouse, monkeypatch
+    ) -> None:
+        """A watched JSON column pinned in the mode and compared after its map keys,
+        a type and a field changed (#2111): neither the results nor the baseline and
+        drift report stored carry a sentinel, and the drift is found."""
+
+        definitions = ProjectDefinitions(
+            present=True,
+            payload_columns=[
+                DeclaredPayload(
+                    declared_on=SENTINEL_JSON_TABLE,
+                    kind="model",
+                    column="document",
+                    limits={"map_keys": 6},
+                )
+            ],
+        )
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        monkeypatch.setattr(
+            engine,
+            "project_format",
+            lambda: SimpleNamespace(name="stub", definitions=lambda: definitions),
+        )
+        self._with_documents(warehouse)
+        pinned = engine.snapshot()
+        engine.close()
+        self._with_documents(warehouse, changed=True)
+        drift = engine.shape_drift()
+        [accepted] = [f for f in drift.findings if f.data["path"] == "$.zone"]
+        partial = engine.snapshot(findings=[accepted.finding_id])
+        engine.close()
+
+        assert {(f.code, f.data["path"]) for f in drift.findings} == {
+            ("payload_path_added", "$.zone"),
+            ("payload_path_retyped", "$.visits"),
+        }
+        self.assert_no_sentinel(pinned, drift, partial)
+        self.assert_no_sentinel(*store.saved_baselines, *store.saved_reports)
+        assert {
+            command: _unknown_paths(command, to_envelope(result).data)
+            for command, result in (
+                ("snapshot", pinned),
+                ("shape_drift", drift),
+                ("snapshot", partial),
+            )
+        } == {"snapshot": [], "shape_drift": []}
 
     def test_a_shape_refusal_carries_no_value(self, engine) -> None:
         for relation, column in ((SENTINEL_TABLE, "visits"), (SENTINEL_TABLE, "gone")):

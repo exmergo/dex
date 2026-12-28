@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from ..cache import Dataset, Relationship
 from ..errors import RequestError
 from . import drift as drift_mod
+from . import shape_drift as shape_mod
 from . import stale_profiles as stale_mod
 from .drift import DriftFinding
 from .drift_codes import DriftCode
@@ -46,7 +47,12 @@ CARRIED_LIST_CAP = 25
 _MAX_NAMED = 10
 
 PartKind = Literal[
-    "relation", "model", "definition", "orchestration_definition", "source"
+    "relation",
+    "model",
+    "definition",
+    "orchestration_definition",
+    "source",
+    "payload_path",
 ]
 StillReason = Literal[
     "not_measured_against_baseline", "whole_layer", "evidence_not_refreshed"
@@ -178,6 +184,11 @@ class Parts:
     files: set[str] = field(default_factory=set)
     #: Sources whose raw log declaration advances (#2112), by ``source.table``.
     sources: set[str] = field(default_factory=set)
+    #: Paths of a watched JSON column (#2111), as (relation, column, path).
+    paths: set[tuple[str, str, str]] = field(default_factory=set)
+    #: The relations were named rather than reached through a finding, so the paths of
+    #: their watched columns are held with them.
+    whole: bool = False
 
     def holds(self, finding: DriftFinding) -> bool:
         part = part_of(finding)
@@ -190,7 +201,10 @@ class Parts:
             "definition": self.definitions,
             "orchestration_definition": self.files,
             "source": self.sources,
+            "payload_path": self.paths,
         }
+        if kind == "payload_path" and self.whole:
+            return name[0] in self.relations
         return name in held[kind]
 
     def add(self, finding: DriftFinding) -> None:
@@ -206,6 +220,8 @@ class Parts:
             self.models.add(name)
         elif kind == "source":
             self.sources.add(name)
+        elif kind == "payload_path":
+            self.paths.add(name)
         else:
             self.files.add(name)
 
@@ -232,6 +248,12 @@ def part_of(finding: DriftFinding) -> tuple[PartKind, Any] | None:
             return "definition", (kind, name)
     if code == DriftCode.ORCHESTRATION_DEFINITION_CHANGED and finding.identifier:
         return "orchestration_definition", finding.identifier
+    if code in shape_mod.CODES and finding.identifier and finding.column:
+        return "payload_path", (
+            finding.identifier,
+            finding.column,
+            str(finding.data.get("path")),
+        )
     return None
 
 

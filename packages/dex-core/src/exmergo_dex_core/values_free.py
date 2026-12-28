@@ -136,6 +136,8 @@ ALLOWED_COMMANDS = frozenset(
         "maintain snapshot",
         "maintain schema",
         "maintain volume",
+        # `explore shape`'s reading held to the baseline's: paths, types and counts.
+        "maintain shape",
         # Package text and marker checks on instruction files; no table is read.
         "procedure",
         # Versions, the platform and the connector's name; no table is read.

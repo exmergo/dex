@@ -2365,6 +2365,38 @@ No report carries a literal from `match`, `complete`, `full` or `operation`: the
 values of the data, so only their columns are named. The staging scaffold does not
 read the declaration: reduce the log to its newest versions in the staging model.
 
+## A JSON column whose shape is watched
+
+A column that holds JSON documents can be declared so on the column itself, of a source
+table or of a model, as an ordinary `schema_yml` edit:
+
+```yaml
+sources:
+  - name: shop_raw
+    tables:
+      - name: events
+        columns:
+          - name: payload
+            config:
+              meta:
+                dex:
+                  payload: true
+```
+
+`maintain snapshot` then pins the shape of its documents (paths, types and counts, never
+a value) and `maintain shape` reports what moved:
+[shape drift](../../maintain/references/axes.md#maintain-shape-objects-shape-drift-of-a-json-column).
+
+- Instead of `true`, a mapping sets the limits it is read with: `depth` (6), `max_paths`
+  (500) and `map_keys` (100), as `explore shape` takes them. Lower `map_keys` where an
+  object is keyed by names a person typed, so its keys are counted and not listed. The
+  baseline is a committed file, and listed keys are in it.
+- A source declared a raw log already names its payload, which is watched with no second
+  statement. State `payload` on the column as well only to set limits.
+- It authorizes no spend. On a billed connector every read still asks.
+- A plan refuses a key or a limit it does not take, and one stated on a source, a table,
+  a model, a seed or a snapshot (`invalid_declaration`).
+
 ## Read back by `explore --use-project`
 
 `explore profile` and `explore map` with `--use-project` return each declared
