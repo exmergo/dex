@@ -202,6 +202,26 @@ def test_unconfirmed_profile_returns_needs_confirmation(
     assert all(c.dry_run for c in fake_bq_client.query_calls)
 
 
+def test_profiling_one_table_reads_the_metadata_of_that_table_only(
+    fake_bq_client, route_adapter, tmp_path, monkeypatch
+):
+    """Naming one table resolves it from the table listing, so the time a
+    command takes follows the tables named, not the tables beside them (#2136)."""
+
+    fetched: list[str] = []
+    get_table = fake_bq_client.get_table
+
+    def counting_get_table(ref):
+        fetched.append(str(ref))
+        return get_table(ref)
+
+    monkeypatch.setattr(fake_bq_client, "get_table", counting_get_table)
+    route_adapter(fake_bq_client)
+    envelope = _dispatch(tmp_path, subcommand="profile", objects=["customers"])
+    assert envelope.status.value == "needs_confirmation"
+    assert set(fetched) == {"test-proj.shop.customers"}
+
+
 def test_confirmed_profile_runs_and_stamps_spend(
     fake_bq_client, route_adapter, tmp_path
 ):

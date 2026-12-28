@@ -6439,7 +6439,14 @@ def _resolve_identifiers(adapter: Adapter, requested: list[str]) -> list[str]:
     space-separated ones, so both are accepted.
     """
 
-    known = [m.identifier for m in adapter.list_objects()]
+    # A names-only listing where the adapter has one (BigQuery, #2136): the
+    # metadata of every table in scope is not needed to match a name.
+    list_identifiers = getattr(adapter, "list_identifiers", None)
+    known = (
+        list_identifiers()
+        if list_identifiers is not None
+        else [m.identifier for m in adapter.list_objects()]
+    )
     names = [part.strip() for raw in requested for part in raw.split(",")]
     resolved: list[str] = []
     for name in (n for n in names if n):

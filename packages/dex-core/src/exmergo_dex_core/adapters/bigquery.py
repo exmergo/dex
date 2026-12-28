@@ -319,6 +319,29 @@ class BigQueryAdapter:
         objects.sort(key=lambda o: o.identifier)
         return objects
 
+    def list_identifiers(self) -> list[str]:
+        """The identifiers in scope, from the table listing alone (#2136).
+
+        Resolving a name needs only names, and ``tables.list`` returns them;
+        :meth:`list_objects` also calls ``tables.get`` once per table for the
+        metadata, one after another, so a command naming one table of a few
+        hundred waited on all of them. The project and dataset come from the
+        listing when it carries them, as ``tables.get`` would report them, so
+        the identifiers match :meth:`list_objects`. Kept off the ``Adapter``
+        protocol: ``_resolve_identifiers`` falls back to :meth:`list_objects`
+        for an adapter without it.
+        """
+
+        identifiers: list[str] = []
+        for qualified in self._dataset_ids():
+            project, _, dataset = qualified.partition(".")
+            identifiers.extend(
+                f"{getattr(item, 'project', project)}."
+                f"{getattr(item, 'dataset_id', dataset)}.{item.table_id}"
+                for item in self._client.list_tables(qualified)
+            )
+        return sorted(identifiers)
+
     def table_metadata(self, identifier: str) -> tuple[ObjectMeta, list[ColumnMeta]]:
         table = self._get_table(identifier)
         object_type = self._object_type(getattr(table, "table_type", "TABLE"))
