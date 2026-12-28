@@ -734,7 +734,9 @@ the resource's label, the test as the YAML names it, its column and its
 definition. It stays the same across runs, checkouts and a moved YAML file,
 changes when an argument, the column or a `where` changes but not a
 description, and holds no value. `dbt_tests.test_id(manifest, test)` returns it
-for a test node, so an entry joins to its definition in the manifest, and a
+for a test node, so an entry joins to its definition in the manifest; a test
+listed on several resources (a singular test reading more than one, a unit test
+covering more than one model) needs `resource_id=` to say which entry. A
 source's `freshness` entry carries one on the same rule.
 
 Lists are capped (25 resources per section with untested ones first, 12 tests

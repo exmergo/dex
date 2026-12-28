@@ -140,11 +140,8 @@ class Inventory:
 
 
 def _label(unique_id: str, node: dict[str, Any]) -> str:
-    from ..dbt_project import manifest_node_label
-
-    if node.get("resource_type") == "source":
-        return f"{node.get('source_name')}.{node.get('name')}"
-    return manifest_node_label(unique_id, node)
+    # One rule with the label a coverage test id is derived from (#2138).
+    return dbt_tests.resource_label(unique_id, node)
 
 
 def _ratio(numerator: int, denominator: int, of: str) -> dict[str, Any]:

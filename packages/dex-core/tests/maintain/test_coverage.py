@@ -763,11 +763,58 @@ _FRESH = {"warn_after": {"count": 12, "period": "hour"}}
 
 
 def test_a_freshness_id_changes_with_the_policy_it_checks():
-    def freshness_id(freshness: dict) -> str:
-        sources = {"source.shop.raw.events": _source("events", freshness=freshness)}
+    def freshness_id(freshness: dict, **measured_by) -> str:
+        source = {**_source("events", freshness=freshness), **measured_by}
+        sources = {"source.shop.raw.events": source}
         return _ids(_manifest(sources=sources), "sources", "raw.events")[0]
 
     assert freshness_id(_FRESH) == freshness_id(dict(_FRESH))
     assert freshness_id(_FRESH) != freshness_id(
         {"error_after": {"count": 12, "period": "hour"}}
     )
+    by_loaded_at = freshness_id(_FRESH, loaded_at_query="select max(loaded_at)")
+    assert by_loaded_at != freshness_id(_FRESH)
+    assert by_loaded_at != freshness_id(
+        _FRESH, loaded_at_query="select max(processed_at)"
+    )
+
+
+def test_tables_of_one_name_in_two_source_groups_have_two_ids():
+    raw, archive = "source.shop.raw.orders", "source.shop.archive.orders"
+    manifest = _manifest(
+        nodes={"test.a": _singular("assert_orders", [raw, archive])},
+        sources={
+            raw: _source("orders", freshness=_FRESH),
+            archive: {**_source("orders", freshness=_FRESH), "source_name": "archive"},
+        },
+    )
+    raw_ids = _ids(manifest, "sources", "raw.orders")
+    archive_ids = _ids(manifest, "sources", "archive.orders")
+    assert len(raw_ids) == len(archive_ids) == 2
+    assert not set(raw_ids) & set(archive_ids)
+
+
+def test_a_test_id_without_a_resource_is_on_the_one_coverage_lists_it_on():
+    events = "source.shop.raw.events"
+    manifest = _manifest(
+        nodes={
+            f"{M}.orders": _model("orders"),
+            "test.a": _singular("assert_orders", [f"{M}.orders"]),
+            "test.b": _singular("assert_events", [f"{M}.orders", events]),
+        },
+        units={"unit_test.a": _unit("ut_orders", "orders")},
+        sources={events: _source("events")},
+    )
+    nodes, units = manifest["nodes"], manifest["unit_tests"]
+    inferred = [
+        dbt_tests.test_id(manifest, nodes["test.a"]),
+        dbt_tests.test_id(manifest, units["unit_test.a"]),
+    ]
+    assert inferred == [
+        dbt_tests.test_id(manifest, nodes["test.a"], f"{M}.orders"),
+        dbt_tests.test_id(manifest, units["unit_test.a"], f"{M}.orders"),
+    ]
+    assert set(inferred) <= set(_ids(manifest))
+    # A singular test reading a model and a source is listed on both.
+    with pytest.raises(ValueError, match="resource_id"):
+        dbt_tests.test_id(manifest, nodes["test.b"])
