@@ -3646,8 +3646,12 @@ def annotate_impacts(findings: list[DriftFinding], snap: Snapshot) -> None:
     for finding in findings:
         if finding.identifier is None or finding.code == "dangling_source":
             continue
-        table = finding.identifier.rsplit(".", 1)[-1].lower()
-        models = sorted(by_table.get(table, set()))
+        parts = finding.identifier.lower().split(".")
+        models = sorted(
+            set().union(
+                *(by_table.get(".".join(parts[i:]), set()) for i in range(len(parts)))
+            )
+        )
         finding.impacted_models = models
         if semantic is None or not models:
             continue
@@ -3828,7 +3832,11 @@ def _backed_tables(transform: TransformLayer | None) -> set[str]:
 
 
 def _models_by_table(transform: TransformLayer) -> dict[str, set[str]]:
-    """Warehouse table name (lowered) -> every model built on it.
+    """Physical relation (or its known suffix) -> every model built on it.
+
+    Older or uncompiled snapshots can supply only a schema and table for a
+    source and a bare name for a built model. Keep that fallback, but do not
+    fall back to a name when the physical relation was actually captured.
 
     A model is on a table when it sources it, when it *is* it (the built
     relation carries the model's name), or when it refs a model that is,
@@ -3851,13 +3859,27 @@ def _models_by_table(transform: TransformLayer) -> dict[str, set[str]]:
                     stack.append(dependent)
         return seen
 
+    declared_sources = {
+        f"{source.source_name}.{source.table}".lower(): (
+            f"{source.schema_name}.{source.table}"
+            if source.schema_name
+            else source.table
+        ).lower()
+        for source in transform.sources
+    }
+    declared_sources.update(
+        (name.lower(), relation.lower())
+        for name, relation in transform.source_relations.items()
+    )
     by_table: dict[str, set[str]] = {}
     for model, sources in transform.model_sources.items():
         for source in sources:
             table = source.split(".", 1)[1].lower()
-            by_table.setdefault(table, set()).add(model)
+            relation = declared_sources.get(source.lower(), table)
+            by_table.setdefault(relation, set()).add(model)
     for model in transform.models:
-        by_table.setdefault(model.lower(), set()).add(model)
+        relation = transform.model_relations.get(model, model).lower()
+        by_table.setdefault(relation, set()).add(model)
     return {table: closure(models) for table, models in by_table.items()}
 
 

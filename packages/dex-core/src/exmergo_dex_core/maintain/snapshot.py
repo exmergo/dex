@@ -307,6 +307,10 @@ class TransformLayer(BaseModel):
     sources: list[SourceTable] = Field(default_factory=list)
     model_sources: dict[str, list[str]] = Field(default_factory=dict)
     model_refs: dict[str, list[str]] = Field(default_factory=dict)
+    # Physical identities available at capture time, separate from the file
+    # fingerprint. Older and uncompiled baselines have no compiled identities.
+    model_relations: dict[str, str] = Field(default_factory=dict)
+    source_relations: dict[str, str] = Field(default_factory=dict)
     declarations: dict[str, DeclarationFingerprint] | None = None
     #: Each native dbt model version the project declares, by label
     #: (``dim_teams.v2``), which is how ``declarations`` keys a versioned model
@@ -841,6 +845,35 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
                         path=path,
                     )
                 )
+    from ..dbt_project import manifest_freshness
+    from ..node_ids import NodeIds, strip_relation_quoting
+
+    model_relations: dict[str, str] = {}
+    source_relations: dict[str, str] = {}
+    if view.manifest and manifest_freshness(view)["stale"] is not True:
+        identities = NodeIds.from_manifest(view.manifest)
+        for model in models:
+            label = identities.from_stem(model).label
+            relation = identities.to_relation(label) if label else None
+            if relation:
+                model_relations[model] = relation
+        for node in (view.manifest.get("sources") or {}).values():
+            if not isinstance(node, dict):
+                continue
+            name, table, relation = (
+                node.get("source_name"),
+                node.get("name"),
+                node.get("relation_name"),
+            )
+            if (
+                isinstance(name, str)
+                and name
+                and isinstance(table, str)
+                and table
+                and isinstance(relation, str)
+                and relation
+            ):
+                source_relations[f"{name}.{table}"] = strip_relation_quoting(relation)
     return TransformLayer(
         files={path: source.sha256 for path, source in view.files.items()},
         models=models,
@@ -848,6 +881,8 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
         sources=sources,
         model_sources=model_sources,
         model_refs=model_refs,
+        model_relations=model_relations,
+        source_relations=source_relations,
         declarations=declaration_fingerprints(documents),
         versions=sorted(
             label

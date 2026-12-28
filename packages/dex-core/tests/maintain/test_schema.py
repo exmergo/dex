@@ -95,6 +95,161 @@ def test_induced_column_drift_is_detected_and_traced(maintain_repo):
     }
 
 
+def test_schema_drift_traces_only_the_declared_source_schema(maintain_repo):
+    maintain_repo.sql(
+        "CREATE SCHEMA archive",
+        "CREATE TABLE archive.orders AS SELECT * FROM main.orders",
+    )
+    # The source call's logical name is not its physical schema.
+    maintain_repo.edit(
+        "models/staging/_dex_sources.yml",
+        "version: 2\nsources:\n  - name: live\n    schema: main\n"
+        "    tables:\n      - name: orders\n",
+    )
+    maintain_repo.edit(
+        "models/staging/stg_orders.sql",
+        "select * from {{ source('live', 'orders') }}\n",
+    )
+    rc, payload = maintain_repo.dex("explore", "map", "--verify")
+    assert rc == 0, payload
+    maintain_repo.snapshot()
+    maintain_repo.sql(
+        "ALTER TABLE archive.orders ALTER amount TYPE VARCHAR",
+        "ALTER TABLE main.orders ALTER amount TYPE VARCHAR",
+    )
+    rc, payload = maintain_repo.dex("maintain", "schema")
+    assert rc == 0, payload
+    findings = {
+        f["identifier"]: f
+        for f in _by_code(payload)["column_retyped"]
+        if f["column"] == "amount"
+    }
+    assert findings["warehouse.archive.orders"]["impacted_models"] == []
+    assert findings["warehouse.archive.orders"]["impacted_metrics"] == []
+    assert findings["warehouse.main.orders"]["impacted_models"] == ["stg_orders"]
+    assert findings["warehouse.main.orders"]["impacted_metrics"] == ["revenue"]
+
+
+def test_schema_drift_uses_compiled_relations_for_same_named_models_and_sources(
+    maintain_repo,
+):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    maintain_repo.sql(
+        "CREATE SCHEMA archive",
+        "CREATE TABLE archive.orders AS SELECT * FROM main.orders",
+    )
+    maintain_repo.edit(
+        "models/staging/_dex_sources.yml",
+        "version: 2\nsources:\n  - name: live\n    schema: main\n"
+        "    tables:\n      - name: orders\n"
+        "  - name: historical\n    schema: archive\n"
+        "    tables:\n      - name: orders\n",
+    )
+    maintain_repo.edit(
+        "models/staging/stg_orders.sql",
+        "select * from {{ source('live', 'orders') }}\n",
+    )
+    maintain_repo.edit(
+        "models/staging/stg_archive.sql",
+        "select * from {{ source('historical', 'orders') }}\n",
+    )
+    maintain_repo.edit(
+        "models/staging/orders.sql",
+        "select * from {{ ref('stg_archive') }}\n",
+    )
+    maintain_repo.edit(
+        "profiles.yml",
+        "maintain_test:\n  target: dev\n  outputs:\n    dev:\n"
+        "      type: duckdb\n"
+        f"      path: {maintain_repo.db_path}\n      schema: analytics\n",
+    )
+    maintain_repo.edit(
+        "dbt_project.yml",
+        "name: maintain_test\nversion: '1.0.0'\nprofile: maintain_test\n"
+        "models:\n  +materialized: table\n",
+    )
+    # This fixture's semantic definitions do not include dbt's time spine.
+    maintain_repo.edit("models/marts/orders_semantic.yml", "version: 2\n")
+    result = subprocess.run(  # noqa: S603 - fixed executable and local test project
+        [str(Path(sys.executable).with_name("dbt")), "run", "--profiles-dir", "."],
+        cwd=maintain_repo.root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rc, payload = maintain_repo.dex("explore", "map", "--verify")
+    assert rc == 0, payload
+    maintain_repo.snapshot()
+    maintain_repo.sql(
+        "ALTER TABLE main.orders ADD COLUMN device VARCHAR",
+        "ALTER TABLE archive.orders ADD COLUMN device VARCHAR",
+        "ALTER TABLE analytics.orders ADD COLUMN device VARCHAR",
+    )
+    rc, payload = maintain_repo.dex("maintain", "schema")
+    assert rc == 0, payload
+    findings = {
+        f["identifier"]: f["impacted_models"]
+        for f in _by_code(payload)["column_added"]
+        if f["column"] == "device"
+    }
+    assert findings == {
+        "warehouse.main.orders": ["stg_orders"],
+        "warehouse.archive.orders": ["orders", "stg_archive"],
+        "warehouse.analytics.orders": ["orders"],
+    }
+
+
+def test_impact_lookup_distinguishes_database_and_physical_aliases():
+    from exmergo_dex_core.maintain.drift import DriftFinding, annotate_impacts
+    from exmergo_dex_core.maintain.snapshot import Snapshot
+
+    snap = Snapshot(
+        created_at="2026-01-01T00:00:00+00:00",
+        transform_layer=TransformLayer(
+            models=["consumer", "read_archive"],
+            model_sources={
+                "consumer": ["live.sessions"],
+                "read_archive": ["archive.sessions"],
+            },
+            source_relations={
+                "live.sessions": "current.raw.session_events",
+                "archive.sessions": "history.raw.session_events",
+            },
+            model_relations={
+                "consumer": "current.analytics.sessions",
+                "read_archive": "history.analytics.sessions",
+            },
+        ),
+    )
+    findings = [
+        DriftFinding(
+            axis="schema",
+            code="column_added",
+            identifier=relation,
+            column="new_col",
+            detail="column added",
+        )
+        for relation in (
+            "current.raw.session_events",
+            "history.raw.session_events",
+            "current.analytics.sessions",
+            "history.analytics.sessions",
+            "other.raw.session_events",
+        )
+    ]
+    annotate_impacts(findings, snap)
+    assert [finding.impacted_models for finding in findings] == [
+        ["consumer"],
+        ["read_archive"],
+        ["consumer"],
+        ["read_archive"],
+        [],
+    ]
+
+
 def test_dropped_source_table_is_flagged_dangling(maintain_repo):
     maintain_repo.snapshot()
     maintain_repo.sql("DROP TABLE orders")
