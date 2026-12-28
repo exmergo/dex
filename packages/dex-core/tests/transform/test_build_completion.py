@@ -294,6 +294,44 @@ def test_findings_are_counted_including_the_ones_the_cap_dropped():
     assert len(completion.verification.top) == 5
 
 
+def test_package_models_do_not_crowd_the_project_s_own_build_only_names():
+    package = [
+        BuildNode(unique_id=f"model.elementary.{n}", name=n, status="success")
+        for n in (
+            "data_monitoring_metrics",
+            "dbt_columns",
+            "dbt_models",
+            "dbt_run_results",
+            "elementary_test_results",
+        )
+    ]
+    own = [
+        BuildNode(unique_id=_uid(n), name=n, status="success")
+        for n in ("only_volume", "fct")
+    ]
+    evidence = _evidence(package + own)
+    evidence.invocation = {
+        "invocation_id": "inv-1",
+        "artifact_producer": {"project": "dex_test"},
+    }
+    completion = summarize_completion(evidence, None)
+    # Count is honest, and the first two names shown are the project's own.
+    assert completion.assurance.build_only.count == 7
+    assert completion.assurance.build_only.names[:2] == ["fct", "only_volume"]
+    assert completion.assurance.build_only.elided == 2
+
+
+def test_unknown_project_preserves_evidence_order():
+    nodes = [
+        BuildNode(unique_id="model.custom_a.aaa", name="aaa", status="success"),
+        BuildNode(unique_id=_uid("only_volume"), name="only_volume", status="success"),
+    ]
+    evidence = _evidence(nodes)
+    evidence.invocation = {"invocation_id": "inv-1"}
+    completion = summarize_completion(evidence, None)
+    assert completion.assurance.build_only.names == ["aaa", "only_volume"]
+
+
 def test_long_lists_are_capped_and_every_cut_is_counted():
     failing = [
         BuildNode(
