@@ -524,7 +524,8 @@ fetches the engine's dependencies from PyPI or your configured index.
    number is. Narrow `list` with `--metric` or `--for-dimension`; use `--search`
    to find matching metrics and what they reach. To discover a measure, dimension
    or semantic model that no metric uses yet, list without `--search` rather than
-   assuming an empty search result means the element is absent. Run
+   assuming an empty search result means the element is absent (a layer with no
+   metrics at all returns the elements that match). Run
    `values <dimension>` before writing a `--where`
    filter. On a native Ossie layer, `values` and `query` refuse and name the
    physical route instead (`explore profile`, then `explore query` on the

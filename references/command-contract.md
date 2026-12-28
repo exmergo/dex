@@ -296,7 +296,8 @@ dex explore semantic list         -> the semantic layer as the object graph it i
                                      the metrics groupable by all the named tokens, which is also the cheapest
                                      way to find the metrics that share an axis; --search matches a word
                                      against every element's name and the project's own words about it, and
-                                     resolves to the metrics it touches. A search term that matches nothing is
+                                     resolves to the metrics it touches, or in a layer with no metrics to the
+                                     elements that match. A search term that matches nothing is
                                      named in a note rather than refusing, unlike an unknown metric name.
                                      Budgeted like `explore map`: 50 semantic models, 60 metrics, 150
                                      dimension rows, 50 entities, 60 measures, 40 groupable tokens per metric.
