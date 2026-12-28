@@ -1449,6 +1449,49 @@ def _column_blocks(
     return blocks
 
 
+def sole_column_removal(
+    content: str, span: tuple[int, int], start: int
+) -> tuple[int, int, str] | None:
+    """The splice leaving ``columns: []``, when the entry at ``span`` is the only
+    one in its list; ``start`` is where its plain removal would begin. A bare
+    ``columns:`` parses as None, which dbt refuses."""
+
+    declared = []
+    pending = [yaml.compose(content)]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, yaml.MappingNode):
+            continue
+        for key, value in node.value:
+            name = getattr(key, "value", None)
+            if name == "columns" and isinstance(value, yaml.SequenceNode):
+                declared.append((key, value))
+            elif name in _HOLDS_COLUMNS:
+                # Nothing else is walked: `meta` may have a `columns` key too.
+                pending.extend(_sequence(value))
+    for key, value in declared:
+        if len(value.value) != 1 or _entry_span(content, value.value[0]) != span:
+            continue
+        if sum(other is value for _, other in declared) > 1:
+            raise RewriteError(
+                "columns: this list is shared through a YAML alias, so emptying it "
+                "would change every entry that reuses it. Make this edit by hand"
+            )
+        if value.flow_style:
+            opening = content.index("[", value.start_mark.index)
+            return (opening, value.end_mark.index, "[]")
+        # Insert before any comment, after any anchor on the key line.
+        line = content[key.end_mark.index :].split("\n", 1)[0]
+        at = key.end_mark.index + len(re.split(r"\s+#", line)[0].rstrip())
+        return (at, span[1], " []" + content[at:start])
+    return None
+
+
+_HOLDS_COLUMNS = frozenset(
+    {"models", "seeds", "snapshots", "analyses", "sources", "tables", "versions"}
+)
+
+
 def stop_inheriting_column(
     content: str,
     base: str,

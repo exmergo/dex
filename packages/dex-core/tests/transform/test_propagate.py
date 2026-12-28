@@ -1120,3 +1120,146 @@ class TestFilesThatBuildNoNode:
 
         with pytest.raises(PropagationRefusedError, match=r"analyses/mart_a\.sql"):
             _propagate(project, "column", "mart_a.amount")
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        "models:\n  - name: dim\n    columns:\n      - name: extra\n",
+        "models:\n  - name: dim\n    versions:\n      - v: 1\n        columns:\n"
+        "          - name: extra\n",
+    ],
+    ids=["model", "version"],
+)
+def test_removing_the_only_column_leaves_an_empty_list(tmp_path: Path, schema: str):
+    """An empty `columns:` key parses as None, which dbt refuses."""
+
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    versioned = "versions:" in schema
+    model = "models/dim_v1.sql" if versioned else "models/dim.sql"
+    _write(tmp_path / model, "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/schema.yml", schema)
+    new_sql = PlanEdit(
+        path=model, kind=EditKind.MODEL_SQL, new_content="select 1 as id\n"
+    )
+
+    target = "dim.v1.extra" if versioned else "dim.extra"
+    result = _propagate(tmp_path, "column", target, extra_edits=[new_sql])
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    entry = yaml.safe_load(written.new_content)["models"][0]
+    assert (entry["versions"][0] if versioned else entry)["columns"] == []
+
+
+@pytest.mark.parametrize(
+    ("schema", "kept"),
+    [
+        (
+            "models:\n  - name: dim\n    columns: &cols  # keep\n      - name: extra\n",
+            "columns: &cols []  # keep\n",
+        ),
+        (
+            "models:\n  - name: dim\n    columns: [{name: extra}]\n",
+            "- name: dim\n",
+        ),
+    ],
+    ids=["anchor-and-comment", "flow"],
+)
+def test_emptying_a_column_list_keeps_what_surrounds_it(
+    tmp_path: Path, schema: str, kept: str
+):
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(tmp_path / "models/dim.sql", "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/other.sql", "select 1 as id\n")
+    _write(tmp_path / "models/schema.yml", schema)
+    new_sql = PlanEdit(
+        path="models/dim.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+
+    result = _propagate(tmp_path, "column", "dim.extra", extra_edits=[new_sql])
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    assert kept in written.new_content
+    assert "extra" not in written.new_content
+    yaml.safe_load(written.new_content)
+
+
+def _remove_extra(root: Path, schema: str) -> str:
+    _write(root / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(root / "models/dim.sql", "select 1 as id, 2 as extra\n")
+    _write(root / "models/other.sql", "select 1 as extra\n")
+    _write(root / "models/schema.yml", schema)
+    new_sql = PlanEdit(
+        path="models/dim.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+    result = _propagate(root, "column", "dim.extra", extra_edits=[new_sql])
+    return next(e for e in result.edits if e.path == "models/schema.yml").new_content
+
+
+def test_a_columns_key_inside_meta_is_not_a_column_list(tmp_path: Path):
+    written = _remove_extra(
+        tmp_path,
+        "models:\n  - name: dim\n    columns:\n"
+        "      - {name: extra, config: {meta: {columns: [id]}}}\n"
+        "      - name: id\n",
+    )
+
+    assert yaml.safe_load(written)["models"][0]["columns"] == [{"name": "id"}]
+
+
+def test_emptying_a_flow_list_keeps_its_anchor(tmp_path: Path):
+    written = _remove_extra(
+        tmp_path, "models:\n  - name: dim\n    columns: &cols [{name: extra}]\n"
+    )
+
+    assert "columns: &cols []\n" in written
+
+
+@pytest.mark.parametrize(
+    "shared",
+    ["&cols\n      - name: extra\n", "&cols [{name: extra}]\n"],
+    ids=["block", "flow"],
+)
+@pytest.mark.parametrize("names", [("dim", "other"), ("other", "dim")])
+def test_emptying_a_shared_column_list_is_refused(
+    tmp_path: Path, shared: str, names: tuple[str, str]
+):
+    """Emptying it would also change the model that only aliases it."""
+
+    owner, reader = names
+    schema = (
+        f"models:\n  - name: {owner}\n    columns: {shared}"
+        f"  - name: {reader}\n    columns: *cols\n"
+    )
+
+    with pytest.raises(PropagationRefusedError, match="YAML alias"):
+        _remove_extra(tmp_path, schema)
+
+
+def test_a_sole_entry_makes_way_for_the_exclude_added_beside_it(tmp_path: Path):
+    """`dim.v1` also runs the shared entry's test, so it gains an `exclude`."""
+
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    for model in ("dim_v1", "dim_v2"):
+        _write(tmp_path / f"models/{model}.sql", "select 1 as id, 2 as extra\n")
+    _write(
+        tmp_path / "models/schema.yml",
+        "models:\n  - name: dim\n    latest_version: 1\n    columns:\n"
+        "      - name: extra\n        data_tests: [not_null]\n    versions:\n"
+        "      - v: 1\n        columns:\n          - name: extra\n      - v: 2\n",
+    )
+    new_sql = PlanEdit(
+        path="models/dim_v1.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+
+    result = _propagate(tmp_path, "column", "dim.v1.extra", extra_edits=[new_sql])
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    version = yaml.safe_load(written.new_content)["models"][0]["versions"][0]
+    assert version["columns"] == [{"include": "all", "exclude": ["extra"]}]

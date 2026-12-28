@@ -1,15 +1,17 @@
 """The cases every connector that reads a JSON column's shape has to answer alike.
 
 Documents are JSON text and the answers are the same everywhere, so a connector
-joins by running :data:`CASES` against its own warehouse. Two things are left out on
-purpose: text that one parser accepts and another refuses (``NaN``, a trailing
-comma), and a table whose size decides whether it is sampled.
+joins by running :data:`CASES` against its own warehouse. Where a warehouse's own
+parser makes one answer impossible, the case names the connector and what it answers
+instead (``differs``), and the connector's reference page says the same. Two things
+are left out on purpose: text that one parser accepts and another refuses (``NaN``, a
+trailing comma), and a table whose size decides whether it is sampled.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 #: The word every planted value carries, as a map key and as a leaf.
@@ -31,6 +33,8 @@ class Case:
     options: dict[str, int] = field(default_factory=dict)
     reads: int = 1
     elided: dict[str, int] = field(default_factory=dict)
+    #: Connector to the fields it answers differently.
+    differs: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _docs(*documents: Any) -> tuple[str, ...]:
@@ -176,11 +180,10 @@ CASES: tuple[Case, ...] = (
         name="keys-that-are-not-plain-names",
         rows=_docs(
             {"a.b": {"": 1, 'q"': 1, "b\\s": 1, "*": 1, "[]": 1, "é": 1, "l\nf": 1}},
-            {"nul": "a\x00b", "k\x00": 1},
         ),
         content="json",
         paths={
-            "$": (2, {"object": 2}),
+            "$": (1, {"object": 1}),
             '$."a.b"': (1, {"object": 1}),
             '$."a.b".""': (1, {"number": 1}),
             '$."a.b"."q\\""': (1, {"number": 1}),
@@ -189,8 +192,24 @@ CASES: tuple[Case, ...] = (
             '$."a.b"."[]"': (1, {"number": 1}),
             '$."a.b"."é"': (1, {"number": 1}),
             '$."a.b"."l\\nf"': (1, {"number": 1}),
-            "$.nul": (1, {"string": 1}),
+        },
+    ),
+    Case(
+        name="a-nul-character",
+        rows=_docs({"nul": "a\x00b", "k\x00": 1}, {"nul": "x"}),
+        content="json",
+        counts={"read": 2, "valid": 2, "null": 0, "empty": 0, "invalid": 0},
+        paths={
+            "$": (2, {"object": 2}),
+            "$.nul": (2, {"string": 2}),
             '$."k\\u0000"': (1, {"number": 1}),
+        },
+        # No Postgres text holds the character, so the document cannot be walked.
+        differs={
+            "postgres": {
+                "counts": {"read": 2, "valid": 1, "null": 0, "empty": 0, "invalid": 1},
+                "paths": {"$": (1, {"object": 1}), "$.nul": (1, {"string": 1})},
+            }
         },
     ),
     Case(
@@ -198,12 +217,88 @@ CASES: tuple[Case, ...] = (
         rows=('{"a": 1, "a": 2}',),
         content="json",
         paths={"$": (1, {"object": 1}), "$.a": (1, {"number": 1})},
+        # `JSON_PARSE` refuses the document.
+        differs={
+            "redshift": {
+                "content": "not_json",
+                "counts": {"read": 1, "valid": 0, "null": 0, "empty": 0, "invalid": 1},
+                "paths": {},
+            }
+        },
+    ),
+    Case(
+        name="integers-of-64-bits",
+        rows=(
+            '{"n": 18446744073709551615, "w": 18446744073709551616}',
+            '{"n": -9223372036854775808, "w": 12345678901234567890123456789}',
+        ),
+        content="json",
+        paths={
+            "$": (2, {"object": 2}),
+            "$.n": (2, {"number": 2}),
+            "$.w": (2, {"number": 2}),
+        },
+        formats={("$.n", "number"): {"integer": 2}, ("$.w", "number"): {}},
+    ),
+    Case(
+        name="whole-numbers-with-a-fraction-or-an-exponent",
+        rows=('{"f": 1.0, "e": 1e3}', '{"f": 2.5, "e": 1.5e0}'),
+        content="json",
+        paths={
+            "$": (2, {"object": 2}),
+            "$.e": (2, {"number": 2}),
+            "$.f": (2, {"number": 2}),
+        },
+        formats={("$.f", "number"): {}, ("$.e", "number"): {}},
+        # These parsers rewrite the number before anything can read how it was
+        # written, so it counts as the integer it equals.
+        differs={
+            "snowflake": {
+                "formats": {("$.f", "number"): {"integer": 1}, ("$.e", "number"): {}}
+            },
+            "clickhouse": {
+                "formats": {
+                    ("$.f", "number"): {"integer": 1},
+                    ("$.e", "number"): {"integer": 1},
+                }
+            },
+            "redshift": {
+                "formats": {("$.f", "number"): {}, ("$.e", "number"): {"integer": 1}}
+            },
+            "postgres": {
+                "formats": {("$.f", "number"): {}, ("$.e", "number"): {"integer": 1}}
+            },
+        },
+    ),
+    Case(
+        name="text-that-ends-in-a-newline",
+        rows=_docs({"i": "12\n", "d": "2024-01-02\n", "m": {"123\n": 1}}),
+        content="json",
+        paths={
+            "$": (1, {"object": 1}),
+            "$.d": (1, {"string": 1}),
+            "$.i": (1, {"string": 1}),
+            "$.m": (1, {"object": 1}),
+            '$.m."123\\n"': (1, {"number": 1}),
+        },
+        formats={("$.i", "string"): {}, ("$.d", "string"): {}},
+    ),
+    Case(
+        name="email-keys-that-hold-a-newline",
+        rows=_docs({"m": {f"{MARKER}\n@a.test": 1}}, {"m": {f"{MARKER}@b.test\n": 1}}),
+        content="json",
+        paths={
+            "$": (2, {"object": 2}),
+            "$.m": (2, {"object": 2}),
+            "$.m.*": (2, {"number": 2}),
+        },
+        maps={"$.m.*": (2, "identifier_keys")},
     ),
     Case(
         name="formats",
         rows=(
             '{"n": 1, "i": "12", "d": "2024-01-02", "z": "007", "l": ["1", "2"]}',
-            '{"n": 1.0, "i": "1.5", "d": "2024-01-02T03:04:05Z", "l": ["1", "x"]}',
+            '{"n": 1.5, "i": "1.5", "d": "2024-01-02T03:04:05Z", "l": ["1", "x"]}',
             '{"n": 12345678901234567890123456789, "i": "-3e4", "d": "2024-13-01"}',
         ),
         content="json",
@@ -257,9 +352,10 @@ CASES: tuple[Case, ...] = (
 )
 
 
-def assert_case(case: Case, data: dict[str, Any]) -> None:
+def assert_case(case: Case, data: dict[str, Any], connector: str = "duckdb") -> None:
     """``data`` is the payload ``explore shape`` returned for ``case``."""
 
+    case = replace(case, **case.differs.get(connector, {}))
     found = {entry["path"]: entry for entry in data["paths"]}
     assert {
         path: (entry["present"], {t["type"]: t["count"] for t in entry["types"]})

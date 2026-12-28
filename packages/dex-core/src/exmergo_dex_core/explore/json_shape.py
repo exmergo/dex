@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Any
 
-from ..adapters.base import is_json_type, is_plain_text_type
+from ..adapters.base import json_column_kind
 from ..adapters.json_shape import (
     COLUMNS,
     ELEMENTS,
@@ -92,6 +92,7 @@ class ShapeRead:
     reads: int
     #: The objects the cap made maps, as encoded paths.
     map_parents: frozenset[str]
+    notes: tuple[str, ...] = ()
 
 
 def schema(version: int = SCHEMA_VERSION) -> dict[str, Any]:
@@ -111,15 +112,39 @@ def strict_schema() -> dict[str, Any]:
     return close_schema(schema())
 
 
-def check_column_type(column: str, data_type: str) -> None:
-    """Refuse a column that is neither text nor JSON."""
+def check_column_type(adapter: Any, column: str, data_type: str) -> None:
+    """Refuse a column that is neither text nor JSON on this connector."""
 
-    if not (is_json_type(data_type) or is_plain_text_type(data_type)):
+    if getattr(adapter, "json_column_kind", json_column_kind)(data_type) is None:
         raise ShapeRefusedError(
             f"column '{column}' is neither text nor JSON, so it holds no JSON "
             "document to read; `explore profile` describes it",
             reason_code="column_not_text_or_json",
         )
+
+
+def price(adapter: Any, sql: str) -> float:
+    """What one read costs, and nothing on a connector that prices no query."""
+
+    estimate = getattr(adapter, "query_estimate", None)
+    return float(estimate(sql)) if estimate is not None else 0.0
+
+
+def probe_price(adapter: Any, identifier: str) -> float:
+    """What the small statement costs that tells how big a table is, on a connector
+    whose catalog does not say. Owed once per table, whatever is read of it."""
+
+    estimate = getattr(adapter, "json_shape_probe_estimate", None)
+    return float(estimate(identifier)) if estimate is not None else 0.0
+
+
+def probe(adapter: Any, identifier: str) -> None:
+    """Run that small statement, where the connector has one. Only once the read is
+    admitted: it bills inside the same budget."""
+
+    learn = getattr(adapter, "json_shape_probe", None)
+    if learn is not None:
+        learn(identifier)
 
 
 def settle(
@@ -154,7 +179,9 @@ def settle(
             if not any(path != other and path.startswith(other) for other in over)
         ]
         if not found:
-            return ShapeRead(rows, built.sample_percent, number, frozenset(parents))
+            return ShapeRead(
+                rows, built.sample_percent, number, frozenset(parents), built.notes
+            )
         parents.extend(found)
     raise DexError(
         "the column's maps did not settle: each read draws its own block sample, "

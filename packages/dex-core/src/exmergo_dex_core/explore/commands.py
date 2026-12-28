@@ -3618,14 +3618,9 @@ def shape(
         adapter = engine._adapter(command)
     build = getattr(adapter, "json_shape_statement", None)
     if not callable(build):
-        mirror = (
-            "; `dex mirror` copies the table into a local file this command reads"
-            if adapter.name == "motherduck"
-            else ""
-        )
         raise ShapeRefusedError(
-            f"`{command}` reads DuckDB and BigQuery, and this connection is "
-            f"{adapter.name}{mirror}",
+            f"`{command}` cannot read this connection: the {adapter.name} adapter "
+            "defines no `json_shape_statement`",
             reason_code="unsupported_on_connector",
         )
 
@@ -3634,7 +3629,7 @@ def shape(
         raise RequestError(f"`{command}` reads one relation, and one column of it")
     identifier = identifiers[0]
     meta = _shape_column(adapter, identifier, column)
-    json_shape_mod.check_column_type(meta.name, meta.data_type)
+    json_shape_mod.check_column_type(adapter, meta.name, meta.data_type)
 
     def statement(map_parents: list[str]) -> JsonShapeStatement:
         return build(
@@ -3646,13 +3641,9 @@ def shape(
             limit=ROW_LIMIT,
         )
 
-    query_estimate = getattr(adapter, "query_estimate", None)
-
-    def price(sql: str) -> float:
-        return query_estimate(sql) if query_estimate else 0.0
-
-    first = statement([])
-    estimate = price(first.sql)
+    estimate = json_shape_mod.price(
+        adapter, statement([]).sql
+    ) + json_shape_mod.probe_price(adapter, identifier)
     command_args.billed_handshake(
         command,
         adapter,
@@ -3667,6 +3658,7 @@ def shape(
             "not fit"
         ],
     )
+    json_shape_mod.probe(adapter, identifier)
 
     def run(sql: str) -> list[list[Any]]:
         return adapter.run_query(
@@ -3681,7 +3673,7 @@ def shape(
         ask = command_args.phase_handshake(
             command,
             adapter,
-            price(sql),
+            json_shape_mod.price(adapter, sql),
             phase="map_values",
             hint=partial(_map_values_hint, number=number),
         )
@@ -3723,6 +3715,7 @@ def shape(
     }
     if any(entry["kind"] == "map" for entry in result.shape["paths"]):
         result.withheld_fields = ["map_keys"]
+    result.notes.extend(read.notes)
     result.notes.extend(_shape_notes(result, limits))
     return command_args.stamp_spend(result, adapter)
 
@@ -3771,7 +3764,7 @@ def _shape_notes(result: ShapeResult, limits: json_shape_mod.ShapeLimits) -> lis
     percent = result.scan["sample_percent"]
     if percent is not None:
         notes.append(
-            f"read from a ~{percent}% block sample (the table exceeds "
+            f"read from a ~{percent}% sample (the table exceeds "
             "max_full_profile_bytes): counts describe the sample, and a path rare "
             "enough to miss it is not listed"
         )
@@ -6882,7 +6875,14 @@ def _resolve_identifiers(adapter: Adapter, requested: list[str]) -> list[str]:
     space-separated ones, so both are accepted.
     """
 
-    known = [m.identifier for m in adapter.list_objects()]
+    # A names-only listing where the adapter has one (BigQuery, #2136): the
+    # metadata of every table in scope is not needed to match a name.
+    list_identifiers = getattr(adapter, "list_identifiers", None)
+    known = (
+        list_identifiers()
+        if list_identifiers is not None
+        else [m.identifier for m in adapter.list_objects()]
+    )
     names = [part.strip() for raw in requested for part in raw.split(",")]
     resolved: list[str] = []
     for name in (n for n in names if n):

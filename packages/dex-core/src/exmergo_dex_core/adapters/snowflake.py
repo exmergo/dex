@@ -47,6 +47,7 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import ConnectorError
 from ..guards.cost_guard import UPTIME_LINE, CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape_dialects
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -60,6 +61,7 @@ from .base import (
     is_blob_type,
     is_integer_type,
     is_string_type,
+    json_column_kind,
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
@@ -76,6 +78,7 @@ from .base import (
     warehouse_refusal,
     with_dev_target,
 )
+from .json_shape import JsonShapeStatement, walk_seconds
 
 PARADIGM = "compute_time"
 DIALECT = "snowflake"
@@ -925,6 +928,8 @@ class SnowflakeAdapter:
         wall_clock: Callable[[], float] = time.time,
         owns_connection: bool = True,
     ):
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self._conn = connection
         self._owns_connection = owns_connection
         self.cost_gate = cost_gate
@@ -1780,6 +1785,8 @@ class SnowflakeAdapter:
         return self._statement_estimate(checked)
 
     def _statement_estimate(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         total_bytes = 0
         known = 0
         self._load_inventory()
@@ -2151,6 +2158,47 @@ class SnowflakeAdapter:
         """
 
         self._utc_session = True
+
+    def json_column_kind(self, data_type: str) -> str | None:
+        """How ``explore shape`` reads a column of this type."""
+
+        return json_column_kind(data_type, frozenset({"VARIANT", "OBJECT", "ARRAY"}))
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``: the whole column, or
+        the block sample ``max_full_profile_bytes`` asks of a profile. The sample is
+        seeded, because the statement may read its source more than once."""
+
+        meta, _ = self.table_metadata(identifier)
+        percent = self._sample_percent(identifier, meta.byte_size)
+        source = self._quote(identifier)
+        if percent is not None:
+            source += f" SAMPLE SYSTEM ({percent}) SEED (0)"
+        statement = JsonShapeStatement(
+            json_shape_dialects.snowflake_statement(
+                source,
+                _quote_ident(column.name),
+                native=self.json_column_kind(column.data_type) == "native",
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+            percent,
+        )
+        self._walk_seconds[statement.sql] = walk_seconds(
+            self.name, meta.row_count, meta.byte_size, percent
+        )
+        return statement
 
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, compiled and not run: the connector's

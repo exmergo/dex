@@ -935,18 +935,45 @@ def _pin_shapes(
     reads = shape_mod.ShapeReads(
         declared, earlier, pinning=True, values_free=values_free
     )
-    adapter = None
-    why = "reading the catalog would bill on this connector"
-    if not stale_mod.metadata_read_billed(engine, connector):
-        try:
-            adapter = engine._adapter("maintain snapshot")
-        except Exception:  # no connection carries the shapes forward
-            why = "no connection could be opened"
-    if adapter is None:
-        reads.unreachable(why)
+    if stale_mod.metadata_read_billed(engine, connector):
+        if not engine.confirmed:
+            # Not even the price can be had for free, so there is no offer to make.
+            reads.unreachable(
+                "reading the catalog bills on this connector, so the scan was not "
+                "priced; a snapshot run with --confirm and a --budget reads it",
+                shape_mod.METADATA_BILLED,
+            )
+            return _collected(reads, None, None)
+        _admit_catalog_read(engine, connector)
+    try:
+        adapter = engine._adapter("maintain snapshot")
+    except Exception:  # no connection carries the shapes forward
+        reads.unreachable("no connection could be opened")
         return _collected(reads, None, None)
     reads.prepare(adapter, adapter_identifiers(adapter))
     return _collected(reads, _read_or_offer(engine, reads, adapter), adapter)
+
+
+def _admit_catalog_read(engine: DexEngine, connector: str | None) -> None:
+    """Refuse a catalog read the budget does not cover, before a connection is opened:
+    opening one is already billed here, and no gate exists until it is."""
+
+    from .. import connect
+    from ..adapters.redshift import RedshiftAdapter
+
+    gate = connect.new_cost_gate(
+        str(connector),
+        engine.config,
+        engine.store,
+        budget=engine.budget,
+        confirmed=engine.confirmed,
+        command="maintain snapshot",
+    )
+    try:
+        gate.preflight_command(RedshiftAdapter.metadata_probe_estimate(serverless=True))
+    finally:
+        # The connection's own gate books what the command really spends.
+        gate.settle()
 
 
 def _read_or_offer(
