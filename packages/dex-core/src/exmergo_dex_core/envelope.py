@@ -576,6 +576,13 @@ def stage_for(exc: BaseException) -> StatementStage | None:
     return None
 
 
+def _is_recipe_refusal(exc: BaseException) -> bool:
+    """Whether ``exc`` refuses a declared raw log its staging recipe (#2113). Read by
+    name, since importing the transform package here would load it on every error."""
+
+    return any(kind.__name__ == "RawLogRecipeError" for kind in type(exc).__mro__)
+
+
 def error_for(
     exc: BaseException, message: str | None = None, **kwargs: Any
 ) -> Envelope:
@@ -596,7 +603,9 @@ def error_for(
             "node": exc.node,
             "hook": exc.hook,
         }
-    elif isinstance(exc, ShapeRefusedError | RawLogError | PayloadDeclarationError):
+    elif isinstance(
+        exc, ShapeRefusedError | RawLogError | PayloadDeclarationError
+    ) or _is_recipe_refusal(exc):
         kwargs["data"] = {
             **(kwargs.get("data") or {}),
             "reason_code": exc.reason_code,

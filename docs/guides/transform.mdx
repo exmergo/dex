@@ -36,6 +36,23 @@ that reads sources must be populated before the build can succeed. Follow the
 
 </Accordion>
 
+<Accordion title="Stage a raw log">
+
+A loader that appends every version of every record needs a staging model that
+picks the right rows: the newest version of each key, without the keys that are
+gone. Declare the table as a raw log in its dbt source (its key, what orders its
+versions, and what a deletion looks like), then scaffold it:
+
+```bash
+dex transform plan "Stage orders" --scaffold orders
+```
+
+Dex writes the model the delete rule calls for, with the macros it reads the log
+through, and leaves mapping the payload to typed columns to you. A table with no
+such declaration gets a plain staging model that selects its columns.
+
+</Accordion>
+
 ## 2. Review the plan
 
 The agent submits the edits and declarations together:

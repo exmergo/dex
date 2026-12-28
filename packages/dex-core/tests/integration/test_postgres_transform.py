@@ -16,6 +16,7 @@ from .conftest import (
     assert_downstream_run,
     assert_generated_test_parity,
     assert_ok,
+    assert_raw_log_recipes,
     assert_unpivot_build,
     downstream_probe_edits,
     unpivot_fixture_edits,
@@ -477,6 +478,45 @@ def test_generated_tests_agree_with_maintain_verify_live(
             )
         # The temporal rows' snapshots (#1458) are tables.
         for name in report.snapshots:
+            con.execute(
+                sql.SQL("drop table if exists {} cascade").format(
+                    sql.Identifier("dbt_dev", name)
+                )
+            )
+
+
+def test_the_raw_log_recipes_hold_their_rows_live(tmp_path: Path, capsys, dev_dsn):
+    """Each staging recipe of a declared raw log (#2113) on Postgres: the rows owed on
+    DuckDB, through three rounds of loads."""
+    seed_repo(tmp_path, schemas=["app"], budget=300)
+    rc, envelope = run_cli(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "transform",
+            "init",
+            "analytics",
+            "--connector",
+            "postgres",
+        ],
+        capsys,
+    )
+    assert_ok(rc, envelope)
+    names = assert_raw_log_recipes(
+        run_cli,
+        capsys,
+        tmp_path,
+        connector="postgres",
+        schema="dbt_dev",
+        database="dex_dogfood",
+        budget=300,
+    )
+
+    import psycopg
+    from psycopg import sql
+
+    with psycopg.connect(dev_dsn, autocommit=True) as con:
+        for name in names:
             con.execute(
                 sql.SQL("drop table if exists {} cascade").format(
                     sql.Identifier("dbt_dev", name)

@@ -2295,6 +2295,7 @@ sources:
                   - {payload_path: updated_at, type: timestamp}
                   - _dex_observed_at
                   - _dex_seq
+                observed_at: _dex_observed_at
                 load: _dex_run_id
                 loads:
                   relation: source('shop_raw_ledger', 'runs')
@@ -2318,6 +2319,7 @@ Every column name is an argument, so any loader's log can be declared. Only `key
 | `deletes` | what a reader may conclude from absence: see below |
 | `payload` | the column holding the record as JSON text |
 | `operation` | the column marking what a row did. A name alone means the value `delete` marks a deletion; `{column: op, delete: [D, removed]}` names other markers |
+| `observed_at` | the timestamp column saying when the loader saw the row. `order` cannot say it, since its first column may be the source's own version time. With it, the staging model of a log whose keys are never dropped is incremental |
 | `load` | the column holding the id of the load that wrote the row; required with `loads` |
 | `loads` | the relation with one row per load, or per event of one |
 | `freshness.max_lag` | how old the latest complete load may be |
@@ -2362,8 +2364,77 @@ stops nothing: `explore` reports it `unreadable` and `maintain verify` leaves it
   uniqueness.
 
 No report carries a literal from `match`, `complete`, `full` or `operation`: they are
-values of the data, so only their columns are named. The staging scaffold does not
-read the declaration: reduce the log to its newest versions in the staging model.
+values of the data, so only their columns are named. The staging model does carry
+them, as the SQL that reads the log.
+
+### The staging model it calls for
+
+`transform plan "<intent>" --scaffold <table>` reads the declaration, one written in
+the same payload included, and writes the staging model its delete rule calls for.
+The key and the order come from the declaration; Dex infers neither.
+
+| `deletes` | Recipe | Rows | Built as |
+|---|---|---|---|
+| `none`, `tombstone` | `newest_version` | the newest version of each key. A deleted key stays, with `is_deleted` true | incremental with `observed_at`, else a table |
+| `absent_from_full`, `full: true` | `latest_load` | the latest complete load, one row per key | a table |
+| `absent_from_full`, `full` a condition | `still_present` | the newest version of each key seen since the latest complete full load started; every key until there is one | a table |
+| `absent_from_slice` | `latest_slices` | the latest complete load of each window, one row per window and key | incremental, with a post-hook |
+
+What to know before editing one:
+
+- **Filter on `is_deleted`** to count records that exist. The key stays because an
+  older version that lands late would otherwise bring it back.
+- **`lookback_days`** (3) is how far behind its newest row an incremental
+  `newest_version` reads again. It has to be longer than a row can take to land after
+  it was observed. A row later than that is read by a `--full-refresh` only.
+- **A delete often has no payload**, so no version of its own where `order` starts with
+  a `payload_path`. It takes the newest version seen before it. The model keeps that
+  value as `version_<path>`, and the next run reads it back: leave it in.
+- **Keep the log's columns** in an incremental model, for the same reason. To add or
+  drop one, change the macro's `columns` list and the final select together, then
+  build once with `--full-refresh`. `maintain reconcile` says so and writes no edit.
+- **Keep the post-hook** of `latest_slices`. The merge alone never removes a row that a
+  later read of its window no longer has. DuckDB, Postgres and Redshift run the two in
+  one transaction. On the others a query between them sees both versions.
+- **A load reads one window.** Where one load id carries two, every row of the load
+  counts in both.
+
+The payload is parsed beside its text as `<payload>_json`, and the `dex_payload_parsed`
+test fails where a row's payload did not parse. Mapping its paths to typed columns is
+yours to finish: where the payload's shape is pinned (below), each path holding one
+type is written as a column and the rest are listed in a comment. Otherwise the model
+shows one example of `dex_payload_value`.
+
+The plan also declares the model: its grain, and the records it holds as a `contract`
+assumption from the delete rule. A declaration of yours for the model replaces that. An
+incremental model comes with a unit test of its next run.
+
+`data.staging_recipes` holds one entry per log: `table`, `model`, `recipe`,
+`materialized`, `unique_key`, `macros`, `payload_columns`, `payload_paths_unmapped`,
+`payload_shape` (`baseline` or `not_pinned`) and `incremental_unit_test` (`written`,
+`owed` where a column's type has no example Dex can write, or `not_applicable`).
+
+A declaration the recipes cannot serve is refused and nothing is planned, with
+`data.reason_code`: `declaration_unreadable`, `declared_column_missing`,
+`payload_path_unsupported` (it has to name one value), `loads_relation_undeclared` or
+`loads_not_separated`.
+
+**Per connector.** The recipes return the same rows on every connector.
+
+| Connector | Replaces rows with | A parsed payload is | Needs |
+|---|---|---|---|
+| DuckDB, MotherDuck | `delete+insert` | JSON | |
+| BigQuery | `merge` | JSON | |
+| Snowflake | `merge` | VARIANT | |
+| Databricks | `merge` | VARIANT | a runtime or SQL warehouse with VARIANT |
+| Redshift | `delete+insert` | the checked text | an empty string at a path reads as NULL |
+| Postgres | `delete+insert` | jsonb | version 16 |
+| ClickHouse | `delete_insert` | the checked text | |
+| Trino | `merge` | the checked text | for an incremental recipe, a catalog that can merge and delete, such as Iceberg. Elsewhere build it as a table and drop the post-hook |
+
+`latest_load`, `still_present` and `latest_slices` read the whole log on each run on a
+warehouse that bills bytes. An incremental `newest_version` reads the partitions of its
+window where the log is partitioned on `observed_at`.
 
 ## A JSON column whose shape is watched
 

@@ -20,6 +20,7 @@ from .conftest import (
     RS_MAX_SECONDS,
     assert_generated_test_parity,
     assert_ok,
+    assert_raw_log_recipes,
     assert_unpivot_build,
     integration_budget,
     unpivot_fixture_edits,
@@ -310,4 +311,34 @@ def test_generated_tests_agree_with_maintain_verify_live(
     assert_ok(rc, envelope)
     assert_generated_test_parity(
         run_cli, capsys, tmp_path, connector="redshift", budget=RS_MAX_SECONDS * 72
+    )
+
+
+def test_the_raw_log_recipes_hold_their_rows_live(
+    tmp_path: Path, capsys, dev_env, rs_database
+):
+    """Each staging recipe of a declared raw log (#2113) on Redshift: the rows owed on
+    DuckDB, through three rounds of loads."""
+    seed_repo_password_path(tmp_path, schemas=["app"], budget=BUILD_BUDGET)
+    rc, envelope = run_cli(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "transform",
+            "init",
+            "analytics",
+            "--connector",
+            "redshift",
+        ],
+        capsys,
+    )
+    assert_ok(rc, envelope)
+    assert_raw_log_recipes(
+        run_cli,
+        capsys,
+        tmp_path,
+        connector="redshift",
+        schema="dbt_dev",
+        database=rs_database,
+        budget=RS_MAX_SECONDS * 12,
     )

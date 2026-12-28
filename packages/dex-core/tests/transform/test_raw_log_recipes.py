@@ -1,0 +1,655 @@
+"""`transform plan --scaffold` on a source declared a raw log (#2113).
+
+Real dbt on DuckDB, through the CLI: the rows each recipe owes are in
+``raw_log_harness.py``, which each connector's live case is held to as well.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pytest
+import yaml
+
+from exmergo_dex_core.cli import main
+
+from . import raw_log_harness as h
+
+TYPES = {
+    "text": "varchar",
+    "timestamp": "timestamptz",
+    "integer": "bigint",
+    "boolean": "boolean",
+}
+
+
+class Project:
+    """A dbt project whose warehouse holds the logs."""
+
+    def __init__(self, root: Path, capsys: Any) -> None:
+        self.root, self.capsys = root, capsys
+        self.warehouse = root / "w.duckdb"
+        self.dbt = root / "analytics"
+        (self.dbt / "models" / "staging").mkdir(parents=True)
+        (self.dbt / "dbt_project.yml").write_text(
+            'name: shop\nversion: "1.0.0"\nprofile: shop\nmodel-paths: ["models"]\n'
+        )
+        (self.dbt / "profiles.yml").write_text(
+            "shop:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
+            f"      path: {self.warehouse}\n      schema: dbt_dev\n"
+        )
+        with self.connect() as con:
+            con.execute("create schema shop_raw")
+
+    def connect(self, *, read_only: bool = False) -> duckdb.DuckDBPyConnection:
+        con = duckdb.connect(str(self.warehouse), read_only=read_only)
+        con.execute("set timezone = 'UTC'")
+        return con
+
+    def create(self, logs: Iterable[str] = h.LOGS) -> None:
+        with self.connect() as con:
+            for name, columns in (
+                ("runs", h.RUN_COLUMNS),
+                *((log, h.LOG_COLUMNS) for log in logs),
+            ):
+                spelled = ", ".join(f"{c} {TYPES[t]}" for c, t in columns)
+                con.execute(f"create table shop_raw.{name} ({spelled})")
+
+    def land(self, landing: h.Landing) -> None:
+        with self.connect() as con:
+            for name, rows in landing.rows.items():
+                marks = ", ".join("?" for _ in rows[0])
+                con.executemany(
+                    f"insert into shop_raw.{name} values ({marks})",  # noqa: S608
+                    rows,
+                )
+
+    def dex(self, *argv: str, ok: bool = True) -> dict[str, Any]:
+        rc = main(["--repo-root", str(self.root), *argv])
+        out = self.capsys.readouterr().out
+        envelope = json.loads(out)
+        if ok:
+            assert rc == 0, json.dumps(
+                {k: envelope[k] for k in ("errors", "data")}, indent=1
+            )
+            assert envelope["status"] == "ok", envelope
+        return envelope
+
+    def profile(self) -> None:
+        self.dex("--path", str(self.warehouse), "explore", "map")
+
+    def declare(self, text: str | None = None) -> None:
+        (self.dbt / "models" / "staging" / "sources.yml").write_text(
+            text if text is not None else h.sources("shop_raw")
+        )
+
+    def plan(self, *tables: str, ok: bool = True, **more: Any) -> dict[str, Any]:
+        argv = ["transform", "plan", "stage the logs"]
+        for table in tables:
+            argv += ["--scaffold", table]
+        for name, value in more.items():
+            argv += [f"--{name.replace('_', '-')}", str(value)]
+        return self.dex(*argv, ok=ok)
+
+    def build(self, *argv: str) -> None:
+        done = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-c",
+                "from dbt.cli.main import cli; cli()",
+                "build",
+                "--profiles-dir",
+                ".",
+                *argv,
+            ],
+            cwd=self.dbt,
+            capture_output=True,
+            text=True,
+        )
+        assert done.returncode == 0, done.stdout[-6000:]
+
+    def rows(self, model: str, columns: Iterable[str]) -> list[tuple[Any, ...]]:
+        listed = ", ".join(columns)
+        with self.connect(read_only=True) as con:
+            found = con.execute(
+                f"select {listed} from dbt_dev.{model}"  # noqa: S608
+            ).fetchall()
+        return sorted(
+            tuple(int(v) if v in (True, False) else v for v in r) for r in found
+        )
+
+    def check(self, step: int) -> None:
+        for model, columns in h.READ.items():
+            assert self.rows(model, columns) == sorted(h.EXPECTED[step][model]), model
+
+
+@pytest.fixture
+def project(tmp_path: Path, capsys) -> Project:
+    return Project(tmp_path, capsys)
+
+
+def test_each_recipe_holds_its_rows_through_every_load(project: Project):
+    project.create()
+    project.land(h.first())
+    project.declare()
+    project.profile()
+    planned = project.plan(*h.LOGS)
+    recipes = {r["model"]: r for r in planned["data"]["staging_recipes"]}
+    assert {m: (r["recipe"], r["materialized"]) for m, r in recipes.items()} == {
+        "stg_orders": ("newest_version", "incremental"),
+        "stg_products": ("latest_load", "table"),
+        "stg_deals": ("still_present", "table"),
+        "stg_usage_daily": ("latest_slices", "incremental"),
+    }
+    project.dex("transform", "apply")
+    project.build()
+    # Before its first complete full load, deals keeps every key.
+    project.check(0)
+
+    project.land(h.second())
+    project.build()
+    project.check(1)
+
+    # An older version of a deleted key, past the window and inside it.
+    project.land(h.third())
+    project.build()
+    project.check(1)
+
+    incremental = {m: project.rows(m, c) for m, c in h.READ.items()}
+    project.build("--full-refresh")
+    assert incremental == {m: project.rows(m, c) for m, c in h.READ.items()}
+
+
+# --- what the declaration changes ---
+
+
+def _start(project: Project, *logs: str) -> None:
+    project.create(logs)
+    landing = h.first()
+    project.land(
+        h.Landing({k: v for k, v in landing.rows.items() if k in ("runs", *logs)})
+    )
+
+
+def test_a_log_declared_and_scaffolded_in_one_plan_is_the_same_from_python(
+    project: Project,
+):
+    _start(project, "orders")
+    project.profile()
+    edits = [
+        {
+            "path": "models/staging/sources.yml",
+            "kind": "schema_yml",
+            "content": h.sources("shop_raw", logs=["orders"]),
+        }
+    ]
+    payload = h.write_edits(project.root / "edits.json", edits)
+    planned = project.plan("orders", edits_file=payload)
+    assert planned["data"]["staging_recipes"][0]["recipe"] == "newest_version"
+    # The source is where it was declared, and is not added a second time.
+    assert not any("_dex_sources" in path for path in planned["data"]["paths"])
+
+    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.transform.plans import PlanEdit
+
+    with DexEngine.from_repo(project.root) as engine:
+        result = engine.plan(
+            "stage the logs",
+            edits=[
+                PlanEdit(path=e["path"], kind=e["kind"], new_content=e["content"])
+                for e in edits
+            ],
+            scaffold=["orders"],
+        )
+    python = result.data()
+    own = {"plan_id", "plan_path"}
+    assert {k: v for k, v in python.items() if k not in own} == {
+        k: v for k, v in planned["data"].items() if k in python and k not in own
+    }
+
+
+def test_an_undeclared_source_scaffolds_as_before(project: Project):
+    from exmergo_dex_core.storage import FilesystemStore
+    from exmergo_dex_core.transform.scaffold import model_edits, scaffold
+
+    _start(project, "orders")
+    project.profile()
+    store = FilesystemStore(project.root)
+    project.declare(h.sources("shop_raw", logs=["deals"]))
+    made = scaffold(["orders"], store, project.dbt)
+    dataset = next(
+        d for d in store.load_cache().datasets if d.identifier.endswith(".orders")
+    )
+    assert made.recipes == []
+    assert made.edits[1:] == model_edits(dataset, "duckdb")
+    assert made.edits[0].path == "models/staging/_dex_sources.yml"
+    assert "staging_recipes" not in project.plan("orders")["data"]
+
+
+def _changed(log: str, **changes: Any) -> str:
+    def declare(name: str) -> dict[str, Any]:
+        out = h.declaration(name)
+        for key, value in changes.items():
+            if value is None:
+                out.pop(key)
+            else:
+                out[key] = value
+        return out
+
+    return h.sources("shop_raw", logs=[log], declare=declare)
+
+
+@pytest.mark.parametrize(
+    ("log", "changes", "reason"),
+    [
+        ("orders", {"key": "nope"}, "declared_column_missing"),
+        ("orders", {"observed_at": "nope"}, "declared_column_missing"),
+        ("orders", {"deletes": "sometimes"}, "declaration_unreadable"),
+        (
+            "orders",
+            {"order": [{"payload_path": "items[].at", "type": "timestamp"}]},
+            "payload_path_unsupported",
+        ),
+        (
+            "products",
+            {
+                "loads": {
+                    **h.declaration("products")["loads"],
+                    "relation": "source('elsewhere', 'runs')",
+                }
+            },
+            "loads_relation_undeclared",
+        ),
+        (
+            "products",
+            {
+                "loads": {
+                    **h.declaration("products")["loads"],
+                    "relation": "ref('stg_runs')",
+                }
+            },
+            "loads_relation_undeclared",
+        ),
+    ],
+)
+def test_a_declaration_the_recipes_cannot_serve_is_refused(
+    project: Project, log: str, changes: dict[str, Any], reason: str
+):
+    _start(project, log)
+    project.declare(_changed(log, **changes))
+    project.profile()
+    refused = project.plan(log, ok=False)
+    assert refused["status"] == "error"
+    assert refused["reason"] == "request"
+    assert refused["data"]["reason_code"] == reason
+    assert project.dex("transform", "plans")["data"]["plans"] == []
+    assert not (project.dbt / "macros").exists()
+
+
+def test_logs_that_share_a_loads_relation_have_to_say_whose_load_is_whose(
+    project: Project,
+):
+    _start(project, "products", "deals")
+    text = yaml.safe_load(h.sources("shop_raw", logs=["products", "deals"]))
+    for table in text["sources"][0]["tables"][1:]:
+        del table["config"]["meta"]["dex"]["raw_log"]["loads"]["match"]
+    project.declare(yaml.safe_dump(text))
+    project.profile()
+    refused = project.plan("products", ok=False)
+    assert refused["data"]["reason_code"] == "loads_not_separated"
+
+
+# --- payloads ---
+
+
+def test_a_wide_number_keeps_its_row_and_a_broken_payload_fails_the_test(
+    project: Project,
+):
+    _start(project, "orders")
+    project.declare(h.sources("shop_raw", logs=["orders"]))
+    project.profile()
+    project.plan("orders")
+    project.dex("transform", "apply")
+    project.build()
+    wide = "json_extract_string(_dex_payload_json, '$.status')"
+    assert project.rows("stg_orders", ["_dex_key", wide]) == [
+        ("a", "new"),
+        ("b", "newer"),
+        ("c", "new"),
+    ]
+    project.land(h.Landing().load("orders", "o9", 8, [("z", '{"cut": ')], day=2))
+    with pytest.raises(AssertionError, match="dex_payload_parsed_stg_orders"):
+        project.build()
+
+
+def test_a_pinned_shape_drafts_the_payloads_columns(project: Project):
+    _start(project, "orders")
+    records = [
+        (
+            f"k{n}",
+            json.dumps(
+                {
+                    "updated_at": "2026-03-01T00:00:00Z",
+                    "customerEmail": "a@example.com",
+                    "customer": {"id": "c1", "it's": n},
+                    "paid": True,
+                    "order": n,
+                    "items": [{"sku": "s"}],
+                    "either": n if n % 2 else "text",
+                }
+            ),
+        )
+        for n in range(20)
+    ]
+    with project.connect() as con:
+        con.execute("delete from shop_raw.orders")
+    project.land(h.Landing().load("orders", "o9", 8, records))
+    project.declare(h.sources("shop_raw", logs=["orders"]))
+    project.profile()
+    project.dex("--path", str(project.warehouse), "maintain", "snapshot")
+    planned = project.plan("orders")
+    recipe = planned["data"]["staging_recipes"][0]
+    assert recipe["payload_shape"] == "baseline"
+    assert recipe["payload_columns"] == [
+        "customer_id",
+        "customer_it_s",
+        "customer_email",
+        "payload_order",
+        "paid",
+        "updated_at",
+    ]
+    assert recipe["payload_paths_unmapped"] == 2
+    project.dex("transform", "apply")
+    sql = (project.dbt / "models/staging/stg_orders.sql").read_text()
+    assert "--   $.either" in sql
+    assert "--   $.items" in sql
+    document = yaml.safe_load(
+        (project.dbt / "models/staging/stg_orders.yml").read_text()
+    )
+    columns = {c["name"]: c for c in document["models"][0]["columns"]}
+    assert columns["customer_email"]["config"]["meta"]["contains_pii"] is True
+    project.build()
+    listed = ["customer_id", "customer_it_s", "paid", "payload_order"]
+    assert project.rows("stg_orders", listed)[3] == ("c1", 3.0, 1, 3.0)
+
+
+# --- other loaders ---
+
+
+def test_a_log_with_its_own_names_and_a_composite_key(project: Project):
+    """Another loader's names, two of them reserved words, and no ``observed_at``."""
+
+    with project.connect() as con:
+        con.execute(
+            'create table shop_raw.changes (tenant varchar, "order" integer, '
+            'payload varchar, "Changed" timestamp, batch integer)'
+        )
+        con.executemany(
+            "insert into shop_raw.changes values (?, ?, ?, ?, ?)",
+            [
+                ("t1", 1, '{"v": 1}', h.at(1), 1),
+                ("t1", 1, '{"v": 2}', h.at(2), 2),
+                ("t1", 2, '{"v": 3}', h.at(1), 1),
+                ("t2", 1, '{"v": 4}', h.at(1), 1),
+            ],
+        )
+    declared = {
+        "key": ["tenant", "order"],
+        "payload": "payload",
+        "order": ["Changed", "batch"],
+        "deletes": "none",
+    }
+    project.declare(
+        h.sources("shop_raw", logs=["changes"], declare=lambda _log: declared)
+    )
+    project.profile()
+    planned = project.plan("changes")
+    recipe = planned["data"]["staging_recipes"][0]
+    assert (recipe["materialized"], recipe["incremental_unit_test"]) == (
+        "table",
+        "not_applicable",
+    )
+    assert any("declares no observed_at" in w for w in planned["warnings"])
+    project.dex("transform", "apply")
+    project.build()
+    assert project.rows("stg_changes", ["tenant", '"order"', "batch"]) == [
+        ("t1", 1, 2),
+        ("t1", 2, 1),
+        ("t2", 1, 1),
+    ]
+
+
+def test_without_observed_at_a_key_is_seen_by_the_start_of_its_load(project: Project):
+    project.create(["deals", "orders"])
+    for landing in (h.first(), h.second()):
+        kept = {
+            k: v for k, v in landing.rows.items() if k in ("runs", "deals", "orders")
+        }
+        project.land(h.Landing(kept))
+
+    def declare(log: str) -> dict[str, Any]:
+        out = h.declaration(log)
+        del out["observed_at"]
+        return out
+
+    project.declare(h.sources("shop_raw", logs=["deals", "orders"], declare=declare))
+    project.profile()
+    project.plan("deals", "orders")
+    project.dex("transform", "apply")
+    project.build()
+    for model in ("stg_deals", "stg_orders"):
+        owed = sorted(h.EXPECTED[1][model])
+        assert project.rows(model, h.READ[model]) == owed
+
+
+def test_a_log_ordered_by_when_it_was_observed_alone(project: Project):
+    """A change feed whose first order is its own arrival: the unit test of the next
+    run has no older version that could be observed later."""
+
+    _start(project, "orders")
+    order = ["_dex_observed_at", "_dex_seq", "_dex_run_id"]
+    project.declare(_changed("orders", order=order))
+    project.profile()
+    recipe = project.plan("orders")["data"]["staging_recipes"][0]
+    assert recipe["incremental_unit_test"] == "written"
+    project.dex("transform", "apply")
+    project.build()
+    project.land(h.Landing().load("orders", "o3", 9, [("c", None)], day=2, op="delete"))
+    project.build()
+    assert project.rows("stg_orders", ["_dex_key", "is_deleted"]) == [
+        ("a", 0),
+        ("b", 0),
+        ("c", 1),
+    ]
+
+
+# --- around the scaffold ---
+
+
+def test_motherduck_gets_the_models_duckdb_gets(project: Project):
+    """Its models build on a DuckDB mirror, and its name is no SQL dialect."""
+
+    from exmergo_dex_core.storage import FilesystemStore
+    from exmergo_dex_core.transform.scaffold import scaffold
+
+    _start(project, *h.LOGS)
+    project.declare()
+    project.profile()
+    store = FilesystemStore(project.root)
+    duckdb_edits = scaffold(list(h.LOGS), store, project.dbt).edits
+    cache = store.load_cache()
+    cache.provenance.connector = "motherduck"
+    store.save_cache(cache)
+    assert scaffold(list(h.LOGS), store, project.dbt).edits == duckdb_edits
+
+
+def test_the_model_declares_its_grain_and_which_records_belong(project: Project):
+    """Every log of one layout has the same key column, so left undeclared each model
+    is drafted as the parent of the next, and a correct build is reported."""
+
+    _start(project, "products", "deals")
+    project.declare(h.sources("shop_raw", logs=["products", "deals"]))
+    project.profile()
+    planned = project.plan("products", "deals")
+    project.dex("transform", "apply")
+    [entry] = yaml.safe_load(
+        (project.dbt / "models/staging/stg_products.yml").read_text()
+    )["models"]
+    stated = entry["config"]["meta"]["dex"]
+    assert stated["grain"] == ["_dex_key"]
+    assert stated["assumptions"][0]["evidence"] == "contract"
+    assert stated["assumptions"][0]["column"] == "_dex_key"
+    built = project.dex(
+        "transform",
+        "build",
+        "--target",
+        "dev",
+        "--verify",
+        "--for-plan",
+        planned["data"]["plan_id"],
+    )
+    assert built["data"]["completion"]["outcome"] == "validated"
+    assert built["data"]["verification"]["findings"] == []
+
+
+def test_the_callers_own_declaration_of_the_model_stands(project: Project):
+    _start(project, "products")
+    project.declare(h.sources("shop_raw", logs=["products"]))
+    project.profile()
+    payload = project.root / "edits.json"
+    said = {"model": "stg_products", "description": "Ours.", "grain": ["_dex_key"]}
+    payload.write_text(json.dumps({"edits": [], "declarations": [said]}))
+    project.plan("products", edits_file=payload)
+    project.dex("transform", "apply")
+    [entry] = yaml.safe_load(
+        (project.dbt / "models/staging/stg_products.yml").read_text()
+    )["models"]
+    assert entry["description"] == "Ours."
+    assert "assumptions" not in entry["config"]["meta"]["dex"]
+
+
+def test_drift_on_a_log_is_not_spliced_into_its_model(project: Project):
+    """The macro names the log's columns too, so an edit to the final select alone
+    would break the build."""
+
+    _start(project, "products")
+    project.declare(h.sources("shop_raw", logs=["products"]))
+    project.profile()
+    project.plan("products")
+    project.dex("transform", "apply")
+    warehouse = ["--path", str(project.warehouse)]
+    project.dex(*warehouse, "maintain", "snapshot")
+    with project.connect() as con:
+        con.execute("alter table shop_raw.products add column region varchar")
+        con.execute("alter table shop_raw.products drop column _dex_stream")
+    project.dex(*warehouse, "maintain", "schema")
+    found = project.dex(*warehouse, "maintain", "reconcile", "schema")["data"]
+    assert all(p["kind"] == "advisory" for p in found["proposals"])
+    assert {
+        p["column"]
+        for p in found["proposals"]
+        if p["reason_code"] == "column_read_by_logic"
+    } == {"_dex_stream", "region"}
+    assert found.get("plan_id") is None
+
+
+def test_a_long_models_unit_test_fits_the_name_postgres_allows():
+    from exmergo_dex_core.transform.raw_log_recipes import _test_name
+
+    assert _test_name("stg_orders") == "stg_orders_next_run"
+    names = {_test_name(f"stg_{'x' * 60}_{n}") for n in range(3)}
+    assert len(names) == 3
+    assert max(map(len, names)) <= 63
+
+
+# --- every dialect ---
+
+DIALECTS = (
+    "duckdb",
+    "bigquery",
+    "snowflake",
+    "databricks",
+    "redshift",
+    "postgres",
+    "clickhouse",
+    "trino",
+)
+
+
+def _macros(dialect: str) -> Any:
+    """The shipped macros as dbt would dispatch them on ``dialect``."""
+
+    from importlib import resources
+
+    import jinja2
+
+    folder = resources.files("exmergo_dex_core.transform") / "assets" / "macros"
+    names = [
+        "dex_payload",
+        "dex_log_versions",
+        "dex_log_newest",
+        "dex_log_latest_load",
+        "dex_log_still_present",
+        "dex_log_latest_slices",
+    ]
+    text = "\n".join((folder / f"{n}.sql").read_text(encoding="utf-8") for n in names)
+    text = text[: text.index("{% test ")] + text[text.index("{% endtest %}") + 13 :]
+
+    class Adapter:
+        @staticmethod
+        def dispatch(name: str) -> Any:
+            return getattr(module, f"{dialect}__{name}", None) or getattr(
+                module, f"default__{name}"
+            )
+
+    env = jinja2.Environment(extensions=["jinja2.ext.do"])  # noqa: S701
+    module = env.from_string(text, globals={"adapter": Adapter}).make_module()
+    return module
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_every_recipe_is_one_statement_on_every_dialect(dialect: str):
+    import sqlglot
+
+    macros = _macros(dialect)
+    parsed = macros.dex_payload("body")
+    value = macros.dex_payload_value(parsed, ["it's", "a.b"], "timestamp")
+    common = {
+        "key": ["id"],
+        "order": ["dex_settled_1", "seen_at"],
+        "columns": ["id", "body", "seen_at", "run"],
+        "settle": {"version_at": value},
+        "arrival": ["seen_at"],
+        "gone": "op = 'delete'",
+    }
+    loads = {
+        "load": "run",
+        "loads": "runs",
+        "load_id": "run_id",
+        "started_at": "started_at",
+    }
+    statements = [
+        macros.dex_log_newest("log", **common, observed_at="seen_at", existing="held"),
+        macros.dex_log_newest("log", **common),
+        macros.dex_log_latest_load("log", **common, **loads, complete="done"),
+        macros.dex_log_still_present("log", **common, **loads, full="done"),
+        macros.dex_log_latest_slices(
+            "log", **common, **loads, window="part", complete="done", existing="held"
+        ),
+    ]
+    for kind in ("string", "integer", "number", "boolean", "date", "timestamp"):
+        read = macros.dex_payload_value(parsed, ["a"], kind)
+        statements.append(f"(select {read} as v from log)")  # noqa: S608
+    for statement in statements:
+        sql = f"select * from {statement} as dex_log"  # noqa: S608
+        assert len(sqlglot.parse(sql, dialect=dialect)) == 1, sql
+    dropped = macros.dex_log_drop_superseded(
+        "held", **loads, window="part", complete="done"
+    )
+    assert len(sqlglot.parse(dropped, dialect=dialect)) == 1

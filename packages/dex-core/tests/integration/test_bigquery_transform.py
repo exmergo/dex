@@ -17,6 +17,7 @@ from .conftest import (
     assert_downstream_run,
     assert_generated_test_parity,
     assert_ok,
+    assert_raw_log_recipes,
     assert_unpivot_build,
     beside_parity,
     downstream_probe_edits,
@@ -487,6 +488,39 @@ def test_generated_tests_agree_with_maintain_verify_live(
     client = bigquery.Client(project=bq_project)
     try:
         for name in [*report.models, *report.snapshots]:
+            client.delete_table(
+                f"{bq_project}.{bq_scratch_dataset}.{name}", not_found_ok=True
+            )
+    finally:
+        client.close()
+
+
+def test_the_raw_log_recipes_hold_their_rows_live(
+    tmp_path: Path, capsys, bq_project: str, bq_scratch_dataset: str
+):
+    """Each staging recipe of a declared raw log (#2113) on BigQuery: the rows owed on
+    DuckDB, through three rounds of loads."""
+    pytest.importorskip("dbt.adapters.bigquery")
+    _seed_transform_repo(tmp_path, bq_project, bq_scratch_dataset)
+    rc, envelope = run_cli(
+        ["--repo-root", str(tmp_path), "transform", "init", "analytics"], capsys
+    )
+    assert_ok(rc, envelope)
+    names = assert_raw_log_recipes(
+        run_cli,
+        capsys,
+        tmp_path,
+        connector="bigquery",
+        schema=bq_scratch_dataset,
+        database=bq_project,
+        budget=MAX_BYTES * 24,
+    )
+
+    from google.cloud import bigquery
+
+    client = bigquery.Client(project=bq_project)
+    try:
+        for name in names:
             client.delete_table(
                 f"{bq_project}.{bq_scratch_dataset}.{name}", not_found_ok=True
             )
