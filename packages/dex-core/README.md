@@ -494,7 +494,7 @@ uv run --no-project --script skills/explore/scripts/run.py --warm
 Add `--connector snowflake` to warm a named connector before config exists.
 Agents without skills can follow
 [AGENTS.md](https://github.com/exmergo/dex/blob/main/AGENTS.md) and call `dex` or
-`python -m exmergo_dex_core` directly.
+`python -P -m exmergo_dex_core` directly.
 
 Every command emits one sanitized JSON object to stdout; diagnostics go to
 stderr. Read these fields before deciding the next step:

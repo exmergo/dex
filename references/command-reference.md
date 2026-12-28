@@ -23,7 +23,7 @@ single JSON envelope it prints to stdout, decide the next step. State persists i
 `.dex/`, so subcommands are stateless and you orchestrate multi-step flows.
 
 ```bash
-uv run python -m exmergo_dex_core <subcommand> [flags]
+uv run python -P -m exmergo_dex_core <subcommand> [flags]
 # or, with the pinned wrapper a skill ships:
 uv run --no-project --script scripts/run.py <subcommand> [flags]
 # and once, ahead of the first command, to pay the engine's install out of band:
