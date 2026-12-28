@@ -258,6 +258,12 @@ def write_edits(path: Path, edits: list[dict[str, Any]]) -> Path:
 #: ``dex_parity_*`` (``beside_parity`` in ``tests/integration/conftest.py``).
 LIVE_PREFIX = "dex_parity_log_"
 
+#: Every relation the live case builds, for a caller to drop however it ends.
+LIVE_RELATIONS = [
+    *(f"{LIVE_PREFIX}{name}" for name in ("runs", *LOGS)),
+    *(f"stg_{LIVE_PREFIX}{log}" for log in LOGS),
+]
+
 #: Each connector's spelling of the fixtures' types.
 LIVE_TYPES: dict[str, dict[str, str]] = {
     "duckdb": {"text": "varchar", "timestamp": "timestamp"},
@@ -346,9 +352,9 @@ def run_live(
     schema: str,
     database: str,
     budget: float | None,
-) -> list[str]:
+) -> None:
     """Land, scaffold and build every log on ``connector``, holding each step to
-    ``EXPECTED``, and return the relations built in ``schema``.
+    ``EXPECTED``. It builds :data:`LIVE_RELATIONS` in ``schema``.
 
     ``root`` holds a ``.dex/config.yml`` and the project ``transform init`` wrote. The
     logs are dbt models of literal rows, so nothing is written outside the dev schema,
@@ -372,8 +378,8 @@ def run_live(
         assert envelope["status"] == "ok", json.dumps(said, indent=1)[:6000]
         return envelope
 
-    def build(select: str) -> None:
-        argv = ["transform", "build", "--target", "dev", "--select", select]
+    def build(select: str, *more: str) -> None:
+        argv = ["transform", "build", "--target", "dev", "--select", select, *more]
         if budget is not None:
             argv += ["--confirm", "--budget", str(budget)]
         dex(*argv)
@@ -395,7 +401,8 @@ def run_live(
             (project / "tests" / f"{name}_rows.sql").write_text(
                 _owed(model, name, step, connector), encoding="utf-8"
             )
-        build("path:models/staging")
+        # In full first, so what a run that failed left behind is not read.
+        build("path:models/staging", *(["--full-refresh"] if step == 0 else []))
 
     land(first())
     store = FilesystemStore(root)
@@ -432,4 +439,3 @@ def run_live(
     check(1)
     land(third())
     check(1)
-    return [*(f"{LIVE_PREFIX}{name}" for name in tables), *models.values()]

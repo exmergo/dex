@@ -355,15 +355,19 @@ def test_the_raw_log_recipes_hold_their_rows_live(
     seed_repo(tmp_path, databases=["app"], budget=BUILD_BUDGET)
     _init(tmp_path, capsys)
     _point_profile_at(tmp_path, "dbt_dev")
-    names = assert_raw_log_recipes(
-        run_cli,
-        capsys,
-        tmp_path,
-        connector="clickhouse",
-        schema="dbt_dev",
-        database="",
-        budget=BUILD_BUDGET,
-    )
-    client = _dev_client(ch_dev_password)
-    for name in names:
-        client.command(f"DROP TABLE IF EXISTS dbt_dev.{name}")
+    from transform.raw_log_harness import LIVE_RELATIONS
+
+    try:
+        assert_raw_log_recipes(
+            run_cli,
+            capsys,
+            tmp_path,
+            connector="clickhouse",
+            schema="dbt_dev",
+            database="",
+            budget=BUILD_BUDGET,
+        )
+    finally:
+        client = _dev_client(ch_dev_password)
+        for name in LIVE_RELATIONS:
+            client.command(f"DROP TABLE IF EXISTS dbt_dev.{name}")

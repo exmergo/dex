@@ -48,7 +48,11 @@ dex transform plan "Stage orders" --scaffold orders
 ```
 
 Dex writes the model the delete rule calls for, with the macros it reads the log
-through, and leaves mapping the payload to typed columns to you. A table with no
+through, and leaves mapping the payload to typed columns to you. Where the log marks
+deletions, a deleted key stays in the model with a flag, so filter on the flag to
+count records that exist. The
+[command reference](https://docs.exmergo.com/dex/reference/command-reference) names
+each recipe. A table with no
 such declaration gets a plain staging model that selects its columns.
 
 </Accordion>

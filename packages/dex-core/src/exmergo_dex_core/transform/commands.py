@@ -501,14 +501,21 @@ def plan(
         generated, scaffold_notes = _keep_one_entry(
             scaffold_project_dir, scaffolded.edits
         )
+        kept = {edit.path for edit in generated}
+        for path, instead in scaffolded.beside_entry.items():
+            if path not in kept:
+                generated.extend(instead)
         scaffold_notes = scaffold_notes + scaffolded.notes
         staging_recipes = scaffolded.recipes or None
         # What a recipe's model means follows from its log's declaration. One the
         # caller declares keeps the caller's words.
         stated = {
-            str(entry.get("model"))
+            str(
+                entry.get("model")
+                if isinstance(entry, dict)
+                else getattr(entry, "model", "")
+            )
             for entry in declarations or []
-            if isinstance(entry, dict)
         }
         derived_declarations = [
             entry for entry in scaffolded.declarations if entry["model"] not in stated

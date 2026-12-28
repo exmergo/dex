@@ -29,25 +29,40 @@ select
         order by {% for step in order %}{{ step }} desc nulls last, {% endfor %}dex_gone desc{{ ', ' ~ prefer ~ ' desc' if prefer }}
     ) as dex_version
 from (
-    select
-        {{ (columns + carry) | join(', ') }},
-        {%- for n in range(1, settle + 1) %}
+    {{ dex_log_settled(rows, key, columns + carry, settle, settle, arrival) }}
+) as dex_settled
+{%- endmacro %}
+
+{#- `rows` with the first `step` values settled, one layer each. A value is looked for
+    among the rows whose earlier steps settled alike, so a row takes the version one
+    earlier row had and never a mix of two. -#}
+{% macro dex_log_settled(rows, key, columns, step, settle, arrival) -%}
+{%- if step == 0 -%}
+{{ rows }}
+{%- else -%}
+select
+        {{ columns | join(', ') }},
+        {%- for n in range(1, step) %}
+        dex_settled_{{ n }},
+        {%- endfor %}
+        {%- for n in range(step + 1, settle + 1) %}
+        dex_value_{{ n }},
+        {%- endfor %}
         coalesce(
-            dex_value_{{ n }},
-            max(dex_value_{{ n }}) over (
-                partition by {{ key | join(', ') }}
+            dex_value_{{ step }},
+            max(dex_value_{{ step }}) over (
+                partition by {{ key | join(', ') }}{% for n in range(1, step) %}, dex_settled_{{ n }}{% endfor %}
                 {%- if arrival %}
-                order by {% for step in arrival %}{{ step }} asc nulls first{{ ', ' if not loop.last }}{% endfor %}
+                order by {% for by in arrival %}{{ by }} asc nulls first{{ ', ' if not loop.last }}{% endfor %}
                 rows between unbounded preceding and current row
                 {%- endif %}
             )
-        ) as dex_settled_{{ n }},
-        {%- endfor %}
+        ) as dex_settled_{{ step }},
         dex_gone
     from (
-        {{ rows }}
+        {{ dex_log_settled(rows, key, columns, step - 1, settle, arrival) }}
     ) as dex_rows
-) as dex_settled
+{%- endif -%}
 {%- endmacro %}
 
 {#- `settle`'s expressions as the `dex_value_<n>` columns `rows` has to return. -#}

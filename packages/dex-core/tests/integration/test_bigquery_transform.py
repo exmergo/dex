@@ -506,23 +506,26 @@ def test_the_raw_log_recipes_hold_their_rows_live(
         ["--repo-root", str(tmp_path), "transform", "init", "analytics"], capsys
     )
     assert_ok(rc, envelope)
-    names = assert_raw_log_recipes(
-        run_cli,
-        capsys,
-        tmp_path,
-        connector="bigquery",
-        schema=bq_scratch_dataset,
-        database=bq_project,
-        budget=MAX_BYTES * 24,
-    )
+    from transform.raw_log_harness import LIVE_RELATIONS
 
-    from google.cloud import bigquery
-
-    client = bigquery.Client(project=bq_project)
     try:
-        for name in names:
-            client.delete_table(
-                f"{bq_project}.{bq_scratch_dataset}.{name}", not_found_ok=True
-            )
+        assert_raw_log_recipes(
+            run_cli,
+            capsys,
+            tmp_path,
+            connector="bigquery",
+            schema=bq_scratch_dataset,
+            database=bq_project,
+            budget=MAX_BYTES * 24,
+        )
     finally:
-        client.close()
+        from google.cloud import bigquery
+
+        client = bigquery.Client(project=bq_project)
+        try:
+            for name in LIVE_RELATIONS:
+                client.delete_table(
+                    f"{bq_project}.{bq_scratch_dataset}.{name}", not_found_ok=True
+                )
+        finally:
+            client.close()

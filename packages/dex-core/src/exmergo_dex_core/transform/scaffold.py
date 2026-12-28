@@ -218,6 +218,9 @@ class Scaffolded:
     edits: list[PlanEdit]
     recipes: list[dict[str, Any]] = field(default_factory=list)
     declarations: list[dict[str, Any]] = field(default_factory=list)
+    #: By the YAML path a recipe writes, what stands in for it where the project
+    #: already has an entry for the model.
+    beside_entry: dict[str, list[PlanEdit]] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
 
@@ -304,6 +307,9 @@ def scaffold(
         out.edits.extend(recipe.edits)
         out.recipes.append(recipe.report)
         out.declarations.append(recipe.declaration)
+        out.beside_entry[f"models/staging/{recipe.report['model']}.yml"] = (
+            recipe.beside_entry
+        )
         out.notes.extend(recipe.notes)
         macros.extend(m for m in recipe.macros if m not in macros)
     if view is not None:

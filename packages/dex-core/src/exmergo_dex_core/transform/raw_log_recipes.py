@@ -76,6 +76,10 @@ class RecipeReason(str, Enum):
     DECLARED_COLUMN_MISSING = "declared_column_missing"
     #: A payload path the recipes cannot read one value from.
     PAYLOAD_PATH_UNSUPPORTED = "payload_path_unsupported"
+    #: The source's relation is not known until dbt renders its schema.
+    SOURCE_RELATION_UNRESOLVED = "source_relation_unresolved"
+    #: A column of the log has a name the macros use for their own.
+    COLUMN_NAME_RESERVED = "column_name_reserved"
     #: The loads relation is a source or a model the project does not have.
     LOADS_RELATION_UNDECLARED = "loads_relation_undeclared"
     LOADS_NOT_SEPARATED = RawLogReason.LOADS_NOT_SEPARATED.value
@@ -102,6 +106,9 @@ class StagingRecipe:
     #: What the model means, as a plan's ``declarations`` state it: the delete rule
     #: settles which records belong, so nothing has to guess it from the data.
     declaration: dict[str, Any]
+    #: What to write in place of the model's YAML where the project already has an
+    #: entry for it: the payload's test on its own, and the unit test.
+    beside_entry: list[PlanEdit]
     report: dict[str, Any]
     notes: list[str] = field(default_factory=list)
 
@@ -117,7 +124,12 @@ def declared_logs(
 
     if view is None:
         return []
-    from ..dbt_project import definitions, raw_logs_from_yaml
+    from ..dbt_project import (
+        definitions,
+        raw_logs_from_yaml,
+        yaml_documents,
+        yaml_source_relations,
+    )
     from . import declarations as declarations_mod
 
     after = declarations_mod.post_change_files(view, list(edits))
@@ -129,7 +141,15 @@ def declared_logs(
             }
         }
     )
-    return raw_logs_from_yaml(changed, definitions(view.root, view.root))
+    defs = definitions(view.root, view.root)
+    # The manifest resolved the sources as they were. One this plan moves is wherever
+    # the new YAML puts it.
+    before = yaml_source_relations(parsed for parsed, _path in yaml_documents(view))
+    now = yaml_source_relations(parsed for parsed, _path in yaml_documents(changed))
+    for label, relation in now.items():
+        if before.get(label) != relation:
+            defs.source_relations.pop(label, None)
+    return raw_logs_from_yaml(changed, defs)
 
 
 def log_of(
@@ -137,8 +157,9 @@ def log_of(
 ) -> DeclaredRawLog | None:
     """The declaration on ``dataset``, or ``None``.
 
-    By relation. One whose schema only dbt can render has none, and is matched by its
-    table's name where nothing else has that name."""
+    By relation. One whose schema only dbt can render has none until the project is
+    compiled. Where it names this table it is refused, not taken for it: dbt could
+    read another relation than the one profiled."""
 
     from ..maintain.raw_logs import resolve
 
@@ -148,9 +169,16 @@ def log_of(
         ):
             return log
     table = dataset.identifier.split(".")[-1].lower()
-    named = [log for log in logs if log.relation is None and log.table.lower() == table]
-    same = [name for name in live if name.split(".")[-1].lower() == table]
-    return named[0] if len(named) == 1 and len(same) == 1 else None
+    for log in logs:
+        if log.relation is None and log.table.lower() == table:
+            raise RawLogRecipeError(
+                f"{log.label} is declared a raw log and its schema is only known once "
+                f"dbt renders it, so it cannot be told whether it is "
+                f"{dataset.identifier}. Compile the project (`dbt parse`), then "
+                "scaffold",
+                reason_code=RecipeReason.SOURCE_RELATION_UNRESOLVED,
+            )
+    return None
 
 
 # --- writing names and literals ----------------------------------------------------
@@ -270,14 +298,24 @@ def _keys(path: str) -> list[str] | None:
 
     if not path.startswith("$"):
         parts = path.split(".")
-        return parts if all(parts) and "[" not in path and "*" not in path else None
+        simple = all(parts) and "[" not in path and "*" not in path
+        return parts if simple and _readable(parts) else None
     try:
         segments = parse_path(path)
     except ValueError:
         return None
     if not segments or not all(s.startswith(KEY) for s in segments):
         return None
-    return [s.removeprefix(KEY) for s in segments]
+    keys = [s.removeprefix(KEY) for s in segments]
+    return keys if _readable(keys) else None
+
+
+def _readable(keys: Iterable[str]) -> bool:
+    """Whether every dialect's path can spell the keys: a double quote, a backslash or
+    a control character inside one is escaped differently on each, or on some not at
+    all."""
+
+    return not any(re.search(r'["\\\x00-\x1f]', key) for key in keys)
 
 
 def _value_call(parsed: str, keys: Sequence[str], kind: str) -> str:
@@ -298,6 +336,13 @@ _STRATEGIES = {
 }
 
 
+#: The names the macros add to a log's rows.
+_INTERNAL = re.compile(
+    r"dex_(version|gone|held|slice|read|load_id|load_start|last_seen"
+    r"|(value|settled)_\d+)\Z"
+)
+
+
 @dataclass
 class _Log:
     """A declared log with every name settled for the warehouse it is on."""
@@ -310,6 +355,13 @@ class _Log:
 
     def __post_init__(self) -> None:
         self.columns = {c.name.lower(): c for c in self.dataset.columns}
+        if own := sorted(name for name in self.columns if _INTERNAL.match(name)):
+            raise RawLogRecipeError(
+                f"{self.declared.label} has column(s) {', '.join(own)}, names the "
+                "dex_log macros use for their own; stage the log by hand, or rename "
+                "them in a view the source reads",
+                reason_code=RecipeReason.COLUMN_NAME_RESERVED,
+            )
         missing = sorted(
             {n for _f, n in self.raw.columns() if n.lower() not in self.columns}
         )
@@ -359,9 +411,9 @@ class _Log:
                 settled = step.column is None or (index == 0 and len(steps) > 1)
             value = self._step(step)
             if not settled:
-                assert step.column is not None  # noqa: S101
                 out.steps.append(value)
-                out.arrival.append(value)
+                if step.column is not None:
+                    out.arrival.append(value)
                 continue
             keys = (
                 [step.column]
@@ -507,7 +559,11 @@ def build(
             _free("is_deleted", taken),
             f"case when {gone} then true else false end",
         )
-    parsed = _free(f"{raw.payload}_json", taken) if raw.payload else None
+    parsed = (
+        _free(re.sub(r"\W", "_", raw.payload, flags=re.ASCII) + "_json", taken)
+        if raw.payload
+        else None
+    )
     mapping = _mapping(store, dataset, raw.payload, taken) if parsed else _Mapping()
 
     sql = _model_sql(plan, named, [*columns, *settled], deleted, parsed, mapping)
@@ -556,6 +612,7 @@ def build(
             ),
         ],
         macros=macros,
+        beside_entry=_beside_entry(model, view, named, parsed, unit_test),
         declaration=_declaration(model, plan, named, deleted),
         report=report,
         notes=notes,
@@ -580,7 +637,11 @@ def _refuse_unknown_loads(
     after = declarations_mod.post_change_files(view, list(edits))
     if raw.loads.names_a_model:
         stems = {PurePosixPath(p).stem for p in after if p.endswith((".sql", ".csv"))}
-        known = raw.loads.name in stems or raw.loads.name in _named_models(after)
+        known = (
+            raw.loads.name in stems
+            or raw.loads.name in _named_models(after)
+            or raw.loads.name in _package_models(view)
+        )
     else:
         known = False
         for path, content in after.items():
@@ -609,6 +670,18 @@ def _refuse_unknown_loads(
             f"{what} this project does not have; declare it, then scaffold",
             reason_code=RecipeReason.LOADS_RELATION_UNDECLARED,
         )
+
+
+def _package_models(view: DbtProjectView) -> set[str]:
+    """The models installed packages bring, as the manifest lists them."""
+
+    return {
+        str(node.get("name"))
+        for node in ((view.manifest or {}).get("nodes") or {}).values()
+        if isinstance(node, dict)
+        and node.get("resource_type") in ("model", "seed", "snapshot")
+        and node.get("package_name") != view.project_name
+    }
 
 
 def _named_models(files: Mapping[str, str]) -> set[str]:
@@ -767,7 +840,8 @@ def _choose(log: _Log, common: dict[str, str | None], taken: set[str]) -> _Plan:
     complete = _jinja(log.loads_where(loads.match, loads.complete) or "true")
     name = _free("load_window", taken)
     reads = {**ledger, "window": window, "complete": complete}
-    hook_arguments = ", ".join(f"{k}={v}" for k, v in reads.items())
+    cleanup = {"log": log.source, **reads, "slice": f"'{name}'", "gone": gone_argument}
+    hook_arguments = ", ".join(f"{k}={v}" for k, v in cleanup.items() if v)
     return _Plan(
         "latest_slices",
         "incremental",
@@ -938,6 +1012,7 @@ def _mapping(
         if (
             kind is None
             or not all(s.startswith(KEY) for s in segments)
+            or not _readable(s.removeprefix(KEY) for s in segments)
             or len(out.columns) >= MAPPED_PATHS
         ):
             covered.append(segments)
@@ -1118,6 +1193,46 @@ def _declaration(
             }
         ],
     }
+
+
+def _beside_entry(
+    model: str,
+    view: DbtProjectView,
+    log: _Log,
+    parsed: str | None,
+    unit_test: list[str] | None,
+) -> list[PlanEdit]:
+    out = []
+    if parsed:
+        payload = log.name(log.raw.payload or "")
+        out.append(
+            PlanEdit(
+                path=f"{view.test_paths[0].rstrip('/')}/{model}_payload_parsed.sql",
+                kind=EditKind.TEST_SQL,
+                new_content=(
+                    "{{ config(fail_calc='coalesce(sum(unparsed_rows), 0)', "  # noqa: S608
+                    "meta={'disable_test_samples': true}) }}\n\n"
+                    "-- Fails with the count of rows whose payload did not parse.\n"
+                    "select unparsed_rows\n"
+                    "from (\n"
+                    "    select count(*) as unparsed_rows\n"
+                    f"    from {{{{ ref('{model}') }}}}\n"
+                    f"    where {payload} is not null and {parsed} is null\n"
+                    ") as counted\n"
+                    "where unparsed_rows > 0\n"
+                ),
+            )
+        )
+    if unit_test:
+        lines = ["version: 2", "", "unit_tests:", *unit_test]
+        out.append(
+            PlanEdit(
+                path=f"models/staging/{model}.yml",
+                kind=EditKind.SCHEMA_YML,
+                new_content="\n".join(lines) + "\n",
+            )
+        )
+    return out
 
 
 def _describe(plan: _Plan, log: _Log, deleted: tuple[str, str] | None) -> str:

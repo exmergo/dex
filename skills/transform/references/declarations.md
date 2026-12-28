@@ -2382,8 +2382,10 @@ The key and the order come from the declaration; Dex infers neither.
 
 What to know before editing one:
 
-- **Filter on `is_deleted`** to count records that exist. The key stays because an
-  older version that lands late would otherwise bring it back.
+- **Filter on the deleted flag** to count records that exist, where
+  `data.staging_recipes[].deleted_flag` names one: `is_deleted`, or `is_deleted_2`
+  where the log has a column of that name. The key stays because an older version that
+  lands late would otherwise bring it back.
 - **`lookback_days`** (3) is how far behind its newest row an incremental
   `newest_version` reads again. It has to be longer than a row can take to land after
   it was observed. A row later than that is read by a `--full-refresh` only.
@@ -2395,11 +2397,14 @@ What to know before editing one:
   build once with `--full-refresh`. `maintain reconcile` says so and writes no edit.
 - **Keep the post-hook** of `latest_slices`. The merge alone never removes a row that a
   later read of its window no longer has. DuckDB, Postgres and Redshift run the two in
-  one transaction. On the others a query between them sees both versions.
+  one transaction. On the others a query between them sees both versions. A load that
+  completes while the model builds is taken by the next run, and until then its window
+  keeps the rows it had.
 - **A load reads one window.** Where one load id carries two, every row of the load
   counts in both.
 
-The payload is parsed beside its text as `<payload>_json`, and the `dex_payload_parsed`
+The payload is parsed beside its text as `<payload>_json` (`<payload>_json_2` where the
+log has that column: read the name in the model), and the `dex_payload_parsed`
 test fails where a row's payload did not parse. Mapping its paths to typed columns is
 yours to finish: where the payload's shape is pinned (below), each path holding one
 type is written as a column and the rest are listed in a comment. Otherwise the model
@@ -2416,8 +2421,14 @@ incremental model comes with a unit test of its next run.
 
 A declaration the recipes cannot serve is refused and nothing is planned, with
 `data.reason_code`: `declaration_unreadable`, `declared_column_missing`,
-`payload_path_unsupported` (it has to name one value), `loads_relation_undeclared` or
-`loads_not_separated`.
+`payload_path_unsupported` (it has to name one value, by keys that hold no double quote
+or backslash), `column_name_reserved` (a column is named as the macros name theirs, such
+as `dex_version`), `source_relation_unresolved` (its schema is known once dbt has parsed
+the project), `loads_relation_undeclared` or `loads_not_separated`.
+
+Where the project already has a YAML entry for the model, the scaffold writes no second
+one: the payload's test comes as `tests/<model>_payload_parsed.sql`, and the unit test in
+a file of its own.
 
 **Per connector.** The recipes return the same rows on every connector.
 

@@ -252,7 +252,7 @@ says what its arguments mean.
   the log through it.
 - `dex_log_latest_slices` also defines `dex_log_drop_superseded`, its post-hook.
 - `dex_payload(column)` parses JSON text: NULL where it is not JSON, and never because
-  of one wide number. `dex_payload_value(payload, ['customer', 'id'], 'string')` reads
+  of one wide number. `dex_payload_value('payload_json', ['customer', 'id'], 'string')` reads
   one path as `string`, `integer`, `number`, `boolean`, `date` or `timestamp`, NULL
   where it does not cast. A timestamp with no offset is read as UTC. `number` is a
   floating point type: cast the `string` yourself where cents have to add up.

@@ -1824,7 +1824,7 @@ default, or a filter or operator after it is refused. A key naming a location
   and, where deletes are flagged, `deleted_flag`. A declaration the recipes cannot
   serve is refused with `data.reason_code` and stores no plan:
   `declaration_unreadable`, `declared_column_missing`, `payload_path_unsupported`,
-  `loads_relation_undeclared` or `loads_not_separated`. From Python the refusal is
+  `column_name_reserved`, `source_relation_unresolved`, `loads_relation_undeclared` or `loads_not_separated`. From Python the refusal is
   `RawLogRecipeError`.
 - `transform plan` leaves out an edit whose content is identical to the
   file already on disk (#1415): it is not in the diffs, `data.paths`, the

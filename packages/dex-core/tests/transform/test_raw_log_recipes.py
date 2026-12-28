@@ -207,11 +207,9 @@ def test_a_log_declared_and_scaffolded_in_one_plan_is_the_same_from_python(
             ],
             scaffold=["orders"],
         )
-    python = result.data()
-    own = {"plan_id", "plan_path"}
-    assert {k: v for k, v in python.items() if k not in own} == {
-        k: v for k, v in planned["data"].items() if k in python and k not in own
-    }
+    own = {"plan_id", "plan_path", "next"}
+    python = {k: v for k, v in result.data().items() if k not in own}
+    assert python == {k: v for k, v in planned["data"].items() if k not in own}
 
 
 def test_an_undeclared_source_scaffolds_as_before(project: Project):
@@ -254,6 +252,11 @@ def _changed(log: str, **changes: Any) -> str:
         (
             "orders",
             {"order": [{"payload_path": "items[].at", "type": "timestamp"}]},
+            "payload_path_unsupported",
+        ),
+        (
+            "orders",
+            {"order": [{"payload_path": 'a"b', "type": "string"}]},
             "payload_path_unsupported",
         ),
         (
@@ -469,7 +472,233 @@ def test_a_log_ordered_by_when_it_was_observed_alone(project: Project):
     ]
 
 
+def test_a_payload_path_after_observed_at_and_a_payload_with_a_space(
+    project: Project,
+):
+    with project.connect() as con:
+        con.execute(
+            'create table shop_raw.notes (id integer, "raw body" varchar, '
+            "seen timestamp)"
+        )
+        con.executemany(
+            "insert into shop_raw.notes values (?, ?, ?)",
+            [(1, '{"n": 1}', h.at(1)), (1, '{"n": 2}', h.at(1)), (2, None, h.at(1))],
+        )
+    declared = {
+        "key": "id",
+        "payload": "raw body",
+        "observed_at": "seen",
+        "order": ["seen", {"payload_path": "n", "type": "integer"}],
+        "deletes": "none",
+    }
+    project.declare(h.sources("shop_raw", logs=["notes"], declare=lambda _l: declared))
+    project.profile()
+    project.plan("notes")
+    project.dex("transform", "apply")
+    project.build()
+    project.build()
+    read = "json_extract_string(raw_body_json, '$.n')"
+    assert project.rows("stg_notes", ["id", read]) == [(1, "2"), (2, None)]
+
+
 # --- around the scaffold ---
+
+
+def test_a_model_declared_in_another_file_keeps_its_payload_and_unit_tests(
+    project: Project,
+):
+    _start(project, "orders")
+    project.declare(h.sources("shop_raw", logs=["orders"]))
+    (project.dbt / "models/schema.yml").write_text(
+        "version: 2\nmodels:\n  - name: stg_orders\n    description: Ours.\n"
+    )
+    project.profile()
+    planned = project.plan("orders")
+    assert "tests/stg_orders_payload_parsed.sql" in planned["data"]["paths"]
+    project.dex("transform", "apply")
+    project.build()
+    project.land(h.Landing().load("orders", "o9", 8, [("z", '{"cut": ')], day=2))
+    with pytest.raises(AssertionError, match="stg_orders_payload_parsed"):
+        project.build()
+
+
+def test_a_source_moved_by_the_same_plan_is_read_where_it_goes(project: Project):
+    from exmergo_dex_core.dbt_project import load
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+    from exmergo_dex_core.transform.raw_log_recipes import declared_logs
+
+    project.declare(h.sources("old_raw", logs=["orders"]))
+    (project.dbt / "target").mkdir()
+    (project.dbt / "target/manifest.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "nodes": {},
+                "sources": {
+                    "source.shop.shop_raw.orders": {
+                        "resource_type": "source",
+                        "source_name": "shop_raw",
+                        "name": "orders",
+                        "relation_name": '"w"."old_raw"."orders"',
+                    }
+                },
+            }
+        )
+    )
+    moved = PlanEdit(
+        path="models/staging/sources.yml",
+        kind=EditKind.SCHEMA_YML,
+        new_content=h.sources("new_raw", logs=["orders"]),
+    )
+    view = load(project.dbt)
+    assert declared_logs(view)[0].relation.endswith("old_raw.orders")
+    assert declared_logs(view, [moved])[0].relation == "new_raw.orders"
+
+
+def test_a_source_whose_schema_only_dbt_knows_is_refused(project: Project):
+    _start(project, "orders")
+    project.declare(h.sources("{{ target.schema }}_raw", logs=["orders"]))
+    project.profile()
+    refused = project.plan("orders", ok=False)
+    assert refused["data"]["reason_code"] == "source_relation_unresolved"
+
+
+def test_a_column_named_as_the_macros_name_theirs_is_refused(project: Project):
+    _start(project, "orders")
+    with project.connect() as con:
+        con.execute("alter table shop_raw.orders add column dex_version integer")
+    project.declare(h.sources("shop_raw", logs=["orders"]))
+    project.profile()
+    refused = project.plan("orders", ok=False)
+    assert refused["data"]["reason_code"] == "column_name_reserved"
+
+
+def test_a_typed_declaration_of_the_model_stands_too(project: Project):
+    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.semantic_declarations import Declaration
+
+    _start(project, "products")
+    project.declare(h.sources("shop_raw", logs=["products"]))
+    project.profile()
+    said = Declaration(model="stg_products", description="Ours.", grain=["_dex_key"])
+    with DexEngine.from_repo(project.root) as engine:
+        result = engine.plan("stage", scaffold=["products"], declarations=[said])
+    assert result.staging_recipes[0]["model"] == "stg_products"
+
+
+def test_only_a_column_added_or_dropped_is_kept_from_the_splice():
+    """A column that became nullable changes a test and no SQL."""
+
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _log_recipe_columns
+
+    sql = (
+        "select body from {{ dex_log_newest(log=source('a', 'b'), columns=['body']) }}"
+    )
+
+    def finding(code: str, column: str) -> DriftFinding:
+        return DriftFinding(
+            axis="schema", code=code, column=column, detail="", severity="low"
+        )
+
+    kept = [
+        finding("nullability_changed", "body"),
+        finding("column_added", "region"),
+        finding("column_dropped", "body"),
+    ]
+    assert _log_recipe_columns(sql, kept) == kept[1:]
+    assert _log_recipe_columns("select body from x", kept) == []
+
+
+def test_the_loads_relation_can_be_an_installed_packages_model(project: Project):
+    from exmergo_dex_core.dbt_project import load
+    from exmergo_dex_core.transform.raw_log_recipes import (
+        RawLogRecipeError,
+        _refuse_unknown_loads,
+        declared_logs,
+    )
+
+    loads = {**h.declaration("products")["loads"], "relation": "ref('package_runs')"}
+    project.declare(_changed("products", loads=loads))
+    [log] = declared_logs(load(project.dbt))
+    with pytest.raises(RawLogRecipeError):
+        _refuse_unknown_loads(log, log.raw_log, load(project.dbt), [])
+    (project.dbt / "target").mkdir()
+    node = {"resource_type": "model", "name": "package_runs", "package_name": "loader"}
+    (project.dbt / "target/manifest.json").write_text(
+        json.dumps({"nodes": {"model.loader.package_runs": node}, "sources": {}})
+    )
+    _refuse_unknown_loads(log, log.raw_log, load(project.dbt), [])
+
+
+# --- the macros alone ---
+
+
+def _rows(statement: str, *setup: str) -> list[tuple[Any, ...]]:
+    with duckdb.connect() as con:
+        for sql in setup:
+            con.execute(sql)
+        return con.execute(statement).fetchall()
+
+
+def test_a_delete_takes_the_version_one_earlier_row_had():
+    """`(2, 1)` and a late `(1, 100)` never make `(2, 100)`, so `(2, 2)` wins."""
+
+    rows = _macros("duckdb").dex_log_newest(
+        "log",
+        key=["id"],
+        order=["dex_settled_1", "dex_settled_2", "seen"],
+        columns=["id", "major", "minor", "op", "seen"],
+        settle={"version_major": "major", "version_minor": "minor"},
+        arrival=["seen"],
+        gone="op = 'delete'",
+    )
+    log = "create table log(id int, major int, minor int, op varchar, seen int)"
+    three = (
+        "insert into log values (1,2,1,'u',1), (1,1,100,'u',2), "
+        "(1,null,null,'delete',3)"
+    )
+    read = f"select op, version_major, version_minor from {rows} as r"  # noqa: S608
+    assert _rows(read, log, three) == [("delete", 2, 1)]
+    newer = "insert into log values (1,2,2,'u',4)"
+    assert _rows(read, log, three, newer) == [("u", 2, 2)]
+
+
+@pytest.mark.parametrize(
+    ("newer", "left"),
+    [
+        # It landed rows after the model read the ledger: the next run takes them.
+        ("insert into log values ('x', 'L2', 'upsert')", [("x", "L1")]),
+        ("insert into log values ('x', 'L2', 'delete')", []),
+        ("select 1", []),
+    ],
+)
+def test_the_clean_up_waits_for_a_load_the_model_has_not_taken(
+    newer: str, left: list[tuple[str, str]]
+):
+    drop = _macros("duckdb").dex_log_drop_superseded(
+        "held",
+        log="log",
+        load="run",
+        loads="runs",
+        load_id="id",
+        started_at="began",
+        window="part",
+        complete="done",
+        gone="op = 'delete'",
+    )
+    with duckdb.connect() as con:
+        for sql in (
+            "create table log(k varchar, run varchar, op varchar)",
+            "insert into log values ('x', 'L1', 'upsert')",
+            "create table runs(id varchar, began int, part varchar, done boolean)",
+            "insert into runs values ('L1', 1, 'w', true), ('L2', 2, 'w', true)",
+            "create table held as select 'x' k, 'L1' run, 'w' load_window",
+            newer,
+            drop,
+        ):
+            con.execute(sql)
+        assert con.execute("select k, run from held").fetchall() == left
 
 
 def test_motherduck_gets_the_models_duckdb_gets(project: Project):
@@ -650,6 +879,6 @@ def test_every_recipe_is_one_statement_on_every_dialect(dialect: str):
         sql = f"select * from {statement} as dex_log"  # noqa: S608
         assert len(sqlglot.parse(sql, dialect=dialect)) == 1, sql
     dropped = macros.dex_log_drop_superseded(
-        "held", **loads, window="part", complete="done"
+        "held", log="log", **loads, window="part", complete="done"
     )
     assert len(sqlglot.parse(dropped, dialect=dialect)) == 1

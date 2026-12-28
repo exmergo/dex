@@ -801,7 +801,8 @@ def _log_recipe_columns(sql: str, written: list[DriftFinding]) -> list[DriftFind
     return [
         finding
         for finding in written
-        if (str(finding.column).lower() in named) != (finding.code == "column_added")
+        if finding.code in ("column_added", "column_dropped")
+        and (str(finding.column).lower() in named) != (finding.code == "column_added")
     ]
 
 

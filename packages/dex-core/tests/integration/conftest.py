@@ -539,15 +539,14 @@ def assert_raw_log_recipes(
     schema: str,
     database: str,
     budget: float | None,
-) -> list[str]:
+) -> None:
     """Each staging recipe of a declared raw log (#2113) on one live warehouse, held
-    through three rounds of loads to the rows it owes on DuckDB. Returns the
-    relations it built, so a caller can drop them."""
+    through three rounds of loads to the rows it owes on DuckDB."""
 
     from transform.raw_log_harness import run_live
 
     _parity_threads(root, connector)
-    return run_live(
+    run_live(
         lambda argv: run_cli(argv, capsys),
         root,
         connector=connector,
@@ -578,7 +577,7 @@ def beside_parity(names):
 
     def parity(item) -> bool:
         name = item[-1] if isinstance(item, tuple) else item
-        return str(name).lower().startswith("dex_parity_")
+        return str(name).lower().startswith(("dex_parity_", "stg_dex_parity_"))
 
     return {item for item in names if not parity(item)}
 

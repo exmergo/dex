@@ -502,23 +502,26 @@ def test_the_raw_log_recipes_hold_their_rows_live(tmp_path: Path, capsys, dev_ds
         capsys,
     )
     assert_ok(rc, envelope)
-    names = assert_raw_log_recipes(
-        run_cli,
-        capsys,
-        tmp_path,
-        connector="postgres",
-        schema="dbt_dev",
-        database="dex_dogfood",
-        budget=300,
-    )
+    from transform.raw_log_harness import LIVE_RELATIONS
 
-    import psycopg
-    from psycopg import sql
+    try:
+        assert_raw_log_recipes(
+            run_cli,
+            capsys,
+            tmp_path,
+            connector="postgres",
+            schema="dbt_dev",
+            database="dex_dogfood",
+            budget=300,
+        )
+    finally:
+        import psycopg
+        from psycopg import sql
 
-    with psycopg.connect(dev_dsn, autocommit=True) as con:
-        for name in names:
-            con.execute(
-                sql.SQL("drop table if exists {} cascade").format(
-                    sql.Identifier("dbt_dev", name)
+        with psycopg.connect(dev_dsn, autocommit=True) as con:
+            for name in LIVE_RELATIONS:
+                con.execute(
+                    sql.SQL("drop table if exists {} cascade").format(
+                        sql.Identifier("dbt_dev", name)
+                    )
                 )
-            )
