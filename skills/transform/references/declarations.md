@@ -2273,6 +2273,98 @@ it, and a derived semantic definition lists it under `not_carried`.
 The statements are aggregate-only, priced with `(declared facts)`, and go through
 the same handshake and session ceiling. They return counts, never a row or a value.
 
+## A source table that is an append-only raw log
+
+Many raw tables are logs: every version of every record is a row, and nothing is
+updated. Reading one takes facts the table does not state, so state them on the
+source table, under `config.meta.dex.raw_log`, as an ordinary `schema_yml` edit:
+
+```yaml
+sources:
+  - name: shop_raw
+    tables:
+      - name: orders
+        config:
+          meta:
+            dex:
+              raw_log:
+                key: _dex_key
+                payload: _dex_payload
+                operation: _dex_op
+                order:
+                  - {payload_path: updated_at, type: timestamp}
+                  - _dex_observed_at
+                  - _dex_seq
+                load: _dex_run_id
+                loads:
+                  relation: source('shop_raw_ledger', 'runs')
+                  id: run_id
+                  match: {stream: shop.orders}
+                  started_at: started_at
+                  complete: {event: committed, complete: true}
+                  full: {refresh: full}
+                  window: slice
+                deletes: absent_from_full
+                freshness: {max_lag: 26h}
+```
+
+Every column name is an argument, so any loader's log can be declared. Only `key`,
+`order` and `deletes` are always required.
+
+| Field | States |
+|---|---|
+| `key` | the column that identifies a record, or a list of them |
+| `order` | which version of a record is newest, the strongest first, each greatest first: a column, or `{payload_path, type}` with `type` one of `timestamp`, `date`, `integer`, `number`, `string` |
+| `deletes` | what a reader may conclude from absence: see below |
+| `payload` | the column holding the record as JSON text |
+| `operation` | the column marking what a row did. A name alone means the value `delete` marks a deletion; `{column: op, delete: [D, removed]}` names other markers |
+| `load` | the column holding the id of the load that wrote the row; required with `loads` |
+| `loads` | the relation with one row per load, or per event of one |
+| `freshness.max_lag` | how old the latest complete load may be |
+
+| `deletes` | A key is gone when | Needs |
+|---|---|---|
+| `none` | never, as in an event log | |
+| `tombstone` | its newest row is a delete | `operation` |
+| `absent_from_full` | it was not seen since the latest complete full load started | `loads.full` |
+| `absent_from_slice` | its row is not in the latest complete load of its window | `loads.window` |
+
+In `loads`, `relation` is `source('<source>', '<table>')` or `ref('<model>')`, `id`
+holds the value `load` holds, and `started_at` is a date or timestamp. The rest are
+conditions, a column to the value or values it must hold, all of them together:
+
+- `match` picks out this log's loads. Where several logs share the relation, each one
+  has to state it. Write `match: {}` where every load writes this log.
+- `complete` says a load read all it set out to. A column name alone means that column
+  is true.
+- `full` says a load read everything; `full: true` where every load does.
+
+### What a plan refuses
+
+`transform plan` refuses a declaration it cannot read, naming the file, the table and
+the path of the key, with `data.reason_code`: `unknown_key`, `invalid_value`,
+`misplaced` (stated on a source, a column or a model), `loads_required`,
+`loads_required_for_freshness`, `load_required`, `full_required`, `window_required`,
+`operation_required`, `payload_required` or `loads_not_separated`. One already on disk
+stops nothing: `explore` reports it `unreadable` and `maintain verify` leaves it
+`unchecked`, each with the same code.
+
+### What reads it
+
+- `explore profile` and `explore map` with `--use-project` add a `raw_log` block with
+  the declaration and `latest_complete_load`: `found` with `age_seconds`, `none`, or
+  `unchecked` with a `reason_code`. A record key that repeats is no longer reported as
+  a broken key, and a missing key is not reported at all.
+- `maintain verify` holds it to the warehouse: see
+  [the raw log checks](../../maintain/references/axes.md#maintain-verify-selector-is-the-project-right-now).
+- `maintain semantic` reports a changed field as `declaration_changed` with
+  `data.layer: source`, and `maintain grain` holds no measured key of the log to
+  uniqueness.
+
+No report carries a literal from `match`, `complete`, `full` or `operation`: they are
+values of the data, so only their columns are named. The staging scaffold does not
+read the declaration: reduce the log to its newest versions in the staging model.
+
 ## Read back by `explore --use-project`
 
 `explore profile` and `explore map` with `--use-project` return each declared

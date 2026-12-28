@@ -66,6 +66,7 @@ from . import foreign_keys as fk_mod
 from . import metric_limits as limits_mod
 from . import package_relations as package_mod
 from . import provenance as provenance_mod
+from . import raw_logs as raw_logs_mod
 from . import selection as selection_mod
 from . import snapshot as snapshot_mod
 from . import stale_profiles as stale_mod
@@ -977,7 +978,7 @@ def _advance(
     unread = [
         what
         for what, wanted, layer in (
-            ("the dbt project", parts.models, transform),
+            ("the dbt project", parts.models | parts.sources, transform),
             ("the semantic layer", parts.definitions, semantic),
             ("the orchestration project", parts.files, orchestration),
         )
@@ -1172,6 +1173,7 @@ def _advanced_snapshot(
             ),
             transform,
             parts.models,
+            parts.sources,
         ),
         "semantic_layer": advance_mod.advance_definitions(
             previous.semantic_layer, semantic, parts.definitions
@@ -1290,6 +1292,7 @@ def _advanced_parts(
         for d in (getattr(semantic, attribute) if semantic is not None else ())
     }
     files = set(orchestration.definitions) if orchestration is not None else set()
+    sources = set(transform.source_declarations or ()) if transform else set()
 
     def part(kind: Any, name: str, held: bool, at: str) -> advance_mod.AdvancedPart:
         return advance_mod.AdvancedPart(
@@ -1311,6 +1314,7 @@ def _advanced_parts(
             part("orchestration_definition", n, n in files, at)
             for n in sorted(parts.files)
         ),
+        *(part("source", n, n in sources, at) for n in sorted(parts.sources)),
     ]
 
 
@@ -1631,15 +1635,20 @@ def cmd_grain(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
 
 
 def _combined_scan_handshake(
-    adapter, join_cost, facts_cost=None, fk_cost=None, limits_cost=None
+    adapter,
+    join_cost,
+    facts_cost=None,
+    fk_cost=None,
+    limits_cost=None,
+    raw_logs_cost=None,
 ):
-    """Five handshakes, ``(row_ask, join_ask, facts_ask, fk_ask, limits_ask)``,
-    sharing one
+    """Six handshakes, ``(row_ask, join_ask, facts_ask, fk_ask, limits_ask,
+    raw_logs_ask)``, sharing one
     cached decision for the paid scans `maintain verify` can run: row
     population's row counts, join contract's overlap probe (#228), the
     declared-fact checks (#496), a project format's declared foreign keys
-    (#1197), and the queries that compute a metric held to a limit
-    (#2055).
+    (#1197), the queries that compute a metric held to a limit
+    (#2055), and the counts that hold a declared raw log (#2112).
 
     ``VerifyResult.pending_offer`` holds exactly one offer. Without this,
     whichever axis asked last would silently discard the others' price the
@@ -1655,11 +1664,11 @@ def _combined_scan_handshake(
     axis again double-counted it (#228's own review).
 
     `verify()` calls the axes in this order: row population, join contract,
-    declared facts, foreign keys, metric limits. Whichever asks first prices
+    declared facts, foreign keys, metric limits, raw logs. Whichever asks first prices
     every axis after it lazily (``join_cost``, ``facts_cost``, ``fk_cost``,
-    ``limits_cost``: zero-argument callables) and caches the combined decision,
-    which every later ask reads rather than asking again. An axis before it
-    never asked at all, which only happens when it had nothing to scan -- a
+    ``limits_cost``, ``raw_logs_cost``: zero-argument callables) and caches the
+    combined decision, which every later ask reads rather than asking again. An axis
+    before it never asked at all, which only happens when it had nothing to scan -- a
     real, legitimate zero contribution, not a number this needs to compute a
     second time.
     """
@@ -1670,6 +1679,7 @@ def _combined_scan_handshake(
         "declared_facts",
         fk_mod.CLASS,
         limits_mod.CLASS,
+        raw_logs_mod.AXIS,
     )
     keys = {
         "row_population": "(row counts)",
@@ -1677,6 +1687,7 @@ def _combined_scan_handshake(
         "declared_facts": "(declared facts)",
         fk_mod.CLASS: "(foreign key probes)",
         limits_mod.CLASS: "(metric limits)",
+        raw_logs_mod.AXIS: "(raw logs)",
     }
 
     def nothing() -> tuple[float, int]:
@@ -1687,6 +1698,7 @@ def _combined_scan_handshake(
         "declared_facts": facts_cost if facts_cost is not None else nothing,
         fk_mod.CLASS: fk_cost if fk_cost is not None else nothing,
         limits_mod.CLASS: limits_cost if limits_cost is not None else nothing,
+        raw_logs_mod.AXIS: raw_logs_cost if raw_logs_cost is not None else nothing,
     }
     cache: dict[str, object] = {}
 
@@ -1745,6 +1757,17 @@ def _combined_scan_handshake(
                 final = "the free findings"
                 bought = f"{limit_count} metric limit(s)"
                 judged = "a metric outside its declared limit"
+        if log_count := numbers.get(raw_logs_mod.AXIS, (0.0, 0))[1]:
+            others = (row_count, join_count, facts_count, fk_count, limit_count)
+            bought = (
+                f"{bought}, and {log_count} raw log count(s)"
+                if any(others)
+                else f"{log_count} raw log count(s)"
+            )
+            broken = "a raw log with a missing key or no recent complete load"
+            judged = f"{judged}, and {broken}" if any(others) else broken
+            if not any(others):
+                final = "the free findings"
         offer = command_args.confirmation_request(
             "maintain verify",
             adapter,
@@ -1776,6 +1799,7 @@ def _combined_scan_handshake(
         asker("declared_facts"),
         asker(fk_mod.CLASS),
         asker(limits_mod.CLASS),
+        asker(raw_logs_mod.AXIS),
     )
 
 
@@ -1839,6 +1863,7 @@ SELECTABLE_CLASSES = frozenset(
         "join_contract",
         "grain",
         *facts_mod.CLASSES,
+        *raw_logs_mod.CLASSES,
     }
 )
 
@@ -1875,7 +1900,10 @@ def verify(
     whose keys find almost nothing on the other side, or fewer but still
     materially many. Declared facts (#496) hold each declaration's unit,
     additivity and population to the built relation
-    (:mod:`~.declared_facts`). A project format with no dbt artifacts also has
+    (:mod:`~.declared_facts`). Raw logs (#2112) hold each source table declared
+    as an append-only log to its relations and to the limit on its latest
+    complete load (:mod:`~.raw_logs`); a scope names one as ``source.table``, or
+    by a model that reads it. A project format with no dbt artifacts also has
     each declared foreign key measured against its parent (#1197,
     :mod:`~.foreign_keys`), since it has no `relationships` test result for
     build status to read.
@@ -2009,6 +2037,7 @@ def verify(
                 "grain": reason,
                 "join_contract": reason,
                 **dict.fromkeys(facts_mod.CLASSES, reason),
+                **dict.fromkeys(raw_logs_mod.CLASSES, reason),
                 "compile": reason,
                 **dict.fromkeys(orchestration_contract.CLASSES, reason),
             },
@@ -2046,6 +2075,7 @@ def verify(
             "column_contract",
             "join_contract",
             *facts_mod.CLASSES,
+            *raw_logs_mod.CLASSES,
         ):
             suppressed[finding_class] = artifact_reason
         seam_checks = (
@@ -2078,6 +2108,7 @@ def verify(
                     "grain": reason,
                     "join_contract": reason,
                     **dict.fromkeys(facts_mod.CLASSES, reason),
+                    **dict.fromkeys(raw_logs_mod.CLASSES, reason),
                     **dict.fromkeys(orchestration_contract.CLASSES, reason),
                 },
                 warnings=[
@@ -2127,6 +2158,8 @@ def verify(
     grain_coverage: list[dict] | None = None
     foreign_key_coverage: list[dict] | None = None
     fk_offer: ConfirmationRequest | None = None
+    declared_logs: list[dict] | None = None
+    raw_log_labels: set[str] = set()
     unreachable: str | None = None
     if not definitions.present:
         reason = "the project format returned no readable project declarations"
@@ -2139,6 +2172,7 @@ def verify(
             suppressed["column_contract"] = reason
             suppressed["join_contract"] = reason
             suppressed.update(dict.fromkeys(facts_mod.CLASSES, reason))
+            suppressed.update(dict.fromkeys(raw_logs_mod.CLASSES, reason))
     else:
         model_relations = dict(definitions.model_relations)
         if limits is not None:
@@ -2188,7 +2222,10 @@ def verify(
                 suppressed["column_contract"] = f"warehouse unreachable: {exc}"
                 suppressed["join_contract"] = f"warehouse unreachable: {exc}"
                 suppressed.update(
-                    dict.fromkeys(facts_mod.CLASSES, f"warehouse unreachable: {exc}")
+                    dict.fromkeys(
+                        (*facts_mod.CLASSES, *raw_logs_mod.CLASSES),
+                        f"warehouse unreachable: {exc}",
+                    )
                 )
         else:
             cost = command_args.preflight_cost(adapter)
@@ -2327,7 +2364,7 @@ def verify(
                 else:
                     # The only paid axis such a format runs, asked through the
                     # same combined handshake as the rest so one offer names it.
-                    fk_ask, limits_ask = _combined_scan_handshake(
+                    fk_ask, limits_ask, _logs_ask = _combined_scan_handshake(
                         adapter,
                         lambda: (0.0, 0),
                         fk_cost=lambda: fk_mod.cost(adapter, fk_plan),
@@ -2384,6 +2421,19 @@ def verify(
                     tested_grain=True,
                     pii_overrides=pii_override_paths(engine.config.pii_overrides),
                 )
+                declared, read_by = raw_logs_mod.judged_logs(
+                    project_dir, definitions.raw_logs
+                )
+                logs = raw_logs_mod.RawLogCheck(
+                    declared,
+                    read_by,
+                    scope=wanted,
+                    # A caller holding one claim per check names the log itself, so
+                    # a model's claims never price the logs it happens to read.
+                    by_reader=classes is None,
+                    classes=raw_logs_mod.CLASSES if classes is None else classes,
+                )
+                logs.prepare(adapter, [o.identifier for o in live])
                 asks = _combined_scan_handshake(
                     adapter,
                     (
@@ -2399,8 +2449,9 @@ def verify(
                     else (lambda: (0.0, 0)),
                     lambda: facts_mod.cost(adapter, prepared),
                     limits_cost=(lambda: limits.cost(adapter)) if limits else None,
+                    raw_logs_cost=logs.cost,
                 )
-                row_ask, join_ask, facts_ask, _fk_ask, limits_ask = asks
+                row_ask, join_ask, facts_ask, _fk_ask, limits_ask, logs_ask = asks
                 if decline_paid and engine.paradigm not in (
                     None,
                     env.Paradigm.FREE_LOCAL,
@@ -2408,7 +2459,7 @@ def verify(
                     # An offer nobody takes: every count that would be paid
                     # for is deferred, and only the free ones are read. A
                     # connector that bills nothing has nothing to decline.
-                    row_ask = join_ask = facts_ask = _declined
+                    row_ask = join_ask = facts_ask = logs_ask = _declined
                 if selected("row_population"):
                     row_findings, row_warnings, row_notes, row_reason, offer = (
                         _row_population(
@@ -2470,6 +2521,15 @@ def verify(
                 grain_coverage.extend(facts.grain_coverage)
                 if limits is not None:
                     limits.run(adapter, limits_ask)
+                held = logs.run(
+                    adapter,
+                    logs_ask,
+                    timeout_seconds=engine.config.query.timeout_seconds,
+                )
+                findings.extend(held.findings)
+                warnings.extend(held.warnings)
+                suppressed.update(held.suppressed)
+                declared_logs, raw_log_labels = held.records, logs.labels
                 # Every grain is judged by now, so a fan-out on a model whose
                 # declared grain held is ranked as the expansion it is (#841).
                 findings = verify_mod.damp_fanout(
@@ -2486,11 +2546,13 @@ def verify(
                     )
                 # Every axis asks through the same shared cache, so a non-None
                 # offer from any names them all; take whichever answered.
-                offer = offer or join_offer or facts.offer
+                offer = offer or join_offer or facts.offer or held.offer
             offer = offer or fk_offer
 
     if wanted:
-        findings = [f for f in findings if (f.identifier or "").lower() in wanted]
+        # A log is in scope by a model that reads it, and is named by its source.
+        named = wanted | raw_log_labels
+        findings = [f for f in findings if (f.identifier or "").lower() in named]
 
     if wanted and join_coverage is not None:
         join_coverage = [r for r in join_coverage if r["model"].lower() in wanted]
@@ -2541,6 +2603,7 @@ def verify(
         temporal_contracts=temporal_contracts,
         freshness=freshness,
         not_future=not_future,
+        declared_logs=declared_logs,
         grain_coverage=grain_coverage,
         foreign_key_coverage=foreign_key_coverage,
         model_relations=found.get("resolved", {}),
@@ -5425,18 +5488,30 @@ def _transform_declaration_status(
             return status, []
         status["baseline_declared_models"] = len(baseline.declarations or {})
         status["declared_models"] = len(current_transform.declarations or {})
+        notes: list[str] = []
+        if current_transform.source_declarations and not (
+            drift_mod.source_declarations_comparable(current_transform, snap)
+        ):
+            status["unchecked_sources"] = sorted(current_transform.source_declarations)
+            notes.append(
+                "declaration drift was not checked for the declared raw log(s) "
+                + ", ".join(sorted(current_transform.source_declarations))
+                + ": the baseline was pinned before they were read; re-run `maintain "
+                "snapshot --project-only` to baseline them"
+            )
         rekeyed = drift_mod.rekeyed_versioned_declarations(current_transform, snap)
         if not rekeyed:
-            return status, []
+            return status, notes
         status["unchecked_models"] = rekeyed
         status["unchecked_reason"] = "baseline_predates_versions"
         return status, [
+            *notes,
             "declaration drift was not checked for "
             + ", ".join(rekeyed)
             + ": the baseline keyed each versioned model's declaration by its "
             "bare name, and declarations are now read per version "
             "(`<model>.v<N>`); re-run `maintain snapshot --project-only` to "
-            "baseline them per version"
+            "baseline them per version",
         ]
     status["reason"] = reason
     if baseline is None and current_transform is None:

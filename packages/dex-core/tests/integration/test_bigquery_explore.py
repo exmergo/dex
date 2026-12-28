@@ -606,3 +606,113 @@ def test_shape_answers_every_shared_case(
     # A native JSON column takes the other half of the statement: nothing to parse.
     native = next(c for c in SHAPE_CASES if c.name == "map-inside-a-map")
     assert_shape_case(native, shape(native, "document"))
+
+
+def test_a_declared_raw_log_is_judged_by_its_own_loads(
+    tmp_path: Path, bq_project: str, bq_scratch_dataset: str
+):
+    """The unit suite's fake never runs SQL, so the loads statement, its literals and
+    its clock are only proven here, with what the call billed read back."""
+
+    from google.cloud import bigquery
+
+    from exmergo_dex_core.config import BigQueryTarget, Budget, DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.storage import FilesystemStore
+    from exmergo_dex_core.verify_claims import Cadence, raw_log_claims
+
+    prefix = "dex_it_raw_log"
+    dataset = f"{bq_project}.{bq_scratch_dataset}"
+
+    def source(table: str, declared: dict | None = None) -> dict:
+        relation = f"`{bq_project}`.`{bq_scratch_dataset}`.`{prefix}_{table}`"
+        return {
+            "source_name": "raw",
+            "name": table,
+            "package_name": "shop",
+            "resource_type": "source",
+            "relation_name": relation,
+            "meta": {"dex": {"raw_log": declared}} if declared else {},
+        }
+
+    def declared(stream: str) -> dict:
+        return {
+            "key": "record_key",
+            "order": ["seen_at"],
+            "load": "run_id",
+            "loads": {
+                "relation": "source('raw', 'runs')",
+                "id": "run_id",
+                "match": {"stream": [stream, "it's \\ odd"]},
+                "started_at": "started_at",
+                "complete": {"event": "committed", "complete": True},
+            },
+            "deletes": "none",
+            "freshness": {"max_lag": "26h"},
+        }
+
+    manifest = {
+        "metadata": {"project_name": "shop"},
+        "nodes": {},
+        "sources": {
+            "source.shop.raw.orders": source("orders", declared("orders")),
+            "source.shop.raw.items": source("items", declared("items")),
+            "source.shop.raw.runs": source("runs"),
+        },
+    }
+    (tmp_path / "target").mkdir()
+    (tmp_path / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+    (tmp_path / "target" / "manifest.json").write_text(json.dumps(manifest))
+    client = bigquery.Client(project=bq_project)
+    try:
+        for name, body in {
+            "orders": "SELECT 'k' AS record_key, CURRENT_TIMESTAMP() AS seen_at, "
+            "'r' AS run_id FROM UNNEST([1, 2])",
+            "items": "SELECT CAST(NULL AS STRING) AS record_key, "
+            "CURRENT_TIMESTAMP() AS seen_at, 'r' AS run_id",
+            "runs": "SELECT * FROM UNNEST(ARRAY<STRUCT<run_id STRING, stream STRING, "
+            "event STRING, started_at TIMESTAMP, complete BOOL>>["
+            "('r1', 'orders', 'committed', TIMESTAMP_SUB(CURRENT_TIMESTAMP(), "
+            "INTERVAL 25 HOUR), TRUE), "
+            "('r2', 'items', 'committed', TIMESTAMP_SUB(CURRENT_TIMESTAMP(), "
+            "INTERVAL 27 HOUR), TRUE), "
+            "('r3', 'items', 'failed', CURRENT_TIMESTAMP(), NULL)])",
+        }.items():
+            client.query(
+                f"CREATE OR REPLACE TABLE `{dataset}.{prefix}_{name}` AS {body}"
+            ).result()
+        engine = DexEngine(
+            connector="bigquery",
+            repo_root=str(tmp_path),
+            config=DexConfig(
+                connector="bigquery",
+                bigquery=BigQueryTarget(project=bq_project, datasets=[dataset]),
+                budget=Budget(ceiling=MAX_BYTES, session_ceiling_declined=True),
+            ),
+            store=FilesystemStore(tmp_path),
+            confirmed=True,
+            result_mode="values_free",
+        )
+        entries = {
+            (entry.model, entry.kind.value): entry
+            for entry in engine.verify_codes(
+                raw_log_claims(manifest), cadence=Cadence.SCHEDULED
+            )
+        }
+        spend = engine.settled_spend()
+    finally:
+        for name in ("orders", "items", "runs"):
+            client.delete_table(f"{dataset}.{prefix}_{name}", not_found_ok=True)
+        client.close()
+
+    assert {
+        key: (entry.status.value, entry.reason) for key, entry in entries.items()
+    } == {
+        ("raw.orders", "raw_log"): ("passed", None),
+        ("raw.orders", "load_freshness"): ("passed", None),
+        ("raw.items", "raw_log"): ("failed", None),
+        ("raw.items", "load_freshness"): ("failed", None),
+    }
+    [stale] = entries["raw.items", "load_freshness"].findings
+    assert (stale.code, stale.reason) == ("raw_log_load_stale", "older_than_limit")
+    assert spend is not None and spend["bytes_billed"] > 0

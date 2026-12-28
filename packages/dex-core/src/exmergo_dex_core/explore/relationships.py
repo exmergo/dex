@@ -515,6 +515,12 @@ def fk_candidate_count(datasets: list[Dataset]) -> int:
     return sum(1 for d in datasets for c in d.columns if fk_stem(c.name) is not None)
 
 
+#: How the note on a relation with no key begins.
+NO_KEY_NOTE = "no candidate key detected; grain unknown"
+#: What the note on a table's own key that repeats says after its name.
+NOT_UNIQUE_NOTE = " is not unique: "
+
+
 def data_quality_notes(dataset: Dataset) -> list[str]:
     """The interpretation an analyst would write from the aggregates already
     gathered: broken grain on the table's own key, and an unknown grain.
@@ -572,13 +578,13 @@ def _not_unique_note(col: ColumnProfile, row_count: int) -> str:
     distinct_marker = "" if col.distinct_count_exact else "~"
     if shortfall is None:
         return (
-            f"{col.name} is not unique: {distinct_marker}{col.distinct_count} "
+            f"{col.name}{NOT_UNIQUE_NOTE}{distinct_marker}{col.distinct_count} "
             f"distinct over {row_count} rows; joins on it will fan out"
         )
     surplus, fraction, exact = shortfall
     marker = "" if (exact and col.distinct_count_exact) else "~"
     return (
-        f"{col.name} is not unique: {distinct_marker}{col.distinct_count} distinct "
+        f"{col.name}{NOT_UNIQUE_NOTE}{distinct_marker}{col.distinct_count} distinct "
         f"over {row_count} rows ({marker}{surplus} rows would have to be removed "
         f"for it to be unique, so it is unique for "
         f"{marker}{format_uniqueness_fraction(fraction)} of rows); joins on it "
@@ -612,7 +618,7 @@ def _grain_unknown_note(dataset: Dataset, counted: set[str]) -> str:
     finding and belong in one sentence.
     """
 
-    bare = "no candidate key detected; grain unknown"
+    bare = NO_KEY_NOTE
     suppressed = [e for e in dataset.key_evidence if e.status == "suppressed"]
     probe = (
         "; the composite-key probe found combinations that were unique and "

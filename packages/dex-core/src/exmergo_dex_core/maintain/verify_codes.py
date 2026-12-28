@@ -114,6 +114,9 @@ COUNTS = frozenset(
         "stale",
         # not in the future
         "future_rows",
+        # raw logs
+        "loads",
+        "complete_loads",
         # temporal contracts
         "compared",
         "mismatched_entities",
@@ -160,6 +163,9 @@ CODE_KINDS: Mapping[str, ClaimKind] = {
     "freshness_exceeded": ClaimKind.FRESHNESS,
     "deadline_missed": ClaimKind.DEADLINE,
     "future_values": ClaimKind.NOT_FUTURE,
+    "raw_log_column_missing": ClaimKind.RAW_LOG,
+    "raw_log_key_null": ClaimKind.RAW_LOG,
+    "raw_log_load_stale": ClaimKind.LOAD_FRESHNESS,
     "temporal_transition_count_mismatch": ClaimKind.HISTORY,
     "temporal_latest_transition_mismatch": ClaimKind.HISTORY,
     "temporal_first_attainment_mismatch": ClaimKind.HISTORY,
@@ -377,7 +383,11 @@ def verify_codes(
     finally:
         engine.budget = held_budget
         try:
+            # Kept past the close, so a caller that bounds its own spend reads what
+            # this call billed from `engine.settled_spend()` (#2112).
+            spend = engine.settled_spend()
             engine.close()
+            engine._last_spend = spend
         except Exception as exc:
             _LOG.warning(
                 "verify_codes: settling the checks' spend failed (%s); the "
@@ -386,7 +396,10 @@ def verify_codes(
             )
     if failure is not None or result is None:
         return all_unchecked(failure or "unexpected_error")
-    evidence["relations"] = {m.lower(): r for m, r in result.model_relations.items()}
+    evidence["relations"] = {
+        **{m.lower(): r for m, r in result.model_relations.items()},
+        **{r["log"].lower(): r["relation"] for r in result.declared_logs or ()},
+    }
     current = evidence.get("claims")
     entries = [
         _entry(claim, CheckStatus.UNCHECKED, "claim_changed", (), common)
@@ -586,6 +599,12 @@ def _measured(
             if str(r.get("model") or "").lower() == model
         ]
         return _from_records(records)
+    if kind in (ClaimKind.RAW_LOG, ClaimKind.LOAD_FRESHNESS):
+        return _from_records(
+            r[kind.value]
+            for r in result.declared_logs or ()
+            if r["log"].lower() == model and kind.value in r
+        )
     if kind is ClaimKind.NOT_FUTURE:
         records = [
             r
@@ -610,7 +629,7 @@ def _current_claims(engine: DexEngine) -> set[str] | None:
     """The claim ids the judged manifest states, or ``None`` where it cannot
     be read."""
 
-    from ..verify_claims import verify_claims
+    from ..verify_claims import raw_log_claims, verify_claims
     from .verify import _manifest_document
 
     try:
@@ -619,7 +638,9 @@ def _current_claims(engine: DexEngine) -> set[str] | None:
         return None
     if document is None:
         return None
-    return {claim.claim for claim in verify_claims(document)}
+    return {
+        claim.claim for claim in (*verify_claims(document), *raw_log_claims(document))
+    }
 
 
 def _compiled_models(engine: DexEngine) -> set[str] | None:

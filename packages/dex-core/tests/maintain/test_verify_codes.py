@@ -1052,3 +1052,51 @@ def test_incompatible_live_type_does_not_pass(tmp_path):
     root, warehouse = _project(tmp_path, manifest)
     found = _run(root, warehouse, manifest, Cadence.SCHEDULED)
     assert found[("range", "share")].status is vc.CheckStatus.UNCHECKED
+
+
+# --- a source declared as a raw log (#2112) ------------------------------------------
+
+
+def test_a_logs_staleness_runs_alone_and_the_caller_reads_what_it_billed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from exmergo_dex_core.verify_claims import raw_log_claims
+
+    engine, root = _bq_engine(tmp_path, monkeypatch, ceiling=float(500 * MB))
+    declared = {
+        "key": "item_id",
+        "order": ["loaded_at"],
+        "load": "carrier",
+        "loads": {
+            "relation": "source('marts', 'fct_items')",
+            "id": "item_id",
+            "started_at": "loaded_at",
+            "complete": {"carrier": SENTINEL},
+        },
+        "deletes": "none",
+        "freshness": {"max_lag": "26h"},
+    }
+    manifest = _bq_manifest()
+    manifest["sources"] = {
+        f"source.{PROJECT}.{schema}.{table}": {
+            "source_name": schema,
+            "name": table,
+            "package_name": PROJECT,
+            "resource_type": "source",
+            "relation_name": f"`test-proj`.`{schema}`.`{table}`",
+            "meta": {"dex": {"raw_log": declared}} if schema == "raw" else {},
+        }
+        for schema, table in (("raw", "items"), ("marts", "fct_items"))
+    }
+    (root / "target" / "manifest.json").write_text(json.dumps(manifest))
+    [_contract, fresh] = raw_log_claims(manifest)
+
+    [entry] = engine.verify_codes([fresh], cadence=Cadence.SCHEDULED)
+
+    # The fake answers no `dex_complete_0`, so it reads as no complete load.
+    assert entry.status is vc.CheckStatus.FAILED, entry
+    assert [f.reason for f in entry.findings] == ["no_complete_load"]
+    assert SENTINEL not in json.dumps(entry.metadata())
+    [settled] = _settlements(root)
+    spend = engine.settled_spend()
+    assert spend is not None and spend["bytes_billed"] == settled["billed_bytes"] > 0

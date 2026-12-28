@@ -660,6 +660,7 @@ def plan(
         from . import declarations as declarations_mod
 
         declarations_mod.refuse_package_documented_entries(view, edits)
+        _refuse_unseparated_raw_logs(view, edits)
         # Native model versions (#859): what dbt would build wrong or drop
         # silently is refused here, before the parse, since dbt only warns
         # about a version with no file. What survives is confirmed against the
@@ -1235,6 +1236,36 @@ def _keep_one_entry(
                 "entry with a `declarations` payload or a `schema_yml` edit"
             )
     return kept, notes
+
+
+def _refuse_unseparated_raw_logs(view: Any, edits: list[PlanEdit]) -> None:
+    """Refuse a plan that leaves two raw logs sharing a loads relation with no
+    say on whose load is whose (#2112). Judged over the project as the plan
+    leaves it, and only where the plan writes a file that declares one, so a
+    plan elsewhere is not refused for a conflict it did not make."""
+
+    import yaml
+
+    from ..raw_log import FIELD, check_separation, document_raw_logs
+    from . import declarations as declarations_mod
+
+    if not any(
+        edit.kind is EditKind.SCHEMA_YML and FIELD in (edit.new_content or "")
+        for edit in edits
+    ):
+        return
+    logs: dict[str, Any] = {}
+    for path, content in sorted(
+        declarations_mod.post_change_files(view, edits).items()
+    ):
+        if not path.endswith((".yml", ".yaml")) or FIELD not in content:
+            continue
+        with contextlib.suppress(yaml.YAMLError):
+            for log, _source, _table in document_raw_logs(
+                yaml.safe_load(content), path
+            ):
+                logs.setdefault(log.label, log)
+    check_separation(logs.values())
 
 
 def _refuse_repo_rooted_paths(

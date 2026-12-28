@@ -30,6 +30,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from .raw_log import DeclaredRawLog
+
 __all__ = [
     "DeclaredColumnMeaning",
     "DeclaredCompositeKey",
@@ -415,6 +417,9 @@ class ProjectDefinitions(BaseModel):
     primary_entities: dict[str, str] = Field(default_factory=dict)
     declared_grains: dict[str, list[str]] = Field(default_factory=dict)
     model_declarations: dict[str, ModelDeclaration] = Field(default_factory=dict)
+    #: The source tables declared as append-only raw logs (#2112), one that could
+    #: not be read included, with why. Empty for a format that has no sources.
+    raw_logs: list[DeclaredRawLog] = Field(default_factory=list)
     #: What a native layer's ``dex`` metadata held that could not be read (#977).
     declaration_notes: list[str] = Field(default_factory=list)
     metric_models: list[str] = Field(default_factory=list)

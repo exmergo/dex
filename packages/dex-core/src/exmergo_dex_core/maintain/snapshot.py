@@ -52,6 +52,8 @@ from ..dbt_project import (
 from ..guards.pii_meta import entry_meta
 from ..metric_annotations import AnnotatedMetric, AnnotationKind, native_annotations
 from ..model_versions import entry_variants, version_map
+from ..raw_log import FIELD as RAW_LOG_FIELD
+from ..raw_log import document_raw_logs
 from ..values_free import COLUMN_VALUE_FIELDS, withheld_type
 from .provenance import ConfigurationStamp, Revision
 
@@ -308,6 +310,10 @@ class TransformLayer(BaseModel):
     model_sources: dict[str, list[str]] = Field(default_factory=dict)
     model_refs: dict[str, list[str]] = Field(default_factory=dict)
     declarations: dict[str, DeclarationFingerprint] | None = None
+    #: Each source table's raw log declaration (#2112), by ``source.table``, one
+    #: hash per field of it. Apart from ``declarations``, which models key. ``None``
+    #: on a baseline pinned before it was read.
+    source_declarations: dict[str, DeclarationFingerprint] | None = None
     #: Each native dbt model version the project declares, by label
     #: (``dim_teams.v2``), which is how ``declarations`` keys a versioned model
     #: (#895). ``None`` on a baseline pinned before versions were read, whose
@@ -849,6 +855,7 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
         model_sources=model_sources,
         model_refs=model_refs,
         declarations=declaration_fingerprints(documents),
+        source_declarations=source_declaration_fingerprints(documents),
         versions=sorted(
             label
             for model in version_map(
@@ -900,6 +907,32 @@ def declaration_fingerprints(
                 out[name] = DeclarationFingerprint(
                     path=path, fields=fields, columns=columns
                 )
+    return out
+
+
+def source_declaration_fingerprints(
+    documents: list[tuple[dict[str, Any], str]],
+) -> dict[str, DeclarationFingerprint]:
+    """Each source table's raw log declaration (#2112), one hash per field.
+
+    Over the declaration as read, so two spellings of one statement (``26h`` and
+    ``1560m``, a value and a list of one) are not a change. One that cannot be
+    read is hashed as it stands, under the block's own name."""
+
+    out: dict[str, DeclarationFingerprint] = {}
+    for parsed, path in sorted(documents, key=lambda document: document[1]):
+        for log, _source, table in document_raw_logs(parsed, path):
+            if log.label in out:
+                continue
+            if log.raw_log is not None:
+                fields = {
+                    f"{RAW_LOG_FIELD}.{name}": _field_hash(value)
+                    for name, value in log.raw_log.canonical().items()
+                }
+            else:
+                stated = _dex_fields(entry_meta(table)).get(RAW_LOG_FIELD)
+                fields = {RAW_LOG_FIELD: _field_hash(_canonical(RAW_LOG_FIELD, stated))}
+            out[log.label] = DeclarationFingerprint(path=path, fields=fields)
     return out
 
 

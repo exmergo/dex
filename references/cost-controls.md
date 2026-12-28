@@ -164,6 +164,15 @@ and with no paths, because what was read is not yet the column's shape. Nothing 
 cached, so the re-run reads from the start. Maps whose keys read as identifiers need no
 further read.
 
+## Pricing a raw log's loads
+
+A source declared a raw log can name the relation that records its loads. Reading it is
+one small aggregate, shared by every log that names the same relation. `explore profile`
+and `explore map` with `--use-project` fold it into the ask they already make. Where
+every profile is cached and they would ask nothing, they answer for free, mark the load
+`not_confirmed` and offer the read under `data.offer`. `maintain verify` prices it with
+its other counts; `maintain verify <source>.<table>` prices that log alone.
+
 ## The spend ledger
 
 `.dex/spend.jsonl` is one JSON object per line, appended and never rewritten.

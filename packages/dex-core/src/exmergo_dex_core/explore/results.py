@@ -162,6 +162,8 @@ def _profile_dataset_payload(
             dataset.declaration,
             None if show_all_columns else MAX_DECLARED_COLUMNS,
         ).model_dump(mode="json")
+    if dataset.raw_log is not None:
+        payload["raw_log"] = dataset.raw_log
     payload["suppressed_fields"] = suppressed
     if withheld:
         # Ahead of `columns`, for the reason `suppressed_fields` is: a truncated
@@ -380,7 +382,11 @@ class MapResult(Result):
             "objects": [
                 o.model_dump(
                     mode="json",
-                    exclude={"declaration"} if o.declaration is None else None,
+                    exclude={
+                        name
+                        for name in ("declaration", "raw_log")
+                        if getattr(o, name) is None
+                    },
                 )
                 for o in self.objects
             ],
