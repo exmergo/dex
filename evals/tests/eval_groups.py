@@ -16,10 +16,12 @@ in a test name matches that test and its parameters, never a longer name it
 happens to begin. The longest matching prefix decides, and the catch-all takes
 every test no prefix names, so a new eval always lands somewhere and runs.
 
-Rebalance by moving prefixes when one job becomes the long pole. A job is held
-to five minutes, so each group is cut to at most about three minutes of tests.
-The figures beside the groups below are seconds of test time on CI from the
-2026-11-09 run (1,300s in total), measured with ``--junitxml``.
+Rebalance by moving prefixes when one job becomes the long pole. The target for a
+job is five minutes, so each group is cut to at most about three minutes of tests.
+CI does not check the target: ``timeout-minutes`` in ci.yml is well over it, and is
+there to stop a job that hangs. The figures beside the groups below are seconds of
+test time on CI from the 2026-11-09 run (1,300s in total), measured with
+``--junitxml``.
 """
 
 from __future__ import annotations
