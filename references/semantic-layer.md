@@ -283,9 +283,10 @@ A layer with no metrics has none to resolve to, and it is the layer an author
 searches before writing the first one. There a search returns the measures and
 dimensions that matched with the semantic models that declare them, and a matched
 semantic model or entity brings everything its models declare. A note says that
-nothing that matched is queryable until a metric reads it. Once the layer has a
-metric, a term matching only an element no metric reads returns an empty catalog;
-list without `--search` to find it.
+the read returned no metrics and, where the backend cannot query without one,
+that querying the elements needs a metric. Once the layer has a metric, a term
+matching only an element no metric reads returns an empty catalog; list without
+`--search` to find it.
 
 **The union across terms, not the intersection**, which is the opposite of
 `--for-dimension`. Two terms are two searches, and a caller writing `--search

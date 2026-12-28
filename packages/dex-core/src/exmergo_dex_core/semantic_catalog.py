@@ -572,8 +572,9 @@ class SemanticCatalogView:
         are declared in.
 
         A matched measure or dimension brings its model and not that model's other
-        elements, for the reason a measure does not widen in :meth:`matching`. An
-        entity keeps all of its declarations, as in :meth:`narrowed_to`.
+        elements, entities included, for the reason a measure does not widen in
+        :meth:`matching`. An entity that is kept keeps all of its declarations, as
+        in :meth:`narrowed_to`.
         """
 
         def kept(element: MeasureInfo | DimensionInfo) -> bool:
@@ -592,7 +593,7 @@ class SemanticCatalogView:
             entities=[
                 e
                 for e in self.entities
-                if any(r.semantic_model in named for r in e.roles)
+                if any(r.semantic_model in models for r in e.roles)
             ],
         )
 

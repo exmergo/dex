@@ -311,8 +311,21 @@ def test_a_layer_with_no_metrics_answers_with_what_matched(
 
     kinds = ("semantic_models", "measures", "dimensions", "metrics")
     assert _names(payload, *kinds) == [models, measures, dimensions, set()]
-    assert any("nothing that matched is queryable" in n for n in payload["notes"])
+    assert bool(payload["entities"]) == (term == "sessions_sm")
+    assert any("querying them needs a metric" in n for n in payload["notes"])
     assert not any("this catalog is empty" in n for n in payload["notes"])
+
+
+@pytest.mark.usefixtures("without_metrics")
+def test_a_backend_that_queries_without_a_metric_is_not_told_it_needs_one(
+    backend, listed, monkeypatch
+):
+    monkeypatch.setattr(backend, "metricless_queries", True, raising=False)
+
+    notes = listed(search=["channel"]).data["notes"]
+
+    assert any("this read returned no metrics" in note for note in notes)
+    assert not any("needs a metric" in note for note in notes)
 
 
 @pytest.mark.usefixtures("without_metrics")
@@ -321,7 +334,10 @@ def test_an_entity_search_with_no_metrics_reaches_every_model_declaring_it(liste
 
     payload = listed(search=["keyed on user_id"]).data
 
-    assert _names(payload, "semantic_models") == [{"users_sm", "sessions_sm"}]
+    assert _names(payload, "semantic_models", "entities") == [
+        {"users_sm", "sessions_sm"},
+        {"user", "session"},
+    ]
 
 
 @pytest.mark.usefixtures("without_metrics")

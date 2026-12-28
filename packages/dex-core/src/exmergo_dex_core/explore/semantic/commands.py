@@ -191,10 +191,13 @@ def semantic_list(
         if not total and (
             catalog.semantic_models or catalog.measures or catalog.dimensions
         ):
+            # "This read", because a role that cannot see the metrics gets the same
+            # empty list as a layer that has none.
+            needs_metric = not getattr(backend, "metricless_queries", False)
             notes.append(
-                "this catalog has no metrics, so these are the elements that "
-                f"matched {', '.join(terms)} and the semantic models that declare "
-                "them; nothing that matched is queryable until a metric reads it"
+                "this read returned no metrics, so these are the elements that "
+                f"matched {', '.join(terms)} and the semantic models that declare them"
+                + ("; querying them needs a metric" if needs_metric else "")
             )
         elif not catalog.metrics:
             notes.append(
