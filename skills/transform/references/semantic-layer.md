@@ -87,8 +87,9 @@ is never skipped: not by `--no-parse`, and not for a missing time spine, which
 the throwaway copy alone borrows so dbt can parse it.
 
 A `cumulative` metric that omits `cumulative_type_params.period_agg` (in dbt's
-latest spec, `period_agg` on the metric) plans with a warning. MetricFlow defaults it to `first`, so at week or month grain the metric
-reports each period's first day. Set `period_agg: last` for a running total.
+latest spec, `period_agg` on the metric) plans with a warning. MetricFlow
+defaults it to `first`, so at week or month grain the metric reports each
+period's first day. Set `period_agg: last` for a running total.
 
 A metric can carry a declared limit under `config.meta.dex.limit`, which
 `maintain verify` holds its live value to. How to write one in every layer:
