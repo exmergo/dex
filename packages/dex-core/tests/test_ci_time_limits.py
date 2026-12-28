@@ -26,5 +26,5 @@ def test_every_job_states_a_time_limit(workflow):
         name: job.get("timeout-minutes", 360)
         for name, job in yaml.safe_load(text)["jobs"].items()
     }
-    # 30 is the highest limit any of these jobs has (test-orchestration).
+    # 20 is the highest limit any of these jobs has (packaged-git).
     assert {name: n for name, n in limits.items() if not 1 <= n <= 30} == {}
