@@ -379,6 +379,8 @@ def inventory(
                     record["claim"] = claim
             else:
                 record["name"] = test.get("name")
+            # Which test this is, across runs and checkouts (#2138).
+            record["test_id"] = dbt_tests.test_id(manifest, test, owner)
             resource.tests.append(record)
 
     for unique_id, unit in units.items():
@@ -412,6 +414,7 @@ def inventory(
                 record["is_incremental"] = takes_branch
                 if takes_branch:
                     resource.incremental_branch_tests.append(str(unit.get("name")))
+            record["test_id"] = dbt_tests.test_id(manifest, unit, owner)
             resource.tests.append(record)
 
     for unique_id in selected:
@@ -421,7 +424,13 @@ def inventory(
         policy = dbt_tests.freshness_policy(resource.node)
         if policy is not None:
             totals["freshness"] += 1
-            resource.tests.append({"kind": "freshness", "severity": policy})
+            resource.tests.append(
+                {
+                    "kind": "freshness",
+                    "severity": policy,
+                    "test_id": dbt_tests.freshness_test_id(manifest, unique_id),
+                }
+            )
 
     # Downstream: data tests on the resources that read this one, and tests
     # that read it without being attached to it (a relationships test points

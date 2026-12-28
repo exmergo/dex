@@ -729,6 +729,14 @@ A generic test is named by the test it applies (`not_null`,
 `dbt_utils.unique_combination_of_columns`) and its column, never by its node
 name: dbt names an `accepted_values` test after the values it accepts.
 
+Every test entry carries a `test_id`, which says which test it is: a digest of
+the resource's label, the test as the YAML names it, its column and its
+definition. It stays the same across runs, checkouts and a moved YAML file,
+changes when an argument, the column or a `where` changes but not a
+description, and holds no value. `dbt_tests.test_id(manifest, test)` returns it
+for a test node, so an entry joins to its definition in the manifest, and a
+source's `freshness` entry carries one on the same rule.
+
 Lists are capped (25 resources per section with untested ones first, 12 tests
 and 12 column names per resource, 10 downstream names, 25 excluded resources),
 each cut counted in `data.elided` and named in `notes`; `--full` lifts them. The

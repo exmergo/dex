@@ -343,6 +343,89 @@ def test_digest(test: dict[str, Any]) -> str:
     )
 
 
+#: The check a coverage test id is derived under, so that it never equals the
+#: id of a verify claim (#2138).
+_TEST_ID_CHECK = "coverage_test"
+
+
+def _resource_label(manifest: dict, resource_id: str) -> str:
+    from .dbt_project import manifest_node_label
+
+    node = (manifest.get("nodes") or {}).get(resource_id)
+    if node is None:
+        node = (manifest.get("sources") or {}).get(resource_id) or {}
+    return manifest_node_label(resource_id, node)
+
+
+def test_id(
+    manifest: dict, test: dict[str, Any], resource_id: str | None = None
+) -> str:
+    """Which test a ``maintain coverage`` entry is, on one resource (#2138).
+
+    Derived as a verify claim's id is (:func:`.transform.claims.claim_id`),
+    under a check name of its own, from the resource's label, the test as the
+    YAML names it, its column and :func:`test_digest`. It carries no argument
+    value and no node name, so it is allowed in values-free mode. It holds
+    across runs, checkouts and a moved YAML file, and changes with what the
+    test asserts: an argument, the column, or a configuration key that changes
+    which rows fail.
+
+    ``resource_id`` names the resource for a test listed on more than one (a
+    singular test is listed on each resource it reads, a unit test on each
+    model it covers). Without it, a data test's one owner is used, and a test
+    with no single owner is refused.
+    """
+
+    from .transform.claims import claim_id
+
+    if resource_id is None:
+        owners = (
+            generic_test_targets(test) if test.get("resource_type") == "test" else []
+        )
+        if len(owners) != 1:
+            raise ValueError(
+                f"test {test.get('unique_id')!r} is not on exactly one resource; "
+                "pass resource_id"
+            )
+        resource_id = owners[0]
+    column = None
+    if test.get("resource_type") == "test" and data_test_kind(test) == "generic":
+        name = generic_test_name(test)
+        column = test.get("column_name")
+    else:
+        name = str(test.get("name") or "")
+    return claim_id(
+        _resource_label(manifest, resource_id),
+        _TEST_ID_CHECK,
+        [str(column)] if column else [],
+        {"test": name, "definition": test_digest(test)},
+    )
+
+
+def freshness_test_id(manifest: dict, source_id: str) -> str:
+    """A source's freshness check, identified as :func:`test_id` identifies a
+    test (#2138): its definition is the freshness policy the source declares."""
+
+    from .transform.claims import claim_id
+
+    source = (manifest.get("sources") or {}).get(source_id) or {}
+    config = source.get("config") or {}
+    definition = _digest(
+        {
+            "freshness": source.get("freshness"),
+            "config_freshness": config.get("freshness"),
+            "loaded_at_field": source.get("loaded_at_field"),
+            "config_loaded_at_field": config.get("loaded_at_field"),
+        }
+    )
+    return claim_id(
+        _resource_label(manifest, source_id),
+        _TEST_ID_CHECK,
+        [],
+        {"test": "freshness", "definition": definition},
+    )
+
+
 def test_node(manifest: dict, unique_id: str) -> dict[str, Any] | None:
     """A test or unit test node by unique id, from either manifest table."""
 

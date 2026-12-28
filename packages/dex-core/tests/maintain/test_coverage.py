@@ -9,6 +9,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
+
+from exmergo_dex_core import dbt_tests
 from exmergo_dex_core.maintain import coverage as coverage_mod
 
 PROJECT = "shop"
@@ -111,6 +114,11 @@ def _manifest(nodes=None, sources=None, units=None, disabled=None, macros=None) 
 
 def _record(inventory, section: str, name: str) -> dict:
     return next(r for r in inventory.sections[section] if r["name"] == name)
+
+
+def _without_ids(tests: list[dict]) -> list[dict]:
+    """Test entries without their ``test_id`` (#2138), for comparing the rest."""
+    return [{k: v for k, v in t.items() if k != "test_id"} for t in tests]
 
 
 M = f"model.{PROJECT}"
@@ -302,7 +310,7 @@ def test_source_tests_and_freshness_attach_through_their_dependency():
         "freshness": 1,
         "monitor": 0,
     }
-    assert {"kind": "freshness", "severity": "warn"} in orders["tests"]
+    assert {"kind": "freshness", "severity": "warn"} in _without_ids(orders["tests"])
     assert inv.summary["sources"]["with_freshness"] == {
         "numerator": 1,
         "denominator": 2,
@@ -371,7 +379,7 @@ def test_columns_asserted_against_documented_and_undocumented_listed_apart():
         "kind": "generic",
         "severity": "error",
         "test": ("dbt_utils.unique_combination_of_columns"),
-    } in tests
+    } in _without_ids(tests)
 
 
 def test_a_generic_tests_node_name_never_reaches_the_payload():
@@ -661,3 +669,105 @@ def test_monitor_only_downstream_coverage_is_not_downstream_only():
         "denominator": 2,
         "of": "enabled project models, Elementary monitors excluded",
     }
+
+
+# --- test identity (#2138) ------------------------------------------------------
+
+
+def _accepted(values, **config) -> dict:
+    test = _generic("accepted_values", f"{M}.orders", "status")
+    test["test_metadata"]["kwargs"] = {"column_name": "status", "values": list(values)}
+    test["config"].update(config)
+    return test
+
+
+def _ids(manifest: dict, section: str = "models", name: str = "orders") -> list[str]:
+    tests = _record(coverage_mod.inventory(manifest), section, name)["tests"]
+    return [t["test_id"] for t in tests]
+
+
+def test_two_tests_of_one_kind_on_one_column_have_two_ids():
+    manifest = _manifest(
+        nodes={
+            f"{M}.orders": _model("orders", columns=["status"]),
+            "test.a": _accepted(["placed", "shipped"]),
+            "test.b": _accepted(["placed", "returned"]),
+        }
+    )
+    first, second = _ids(manifest)
+    assert first != second
+
+
+def test_a_test_id_follows_what_the_test_asserts_not_where_it_is_written():
+    def ids_with(test: dict) -> list[str]:
+        nodes = {f"{M}.orders": _model("orders", columns=["status"]), "test.a": test}
+        return _ids(_manifest(nodes=nodes))
+
+    baseline = ids_with(_accepted(["placed"]))
+    assert ids_with(_accepted(["placed"])) == baseline
+    moved = _accepted(["placed"])
+    moved["original_file_path"] = "models/marts/orders.yml"
+    moved["patch_path"] = "shop://models/marts/orders.yml"
+    assert ids_with(moved) == baseline
+    described = _accepted(["placed"])
+    described["description"] = "Only placed orders"
+    assert ids_with(described) == baseline
+
+    assert ids_with(_accepted(["placed", "shipped"])) != baseline
+    assert ids_with(_accepted(["placed"], where="amount > 0")) != baseline
+
+
+def test_a_test_id_is_what_the_public_function_returns_and_holds_no_value():
+    sentinel = _accepted(["SENTINEL_VALUE"])
+    sentinel["name"] = "accepted_values_orders_status__SENTINEL_VALUE"
+    manifest = _manifest(
+        nodes={
+            f"{M}.orders": _model("orders", columns=["status"]),
+            f"{M}.customers": _model("customers"),
+            "test.a": sentinel,
+            "test.b": _singular("assert_ok", [f"{M}.orders", f"{M}.customers"]),
+        },
+        units={"unit_test.a": _unit("ut_orders", "orders")},
+        sources={"source.shop.raw.events": _source("events", freshness=_FRESH)},
+    )
+    inv = coverage_mod.inventory(manifest)
+    orders = {
+        t["kind"]: t["test_id"] for t in _record(inv, "models", "orders")["tests"]
+    }
+    customers = _record(inv, "models", "customers")["tests"]
+    (events,) = _record(inv, "sources", "raw.events")["tests"]
+
+    nodes, units = manifest["nodes"], manifest["unit_tests"]
+    assert orders["generic"] == dbt_tests.test_id(manifest, nodes["test.a"])
+    assert orders["singular"] == dbt_tests.test_id(
+        manifest, nodes["test.b"], f"{M}.orders"
+    )
+    assert customers[0]["test_id"] == dbt_tests.test_id(
+        manifest, nodes["test.b"], f"{M}.customers"
+    )
+    assert customers[0]["test_id"] != orders["singular"]
+    assert orders["unit"] == dbt_tests.test_id(
+        manifest, units["unit_test.a"], f"{M}.orders"
+    )
+    assert events["test_id"] == dbt_tests.freshness_test_id(
+        manifest, "source.shop.raw.events"
+    )
+    with pytest.raises(ValueError, match="resource_id"):
+        dbt_tests.test_id(manifest, nodes["test.b"])
+
+    payload = json.dumps([inv.summary, inv.sections, inv.excluded, inv.notes])
+    assert "SENTINEL_VALUE" not in payload
+
+
+_FRESH = {"warn_after": {"count": 12, "period": "hour"}}
+
+
+def test_a_freshness_id_changes_with_the_policy_it_checks():
+    def freshness_id(freshness: dict) -> str:
+        sources = {"source.shop.raw.events": _source("events", freshness=freshness)}
+        return _ids(_manifest(sources=sources), "sources", "raw.events")[0]
+
+    assert freshness_id(_FRESH) == freshness_id(dict(_FRESH))
+    assert freshness_id(_FRESH) != freshness_id(
+        {"error_after": {"count": 12, "period": "hour"}}
+    )
