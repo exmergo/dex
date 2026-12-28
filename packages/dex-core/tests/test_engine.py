@@ -243,30 +243,20 @@ def test_close_is_idempotent_and_the_context_manager_closes(duckdb_file: Path):
     eng.close()
 
 
-@pytest.mark.parametrize(
-    ("refused_sql", "result_mode", "refusal"),
-    [
-        ("select * from orders", "values_free", ValuesFreeError),
-        ("delete from orders", None, QueryRefusedError),
-    ],
-    ids=["values-free-shape", "not-a-select"],
-)
-def test_a_query_refused_before_it_runs_reports_no_earlier_spend(
-    duckdb_file: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    refused_sql: str,
-    result_mode: str | None,
-    refusal: type[Exception],
-):
-    """On a reused engine, a statement refused before it runs billed nothing, so
-    ``settled_spend()`` must not read the previous statement's spend (#2142).
+def _billed_engine(
+    duckdb_file: Path, monkeypatch: pytest.MonkeyPatch, *, result_mode: str = "full"
+) -> DexEngine:
+    """A reused DuckDB engine whose adapter is gated as a billed connector's is
+    and books 5,000 bytes for the first statement that runs and 7,000 for the
+    next (#2142). The map is taken first and unbilled, so no profiling scan
+    draws on those amounts."""
 
-    The DuckDB adapter is gated as a billed connector's is and books 5,000
-    bytes for the first statement that runs and 7,000 for the next. The map is
-    taken first and unbilled, so no profiling scan draws on those amounts.
-    """
-
-    eng = DexEngine(connector="duckdb", path=str(duckdb_file), confirmed=True)
+    eng = DexEngine(
+        connector="duckdb",
+        path=str(duckdb_file),
+        confirmed=True,
+        result_mode=result_mode,
+    )
     eng.map()
     amounts = iter([5_000.0, 7_000.0])
     opened = eng._adapter
@@ -294,6 +284,30 @@ def test_a_query_refused_before_it_runs_reports_no_earlier_spend(
         return adapter
 
     monkeypatch.setattr(eng, "_adapter", billed)
+    return eng
+
+
+@pytest.mark.parametrize(
+    ("engine_mode", "refused_sql", "result_mode", "refusal"),
+    [
+        ("full", "select * from orders", "values_free", ValuesFreeError),
+        ("full", "delete from orders", None, QueryRefusedError),
+        ("values_free", "select count(*) as n from orders", "full", ValuesFreeError),
+    ],
+    ids=["values-free-shape", "not-a-select", "pinned-result-mode"],
+)
+def test_a_query_refused_before_it_runs_reports_no_earlier_spend(
+    duckdb_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine_mode: str,
+    refused_sql: str,
+    result_mode: str | None,
+    refusal: type[Exception],
+):
+    """On a reused engine, a statement refused before it runs billed nothing, so
+    ``settled_spend()`` must not read the previous statement's spend (#2142)."""
+
+    eng = _billed_engine(duckdb_file, monkeypatch, result_mode=engine_mode)
     with eng:
         eng.query("select count(*) as n from orders")
         assert eng.settled_spend()["bytes_billed"] == 5_000.0
@@ -304,6 +318,28 @@ def test_a_query_refused_before_it_runs_reports_no_earlier_spend(
 
         eng.query("select count(*) as n from orders")
         assert eng.settled_spend()["bytes_billed"] == 7_000.0
+
+
+def test_a_query_whose_gate_rebuild_fails_reports_no_earlier_spend(
+    duckdb_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A rebuild that raises leaves the last statement's gate on the adapter, and
+    the failed call must not read that spend as its own (#2142)."""
+
+    from exmergo_dex_core import connect
+
+    eng = _billed_engine(duckdb_file, monkeypatch)
+    with eng:
+        eng.query("select count(*) as n from orders")
+        assert eng.settled_spend()["bytes_billed"] == 5_000.0
+
+        def unavailable(*args, **kwargs):
+            raise OSError("spend ledger unavailable")
+
+        monkeypatch.setattr(connect, "new_cost_gate", unavailable)
+        with pytest.raises(OSError):
+            eng.query("select count(*) as n from orders")
+        assert eng.settled_spend() is None
 
 
 def test_no_connector_anywhere_refuses_instead_of_defaulting():

@@ -465,7 +465,6 @@ class DexEngine:
         budget = self.budget if budget is None else budget
         confirmed = self.confirmed if confirmed is None else confirmed
         self._last_spend = None
-        self._gate_is_current = True
 
         if self._adapter_instance is None:
             # Resolved first, as its own statement: it may auto-detect a
@@ -505,6 +504,9 @@ class DexEngine:
                     confirmed=confirmed,
                     command=command,
                 )
+        # Only once the gate is this call's: a rebuild that raised leaves the
+        # last statement's gate in place, and its spend is not this call's.
+        self._gate_is_current = True
 
         # After opening, because nothing resolves a scope at open time, and on
         # every call, so a command that does not ask clears what the last one
@@ -1335,8 +1337,8 @@ class DexEngine:
 
         from .explore import commands as explore
 
-        mode = self.resolve_result_mode(result_mode)
         self._start_query_call()
+        mode = self.resolve_result_mode(result_mode)
         return call_withholding(
             mode,
             explore.query,
@@ -1377,8 +1379,8 @@ class DexEngine:
 
         from .explore import commands as explore
 
-        mode = self.resolve_result_mode(result_mode)
         self._start_query_call()
+        mode = self.resolve_result_mode(result_mode)
         return call_withholding(
             mode,
             explore.query_batch,
@@ -1407,8 +1409,8 @@ class DexEngine:
 
         from .explore import commands as explore
 
-        mode = self.resolve_result_mode(result_mode)
         self._start_query_call()
+        mode = self.resolve_result_mode(result_mode)
         return call_withholding(
             mode,
             explore.query_across,
