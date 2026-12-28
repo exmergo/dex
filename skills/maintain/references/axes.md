@@ -282,6 +282,36 @@ complete composite, never one column at a time. Aggregates only.
   verified, never passed. Where the scan counts (Postgres, Trino), the check
   runs without a free count.
 
+## `maintain shape [<objects>]`: shape drift of a JSON column
+
+A table of JSON text keeps its columns when the source changes, so the schema axis sees
+nothing and the staging model returns NULL. This axis compares paths, types and presence
+with the shape the snapshot pinned.
+
+- **Only a declared column is watched**: `meta.dex.payload` on the column of a source
+  table or a model, or the `payload` a raw log names. How to state it:
+  [declarations](../../transform/references/declarations.md#a-json-column-whose-shape-is-watched).
+- **Read `data.shape_coverage` before saying nothing moved.** `not_pinned` means no shape
+  was ever pinned, and `unchecked` carries why: neither is unchanged. `maintain snapshot`
+  pins a shape, and on a billed connector only once its scan is confirmed.
+- Findings: `payload_path_added` (`low`), `payload_path_dropped` (`high`),
+  `payload_path_retyped` (`high`, `medium` where a type only went away, `low` where a
+  path that had only held `null` got its first value) and
+  `payload_path_presence_fell` (`medium`). Each is at the outermost path that explains
+  it, with the paths that came or went with it in `data.paths_below`.
+- `data.basis: added_rows` judges the rows added since the baseline, while old rows still
+  hold the path. On `payload_path_dropped` none of them hold it: relay that the source
+  seems to have stopped sending it. On `payload_path_presence_fell` some do: relay that it
+  arrives less often. The counts suggest either and prove neither (`exact: false`).
+- Map keys are never compared. An object listed under `became_maps` crossed the cap on
+  keys: its fields are no longer compared one by one. If they are field names, declare a
+  higher `map_keys` and pin again.
+- Accept one path with `maintain snapshot --finding <finding_id>`: it scans nothing and
+  leaves the column's other findings outstanding.
+- `reconcile` answers with an advisory (`payload_path_undecided`) and no edit: find what
+  reads the path with `transform references`, and plan the staging change.
+- DuckDB and BigQuery. Another connector is `unsupported_on_connector`.
+
 ## `maintain semantic [<objects>]`: definition drift
 
 Definitions changed, added, or removed against the baseline; a source relation
@@ -1132,6 +1162,7 @@ that no metric downstream reads the column.
 | `verify` row counts | free object metadata, except a view, which keeps no count: those are batched into one aggregate-only statement, priced, and returned in `data.offer` |
 | `coverage` | free everywhere: a `dbt parse` of a copy, no connection |
 | `coverage --mutate` | one `transform test --mutate` per stale or missing model, priced and confirmed once for the batch on a metered connector; free on DuckDB |
+| `shape` | one read of each declared JSON column, and one more per nested level of maps the baseline does not know; its own confirm handshake, and one offer with the other scans on `check`. On `snapshot` it is offered and never waited on |
 | `verify` raw logs | columns free; one aggregate over the key where no constraint proves it, and one over the loads relation for all the logs that share it, never the log; priced into the same single `data.offer` |
 | `verify` declared facts | one aggregate statement per declared relation, plus one window probe per relation with an `additive` column; priced into the same single `data.offer` |
 

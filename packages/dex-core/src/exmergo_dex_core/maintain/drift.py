@@ -34,6 +34,7 @@ from ..explore import relationships as rel_mod
 from ..values_free import withheld_type
 from . import finding_identity
 from .drift_codes import DriftCode
+from .shape_drift import PayloadShape
 from .snapshot import (
     DeclarationFingerprint,
     SemanticLayer,
@@ -156,6 +157,9 @@ class DriftReport(BaseModel):
     connector: str | None = None
     snapshot_created_at: str | None = None
     axes: dict[str, AxisResult] = Field(default_factory=dict)
+    #: The last reading of each JSON column the shape axis compared (#2111), which is
+    #: what accepting one of its findings pins, with no second scan.
+    shapes: list[PayloadShape] = Field(default_factory=list)
 
 
 def resolve_scope(names: list[str], identifiers: Iterable[str]) -> set[str]:

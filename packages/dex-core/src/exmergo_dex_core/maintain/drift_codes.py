@@ -73,6 +73,31 @@ class DriftCode(StrEnum):
         "A column's reported type changed.",
         ("identifier", "column"),
     )
+    PAYLOAD_PATH_ADDED = (
+        "payload_path_added",
+        "Schema and volume",
+        "A path appeared in a watched JSON column.",
+        ("identifier", "column", "data.path"),
+    )
+    PAYLOAD_PATH_DROPPED = (
+        "payload_path_dropped",
+        "Schema and volume",
+        "A path of a watched JSON column is gone, or none of the rows added "
+        "since the baseline hold it.",
+        ("identifier", "column", "data.path"),
+    )
+    PAYLOAD_PATH_RETYPED = (
+        "payload_path_retyped",
+        "Schema and volume",
+        "The JSON types at a path of a watched column changed.",
+        ("identifier", "column", "data.path"),
+    )
+    PAYLOAD_PATH_PRESENCE_FELL = (
+        "payload_path_presence_fell",
+        "Schema and volume",
+        "A path of a watched JSON column is held by half the rows expected, or fewer.",
+        ("identifier", "column", "data.path"),
+    )
     NULLABILITY_CHANGED = (
         "nullability_changed",
         "Schema and volume",

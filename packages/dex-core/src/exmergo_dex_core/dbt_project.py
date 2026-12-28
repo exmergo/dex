@@ -49,6 +49,12 @@ from .errors import ProjectError, RequestError
 from .metric_annotations import native_annotations
 from .metricflow_dialect import METRIC_TIME
 from .node_ids import NodeIds, label_of, manifest_node_label, strip_relation_quoting
+from .payload_columns import (
+    DeclaredPayload,
+    document_payloads,
+    node_payloads,
+    with_raw_logs,
+)
 from .project_definitions import (
     DeclaredColumnMeaning,
     DeclaredCompositeKey,
@@ -1721,9 +1727,61 @@ def definitions(
     if not defs.manifest_loaded or defs.manifest_stale:
         _declarations_from_yaml(view, defs)
         defs.raw_logs = raw_logs_from_yaml(view, defs)
+        payloads = payloads_from_yaml(view, defs)
     else:
         defs.raw_logs = raw_logs_from_manifest(view.manifest or {})
+        payloads = payloads_from_manifest(view.manifest or {})
+    defs.payload_columns = with_raw_logs(payloads, defs.raw_logs)
     return defs
+
+
+def payloads_from_yaml(
+    view: DbtProjectView, defs: ProjectDefinitions
+) -> list[DeclaredPayload]:
+    """The columns the schema YAML declares as JSON payloads (#2111). A model no
+    manifest resolves is known by its alias or its name."""
+
+    documents = [p for p, _path in sorted(yaml_documents(view), key=lambda d: d[1])]
+    sources = {**yaml_source_relations(documents), **defs.source_relations}
+    return [
+        found
+        for parsed in documents
+        for found in document_payloads(parsed, sources, defs.model_relations)
+    ]
+
+
+def payloads_from_manifest(manifest: Mapping[str, Any]) -> list[DeclaredPayload]:
+    """The columns a compiled manifest's sources and models declare as JSON
+    payloads."""
+
+    from .node_ids import manifest_node_label
+
+    found: list[DeclaredPayload] = []
+    for uid, node in (
+        *(manifest.get("sources") or {}).items(),
+        *(manifest.get("nodes") or {}).items(),
+    ):
+        if not isinstance(node, dict):
+            continue
+        if node.get("resource_type") == "model":
+            label, kind = manifest_node_label(uid, node), "model"
+        elif isinstance(node.get("source_name"), str):
+            kind = "source"
+            label = f"{node['source_name']}.{node.get('name')}"
+        else:
+            continue
+        relation = node.get("relation_name")
+        found.extend(
+            node_payloads(
+                node,
+                label,
+                strip_relation_quoting(relation)
+                if isinstance(relation, str) and relation
+                else None,
+                kind,
+            )
+        )
+    return found
 
 
 def yaml_source_relations(documents: Iterable[dict[str, Any]]) -> dict[str, str]:

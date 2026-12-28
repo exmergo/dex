@@ -79,6 +79,33 @@ result's excluded objects and a note name them, your own tables in the same
 schema are still checked, and `--include-elementary` checks the package's tables
 too. `dex maintain incidents` is where to ask whether the package is running.
 
+### Watch the shape of a JSON column
+
+A raw table that holds each record as JSON text keeps the same columns when its source
+adds, drops or retypes a field. Declare the column in the source's YAML:
+
+```yaml
+columns:
+  - name: payload
+    config:
+      meta:
+        dex:
+          payload: true
+```
+
+`dex maintain snapshot` pins the paths, types and counts of its documents, and
+`dex maintain shape` reports a path that appeared, vanished or changed type. No value is
+stored or returned. `data.shape_coverage` says of each declared column whether it was
+compared: a shape that was never pinned is reported as such, not as unchanged. Accept one
+change with `dex maintain snapshot --finding <finding_id>` and the rest stay outstanding.
+
+On BigQuery the read scans the column, so both commands price it first. The first
+`dex maintain snapshot` returns `ok` with the shape `not_pinned` and the price under
+`data.offer`. Review it and run `dex maintain snapshot --confirm --budget <bytes>` to pin
+the shape; until then there is nothing to compare with. If the column's `reason_code` in
+`data.shape_coverage` is `over_ceiling`, there is no offer: raise the ceiling its `reason`
+names, then run the snapshot again. DuckDB and BigQuery only.
+
 ## 4. Review and verify a repair
 
 ```bash

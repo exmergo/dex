@@ -42,7 +42,7 @@ says so.
 command's free half is a complete answer in its own right, the envelope is `ok`
 and the price of the optional half sits in `data.offer`, carrying the same
 estimate, breakdown and hint a refusal would. `maintain check` and
-`maintain semantic` are the two. `cost.estimate` stays unset on an offer, so a
+`maintain semantic` are two, and `maintain snapshot` with a watched JSON column a third. `cost.estimate` stays unset on an offer, so a
 populated `cost.estimate` on an `ok` still means settled preflight for work that
 ran, and `needs_confirmation` stays reserved for work the caller asked for and
 has not authorized.
@@ -81,7 +81,7 @@ engine was built for: `--confirm` with no `--budget` falls back to
 | `suggested_session_ceiling` (the one-time ask) | Always the person's to answer; with no person present it is a stop |
 | The project recorded `--no-session-ceiling` | With no person present, confirms no billed work and reports the estimate |
 | An over-ceiling refusal | Never retries with a raised budget without asking |
-| `data.offer` from `maintain check` or `maintain semantic` | Takes it unattended only when it fits the committed limits and the task needs it |
+| `data.offer` from `maintain check`, `maintain semantic` or `maintain snapshot` | Takes it unattended only when it fits the committed limits and the task needs it |
 
 That is a rule the skills carry, and an agent follows it rather than the engine
 enforcing it: the engine cannot tell an agent from a person, so every route that
@@ -163,6 +163,17 @@ such maps. Those reads run inside the confirmed budget. One that does not fit re
 and with no paths, because what was read is not yet the column's shape. Nothing is
 cached, so the re-run reads from the start. Maps whose keys read as identifiers need no
 further read.
+
+`maintain shape` prices one such read per watched column. A map the baseline already
+knows needs no second read. Where one is needed and does not fit, that column is
+`unchecked` with `budget_exhausted` and the others are still compared. `maintain check`
+puts the reads in its one offer. An unconfirmed `maintain snapshot` never waits on them:
+it writes everything else, carries the pinned shapes forward and says so. The priced scan
+is under `data.offer`, except where it does not fit the ceiling: then there is no offer,
+and the column's `reason_code` is `over_ceiling`. A snapshot confirmed with a budget
+below its estimate is refused, and nothing is written. Where the estimate fits and a map
+then needs more, the snapshot is written and that column is left as it was, with
+`budget_exhausted`.
 
 ## Pricing a raw log's loads
 

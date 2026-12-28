@@ -1689,6 +1689,22 @@ class DexEngine:
             self, objects, include_elementary=include_elementary
         )
 
+    def shape_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        result_mode: ResultMode | str | None = None,
+    ) -> DriftResult:
+        """What moved in the shape of each JSON column the project declares as a
+        payload, against the shape the baseline pinned (#2111)."""
+
+        from .maintain import commands as maintain
+
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode, maintain.shape_drift, self, objects, result_mode=mode
+        )
+
     def semantic_drift(self, objects: list[str] | None = None) -> DriftResult:
         from .maintain import commands as maintain
 
@@ -2554,6 +2570,7 @@ _VALUES_FREE_METHODS = frozenset(
         "snapshot",
         "schema_drift",
         "volume_drift",
+        "shape_drift",
         # Returns codes, counts and manifest identifiers by its type alone
         # (`maintain.diagnosis_codes`, #1730), running `maintain diagnose` inside
         # `values_free.reduced_scope`; the command itself stays refused.

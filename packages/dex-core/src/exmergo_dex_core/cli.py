@@ -111,7 +111,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
     "semantic": ["define", "update", "plan", *SEMANTIC_DOCUMENT_AUTHORING],
     # maintain: keep the dbt project correct as the world drifts. `snapshot`
     # captures the known-good baseline; `check` sweeps every axis against it;
-    # `schema`/`volume`/`grain`/`semantic` are the per-axis deep detectors;
+    # `schema`/`volume`/`grain`/`shape`/`semantic` are the per-axis deep detectors;
     # `reconcile` proposes the fixing diffs. Detection is read-only; only
     # reconcile emits diffs.
     "maintain": [
@@ -120,6 +120,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "schema",
         "volume",
         "grain",
+        "shape",
         "semantic",
         "reconcile",
         # verify: is the project correct right now, no baseline required
@@ -595,6 +596,13 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "detect lost key uniqueness and changed grain",
         "Re-measure key uniqueness, grain and join fanout, plus declared "
         "grains. Scans the data, so it is billed on metered connectors.",
+    ),
+    ("maintain", "shape"): (
+        "detect paths added, dropped or retyped in a JSON column",
+        "Compare the shape of each JSON column the project declares as a payload "
+        "(meta.dex.payload, or a raw log's payload) with the one the snapshot pinned: "
+        "paths, types and presence, never a value. Scans the column, so it is billed "
+        "on metered connectors.",
     ),
     ("maintain", "semantic"): (
         "detect semantic definition drift and dangling references",
@@ -1967,6 +1975,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     "schema",
                     "volume",
                     "grain",
+                    "shape",
                     "semantic",
                     "verify",
                     "coverage",
@@ -2055,6 +2064,7 @@ def _build_parser() -> argparse.ArgumentParser:
                             "schema",
                             "volume",
                             "grain",
+                            "shape",
                             "semantic",
                             "orchestration",
                         ],
@@ -2267,6 +2277,7 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             "schema": maintain_cmds.cmd_schema,
             "volume": maintain_cmds.cmd_volume,
             "grain": maintain_cmds.cmd_grain,
+            "shape": maintain_cmds.cmd_shape,
             "semantic": maintain_cmds.cmd_semantic,
             "reconcile": maintain_cmds.cmd_reconcile,
             "verify": maintain_cmds.cmd_verify,

@@ -114,6 +114,12 @@ class AdvisoryCode(StrEnum):
         "The staging model's own logic depends on the column or the row grain. "
         "Decide what that logic becomes.",
     )
+    PAYLOAD_PATH_UNDECIDED = (
+        "payload_path_undecided",
+        Needs.DECISION,
+        "The shape of a watched JSON column moved. Decide what the models that read "
+        "the path become.",
+    )
     SCHEDULE_UNDECIDED = (
         "schedule_undecided",
         Needs.DECISION,
@@ -226,6 +232,10 @@ BY_FINDING: dict[str, AdvisoryCode] = {
     "orphan_relation": AdvisoryCode.ORPHAN_UNCONFIRMED,
     "possible_rename": AdvisoryCode.RENAME_UNCONFIRMED,
     "column_retyped": AdvisoryCode.TYPE_NOT_CANONICAL,
+    "payload_path_added": AdvisoryCode.PAYLOAD_PATH_UNDECIDED,
+    "payload_path_dropped": AdvisoryCode.PAYLOAD_PATH_UNDECIDED,
+    "payload_path_retyped": AdvisoryCode.PAYLOAD_PATH_UNDECIDED,
+    "payload_path_presence_fell": AdvisoryCode.PAYLOAD_PATH_UNDECIDED,
     "row_count_changed": AdvisoryCode.VOLUME_UNEXPLAINED,
     "dimension_cardinality_changed": AdvisoryCode.CARDINALITY_UNEXPLAINED,
     "key_lost_uniqueness": AdvisoryCode.GRAIN_UNDECIDED,

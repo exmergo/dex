@@ -716,3 +716,103 @@ def test_a_declared_raw_log_is_judged_by_its_own_loads(
     [stale] = entries["raw.items", "load_freshness"].findings
     assert (stale.code, stale.reason) == ("raw_log_load_stale", "older_than_limit")
     assert spend is not None and spend["bytes_billed"] > 0
+
+
+# --- the drift of a JSON column's shape (#2111) ----------------------------------
+
+DRIFT_TABLE = "dex_maintain_json_shape"
+
+
+@pytest.fixture
+def bq_payload_log(bq_project: str, bq_scratch_dataset: str):
+    """A function that appends documents to a scratch log. Written from query
+    parameters, so nothing is scanned."""
+
+    from google.cloud import bigquery
+
+    identifier = f"{bq_project}.{bq_scratch_dataset}.{DRIFT_TABLE}"
+    client = bigquery.Client(project=bq_project)
+
+    def land(documents: list[dict], *, first: bool = False) -> None:
+        texts = [json.dumps(d) for d in documents]
+        config = bigquery.QueryJobConfig(
+            query_parameters=[bigquery.ArrayQueryParameter("texts", "STRING", texts)]
+        )
+        verb = "CREATE OR REPLACE TABLE" if first else "INSERT INTO"
+        tail = "AS" if first else "(id, payload)"
+        client.query(
+            f"{verb} `{identifier}` {tail} "  # noqa: S608
+            "SELECT i AS id, payload FROM UNNEST(@texts) AS payload WITH OFFSET AS i",
+            job_config=config,
+        ).result()
+
+    try:
+        yield land
+    finally:
+        client.delete_table(identifier, not_found_ok=True)
+        client.close()
+
+
+def test_the_drift_of_a_payload_against_its_pinned_shape(
+    tmp_path: Path, bq_project: str, bq_scratch_dataset: str, bq_payload_log
+):
+    """The unit suite's fake never runs SQL, so a map kept from the baseline and the
+    counts the added rows are judged by are only proven here."""
+
+    from exmergo_dex_core.config import BigQueryTarget, DexConfig
+    from exmergo_dex_core.engine import DexEngine
+
+    (tmp_path / "models").mkdir()
+    (tmp_path / "dbt_project.yml").write_text(
+        "name: shop\nversion: '1'\nprofile: shop\nmodel-paths: [models]\n"
+    )
+    (tmp_path / "models" / "s.yml").write_text(
+        "version: 2\nsources:\n  - name: raw\n"
+        f"    schema: {bq_scratch_dataset}\n    tables:\n      - name: {DRIFT_TABLE}\n"
+        "        meta: {dex: {raw_log: {key: id, payload: payload, order: [id], "
+        "deletes: none}}}\n        columns:\n          - name: payload\n"
+        "            meta: {dex: {payload: {map_keys: 6}}}\n"
+    )
+
+    def document(i: int, **fields) -> dict:
+        tags = {f"tag-{chr(97 + i % 26)}": 1}
+        return {"id": i, "amount": i, "plan": "pro", "tags": tags, **fields}
+
+    bq_payload_log([document(i) for i in range(30)], first=True)
+    engine = DexEngine(
+        connector="bigquery",
+        repo_root=str(tmp_path),
+        config=DexConfig(
+            connector="bigquery",
+            bigquery=BigQueryTarget(
+                project=bq_project, datasets=[f"{bq_project}.{bq_scratch_dataset}"]
+            ),
+        ),
+        store=FilesystemStore(tmp_path),
+        confirmed=True,
+        budget=float(4 * MAX_BYTES),
+        result_mode="values_free",
+    )
+    [record] = engine.snapshot().shape_coverage or []
+    assert record["status"] == "pinned" and record["scan"]["reads"] == 2
+    [shape] = engine.store.load_snapshot().warehouse.shapes
+    assert shape.maps == ["$.tags"]
+
+    late = [document(i, amount=str(i), geo={"lat": 1.5}) for i in range(100, 120)]
+    for entry in late:
+        del entry["plan"]
+    bq_payload_log(late)
+    result = engine.shape_drift()
+    found = {f.data["path"]: (f.code, f.data["basis"]) for f in result.findings}
+    assert found == {
+        "$.amount": ("payload_path_retyped", "column"),
+        "$.geo": ("payload_path_added", "column"),
+        "$.plan": ("payload_path_dropped", "added_rows"),
+    }
+    [record] = result.shape_coverage or []
+    assert record["scan"]["reads"] == 1
+
+    [plan] = [f for f in result.findings if f.data["path"] == "$.plan"]
+    engine.snapshot(findings=[plan.finding_id])
+    left = {f.data["path"] for f in engine.shape_drift().findings}
+    assert left == {"$.amount", "$.geo"}

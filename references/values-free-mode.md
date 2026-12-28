@@ -62,6 +62,7 @@ reviewed what it returns:
 - `maintain snapshot`, `maintain schema` and `maintain volume`: the drift
   baseline and the two free axes (names, types, nullability, counts and hashes;
   [Drift without values](#drift-without-values))
+- `maintain shape` (path names, types and counts, as `explore shape`)
 
 Everything else refuses before it opens a connection, with `reason: guard` and
 `data.code: command_not_values_free`. That includes `explore cluster` (a small
@@ -228,6 +229,10 @@ before values are withheld, so the confidences it reports are the same in either
 mode; only a later run that reuses a withheld entry infers without its ranges.
 
 ## Drift without values
+
+`maintain shape` runs in the mode with the payload it has outside it: paths, JSON type
+names and counts, as [`explore shape`](#what-shape-returns) returns. The pinned shape and
+the reading kept in the drift report hold nothing else.
 
 `maintain snapshot`, `maintain schema` and `maintain volume` run in the mode on
 the CLI and as `DexEngine.snapshot`, `DexEngine.schema_drift` and
