@@ -222,7 +222,11 @@ See the cost-controls reference for the shared budget mechanism.
     in one output column, as text: `kept`, `lost`, `gained` and both row counts.
     `identity_changed` holds even when the row counts are equal.
     `identity_reason_code` says why it is absent: `new_model`, `baseline_failed`
-    (the prior model does not run today), `no_shared_key_column`.
+    (the prior model does not run today), `no_shared_key_column`,
+    `unprofiled_input` (the prior model reads a relation missing from the
+    exploration cache, or there is no cache yet; the reason names the
+    `explore profile` or `explore map` to run) and
+    `unrenderable_sql` (the prior model could not be rendered or parsed).
   - `status`: `lossless`; `declared` when an assumption's `column` names the
     column (its evidence tier is under `assumption`); `undeclared`, also a
     warning listing the contract-compatible options (compare as text,
