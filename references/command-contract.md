@@ -280,7 +280,7 @@ dex explore query "<SELECT ...>"  -> firewall-approved SELECTs, capped and row-m
 dex explore shape <relation>      -> the structure of one text or JSON column that holds JSON: every path, its
   --column <column>                  types and the rows that hold it, never a value; an object used as a map is
   [--depth N] [--max-paths N]        one path with its distinct keys counted and withheld; validates against a
-  [--map-keys N] [--target dev]      shipped JSON schema (schema_version 1); DuckDB and BigQuery
+  [--map-keys N] [--target dev]      shipped JSON schema (schema_version 1)
 dex explore cluster <object>      -> k-means over a bounded sample of numeric non-PII non-key columns
                                      (a key is a unique column, a column that joins out, or one named like one);
                                      returns cluster sizes + centroids (means) + silhouette, no rows
@@ -951,7 +951,7 @@ dex maintain shape [<objects>]    -> shape drift of a JSON column: a path added,
                                      data.shape_coverage says which were compared, not_pinned or
                                      unchecked; never a value, and allowed in values-free mode
                                      (scans the column; gated by --confirm --budget on billed
-                                     connectors; DuckDB and BigQuery)
+                                     connectors)
 dex maintain semantic [<objects>] -> definition drift and dangling refs (free) + declaration drift
                                      (declaration_added|removed|changed naming the model, column and
                                      field, population/grain/additivity/unit ranked above a description;
@@ -3649,10 +3649,10 @@ shape`, on `maintain check` and `maintain snapshot` where one is declared:
 | `carried_forward` | `snapshot` | Not read now, so the shape pinned at `pinned_at` stands |
 
 `reason_code` is `not_confirmed`, `over_ceiling`, `budget_exhausted`,
-`invalid_declaration`, `relation_not_resolved`, `column_not_found`,
-`column_not_text_or_json`, `columns_unreadable`, `unsupported_on_connector`,
-`partition_filter_required`, `query_refused`, `no_documents` or
-`connection_unavailable`. New ones can be added. `axes_run` names `shape` only where at
+`metadata_read_billed`, `invalid_declaration`, `relation_not_resolved`,
+`column_not_found`, `column_not_text_or_json`, `columns_unreadable`,
+`unsupported_on_connector`, `partition_filter_required`, `engine_version_unsupported`,
+`depth_unsupported`, `query_refused`, `no_documents` or `connection_unavailable`. New ones can be added. `axes_run` names `shape` only where at
 least one column was compared.
 
 A finding names the relation, the column and `data.path`, spelled as `explore shape`

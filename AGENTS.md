@@ -504,7 +504,7 @@ meaning from its name.
 | `explore diagram [--full] [--include-elementary]` | the `.dex/` map as a Mermaid `erDiagram`; free, reads the cache only |
 | `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>\|--for-plan-file <f>] [--full]` | the project graph from the dbt manifest on disk, with a plan's edited and reached nodes and their evidence; free |
 | `explore query "<SELECT ...>" [more...] [--target dev]` | runs agent-authored SELECTs through the query firewall: columnar, capped, PII-gated results |
-| `explore shape <relation> --column <column> [--depth N] [--max-paths N] [--map-keys N] [--target dev]` | the structure of a text or JSON column that holds JSON: every path, its types and how many rows hold it, never a value or a map's key; DuckDB and BigQuery |
+| `explore shape <relation> --column <column> [--depth N] [--max-paths N] [--map-keys N] [--target dev]` | the structure of a text or JSON column that holds JSON: every path, its types and how many rows hold it, never a value or a map's key |
 | `explore cluster <object> [--features a,b] [-k N]` | k-means over a bounded sample of numeric columns: sizes, centroids, silhouette, never rows |
 | `explore semantic list [--local\|--api] [--metric <m>] [--for-dimension <d>] [--search <t>] [--full] [--deployed]` | the semantic layer's models, metrics, dimensions, entities and measures in one shape, from any vendor; no warehouse query |
 | `explore semantic values <dimension> [--metric <m>] [--local\|--api]` | one semantic dimension's value domain, the precondition for writing a filter; refuses a PII-flagged dimension |
@@ -543,7 +543,7 @@ meaning from its name.
 | `maintain schema [<objects>] [--include-elementary]` | structural drift: columns and tables added, dropped, retyped, renamed; free |
 | `maintain volume [<objects>] [--include-elementary]` | row counts that collapsed, emptied or spiked; free metadata |
 | `maintain grain [<objects>] [--include-elementary]` | lost key uniqueness, changed grain, join fanout and orphans; scans, gated on billed connectors |
-| `maintain shape [<objects>]` | paths added, dropped, retyped or fallen in each JSON column declared a payload, against the shape the snapshot pinned, never a value; scans, gated on billed connectors; DuckDB and BigQuery |
+| `maintain shape [<objects>]` | paths added, dropped, retyped or fallen in each JSON column declared a payload, against the shape the snapshot pinned, never a value; scans, gated on billed connectors |
 | `maintain semantic [<objects>]` | definition and declaration drift and dangling refs (free), plus dimension cardinality change (offered) |
 | `maintain reconcile [<class>] [--finding <id>] [--relation <name>] [--rename <relation>.<old>=<new>]` | the edits that reconcile detected drift, or the selected findings of it, as a stored plan of diffs tagged mechanical or advisory, each advisory with the `reason_code` it holds no edit for; `--rename` hands back a rename a person confirmed |
 | `maintain verify [<selector>] [--local\|--api]` | whether the project is correct right now, with no baseline: build status, column contract, row population, grain, joins, declared facts, metric limits |

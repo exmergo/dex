@@ -49,6 +49,9 @@ from ..explore.json_shape import (
     ShapeRead,
     check_column_type,
     parse_path,
+    price,
+    probe,
+    probe_price,
     render_path,
     settle,
 )
@@ -93,6 +96,7 @@ OVER_CEILING = "over_ceiling"
 QUERY_REFUSED = "query_refused"
 NO_DOCUMENTS = "no_documents"
 CONNECTION_UNAVAILABLE = "connection_unavailable"
+METADATA_BILLED = "metadata_read_billed"
 
 #: Reasons worded by the warehouse or the project, which can quote what they read.
 _QUOTED = frozenset({COLUMNS_UNREADABLE, INVALID_DECLARATION, QUERY_REFUSED})
@@ -641,6 +645,8 @@ class Watched:
     limits: ShapeLimits = field(default_factory=ShapeLimits)
     known: tuple[str, ...] = ()
     estimate: float = 0.0
+    #: What the read said of itself, such as a sample it could not take.
+    notes: tuple[str, ...] = ()
     record: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -748,7 +754,7 @@ class ShapeReads:
         for watched in self.columns:
             self._prepare(watched)
 
-    def unreachable(self, why: str) -> None:
+    def unreachable(self, why: str, code: str = CONNECTION_UNAVAILABLE) -> None:
         """No connection: nothing is read, and what is pinned is matched to its
         declaration by the baseline's own names."""
 
@@ -756,7 +762,7 @@ class ShapeReads:
             watched.relation = _resolve(
                 watched.declared, [shape.relation for shape in self.pinned]
             )
-            self.settle_record(watched, "unchecked", CONNECTION_UNAVAILABLE, why)
+            self.settle_record(watched, "unchecked", code, why)
 
     def _prepare(self, watched: Watched) -> None:
         from ..guards.cost_guard import CostGuardError
@@ -793,7 +799,7 @@ class ShapeReads:
             )
         watched.meta, watched.column = meta, meta.name
         try:
-            check_column_type(meta.name, meta.data_type)
+            check_column_type(adapter, meta.name, meta.data_type)
         except ShapeRefusedError as exc:
             return refuse(exc.reason_code, str(exc))
         watched.limits = ShapeLimits(**declared.limits)
@@ -806,8 +812,10 @@ class ShapeReads:
             watched.known = tuple(encode_path(parse_path(m)) for m in pinned.maps)
         try:
             sql = self._statement(watched, list(watched.known)).sql
-            price = getattr(adapter, "query_estimate", None)
-            watched.estimate = float(price(sql)) if price is not None else 0.0
+            watched.estimate = price(adapter, sql)
+            # Two columns of one table share the statement that sizes it.
+            if all(job.relation != watched.relation for job in self.jobs):
+                watched.estimate += probe_price(adapter, watched.relation)
         except CostGuardError:
             raise
         except ShapeRefusedError as exc:
@@ -869,7 +877,6 @@ class ShapeReads:
         from .declared_facts import _refusal
 
         adapter = self._adapter
-        price = getattr(adapter, "query_estimate", None)
         short: list[int] = []
 
         def execute(sql: str) -> list[list[Any]]:
@@ -886,7 +893,7 @@ class ShapeReads:
                 command_args.phase_handshake(
                     command,
                     adapter,
-                    (price(sql) if price is not None else 0.0) + waiting,
+                    price(adapter, sql) + waiting,
                     phase="map_values",
                     hint=hint,
                 )
@@ -899,6 +906,7 @@ class ShapeReads:
         for job in self.jobs:
             waiting -= job.estimate
             try:
+                probe(adapter, job.relation or "")
                 read = settle(
                     partial(self._statement, job),
                     execute,
@@ -925,6 +933,7 @@ class ShapeReads:
                 )
                 continue
             shape = from_read(job.relation or "", job.column, read, job.limits)
+            job.notes = read.notes
             self.read[job.key] = shape
             self.settle_record(job, "pinned" if self.pinning else "compared")
             job.record |= {
@@ -973,8 +982,11 @@ class ShapeReads:
         """The warnings every report of these columns owes."""
 
         said: list[str] = []
-        for record in self.records:
+        for watched in self.columns:
+            if not (record := watched.record):
+                continue
             where = f"{record['relation'] or record['declared_on']}.{record['column']}"
+            said.extend(f"{where}: {note}" for note in watched.notes)
             status = record["status"]
             if status == "not_pinned" and not self.pinning:
                 said.append(

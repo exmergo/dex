@@ -251,7 +251,10 @@ JOBS: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "databricks": {
         "parity": (_parity("databricks"),),
-        "transform": (f"{_I}test_databricks_transform.py",),
+        "transform": (
+            f"{_I}test_databricks_transform.py",
+            f"{_I}test_json_shape_live.py",
+        ),
         CATCH_ALL: (),
     },
     "redshift": {

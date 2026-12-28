@@ -46,6 +46,7 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import ConnectorError
 from ..guards.cost_guard import CeilingRequiredError, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape
 from .base import (
     ColumnMeta,
     ObjectMeta,
@@ -218,10 +219,6 @@ class MotherDuckAdapter(DuckDBAdapter):
     #: probe, so a plan reports one as unknown rather than inherit the zero
     #: (#1724).
     metadata_probe_estimate = None
-    #: The JSON shape read is DuckDB's own SQL and is not priced here, so
-    #: ``explore shape`` refuses rather than inherit it unpriced. The local mirror
-    #: is read by the DuckDB adapter and takes it.
-    json_shape_statement = None  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -234,6 +231,8 @@ class MotherDuckAdapter(DuckDBAdapter):
         scope_origin: Any = None,
         token: Any = None,
     ) -> None:
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self.target = target
         #: The discovered token (``motherduck_token.MotherDuckToken``), whose
         #: value never reaches a rendering.
@@ -535,7 +534,23 @@ class MotherDuckAdapter(DuckDBAdapter):
             self._scan_bytes(identifier), self.target.instance
         )
 
+    def json_shape_statement(
+        self, identifier: str, column: ColumnMeta, **options: Any
+    ) -> json_shape.JsonShapeStatement:
+        """DuckDB's own statement, at a price: the walk bills compute here."""
+
+        statement = super().json_shape_statement(identifier, column, **options)
+        meta = self._get_object(identifier)
+        self._walk_seconds[statement.sql] = json_shape.walk_seconds(
+            self.name,
+            None if meta is None else meta.row_count,
+            self._scan_bytes(identifier),
+        )
+        return statement
+
     def _statement_estimate(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         total = 0
         for identifier in self._referenced_objects(sql):
             total += self._scan_bytes(identifier) or 0

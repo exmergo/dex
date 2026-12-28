@@ -310,7 +310,9 @@ with the shape the snapshot pinned.
   leaves the column's other findings outstanding.
 - `reconcile` answers with an advisory (`payload_path_undecided`) and no edit: find what
   reads the path with `transform references`, and plan the staging change.
-- DuckDB and BigQuery. Another connector is `unsupported_on_connector`.
+- It runs on every connector, with the limits of `explore shape`: a text column on
+  Postgres before 16 is `engine_version_unsupported`, and a declared `depth` past 8 on
+  Redshift is `depth_unsupported`. Declare a smaller depth and pin again.
 
 ## `maintain semantic [<objects>]`: definition drift
 

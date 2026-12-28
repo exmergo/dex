@@ -357,6 +357,21 @@ scale and length are not recorded anywhere dex can compare. Two things follow:
 change, and `is_integer_type` treats `FIXED` as a known, accepted false negative
 rather than guessing at the scale behind it.
 
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads a text column, or a `VARIANT`,
+`OBJECT` or `ARRAY` one, priced as one read of the table
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
+
+- Text is parsed with `TRY_PARSE_JSON`, which keeps the last of a key an object
+  repeats, and takes `NaN`.
+- The parser reads `1.0` as `1`, so a number written that way counts under the
+  `integer` format. On most other connectors it does not.
+- A `VARIANT` can hold a date or a binary value, which JSON has no type for. It is
+  reported as a `string`.
+- `snowflake.max_full_profile_bytes` applies as it does to a profile. The block sample
+  is seeded, so a second read of a map sees the same rows as the first.
+
 ## Semantic Views
 
 `semantic.vendor: snowflake` reads Snowflake Semantic View YAML files from the
