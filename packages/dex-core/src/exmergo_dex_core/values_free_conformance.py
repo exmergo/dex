@@ -471,6 +471,7 @@ _COVERAGE_RESOURCE = (
     "[].tests[].is_incremental",
     # The claim id a rendered test carries (#1498): a hash, never a value.
     "[].tests[].claim",
+    "[].tests[].test_id",
     "[].downstream_tests",
     "[].downstream_tests.count",
     "[].downstream_tests.on",
