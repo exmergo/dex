@@ -126,8 +126,12 @@ jobs:
           --ci-group ${{ matrix.group }}
           --ci-group-report "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
           --junitxml "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml"
+      # Tried twice, since the gate fails a run that is missing one report and a
+      # network error can fail an upload.
       - name: Upload the group report
+        id: report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-group-${{ matrix.python-version }}-${{ matrix.group }}
@@ -138,6 +142,18 @@ jobs:
             ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml
           if-no-files-found: error
           retention-days: 3
+      - name: Upload the group report again
+        if: always() && steps.report.outcome != 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-group-${{ matrix.python-version }}-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+          # The first try can leave an artifact with this name behind.
+          overwrite: true
 
   # The orchestration fixture's groups (tests/orchestration/), the same step
   # as `test` in a job of their own, since one matrix holds at most 256 jobs.
@@ -201,8 +217,12 @@ jobs:
           --ci-group ${{ matrix.group }}
           --ci-group-report "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
           --junitxml "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml"
+      # Tried twice, since the gate fails a run that is missing one report and a
+      # network error can fail an upload.
       - name: Upload the group report
+        id: report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-group-${{ matrix.python-version }}-${{ matrix.group }}
@@ -213,6 +233,18 @@ jobs:
             ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml
           if-no-files-found: error
           retention-days: 3
+      - name: Upload the group report again
+        if: always() && steps.report.outcome != 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-group-${{ matrix.python-version }}-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+          # The first try can leave an artifact with this name behind.
+          overwrite: true
 
   # The merge gate for the test groups: green only when every group passed and,
   # between them, they ran every test a single `pytest` would have, once each.
@@ -365,8 +397,12 @@ jobs:
           --eval-group ${{ matrix.group }}
           --eval-group-report "$RUNNER_TEMP/eval-group-${{ matrix.group }}.json"
           --junitxml "$RUNNER_TEMP/eval-group-${{ matrix.group }}.xml"
+      # Tried twice, since the gate fails a run that is missing one report and a
+      # network error can fail an upload.
       - name: Upload the group report
+        id: report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: eval-group-${{ matrix.group }}
@@ -377,6 +413,18 @@ jobs:
             ${{ runner.temp }}/eval-group-${{ matrix.group }}.xml
           if-no-files-found: error
           retention-days: 3
+      - name: Upload the group report again
+        if: always() && steps.report.outcome != 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-group-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/eval-group-${{ matrix.group }}.json
+            ${{ runner.temp }}/eval-group-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+          # The first try can leave an artifact with this name behind.
+          overwrite: true
 
   # The merge gate for the eval groups: green only when every group passed and,
   # between them, they ran every eval once each with none skipped. always() so a
