@@ -987,13 +987,10 @@ class _Builder:
                 elif not self._owned(block.owner, defining=True):
                     continue
             self.sites[block.form] += 1
+            start = with_leading_comments(content, block.span[0])
             emptied = None
             if block.kind == "column":
-                try:
-                    emptied = sole_column_removal(content, block.span)
-                except RewriteError as exc:
-                    raise PropagationRefusedError(f"{path}: {exc}") from exc
-            start = with_leading_comments(content, block.span[0])
+                emptied = sole_column_removal(content, block.span, start)
             removal = (start, block.span[1], "")
             self._spans[path].append(removal)
             if emptied:

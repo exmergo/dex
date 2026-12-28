@@ -1450,10 +1450,11 @@ def _column_blocks(
 
 
 def sole_column_removal(
-    content: str, span: tuple[int, int]
+    content: str, span: tuple[int, int], start: int
 ) -> tuple[int, int, str] | None:
     """The splice leaving ``columns: []``, when the entry at ``span`` is the only
-    one in its list. A bare ``columns:`` parses as None, which dbt refuses."""
+    one in its list; ``start`` is where its plain removal would begin. A bare
+    ``columns:`` parses as None, which dbt refuses."""
 
     pending = [yaml.compose(content)]
     while pending:
@@ -1461,18 +1462,22 @@ def sole_column_removal(
         if isinstance(node, yaml.SequenceNode):
             pending.extend(node.value)
             continue
-        for key, value in _mapping(node):
+        if not isinstance(node, yaml.MappingNode):
+            continue
+        for key, value in node.value:
             pending.append(value)
             if (
-                key == "columns"
+                getattr(key, "value", None) == "columns"
                 and isinstance(value, yaml.SequenceNode)
                 and len(value.value) == 1
                 and _entry_span(content, value.value[0]) == span
             ):
-                key_node = next(k for k, v in node.value if v is value)
-                return _list_item_removal(
-                    content, key_node, value, value.value[0], "columns"
-                )
+                if value.flow_style:
+                    return (value.start_mark.index, value.end_mark.index, "[]")
+                # Insert before any comment, after any anchor on the key line.
+                line = content[key.end_mark.index :].split("\n", 1)[0]
+                at = key.end_mark.index + len(re.split(r"\s+#", line)[0].rstrip())
+                return (at, span[1], " []" + content[at:start])
     return None
 
 

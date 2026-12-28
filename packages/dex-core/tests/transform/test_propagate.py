@@ -1149,3 +1149,38 @@ def test_removing_the_only_column_leaves_an_empty_list(tmp_path: Path, schema: s
     written = next(e for e in result.edits if e.path == "models/schema.yml")
     entry = yaml.safe_load(written.new_content)["models"][0]
     assert (entry["versions"][0] if versioned else entry)["columns"] == []
+
+
+@pytest.mark.parametrize(
+    ("schema", "kept"),
+    [
+        (
+            "models:\n  - name: dim\n    columns: &cols  # keep\n      - name: extra\n",
+            "columns: &cols []  # keep\n",
+        ),
+        (
+            "models:\n  - name: dim\n    columns: [{name: extra}]\n",
+            "- name: dim\n",
+        ),
+    ],
+    ids=["anchor-and-comment", "flow"],
+)
+def test_emptying_a_column_list_keeps_what_surrounds_it(
+    tmp_path: Path, schema: str, kept: str
+):
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(tmp_path / "models/dim.sql", "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/other.sql", "select 1 as id\n")
+    _write(tmp_path / "models/schema.yml", schema)
+    new_sql = PlanEdit(
+        path="models/dim.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+
+    result = _propagate(tmp_path, "column", "dim.extra", extra_edits=[new_sql])
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    assert kept in written.new_content
+    assert "extra" not in written.new_content
+    yaml.safe_load(written.new_content)
