@@ -310,6 +310,55 @@ def test_compile_estimate_compiles_the_full_rebuild(dbt_project_dir: Path):
     assert total == sum(per_node.values())
 
 
+def _install_package(project: Path, name: str) -> None:
+    own = project / "dbt_packages" / name / "dbt_project.yml"
+    own.parent.mkdir(parents=True)
+    own.write_text(f'name: {name}\nversion: "0.26.1"\n', encoding="utf-8")
+
+
+def test_the_pricing_compile_tells_elementary_to_record_nothing(
+    dbt_project_dir: Path,
+):
+    """A compile runs the package's hooks in the real project, and each one left
+    a `compile` row in `dbt_invocations` (#1651). The build itself is a run the
+    package should record, so it never carries the vars."""
+
+    _install_package(dbt_project_dir, "elementary")
+    seen: list[list[str]] = []
+    compile_estimate(dbt_project_dir, _Estimator(), target="dev", runner=_dbt(seen))
+    build(
+        dbt_project_dir,
+        target="dev",
+        confirmed=True,
+        runner=_dbt(seen),
+        approved_functions=frozenset({"approved_udf"}),
+    )
+
+    vars_ = {
+        "edr_cli_run": True,
+        "disable_dbt_invocation_autoupload": True,
+    }
+    assert [
+        (argv[1], json.loads(argv[argv.index("--vars") + 1]))
+        for argv in seen
+        if "--vars" in argv
+    ] == [("compile", vars_), ("compile", vars_)]
+    assert seen[-1][1] == "build"
+
+
+@pytest.mark.parametrize("package", [None, "dbt_utils"])
+def test_the_pricing_compile_passes_no_vars_without_elementary(
+    dbt_project_dir: Path, package: str | None
+):
+    if package:
+        _install_package(dbt_project_dir, package)
+    seen: list[list[str]] = []
+    compile_estimate(dbt_project_dir, _Estimator(), target="dev", runner=_dbt(seen))
+
+    assert seen
+    assert not any("--vars" in argv for argv in seen)
+
+
 def test_compile_estimate_without_the_flag_prices_the_batch(dbt_project_dir: Path):
     seen: list[list[str]] = []
     _total, _per_node, notes, _complete, _excluded = compile_estimate(

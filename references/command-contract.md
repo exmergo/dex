@@ -2321,7 +2321,9 @@ default, or a filter or operator after it is refused. A key naming a location
   the refusal. On a billed connector the cost gate is priced upfront: dex runs a
   free `dbt compile` and dry-runs each compiled node through the connector's own
   estimator (the same one `explore` uses), summing the result into the
-  `needs_confirmation` estimate. It is a partial floor when a cold dev target has
+  `needs_confirmation` estimate. Where the Elementary package is installed, that
+  compile passes `edr_cli_run` and `disable_dbt_invocation_autoupload`, so it
+  adds no row to the package's tables. It is a partial floor when a cold dev target has
   not built a node's inputs yet, and degrades to no estimate (with a note) when
   dex cannot open its own connection; the ceiling and the server-side
   per-statement cap bind regardless. On BigQuery, an incremental node whose

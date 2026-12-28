@@ -80,6 +80,15 @@ DEFAULTS: Mapping[str, bool] = {"edr_cli_run": False} | dict.fromkeys(
     UPLOAD_VARS.values(), False
 )
 
+#: What a dbt run that builds nothing passes to leave no trace in the package's
+#: tables (#1651). ``edr_cli_run`` makes both run hooks return early at every
+#: release in :data:`TESTED_RELEASES`; the second var turns the invocation row
+#: off on its own.
+QUIET_VARS: Mapping[str, bool] = {
+    "edr_cli_run": True,
+    UPLOAD_VARS["invocations"]: True,
+}
+
 Hooks = Literal["run", "return_early", "disabled", "absent", "unknown"]
 Materialization = Literal["elementary", "dbt", "unknown"]
 
@@ -241,6 +250,21 @@ class ElementaryRuntime:
             "result that depends on what the release does is unchecked with "
             f"reason code {code}"
         )
+
+
+def quiet_vars(project_dir: Path | str) -> dict[str, bool]:
+    """:data:`QUIET_VARS` where the package is installed in ``project_dir``,
+    else nothing.
+
+    dbt parses a project afresh whenever its vars change, so a project without
+    the package keeps its partial parse.
+    """
+
+    from .package_overrides import _installed
+
+    if any(name == PACKAGE for name, _, _ in _installed(Path(project_dir))):
+        return dict(QUIET_VARS)
+    return {}
 
 
 def not_installed() -> ElementaryRuntime:

@@ -2608,7 +2608,14 @@ def _compile_project(
     full_refresh: bool = False,
 ) -> None:
     """Compile the selection afresh into ``artifacts``; never reuse a prior
-    invocation's results."""
+    invocation's results.
+
+    dbt runs the project's run hooks on a compile too, and this one runs in the
+    real project, so an installed Elementary package is told to record nothing
+    (#1651).
+    """
+
+    from .elementary import quiet_vars
 
     clear_run_results(artifacts)
     argv = [
@@ -2629,6 +2636,8 @@ def _compile_project(
         argv += ["--select", select]
     if full_refresh:
         argv.append("--full-refresh")
+    if quiet := quiet_vars(project):
+        argv += ["--vars", json.dumps(quiet)]
     completed = runner(argv)
     if completed.returncode != 0:
         messages = _collect_messages(completed, log_hint=project / "logs" / "dbt.log")
