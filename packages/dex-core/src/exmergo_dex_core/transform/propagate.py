@@ -983,10 +983,41 @@ class _Builder:
         self.sites["select_column"] += result.changed
         return result.content
 
+    def _column_scope(self, found: Any, *, defining: bool = False) -> str:
+        """Whether a YAML column entry is ``all``, ``partial``, or ``none`` in scope."""
+
+        if found.versions is not None:
+            if defining and (self.base is None or found.owner != self.base):
+                return "none"
+            return self._version_scope(found.versions) or "none"
+        return "all" if self._owned(found.owner, defining=defining) else "none"
+
+    def _refuse_shared_column(
+        self,
+        path: str,
+        group: list[Any],
+        scopes: list[tuple[Any, str]],
+    ) -> None:
+        owners = sorted({item.owner for item in group if item.owner})
+        if len(owners) <= 1:
+            return
+        outside = sorted(
+            {item.owner for item, sc in scopes if sc != "all" and item.owner}
+        )
+        if not outside:
+            return
+        raise PropagationRefusedError(
+            f"{path}: column '{group[0].name}' is shared by {', '.join(owners)} "
+            f"through a YAML alias or merge key, so editing it would also "
+            f"change {', '.join(outside)} outside this change. Make this edit by hand"
+        )
+
     def _yaml_file(self, path: str, content: str) -> None:
         if self.new is None:
             self._yaml_removal(path, content)
             return
+        matched = []
+        column_groups: dict[tuple[int, int], list[Any]] = {}
         for name in yaml_names(content, self.index.versions):
             if name.form in (
                 "semantic_expr_computed",
@@ -997,17 +1028,26 @@ class _Builder:
                 continue
             if not self._matches(name.name, name.kind):
                 continue
+            matched.append(name)
             if name.kind == "column":
-                scope = self._version_scope(name.versions)
-                if scope is None and not self._owned(name.owner):
-                    continue
-                if scope == "none":
-                    continue
-                if scope == "partial":
-                    self._partial(path, content, name)
-                    continue
+                column_groups.setdefault(name.span, []).append(name)
+        seen_column_spans: set[tuple[int, int]] = set()
+        for name in matched:
             if name.kind == "column":
-                self._refuse_declared_twice(path, content, name)
+                if name.span in seen_column_spans:
+                    continue
+                seen_column_spans.add(name.span)
+                group = column_groups[name.span]
+                scopes = [(item, self._column_scope(item)) for item in group]
+                if all(sc == "none" for _, sc in scopes):
+                    continue
+                self._refuse_shared_column(path, group, scopes)
+                owners = {item.owner for item in group if item.owner}
+                if len(owners) <= 1 and scopes[0][1] == "partial":
+                    self._partial(path, content, group[0])
+                    continue
+                for item in group:
+                    self._refuse_declared_twice(path, content, item)
             self.sites[name.form] += 1
             span = self._replacement_span(name, content)
             if span is not None:
@@ -1024,29 +1064,40 @@ class _Builder:
 
     def _yaml_removal(self, path: str, content: str) -> None:
         sole: list[tuple[tuple[int, int, str], tuple[int, int, str]]] = []
-        for block in yaml_blocks(content, versions=True):
-            if not self._matches(block.name, block.kind):
-                continue
+        matched = [
+            block
+            for block in yaml_blocks(content, versions=True)
+            if self._matches(block.name, block.kind)
+        ]
+        column_groups: dict[tuple[int, int], list[Any]] = {}
+        for block in matched:
             if block.kind == "column":
-                if block.versions is not None:
-                    # Only the entry of the versioned model being changed
-                    # defines the column; any other is a read, refused below.
-                    if self.base is None or block.owner != self.base:
-                        continue
-                    scope = self._version_scope(block.versions)
-                    if scope == "none":
-                        continue
+                column_groups.setdefault(block.span, []).append(block)
+        seen_column_spans: set[tuple[int, int]] = set()
+        for block in matched:
+            if block.kind == "column":
+                if block.span in seen_column_spans:
+                    continue
+                seen_column_spans.add(block.span)
+                group = column_groups[block.span]
+                scopes = [
+                    (item, self._column_scope(item, defining=True)) for item in group
+                ]
+                if all(sc == "none" for _, sc in scopes):
+                    continue
+                self._refuse_shared_column(path, group, scopes)
+                owners = {item.owner for item in group if item.owner}
+                if len(owners) <= 1 and block.versions is not None:
+                    scope = scopes[0][1]
                     if scope == "partial":
                         self._partial(path, content, block)
                         continue
-                    if block.version is None:
+                    if block.version is None and self.base is not None:
                         for form, span in version_list_removals(
                             content, self.base, block.name
                         ):
                             self.sites[form] += 1
                             self._spans[path].append(span)
-                elif not self._owned(block.owner, defining=True):
-                    continue
             self.sites[block.form] += 1
             start = removal_start(content, block)
             emptied = None

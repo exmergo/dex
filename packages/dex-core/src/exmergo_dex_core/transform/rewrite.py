@@ -1729,16 +1729,44 @@ def _null_tagged(node: Any) -> bool:
     return getattr(node, "tag", None) == "tag:yaml.org,2002:null"
 
 
-def _mapping(node: Any, *, spans: bool = False) -> list[Any]:
-    """A mapping node's pairs. ``spans`` keys each pair by ``(name, span)``."""
+def _mapping(
+    node: Any, *, spans: bool = False, _seen: frozenset[int] = frozenset()
+) -> list[Any]:
+    """A mapping node's pairs, following ``<<`` merge keys.
 
-    if not isinstance(node, yaml.MappingNode):
+    ``spans`` keys each pair by ``(name, span)``. Keys written directly on
+    ``node`` win over merged ones, matching ``yaml.safe_load``.
+    """
+
+    if not isinstance(node, yaml.MappingNode) or id(node) in _seen:
         return []
-    pairs = []
+    seen = _seen | {id(node)}
+    explicit: list[tuple[yaml.ScalarNode, Any]] = []
+    merges: list[Any] = []
     for key, value in node.value:
         if not isinstance(key, yaml.ScalarNode):
             continue
-        pairs.append(((key.value, _span(key)) if spans else key.value, value))
+        if key.tag == "tag:yaml.org,2002:merge":
+            if isinstance(value, yaml.MappingNode):
+                merges.append(value)
+            elif isinstance(value, yaml.SequenceNode):
+                merges.extend(
+                    item for item in value.value if isinstance(item, yaml.MappingNode)
+                )
+            continue
+        explicit.append((key, value))
+    present = {key.value for key, _ in explicit}
+    pairs = [
+        ((key.value, _span(key)) if spans else key.value, value)
+        for key, value in explicit
+    ]
+    for merged in merges:
+        for item_key, value in _mapping(merged, spans=spans, _seen=seen):
+            name = item_key[0] if spans else item_key
+            if name in present:
+                continue
+            present.add(name)
+            pairs.append((item_key, value))
     return pairs
 
 
