@@ -164,6 +164,14 @@ and with no paths, because what was read is not yet the column's shape. Nothing 
 cached, so the re-run reads from the start. Maps whose keys read as identifiers need no
 further read.
 
+On BigQuery the quote is the bytes of the column, exact from the dry run. On a
+connector priced in time it is a heuristic of its own, because parsing and walking a
+document takes far longer than scanning it: the table's rows, or its stored bytes over
+1 KiB where that is more, over a rate per connector set at about half of what a small
+warehouse did. A relation with no size in the catalog, such as a view, is quoted 60
+seconds. With a daily ceiling set, the quote is also what caps each statement on the
+server, so a read that outgrows it stops and says so.
+
 ## Pricing a raw log's loads
 
 A source declared a raw log can name the relation that records its loads. Reading it is

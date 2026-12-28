@@ -504,7 +504,7 @@ meaning from its name.
 | `explore diagram [--full] [--include-elementary]` | the `.dex/` map as a Mermaid `erDiagram`; free, reads the cache only |
 | `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>\|--for-plan-file <f>] [--full]` | the project graph from the dbt manifest on disk, with a plan's edited and reached nodes and their evidence; free |
 | `explore query "<SELECT ...>" [more...] [--target dev]` | runs agent-authored SELECTs through the query firewall: columnar, capped, PII-gated results |
-| `explore shape <relation> --column <column> [--depth N] [--max-paths N] [--map-keys N] [--target dev]` | the structure of a text or JSON column that holds JSON: every path, its types and how many rows hold it, never a value or a map's key; DuckDB and BigQuery |
+| `explore shape <relation> --column <column> [--depth N] [--max-paths N] [--map-keys N] [--target dev]` | the structure of a text or JSON column that holds JSON: every path, its types and how many rows hold it, never a value or a map's key |
 | `explore cluster <object> [--features a,b] [-k N]` | k-means over a bounded sample of numeric columns: sizes, centroids, silhouette, never rows |
 | `explore semantic list [--local\|--api] [--metric <m>] [--for-dimension <d>] [--search <t>] [--full] [--deployed]` | the semantic layer's models, metrics, dimensions, entities and measures in one shape, from any vendor; no warehouse query |
 | `explore semantic values <dimension> [--metric <m>] [--local\|--api]` | one semantic dimension's value domain, the precondition for writing a filter; refuses a PII-flagged dimension |

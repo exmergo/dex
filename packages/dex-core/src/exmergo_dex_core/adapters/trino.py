@@ -58,6 +58,7 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import ConnectorError
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import NotSelectOnlyError, RefusalReason, assert_select_only
+from . import json_shape_dialects
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -71,6 +72,7 @@ from .base import (
     is_blob_type,
     is_integer_type,
     is_string_type,
+    json_column_kind,
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
@@ -86,6 +88,7 @@ from .base import (
     warehouse_refusal,
     with_dev_target,
 )
+from .json_shape import JsonShapeStatement, walk_seconds
 
 PARADIGM = "db_load"
 DIALECT = "trino"
@@ -329,6 +332,8 @@ class TrinoAdapter:
         connection_warnings: list[str] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self.target = target or TrinoTarget()
         if self.target.deployment != "self_hosted":
             raise TrinoConnectionError(
@@ -635,6 +640,8 @@ class TrinoAdapter:
         self._columns: dict[str, list[ColumnMeta]] = {}
         self._exact_rows: dict[str, int] = {}
         self._scan_bytes: dict[str, float | None] = {}
+        #: Rows the free plan expects of a table, where its catalog keeps a count.
+        self._planned_rows: dict[str, int] = {}
         self._inventory_loaded = False
         self._resolved_scopes: list[tuple[str, str | None]] | None = None
         self._schemas_by_catalog: dict[str, set[str]] = {}
@@ -775,6 +782,8 @@ class TrinoAdapter:
         return max(scan / _SCAN_BYTES_PER_SECOND, _MIN_STATEMENT_SECONDS)
 
     def _statement_seconds(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         inputs = self._explain_io(sql)
         if inputs is None:
             # Almost always a build statement over a relation the build has not
@@ -831,12 +840,11 @@ class TrinoAdapter:
                     schema_table.get("table"),
                 )
             )
-            inputs.append(
-                (
-                    identifier,
-                    _finite((info.get("estimate") or {}).get("outputSizeInBytes")),
-                )
-            )
+            estimate = info.get("estimate") or {}
+            rows = _finite(estimate.get("outputRowCount"))
+            if rows is not None:
+                self._planned_rows[identifier] = int(rows)
+            inputs.append((identifier, _finite(estimate.get("outputSizeInBytes"))))
         return inputs
 
     def describe_estimate(
@@ -1235,6 +1243,46 @@ class TrinoAdapter:
         return result
 
     # --- execution (the single billed door) --------------------------------------
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``: the whole column, or
+        the row sample ``max_full_profile_bytes`` asks of a profile."""
+
+        self._table_seconds(identifier, [column.name])
+        sample = self._sample_clause(identifier)
+        percent = None
+        source = self._quote(identifier)
+        if sample is not None:
+            source += f" {sample}"
+            percent = float(sample.split("(", 1)[1].rstrip(")"))
+        statement = JsonShapeStatement(
+            json_shape_dialects.trino_statement(
+                source,
+                _quote_ident(column.name),
+                native=json_column_kind(column.data_type) == "native",
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+            percent,
+        )
+        self._walk_seconds[statement.sql] = walk_seconds(
+            self.name,
+            self._planned_rows.get(identifier),
+            self._scan_bytes.get(identifier),
+            percent,
+        )
+        return statement
 
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, from a ``LIMIT 0`` that reads no rows."""

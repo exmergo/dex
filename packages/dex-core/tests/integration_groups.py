@@ -249,13 +249,19 @@ JOBS: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "databricks": {
         "parity": (_parity("databricks"),),
-        "transform": (f"{_I}test_databricks_transform.py",),
+        "transform": (
+            f"{_I}test_databricks_transform.py",
+            f"{_I}test_json_shape_live.py",
+        ),
         CATCH_ALL: (),
     },
     "redshift": {
         # These two run with the dbt_dev password (integration.yml).
         "parity": (_parity("redshift"),),
-        "transform": (f"{_I}test_redshift_transform.py",),
+        "transform": (
+            f"{_I}test_redshift_transform.py",
+            f"{_I}test_json_shape_live.py",
+        ),
         CATCH_ALL: (),
     },
 }

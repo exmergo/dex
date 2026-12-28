@@ -668,6 +668,18 @@ def is_json_type(data_type: str) -> bool:
     return data_type.upper().strip() in {"JSON", "JSONB"}
 
 
+def json_column_kind(
+    data_type: str, native: frozenset[str] = frozenset({"JSON", "JSONB"})
+) -> str | None:
+    """How ``explore shape`` reads a column: ``text`` it parses, ``native`` JSON it
+    takes as it is, or ``None`` where the type holds no document. An adapter whose
+    warehouse names its own types defines ``json_column_kind(data_type)``."""
+
+    if data_type.upper().strip() in native:
+        return "native"
+    return "text" if is_plain_text_type(data_type) else None
+
+
 def is_integer_type(data_type: str) -> bool:
     """``"INT"`` substring after excluding boolean/temporal (``INTERVAL``
     contains ``"INT"``). Deliberately excludes Snowflake's ``"FIXED"`` (its

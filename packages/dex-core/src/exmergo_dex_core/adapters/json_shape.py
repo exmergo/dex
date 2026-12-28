@@ -7,7 +7,10 @@ payload, so the map rule is written once and every connector gives one answer.
 A connector joins by defining ``json_shape_statement`` on its adapter, returning a
 :class:`JsonShapeStatement` whose result has :data:`COLUMNS`. It is an optional
 method found with ``getattr``, never a protocol member, so a host's own adapter
-that has not grown it stays a valid adapter and the command refuses on it.
+that has not grown it stays a valid adapter and the command refuses on it. One whose
+warehouse has its own name for a JSON column also defines ``json_column_kind``
+(:func:`.base.json_column_kind`). This module holds the DuckDB and BigQuery
+statements; :mod:`.json_shape_dialects` holds the others.
 
 Three kinds of row come back, told apart by ``tag``:
 
@@ -93,10 +96,52 @@ _WHOLE_NUMBER = "^-?[0-9]+$"
 
 @dataclass(frozen=True)
 class JsonShapeStatement:
-    """One read of the column: the SELECT, and the block sample it reads, if any."""
+    """One read of the column: the SELECT, the sample it reads, if any, and what the
+    caller should know about how it reads."""
 
     sql: str
     sample_percent: float | None = None
+    notes: tuple[str, ...] = ()
+
+
+#: Per connector priced in time: the least one read takes, in seconds, and the rows a
+#: second it walks. Parsing and walking a document costs far more than scanning it, so
+#: the scan rate a query is priced at would quote a read at a hundredth of its time,
+#: and the quote is also what caps the statement. Each rate is about half of what a
+#: small warehouse did over documents of 700 bytes and 37 values; Snowflake's and
+#: MotherDuck's were not measured at that size and take the common one.
+_WALK_RATES = {
+    "postgres": (1.0, 1_000),
+    "redshift": (20.0, 2_500),
+    "clickhouse": (2.0, 6_000),
+    "trino": (3.0, 4_000),
+    "databricks": (3.0, 8_000),
+    "snowflake": (4.0, 8_000),
+    "motherduck": (2.0, 8_000),
+}
+#: Stored bytes counted as one row, so a table of few and large documents is not
+#: priced by its rows alone.
+_BYTES_PER_ROW = 1024
+#: What a read of a relation with no size in the catalog, such as a view, is quoted.
+_UNSIZED_SECONDS = 60.0
+
+
+def walk_seconds(
+    connector: str,
+    rows: int | None,
+    stored_bytes: int | None,
+    sample_percent: float | None = None,
+    *,
+    unsized: float = _UNSIZED_SECONDS,
+) -> float:
+    """The price of one read on a connector priced in time. A heuristic, from the
+    catalog's row count and size."""
+
+    least, rate = _WALK_RATES[connector]
+    if rows is None and stored_bytes is None:
+        return max(unsized, least)
+    walked = max(rows or 0, (stored_bytes or 0) / _BYTES_PER_ROW)
+    return max(walked * (sample_percent or 100.0) / 100.0 / rate, least)
 
 
 def encode_path(segments: Sequence[str]) -> str:
@@ -126,7 +171,7 @@ def decode_path(encoded: str) -> tuple[str, ...]:
 ROW_LIMIT = 8 * 5000 + 8
 
 
-def _digests(map_parents: Sequence[str]) -> str:
+def digests(map_parents: Sequence[str]) -> str:
     # The parents go in as digests of their encoded paths. A path holds key names
     # the column supplied, and a digest needs no escaping in any dialect.
     return ", ".join(
@@ -134,18 +179,20 @@ def _digests(map_parents: Sequence[str]) -> str:
     )
 
 
-def _final_select(source: str, key_cap: int, limit: int) -> str:
+def final_select(source: str, key_cap: int, limit: int, *, tag: str = "tag") -> str:
+    # ``tag`` is the name ``source`` gives that column: Redshift reserves the word.
     # Row states first, then the objects over the cap, shallowest first: before a
     # map is known its keys crowd the result, and the limit may cut paths but must
     # never cut the row that names the map. The total is a window over the same
     # rows, so the walk is referenced once.
     return f"""
-SELECT tag, depth, path, type, n, integers, numbers, iso_dates, iso_timestamps, uuids,
-  cut, SUM(CASE WHEN tag = 'n' AND type = '*' THEN 1 ELSE 0 END) OVER () AS total_paths
+SELECT {tag}, depth, path, type, n, integers, numbers, iso_dates, iso_timestamps,
+  uuids, cut,
+  SUM(CASE WHEN {tag} = 'n' AND type = '*' THEN 1 ELSE 0 END) OVER () AS total_paths
 FROM {source}
-WHERE NOT (tag = 'k' AND type = 'l' AND n <= {int(key_cap)})
-ORDER BY CASE WHEN tag = 's' THEN 0 WHEN tag = 'k' AND type = 'l' THEN 1 ELSE 2 END,
-  depth, path, tag, type
+WHERE NOT ({tag} = 'k' AND type = 'l' AND n <= {int(key_cap)})
+ORDER BY CASE WHEN {tag} = 's' THEN 0 WHEN {tag} = 'k' AND type = 'l' THEN 1 ELSE 2 END,
+  depth, path, {tag}, type
 LIMIT {int(limit)}"""  # noqa: S608 - fixed text and integers
 
 
@@ -164,7 +211,7 @@ def duckdb_statement(
     (it accepts ``NaN`` and a trailing comma), so such a row counts as valid.
     """
 
-    forced = f"sha256(w.pc) IN ({_digests(map_parents)})" if map_parents else "FALSE"
+    forced = f"sha256(w.pc) IN ({digests(map_parents)})" if map_parents else "FALSE"
     is_map = f"({forced} OR regexp_matches(e.key, '{IDENTIFIER_KEY}'))"
     segment = (
         f"CASE WHEN w.jt = 'ARRAY' THEN '{ELEMENTS}' WHEN {is_map} THEN '{MAP_VALUES}' "
@@ -232,7 +279,7 @@ found AS (
   SELECT 'k', depth, CASE WHEN mapped THEN parent || '1:{MAP_VALUES}' ELSE parent END,
     CASE WHEN mapped THEN 'm' ELSE 'l' END, count(DISTINCT raw_key), 0, 0, 0, 0, 0, 0
   FROM walk WHERE raw_key IS NOT NULL GROUP BY depth, parent, mapped)
-{_final_select("found", key_cap, limit)}"""  # noqa: S608 - quoted identifiers only
+{final_select("found", key_cap, limit)}"""  # noqa: S608 - quoted identifiers only
 
 
 def bigquery_statement(
@@ -268,7 +315,7 @@ def bigquery_statement(
         )
     key = "IF(STARTS_WITH(k, '\"'), STRING(PARSE_JSON(k)), k)"
     forced = (
-        f"TO_HEX(SHA256(x.pc)) IN ({_digests(map_parents)})" if map_parents else "FALSE"
+        f"TO_HEX(SHA256(x.pc)) IN ({digests(map_parents)})" if map_parents else "FALSE"
     )
     is_map = f"({forced} OR REGEXP_CONTAINS({key}, r'{IDENTIFIER_KEY}'))"
     segment = f"IF({is_map}, '{MAP_VALUES}', CONCAT('{KEY}', {key}))"
@@ -346,4 +393,4 @@ found AS (
     SUM(integers) AS integers, SUM(numbers) AS numbers, SUM(iso_dates) AS iso_dates,
     SUM(iso_timestamps) AS iso_timestamps, SUM(uuids) AS uuids, SUM(cut) AS cut
   FROM grouped GROUP BY tag, depth, path, type)
-{_final_select("found", key_cap, limit)}"""  # noqa: S608 - quoted identifiers only
+{final_select("found", key_cap, limit)}"""  # noqa: S608 - quoted identifiers only

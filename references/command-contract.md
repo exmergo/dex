@@ -280,7 +280,7 @@ dex explore query "<SELECT ...>"  -> firewall-approved SELECTs, capped and row-m
 dex explore shape <relation>      -> the structure of one text or JSON column that holds JSON: every path, its
   --column <column>                  types and the rows that hold it, never a value; an object used as a map is
   [--depth N] [--max-paths N]        one path with its distinct keys counted and withheld; validates against a
-  [--map-keys N] [--target dev]      shipped JSON schema (schema_version 1); DuckDB and BigQuery
+  [--map-keys N] [--target dev]      shipped JSON schema (schema_version 1)
 dex explore cluster <object>      -> k-means over a bounded sample of numeric non-PII non-key columns
                                      (a key is a unique column, a column that joins out, or one named like one);
                                      returns cluster sizes + centroids (means) + silhouette, no rows

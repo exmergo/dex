@@ -3618,14 +3618,9 @@ def shape(
         adapter = engine._adapter(command)
     build = getattr(adapter, "json_shape_statement", None)
     if not callable(build):
-        mirror = (
-            "; `dex mirror` copies the table into a local file this command reads"
-            if adapter.name == "motherduck"
-            else ""
-        )
         raise ShapeRefusedError(
-            f"`{command}` reads DuckDB and BigQuery, and this connection is "
-            f"{adapter.name}{mirror}",
+            f"`{command}` cannot read this connection: the {adapter.name} adapter "
+            "defines no `json_shape_statement`",
             reason_code="unsupported_on_connector",
         )
 
@@ -3634,7 +3629,7 @@ def shape(
         raise RequestError(f"`{command}` reads one relation, and one column of it")
     identifier = identifiers[0]
     meta = _shape_column(adapter, identifier, column)
-    json_shape_mod.check_column_type(meta.name, meta.data_type)
+    json_shape_mod.check_column_type(adapter, meta.name, meta.data_type)
 
     def statement(map_parents: list[str]) -> JsonShapeStatement:
         return build(
@@ -3651,8 +3646,12 @@ def shape(
     def price(sql: str) -> float:
         return query_estimate(sql) if query_estimate else 0.0
 
-    first = statement([])
-    estimate = price(first.sql)
+    # A connector whose catalog does not say how big a table is learns it with one
+    # small statement of its own, inside the budget and so part of the quote.
+    probe = getattr(adapter, "json_shape_probe", None)
+    estimate = price(statement([]).sql)
+    if probe is not None:
+        estimate += adapter.json_shape_probe_estimate(identifier)
     command_args.billed_handshake(
         command,
         adapter,
@@ -3667,6 +3666,8 @@ def shape(
             "not fit"
         ],
     )
+    if probe is not None:
+        probe(identifier)
 
     def run(sql: str) -> list[list[Any]]:
         return adapter.run_query(
@@ -3723,6 +3724,7 @@ def shape(
     }
     if any(entry["kind"] == "map" for entry in result.shape["paths"]):
         result.withheld_fields = ["map_keys"]
+    result.notes.extend(read.notes)
     result.notes.extend(_shape_notes(result, limits))
     return command_args.stamp_spend(result, adapter)
 
@@ -3771,7 +3773,7 @@ def _shape_notes(result: ShapeResult, limits: json_shape_mod.ShapeLimits) -> lis
     percent = result.scan["sample_percent"]
     if percent is not None:
         notes.append(
-            f"read from a ~{percent}% block sample (the table exceeds "
+            f"read from a ~{percent}% sample (the table exceeds "
             "max_full_profile_bytes): counts describe the sample, and a path rare "
             "enough to miss it is not listed"
         )
