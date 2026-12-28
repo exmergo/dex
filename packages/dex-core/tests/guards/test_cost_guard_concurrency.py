@@ -190,13 +190,33 @@ def test_a_second_thread_sees_the_first_ones_hold_while_it_is_still_running(tmp_
 # one the parent asserts against.
 _CHILD = """
 import json, os, sys, time
+from datetime import datetime, timedelta
+from exmergo_dex_core import connect
 from exmergo_dex_core.config import Budget, DexConfig
 from exmergo_dex_core.connect import new_cost_gate
+from exmergo_dex_core.guards import cost_guard
 from exmergo_dex_core.guards.cost_guard import CostGuardError
 from exmergo_dex_core.storage import FilesystemStore, SqliteStore
 
 root, ready, go, ceiling, estimate, actual, locked, delay, backend = sys.argv[1:10]
+day, past_midnight = sys.argv[10:12]
 Base = SqliteStore if backend == "sqlite" else FilesystemStore
+
+
+class Tomorrow(datetime):
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.now(tz) + timedelta(days=1)
+
+
+if past_midnight == "yes":
+    cost_guard.datetime = Tomorrow
+    assert cost_guard.utc_day_start() > day
+
+# The parent's reading of the day, not this process's own: with midnight between
+# two children's readings, the second would settle against an empty day.
+connect.utc_day_start = lambda: day
 
 
 # The real store, with two calibration knobs: a pause between reading the day's
@@ -210,6 +230,7 @@ class Store(Base):
 
     def spend_since(self, *args, **kwargs):
         total = super().spend_since(*args, **kwargs)
+        open(go + ".read", "w").close()
         time.sleep(float(delay))
         return total
 
@@ -232,6 +253,11 @@ gate = new_cost_gate(
 open(ready, "w").close()
 while not os.path.exists(go):
     time.sleep(0.001)
+if past_midnight == "yes":
+    # Come second: wait until another child is reading the day's spend.
+    deadline = time.monotonic() + 60
+    while not os.path.exists(go + ".read") and time.monotonic() < deadline:
+        time.sleep(0.001)
 
 try:
     gate.preflight_command(float(estimate))
@@ -253,10 +279,17 @@ def _race(
     locked: bool = True,
     delay: float = 0.0,
     backend: str = "filesystem",
+    midnight: bool = False,
 ):
     """``count`` child processes, released together against one `.dex/`, each
-    admitting one estimate; returns each one's outcome and the repo root."""
+    admitting one estimate; returns each one's outcome, the repo root, and the
+    UTC day they all settled against.
 
+    With ``midnight``, the last child asks for admission while another is being
+    admitted, and midnight has passed on its clock.
+    """
+
+    day = utc_day_start()
     root = tmp_path / "repo"
     (root / ".dex").mkdir(parents=True)
     go = tmp_path / "go"
@@ -280,6 +313,8 @@ def _race(
                         "locked" if locked else "unlocked",
                         str(delay),
                         backend,
+                        day,
+                        "yes" if midnight and index == count - 1 else "no",
                     ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -302,7 +337,7 @@ def _race(
         stdout, stderr = child.communicate(timeout=120)
         assert child.returncode == 0, stderr
         outcomes.append(json.loads(stdout.strip())["outcome"])
-    return outcomes, root
+    return outcomes, root, day
 
 
 def test_concurrent_processes_cannot_both_pass_one_session_ceiling(tmp_path):
@@ -314,15 +349,15 @@ def test_concurrent_processes_cannot_both_pass_one_session_ceiling(tmp_path):
     lock would pass it while the CLI stayed broken.
     """
 
-    outcomes, root = _race(tmp_path, 6)
+    outcomes, root, _ = _race(tmp_path, 6)
     assert outcomes.count("admitted") == 1, outcomes
     assert _ledger_total(root) == ACTUAL
 
 
-def _settled(root: Path, backend: str) -> float:
+def _settled(root: Path, backend: str, day: str) -> float:
     if backend == "filesystem":
         return _ledger_total(root)
-    return SqliteStore(root).spend_since(utc_day_start(), connector="bigquery")
+    return SqliteStore(root).spend_since(day, connector="bigquery")
 
 
 @pytest.mark.parametrize("backend", ["filesystem", "sqlite"])
@@ -340,9 +375,22 @@ def test_the_host_scope_holds_across_processes_with_the_race_held_open(
 
     store_class = SqliteStore if backend == "sqlite" else FilesystemStore
     assert lock_scope_of(store_class(tmp_path)) is LockScope.HOST
-    outcomes, root = _race(tmp_path, 2, delay=0.3, backend=backend)
+    outcomes, root, day = _race(tmp_path, 2, delay=0.3, backend=backend)
     assert sorted(outcomes) == ["admitted", "refused"], outcomes
-    assert _settled(root, backend) == ACTUAL
+    assert _settled(root, backend, day) == ACTUAL
+
+
+@pytest.mark.parametrize("backend", ["filesystem", "sqlite"])
+def test_the_race_settles_against_one_day_across_midnight(tmp_path, backend):
+    """Midnight between two children's admissions does not split the race (#2124).
+
+    Each reading the day for itself, the second would find a new and empty one,
+    and both would be admitted with the lock working as it should.
+    """
+
+    outcomes, root, day = _race(tmp_path, 2, delay=0.3, backend=backend, midnight=True)
+    assert outcomes == ["admitted", "refused"], outcomes
+    assert _settled(root, backend, day) == ACTUAL
 
 
 @pytest.mark.parametrize("backend", ["filesystem", "sqlite"])
@@ -354,9 +402,9 @@ def test_the_same_race_without_the_lock_admits_both(tmp_path, backend):
     exists to prevent, reproduced on purpose.
     """
 
-    outcomes, root = _race(tmp_path, 2, locked=False, delay=0.3, backend=backend)
+    outcomes, root, day = _race(tmp_path, 2, locked=False, delay=0.3, backend=backend)
     assert outcomes == ["admitted", "admitted"], outcomes
-    assert _settled(root, backend) == 2 * ACTUAL
+    assert _settled(root, backend, day) == 2 * ACTUAL
 
 
 def test_an_unreleased_reservation_holds_its_estimate_rather_than_freeing_it(tmp_path):
