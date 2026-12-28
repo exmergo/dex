@@ -302,6 +302,8 @@ dex explore semantic list         -> the semantic layer as the object graph it i
                                      against every element's name and the project's own words about it, and
                                      resolves to the metrics it touches. A search term that matches nothing is
                                      named in a note rather than refusing, unlike an unknown metric name.
+                                     --undocumented then keeps the elements with no label or no
+                                     description, and `documentation` counts both per kind.
                                      Budgeted like `explore map`: 50 semantic models, 60 metrics, 150
                                      dimension rows, 50 entities, 60 measures, 40 groupable tokens per metric.
                                      Every cut is counted in `elided` and named in `notes`, `elided` is present

@@ -1123,6 +1123,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         metavar="TERM",
                         help="list mode: match names, labels and descriptions",
                     )
+                    # The worklist of a documentation pass: what has no words yet.
+                    sp.add_argument(
+                        "--undocumented",
+                        action="store_true",
+                        default=False,
+                        help="list mode: only elements with no label or description",
+                    )
                     # Lifts the catalog's payload caps. Deliberately `--full`
                     # rather than `--detail`: nothing here scans, so the word
                     # carries its usual sense on this surface (stop selecting,
