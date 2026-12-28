@@ -37,6 +37,7 @@ confidence against the blocking threshold.
 | the seed header gate | threshold | a seed column at or above the threshold is refused, except that on a seed file the plan creates, a flag exactly at the threshold that only the header name raised warns and names the override |
 | declaration population reporting | presence, any confidence | a flagged filter withholds its values and the entire free-text population rule |
 | the semantic request gate | presence, any confidence | a flagged dimension refuses the whole command |
+| `explore shape` | none | the column's flag is reported, and each path carries the flag a column of its name would get; nothing is refused, since no value is returned |
 | warehouse error text | none: every column | the value a conversion failure quotes is masked (see [Warehouse error text](#warehouse-error-text)) |
 
 A weak flag therefore still suppresses min and max and still stamps `meta`,

@@ -71,6 +71,19 @@ class RequestError(DexError, ValueError):
     """
 
 
+class ShapeRefusedError(RequestError):
+    """`explore shape` cannot read the column it was asked for.
+
+    ``reason_code`` says why: ``unsupported_on_connector``, ``column_not_found``,
+    ``column_not_text_or_json`` or ``partition_filter_required``. A CLI envelope
+    carries it as ``data.reason_code``.
+    """
+
+    def __init__(self, message: str, *, reason_code: str) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
 class UndeclaredPopulationChangeError(RequestError):
     """`transform apply` refused a plan whose population changes no assumption
     records (#1230).

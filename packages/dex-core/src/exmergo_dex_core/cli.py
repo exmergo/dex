@@ -67,6 +67,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "diagram",
         "lineage",
         "query",
+        "shape",
         "cluster",
         "semantic",
     ],
@@ -367,6 +368,13 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "Run one or more SELECT statements through the query firewall, which "
         "returns values only from profiled columns cleared of PII. Billed on "
         "metered connectors.",
+    ),
+    ("explore", "shape"): (
+        "structure of a JSON column: paths, types, presence",
+        "Read one text or JSON column that holds JSON and report every path, its "
+        "types and how many rows hold it. No value is returned, and an object used "
+        "as a map is reported without its keys. DuckDB and BigQuery; billed on "
+        "BigQuery, so it quotes the cost first.",
     ),
     ("explore", "cluster"): (
         "k-means over a sampled scan of numeric columns",
@@ -975,6 +983,43 @@ def _build_parser() -> argparse.ArgumentParser:
                     # A model `transform build` just wrote lives in the dev
                     # namespace, outside the source scope (#1133); this reads it
                     # for one command, as `explore profile --target dev` does.
+                    sp.add_argument(
+                        "--target",
+                        default=None,
+                        help=(
+                            "also read this dbt dev target's namespace; "
+                            "prod-looking targets are refused"
+                        ),
+                    )
+                if group == "explore" and name == "shape":
+                    sp.add_argument("relation", help="table or view to read")
+                    sp.add_argument(
+                        "--column",
+                        required=True,
+                        metavar="COLUMN",
+                        help="the text or JSON column that holds the documents",
+                    )
+                    sp.add_argument(
+                        "--depth",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="levels to walk below the root (default 6, at most 12)",
+                    )
+                    sp.add_argument(
+                        "--max-paths",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="paths to list (default 500, at most 5000)",
+                    )
+                    sp.add_argument(
+                        "--map-keys",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="distinct keys that make an object a map (default 100)",
+                    )
                     sp.add_argument(
                         "--target",
                         default=None,
@@ -2193,6 +2238,7 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             "map": explore_cmds.cmd_map,
             "diagram": explore_cmds.cmd_diagram,
             "query": explore_cmds.cmd_query,
+            "shape": explore_cmds.cmd_shape,
             "cluster": explore_cmds.cmd_cluster,
         }
         return handlers[args.subcommand](args, engine)

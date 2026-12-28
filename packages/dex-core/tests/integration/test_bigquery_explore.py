@@ -1,7 +1,8 @@
 """Live explore against public BigQuery data: free inventory, the confirm
 handshake with a real dry-run estimate, the over-ceiling refusal (free), a
 firewalled query, temporal continuity over a DATETIME column, and key value
-shapes. Reads bigquery-public-data plus three tiny tables this suite writes
+shapes, and the shape of a JSON column. Reads bigquery-public-data plus four tiny
+tables this suite writes
 into the scratch dataset; bills to the test project; every scan is capped by
 the suite's byte ceiling."""
 
@@ -11,6 +12,8 @@ import json
 from pathlib import Path
 
 import pytest
+from explore.json_shape_conformance import CASES as SHAPE_CASES
+from explore.json_shape_conformance import assert_case as assert_shape_case
 
 from exmergo_dex_core.cache import ColumnProfile, Dataset, DexCache
 from exmergo_dex_core.storage import FilesystemStore
@@ -513,3 +516,93 @@ def test_verify_codes_identifies_public_table(tmp_path: Path, bq_project: str):
         for entry in entries:
             assert entry.status == "passed", entry.reason
             assert entry.relation == f"{dataset}.{name}"
+
+
+# --- the shape of a JSON column --------------------------------------------------
+
+SHAPE_TABLE = "dex_explore_json_shape"
+
+
+@pytest.fixture
+def bq_shape_table(bq_project: str, bq_scratch_dataset: str):
+    """Every shared shape case in one scratch table, as text and as native JSON.
+
+    One table rather than one per case, since a case is one statement and each would
+    otherwise wait on its own DDL. Written from query parameters, so nothing is
+    scanned, and dropped here; the scratch dataset's table TTL is the backstop.
+    """
+
+    from google.cloud import bigquery
+
+    identifier = f"{bq_project}.{bq_scratch_dataset}.{SHAPE_TABLE}"
+    rows = [(case.name, text) for case in SHAPE_CASES for text in case.rows]
+    config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ArrayQueryParameter("names", "STRING", [n for n, _ in rows]),
+            bigquery.ArrayQueryParameter("texts", "STRING", [t or "" for _, t in rows]),
+            bigquery.ArrayQueryParameter("nulls", "BOOL", [t is None for _, t in rows]),
+        ]
+    )
+    client = bigquery.Client(project=bq_project)
+    names = {case.name: case.name.replace("-", "_") for case in SHAPE_CASES}
+    try:
+        client.query(
+            f"CREATE OR REPLACE TABLE `{identifier}` AS "  # noqa: S608
+            "SELECT name, IF(@nulls[OFFSET(i)], NULL, @texts[OFFSET(i)]) AS payload "
+            "FROM UNNEST(@names) AS name WITH OFFSET AS i",
+            job_config=config,
+        ).result()
+        views = [
+            client.query(
+                f"CREATE OR REPLACE VIEW `{identifier}_{suffix}` AS "  # noqa: S608
+                "SELECT payload, SAFE.PARSE_JSON(payload, wide_number_mode => 'round') "
+                f"AS document FROM `{identifier}` WHERE name = '{name}'"
+            )
+            for name, suffix in names.items()
+        ]
+        for view in views:
+            view.result()
+        yield {name: f"{identifier}_{suffix}" for name, suffix in names.items()}
+    finally:
+        for suffix in names.values():
+            client.delete_table(f"{identifier}_{suffix}", not_found_ok=True)
+        client.delete_table(identifier, not_found_ok=True)
+        client.close()
+
+
+def test_shape_answers_every_shared_case(
+    bq_project: str, bq_scratch_dataset: str, bq_shape_table: dict[str, str]
+):
+    """The unit suite cannot see this: its fake never runs SQL, so the BigQuery walk,
+    its key quoting and its number handling are only proven here."""
+
+    from exmergo_dex_core.config import BigQueryTarget, DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.results import to_envelope
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        connector="bigquery",
+        config=DexConfig(
+            connector="bigquery",
+            bigquery=BigQueryTarget(
+                project=bq_project, datasets=[f"{bq_project}.{bq_scratch_dataset}"]
+            ),
+        ),
+        store=MemoryStore(),
+        confirmed=True,
+        budget=float(MAX_BYTES),
+        result_mode="values_free",
+    )
+
+    def shape(case, column: str) -> dict:
+        relation = bq_shape_table[case.name]
+        return to_envelope(engine.shape(relation, column=column, **case.options)).data
+
+    for case in SHAPE_CASES:
+        data = shape(case, "payload")
+        assert_shape_case(case, data)
+        assert data["result_mode"] == "values_free"
+    # A native JSON column takes the other half of the statement: nothing to parse.
+    native = next(c for c in SHAPE_CASES if c.name == "map-inside-a-map")
+    assert_shape_case(native, shape(native, "document"))

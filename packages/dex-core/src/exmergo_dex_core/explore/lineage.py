@@ -158,34 +158,36 @@ def strict_schema() -> dict[str, Any]:
 
     The published schema accepts keys and codes it does not list, so it cannot
     catch a misspelt field or an unlisted code in Dex's own output. This one
-    can: every object that lists its properties accepts no other, and every
-    code takes only its known values. Not published, and never a consumer's
-    contract.
+    can. Not published, and never a consumer's contract.
     """
 
-    def close(node: Any) -> Any:
-        if isinstance(node, list):
-            return [close(item) for item in node]
-        if not isinstance(node, dict):
-            return node
-        closed = {key: close(value) for key, value in node.items()}
-        kinds = closed.get("type")
-        is_object = kinds == "object" or (isinstance(kinds, list) and "object" in kinds)
-        if is_object and "properties" in closed:
-            closed.setdefault("additionalProperties", False)
-        known = closed.get("anyOf")
-        if (
-            isinstance(known, list)
-            and len(known) == 2
-            and isinstance(known[0], dict)
-            and set(known[0]) == {"enum"}
-            and known[1] == {"type": "string"}
-        ):
-            del closed["anyOf"]
-            closed["enum"] = known[0]["enum"]
-        return closed
+    return close_schema(schema())
 
-    return close(schema())
+
+def close_schema(node: Any) -> Any:
+    """A published schema with every object that lists its properties accepting no
+    other, and every code taking only its known values."""
+
+    if isinstance(node, list):
+        return [close_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    closed = {key: close_schema(value) for key, value in node.items()}
+    kinds = closed.get("type")
+    is_object = kinds == "object" or (isinstance(kinds, list) and "object" in kinds)
+    if is_object and "properties" in closed:
+        closed.setdefault("additionalProperties", False)
+    known = closed.get("anyOf")
+    if (
+        isinstance(known, list)
+        and len(known) == 2
+        and isinstance(known[0], dict)
+        and set(known[0]) == {"enum"}
+        and known[1] == {"type": "string"}
+    ):
+        del closed["anyOf"]
+        closed["enum"] = known[0]["enum"]
+    return closed
 
 
 def _kind(resource_type: Any) -> str | None:

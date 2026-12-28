@@ -34,7 +34,10 @@ What it does:
 5. Pins a drift baseline over a full cached profile and runs the schema and volume
    axes against it, and against one pinned outside the mode, and asserts the drift
    is found and no sentinel reaches the result, the baseline or the drift report.
-6. Fails on any result field it does not know (:data:`KNOWN_FIELDS`), so a field a
+6. Runs ``shape`` over a JSON column that holds sentinels as map keys and as leaf
+   values, in both result modes, and asserts the maps are found and no sentinel
+   is anywhere in the output.
+7. Fails on any result field it does not know (:data:`KNOWN_FIELDS`), so a field a
    later release adds forces a decision here instead of leaking silently.
 
 The accepted-query check asserts that cells are numbers, not that they are free of
@@ -63,7 +66,7 @@ from . import envelope as env
 from .config import SEMANTIC_SOURCE_FACTORIES, DexConfig
 from .demo.warehouse import DemoTable, generate_fixture_warehouse
 from .engine import DexEngine
-from .errors import WarehouseQueryError
+from .errors import ShapeRefusedError, WarehouseQueryError
 from .maintain.withheld import SAFE_KEYS, TYPE_KEYS
 from .results import Result, to_envelope
 from .storage import MemoryStore
@@ -107,6 +110,10 @@ SENTINELS: tuple[str, ...] = (
 #: A table whose enum column spells sentinels out in its type, which is where an
 #: enum keeps its value domain. Created by the drift checks alone.
 SENTINEL_ENUM_TABLE = "memberships"
+
+#: A table of JSON text whose documents hold sentinels as map keys and as leaf
+#: values. Created by the shape checks alone.
+SENTINEL_JSON_TABLE = "raw_events"
 
 #: Statements the mode accepts: every output column an aggregate, one row back.
 ACCEPTED_QUERIES: tuple[str, ...] = (
@@ -694,6 +701,61 @@ _EXCLUDED = (*_SKIPPED, ".reason")
 #: than a silent leak. ``column_notes`` is deliberately absent: it annotates bare
 #: projected columns, and the mode admits none.
 KNOWN_FIELDS: dict[str, frozenset[str]] = {
+    # Path names, types and counts (#2109). A map's keys are withheld in both modes.
+    "shape": _COMMON
+    | frozenset(
+        {
+            "schema",
+            "schema_version",
+            "object",
+            "column",
+            "column_type",
+            "pii",
+            "pii.category",
+            "pii.confidence",
+            "limits",
+            "limits.depth",
+            "limits.max_paths",
+            "limits.map_keys",
+            "content",
+            "counts",
+            "counts.read",
+            "counts.valid",
+            "counts.null",
+            "counts.empty",
+            "counts.invalid",
+            "scan",
+            "scan.mode",
+            "scan.sample_percent",
+            "scan.reads",
+            "elided",
+            "elided.cut_at_depth",
+            "elided.beyond_max_paths",
+            "withheld_fields",
+            "withheld_fields[]",
+            "paths",
+            "paths[]",
+            "paths[].path",
+            "paths[].depth",
+            "paths[].kind",
+            "paths[].present",
+            "paths[].truncated",
+            "paths[].pii",
+            "paths[].pii.category",
+            "paths[].pii.confidence",
+            "paths[].map",
+            "paths[].map.distinct_keys",
+            "paths[].map.rule",
+            "paths[].types",
+            "paths[].types[]",
+            "paths[].types[].type",
+            "paths[].types[].count",
+            "paths[].types[].formats",
+            "paths[].types[].formats[]",
+            "paths[].types[].formats[].format",
+            "paths[].types[].formats[].count",
+        }
+    ),
     "coverage": _coverage_fields(),
     "profile": _COMMON
     | frozenset(
@@ -2143,6 +2205,63 @@ class ValuesFreeContract:
         )
         warehouse.unlink()
         generate_fixture_warehouse(warehouse, (people, orders, members))
+
+    def _with_documents(self, warehouse: Path) -> None:
+        """The fixture written again with a table of JSON documents beside it. Keys
+        that are values are maps by each of the two rules, and every leaf is a
+        sentinel; ``visits`` and the other field names are not."""
+
+        documents = [
+            json.dumps(
+                {
+                    "visits": 9_404_401 + i,
+                    "seen_at": f"1911-03-17T13:37:{i:02d}",
+                    "by_email": {f"zq7x.person{i}@sentinel.test": {"note": "zq7x"}},
+                    "by_phone": {f"+1-415-555-{7000 + i}": 27182.5},
+                    "by_slug": {f"zq7x-page-{i}": {"tags": ["ZQ7X_GOLD"]}},
+                }
+            )
+            for i in range(_ROWS)
+        ]
+        table = DemoTable(
+            name=SENTINEL_JSON_TABLE,
+            columns=(("id", "INTEGER"), ("document", "VARCHAR")),
+            rows=(*enumerate(documents), (_ROWS, "zq7x is not json"), (_ROWS + 1, "")),
+            note="JSON whose map keys and leaves are sentinels",
+        )
+        warehouse.unlink()
+        generate_fixture_warehouse(warehouse, (*sentinel_tables(), table))
+
+    @pytest.mark.parametrize("mode", list(ResultMode))
+    def test_the_shape_of_a_json_column_carries_no_value(
+        self, warehouse, store, mode
+    ) -> None:
+        self._with_documents(warehouse)
+        engine = self.make_engine(warehouse, store, mode.value)
+
+        result = engine.shape(SENTINEL_JSON_TABLE, column="document", map_keys=5)
+
+        payload = to_envelope(result).data
+        maps = {
+            entry["path"]: (entry["map"]["distinct_keys"], entry["map"]["rule"])
+            for entry in payload["paths"]
+            if entry["kind"] == "map"
+        }
+        assert maps == {
+            "$.by_email.*": (_ROWS, "identifier_keys"),
+            "$.by_phone.*": (_ROWS, "identifier_keys"),
+            "$.by_slug.*": (_ROWS, "distinct_keys"),
+        }
+        assert payload["withheld_fields"] == ["map_keys"]
+        assert payload["counts"]["invalid"] == 1
+        assert _unknown_paths("shape", payload) == []
+        self.assert_no_sentinel(result, *store.saved_caches, store.ledger_rows)
+
+    def test_a_shape_refusal_carries_no_value(self, engine) -> None:
+        for relation, column in ((SENTINEL_TABLE, "visits"), (SENTINEL_TABLE, "gone")):
+            with pytest.raises(ShapeRefusedError) as refused:
+                engine.shape(relation, column=column)
+            self.assert_no_sentinel(refused.value)
 
     def _assert_drift_found(self, schema: Any, volume: Any) -> None:
         found = {(f.code, f.identifier.rsplit(".", 1)[-1], f.column) for f in schema}

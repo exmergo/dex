@@ -16,6 +16,7 @@ from pathlib import Path
 from ..envelope import Paradigm
 from ..errors import ConnectorError, WarehouseQueryError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -618,6 +619,30 @@ class DuckDBAdapter:
                 f"{_quote_ident(meta.name)}"
             )
         return ".".join(_quote_ident(p) for p in self._split(identifier))
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> json_shape.JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``. Always every row: the
+        read is local and free, so there is nothing a sample would save."""
+
+        return json_shape.JsonShapeStatement(
+            json_shape.duckdb_statement(
+                self._quote(identifier),
+                _quote_ident(column.name),
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            )
+        )
 
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, in order, without executing it."""

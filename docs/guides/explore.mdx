@@ -50,6 +50,21 @@ Check whether a proposed key is unique, whether it contains NULLs, and whether
 the join has unmatched rows or multiplies the parent. A declared relationship
 states the project's intent; verification measures the data behind that claim.
 
+## Read the shape of a JSON column
+
+A raw table often holds each record as JSON text. Before you type it, ask which paths
+the documents have, of what type, and in how many rows:
+
+```bash
+dex explore shape raw_events --column payload
+```
+
+Every row is counted unless you configured sampling for large BigQuery tables, so a
+field that one row in a thousand carries is in the answer. `data.scan` says if a sample
+was read, and `data.elided` counts what the depth and path limits left out.
+No value is returned, and an object used as a map (`$.by_user.*`) is reported without
+its keys. DuckDB and BigQuery.
+
 ## Ask the data question
 
 ```bash
