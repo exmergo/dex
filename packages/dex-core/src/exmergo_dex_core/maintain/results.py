@@ -275,6 +275,12 @@ class VerifyResult(Result):
     #: One record per limit declared on a metric (#2055): ``satisfied``,
     #: ``contradicted``, or ``unchecked`` with a ``reason_code``.
     metric_limits: list[dict] | None = None
+    #: One record per source table declared as a raw log (#2112), judged or not:
+    #: ``raw_log`` for the declaration against the relations, ``load_freshness``
+    #: for the age of its latest complete load where it declares a limit.
+    #: Not ``raw_logs``: the envelope refuses a list of records under a key that
+    #: reads as raw rows, and that guard is not this field's to loosen.
+    declared_logs: list[dict] | None = None
     #: One record per declared grain key (#1223): ``proven``, ``broken``,
     #: ``not_applicable``, ``unchecked`` or ``not_planned``, each with a
     #: ``reason`` code where it was not judged. ``None`` when the grain class
@@ -323,6 +329,8 @@ class VerifyResult(Result):
             payload["not_future"] = self.not_future
         if self.metric_limits:
             payload["metric_limits"] = self.metric_limits
+        if self.declared_logs:
+            payload["declared_logs"] = self.declared_logs
         if self.target is not None:
             payload["target"] = self.target
         if self.judged_namespace is not None:

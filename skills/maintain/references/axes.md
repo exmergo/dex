@@ -275,6 +275,8 @@ complete composite, never one column at a time. Aggregates only.
   `cardinality` or Cube's `relationship`, does not hold: the side it says is
   unique is not).
 - A join that declares no cardinality is named in `warnings` as unchecked.
+- No measured key of a source declared a raw log is held to uniqueness: a record's
+  columns are unique one load deep and repeat after the next.
 - A key or join whose table nothing counted (no free row count, and a scan
   that does not count, as on Databricks) is named in `warnings` as not
   verified, never passed. Where the scan counts (Postgres, Trino), the check
@@ -632,6 +634,24 @@ Needs no baseline. The classes of finding:
   counts. `data.suppressed` names `foreign_key_contract` when no key ran: the
   format declares none (in scope), declares nothing readable, or the warehouse
   is unreachable.
+
+- **Raw logs**: each source table declared an append-only log (how to declare one:
+  [declarations.md](../../transform/references/declarations.md#a-source-table-that-is-an-append-only-raw-log))
+  gets one record under `data.declared_logs`, with two halves:
+  - `raw_log`: the columns it names exist, on the log and on the relation that records
+    its loads (`raw_log_column_missing`), and no row lacks the record key
+    (`raw_log_key_null`). `null_keys.evidence` is `not_null_constraint` where the
+    warehouse rules it out for free, else `counted`.
+  - `load_freshness`, where it declares `freshness.max_lag`: `raw_log_load_stale` when
+    the latest complete load started longer ago, by the warehouse's clock
+    (`data.reason: older_than_limit`), or there is none (`no_complete_load`). A recent
+    load that failed or was incomplete does not count. A quiet log with a recent load is
+    fresh, however old its newest row is.
+
+  All three are high, and `impacted_models` names the models that read the log. The fix
+  for a stale one is upstream, in the loader: no model edit loads data. `unchecked`
+  carries a `reason_code` and is never fresh. `maintain verify <source>.<table>` checks
+  one log.
 
 - **Orchestration contract**: where `orchestration.vendor` is set,
   whether the project runs when it says, read from the repository alone (the
@@ -1122,6 +1142,7 @@ that no metric downstream reads the column.
 | `verify` row counts | free object metadata, except a view, which keeps no count: those are batched into one aggregate-only statement, priced, and returned in `data.offer` |
 | `coverage` | free everywhere: a `dbt parse` of a copy, no connection |
 | `coverage --mutate` | one `transform test --mutate` per stale or missing model, priced and confirmed once for the batch on a metered connector; free on DuckDB |
+| `verify` raw logs | columns free; one aggregate over the key where no constraint proves it, and one over the loads relation for all the logs that share it, never the log; priced into the same single `data.offer` |
 | `verify` declared facts | one aggregate statement per declared relation, plus one window probe per relation with an `additive` column; priced into the same single `data.offer` |
 
 On DuckDB there is no gate, so `verify` measures every count and its findings

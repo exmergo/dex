@@ -1030,6 +1030,13 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      declared timezone; counts only, one data.not_future record per
                                      column; medium, with freshness_declared where the column's
                                      freshness verdict cannot be relied on; #2053),
+                                     raw_log_column_missing, raw_log_key_null and raw_log_load_stale
+                                     (a source table declared an append-only raw log: a column either
+                                     relation lacks, rows with no record key, and a latest complete
+                                     load older than the declared limit or absent, counted in the
+                                     loads relation alone; one data.declared_logs record per log, its
+                                     raw_log and load_freshness halves each satisfied, contradicted
+                                     or unchecked with a reason_code; high; #2112),
                                      metric_out_of_bounds (a metric's value over its declared period is
                                      outside its declared limit; one data.metric_limits record per
                                      limit, satisfied, contradicted or unchecked with a reason_code;
@@ -3938,6 +3945,9 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Declared facts and history | `freshness_exceeded` | The latest observation exceeds the allowed lag. | `identifier`, `column` |
 | Declared facts and history | `deadline_missed` | The model missed its declared freshness deadline. | `identifier`, `column` |
 | Declared facts and history | `future_values` | Values are later than the warehouse's clock in a column declared `not_future`. | `identifier`, `column` |
+| Declared facts and history | `raw_log_column_missing` | A declared raw log names a column its relation does not have. | `identifier`, `column`, `data.field` |
+| Declared facts and history | `raw_log_key_null` | Rows of a declared raw log have no record key. | `identifier`, `column` |
+| Declared facts and history | `raw_log_load_stale` | A raw log's latest complete load is older than its declared limit, or it has none. | `identifier` |
 | Declared facts and history | `temporal_transition_count_mismatch` | A transition count disagrees with the declared history. | `identifier` |
 | Declared facts and history | `temporal_latest_transition_mismatch` | The latest target transition time disagrees with history. | `identifier` |
 | Declared facts and history | `temporal_first_attainment_mismatch` | The first target attainment time disagrees with history. | `identifier` |

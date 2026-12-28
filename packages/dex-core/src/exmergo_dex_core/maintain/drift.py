@@ -542,12 +542,14 @@ _DECLARATION_WEIGHT = {
     "not_future": "high",
     # Which window one run builds, and from which day (#1738).
     "partitions": "high",
+    # Which rows of a log are the current ones, and which are gone (#2112).
+    "raw_log": "high",
     "description": "low",
 }
 
 
 def _declaration_weight(field: str) -> str:
-    return _DECLARATION_WEIGHT.get(field, "medium")
+    return _DECLARATION_WEIGHT.get(field.split(".")[0], "medium")
 
 
 def declaration_drift_status(
@@ -579,6 +581,20 @@ def declaration_drift_status(
     if current_transform.declarations is None:
         return False, "this project format does not read model declarations"
     return True, None
+
+
+def source_declarations_comparable(
+    current_transform: TransformLayer | None, snap: Snapshot
+) -> bool:
+    """Whether both sides recorded the sources' raw log declarations (#2112). A
+    baseline pinned before they were read is unchecked, never newly declared."""
+
+    return (
+        snap.transform_layer is not None
+        and current_transform is not None
+        and snap.transform_layer.source_declarations is not None
+        and current_transform.source_declarations is not None
+    )
 
 
 def native_declaration_drift_status(
@@ -709,6 +725,24 @@ def declaration_drift(
                 lambda model, column: _metrics_on_model(semantic, model, column),
             )
         )
+    if source_declarations_comparable(current_transform, snap):
+        assert snap.transform_layer is not None  # noqa: S101
+        assert current_transform is not None  # noqa: S101
+        changed = _compare_declarations(
+            dict(snap.transform_layer.source_declarations or {}),
+            dict(current_transform.source_declarations or {}),
+            {f"{s.source_name}.{s.table}" for s in current_transform.sources},
+            lambda source, column: [],
+            {"layer": "source"},
+            noun="source",
+        )
+        for found in changed:
+            found.impacted_models = sorted(
+                model
+                for model, read in current_transform.model_sources.items()
+                if found.identifier in read
+            )
+        findings.extend(changed)
     native = native_declaration_drift_status(semantic, snap)
     if (
         native is not None
@@ -872,7 +906,7 @@ def _compare_declarations(
                     model,
                     column,
                     severity,
-                    f"{subject(model, column)} {verb} {field.replace('_', ' ')} "
+                    f"{subject(model, column)} {verb} {_spoken(field)} "
                     "since the baseline",
                     {"field": field, "change": change, "path": after.path},
                 )
@@ -880,7 +914,11 @@ def _compare_declarations(
 
 
 def _field_list(fields: Iterable[str]) -> str:
-    return ", ".join(field.replace("_", " ") for field in sorted(fields))
+    return ", ".join(_spoken(field) for field in sorted(fields))
+
+
+def _spoken(field: str) -> str:
+    return field.replace("_", " ").replace(".", " ")
 
 
 def _metrics_on_model(
@@ -1213,6 +1251,19 @@ class JoinCardinalityCheck(NamedTuple):
     to_candidates: tuple[str, ...] = ()
 
 
+def _raw_log_relations(
+    definitions: ProjectDefinitions | None, live: list[str]
+) -> frozenset[str]:
+    """The relations a source declares append-only raw logs (#2112). One whose
+    declaration cannot be read says nothing yet, and is checked as any table is."""
+
+    from .raw_logs import resolve
+
+    logs = definitions.raw_logs if definitions is not None else []
+    found = (resolve(log.relation, live) for log in logs if log.raw_log is not None)
+    return frozenset(identifier for identifier in found if identifier is not None)
+
+
 def grain_plan(
     adapter: Adapter,
     snap: Snapshot,
@@ -1275,11 +1326,17 @@ def grain_plan(
     composite_checks: list[tuple[Dataset, list[list[str]], int | None]] = []
     declared_checks: list[tuple[Dataset, list[list[str]], int | None]] = []
     widening_checks: list[tuple[Dataset, list[list[str]], int | None]] = []
+    raw_logs = _raw_log_relations(definitions, sorted(current))
     for dataset in snap.warehouse.datasets:
         if scope is not None and dataset.identifier not in scope:
             continue
         if dataset.identifier not in current:
             continue  # disappearance is the schema axis's story
+        if dataset.identifier in raw_logs:
+            # Whatever identifies a record is unique one load deep and repeats after
+            # the next, which is the log working (#2112). A key the project declares
+            # on it is still surveyed below.
+            continue
         # A composite grain contributes nothing to the single-column set: its
         # members are not individually unique, and checking them one at a time
         # would fabricate key_lost_uniqueness findings on every run.

@@ -329,6 +329,43 @@ _STATEMENT = (
 #: table read, but a population filter's values and its free-text rule are column
 #: values all the same, so in the mode ``population.rule`` and each filter's
 #: ``includes``/``excludes`` are always null and named in ``withheld_fields``.
+#: A source declared as an append-only raw log (#2112): names, codes and counts,
+#: and never a literal its conditions compare a column with.
+_RAW_LOG = (
+    "",
+    ".source",
+    ".status",
+    ".reason_code",
+    ".key",
+    ".key[]",
+    ".order",
+    ".order[]",
+    ".order[].column",
+    ".order[].payload_path",
+    ".order[].type",
+    ".deletes",
+    ".payload",
+    ".operation",
+    ".load",
+    ".loads",
+    ".loads.relation",
+    ".loads.id",
+    ".loads.started_at",
+    ".loads.match_columns",
+    ".loads.match_columns[]",
+    ".loads.complete_columns",
+    ".loads.complete_columns[]",
+    ".loads.full_columns",
+    ".loads.full_columns[]",
+    ".loads.every_load_is_full",
+    ".loads.window",
+    ".max_lag",
+    ".latest_complete_load",
+    ".latest_complete_load.status",
+    ".latest_complete_load.reason_code",
+    ".latest_complete_load.complete_loads",
+    ".latest_complete_load.age_seconds",
+)
 _DECLARATION = (
     "",
     ".model",
@@ -807,6 +844,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].semantic_models",
         "[].semantic_models[]",
         *(f"[].declaration{p}" for p in _DECLARATION),
+        *(f"[].raw_log{p}" for p in _RAW_LOG),
         "[].suppressed_fields",
         "[].suppressed_fields[]",
         "[].withheld_fields",
@@ -903,6 +941,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].semantic_models",
         "[].semantic_models[]",
         *(f"[].declaration{p}" for p in _DECLARATION),
+        *(f"[].raw_log{p}" for p in _RAW_LOG),
         "[].columns",
         "[].columns[]",
         "[].columns[].name",
@@ -2182,6 +2221,78 @@ class ValuesFreeContract:
         assert all("relation" in e.metadata() for e in entries)
         self.assert_no_sentinel([e.metadata() for e in entries])
         self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
+
+    @pytest.mark.parametrize("mode", list(ResultMode))
+    def test_a_declared_raw_log_carries_no_value(
+        self, warehouse: Path, tmp_path: Path, mode: ResultMode
+    ) -> None:
+        """A source declared as a raw log (#2112), its conditions comparing columns
+        with sentinels and its loads starting at sentinel times. ``profile`` and
+        ``map`` report it, and ``verify_codes`` judges it in the mode, with none of
+        them anywhere; the latest load is found, so the rows were read."""
+
+        from .verify_claims import Cadence, raw_log_claims
+
+        project = tmp_path / "project"
+        (project / "models").mkdir(parents=True)
+        (project / "target").mkdir()
+        (project / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+        declared = {
+            "key": "id",
+            "operation": {"column": "tier", "delete": "ZQ7X_SILVER"},
+            "order": ["last_seen"],
+            "load": "referrer",
+            "loads": {
+                "relation": f"source('main', '{SENTINEL_TABLE}')",
+                "id": "id",
+                "match": {"tier": ["ZQ7X_GOLD", "ZQ7X_SILVER"]},
+                "started_at": "last_seen",
+                "complete": {"tier": "ZQ7X_GOLD"},
+                "full": True,
+            },
+            "deletes": "absent_from_full",
+            "freshness": {"max_lag": "1h"},
+        }
+        table = {"name": SENTINEL_TABLE, "meta": {"dex": {"raw_log": declared}}}
+        # JSON is YAML, and the suite needs no writer for it.
+        (project / "models" / "_sources.yml").write_text(
+            json.dumps({"sources": [{"name": "main", "tables": [table]}]})
+        )
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, mode.value)
+        engine.repo_root = str(project)
+
+        profiled = to_envelope(engine.profile(SENTINEL_TABLE, use_project=True)).data
+        mapped = to_envelope(engine.map(use_project=True)).data
+
+        [block] = [d["raw_log"] for d in profiled["datasets"]]
+        assert block["latest_complete_load"]["status"] == "found", block
+        shown = next(o["raw_log"] for o in mapped["objects"] if "raw_log" in o)
+        # Each command read the clock for itself.
+        for found in (block, shown):
+            assert found["latest_complete_load"].pop("age_seconds") > 0
+        assert block == shown
+        self.assert_no_sentinel(block)
+        if mode is not ResultMode.VALUES_FREE:
+            return
+        self.assert_no_sentinel(profiled, mapped, *store.saved_caches)
+        manifest = {
+            "metadata": {"project_name": "shop"},
+            "nodes": {},
+            "sources": {
+                f"source.shop.main.{SENTINEL_TABLE}": {
+                    **table,
+                    "source_name": "main",
+                    "package_name": "shop",
+                    "relation_name": f'"sentinel"."main"."{SENTINEL_TABLE}"',
+                }
+            },
+        }
+        (project / "target" / "manifest.json").write_text(json.dumps(manifest))
+        claims = raw_log_claims(manifest)
+        entries = engine.verify_codes(claims, cadence=Cadence.SCHEDULED)
+        assert [e.status.value for e in entries] == ["passed", "failed"], entries
+        self.assert_no_sentinel([e.metadata() for e in entries], *store.ledger_rows)
 
     def _rebuild(self, warehouse: Path, *, drifted: bool) -> None:
         """The fixture written again with an enum table beside it, as it is

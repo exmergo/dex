@@ -545,8 +545,9 @@ a seed header) and stores them as one plan. Kinds: `column`, `var`, `model`,
   those tests on that version too. Renaming the column on that version alone is
   refused while another version uses the top-level entry; the message says what
   to write instead. A version that excludes the top-level entry does not run its
-  tests, and its own entry is renamed in place. A model-level test shared with a
-  version the rename does not reach is refused.
+  tests, and its own entry is renamed in place. A rename on one version is
+  refused when that version already has its own entry for the new name. A
+  model-level test shared with a version the rename does not reach is refused.
   `transform remove column` takes the same names.
 - It refuses on a reference it could not resolve statically, a name an installed
   package also defines, a column handed to a macro as a literal string, and a

@@ -660,6 +660,7 @@ def plan(
         from . import declarations as declarations_mod
 
         declarations_mod.refuse_package_documented_entries(view, edits)
+        _refuse_unseparated_raw_logs(view, edits)
         # Native model versions (#859): what dbt would build wrong or drop
         # silently is refused here, before the parse, since dbt only warns
         # about a version with no file. What survives is confirmed against the
@@ -1235,6 +1236,44 @@ def _keep_one_entry(
                 "entry with a `declarations` payload or a `schema_yml` edit"
             )
     return kept, notes
+
+
+def _refuse_unseparated_raw_logs(view: Any, edits: list[PlanEdit]) -> None:
+    """Refuse a plan that leaves two raw logs sharing a loads relation with no
+    say on whose load is whose (#2112). Judged over the project as the plan
+    leaves it, and only where the plan writes a file that declares one, so a
+    plan elsewhere is not refused for a conflict it did not make."""
+
+    import yaml
+
+    from ..dbt_project import yaml_source_relations
+    from ..raw_log import check_separation, document_raw_logs
+    from . import declarations as declarations_mod
+
+    documents: dict[str, dict[str, Any]] = {}
+    for path, content in sorted(
+        declarations_mod.post_change_files(view, edits).items()
+    ):
+        if path.endswith((".yml", ".yaml")):
+            with contextlib.suppress(yaml.YAMLError):
+                parsed = yaml.safe_load(content)
+                if isinstance(parsed, dict):
+                    documents[path] = parsed
+    written = {edit.path for edit in edits if edit.kind is EditKind.SCHEMA_YML}
+    if not any(
+        True
+        for path in written & documents.keys()
+        for _log in document_raw_logs(documents[path], path)
+    ):
+        return
+    relations = yaml_source_relations(documents.values())
+    logs: dict[str, Any] = {}
+    for path, parsed in documents.items():
+        for log, _source, _table in document_raw_logs(parsed, path):
+            if log.raw_log is not None and log.raw_log.loads is not None:
+                log.loads_relation = relations.get(log.raw_log.loads.name)
+            logs.setdefault(log.label, log)
+    check_separation(logs.values())
 
 
 def _refuse_repo_rooted_paths(
