@@ -629,30 +629,6 @@ def post_plan_copy(
                     f"load reads ({type(error).__name__}); the plan is not "
                     "stored"
                 ) from None
-        dbt_copy_root = dbt_copy.resolve()
-        artifact_dirs: set[Path] = set()
-        with contextlib.suppress(Exception):
-            from .artifact_runtime import shared_target_dir
-
-            artifact_dirs.add(shared_target_dir(dbt_copy).resolve())
-        for folder in manifest_folders(dbt_copy, root / orchestration_relative):
-            with contextlib.suppress(OSError, ValueError):
-                artifact_dirs.add((dbt_copy / folder).resolve())
-        written_files = {
-            (root / PurePosixPath(dbt_relative) / edit.path).resolve()
-            for edit in dbt_edits
-            if edit.op is not EditOp.DELETE
-        }
-        for artifact_dir in artifact_dirs:
-            if artifact_dir == dbt_copy_root or not _inside(
-                artifact_dir, dbt_copy_root
-            ):
-                continue
-            manifest_file = artifact_dir / "manifest.json"
-            if (manifest_file.parent.resolve() / manifest_file.name) in written_files:
-                continue
-            if _is_link(manifest_file) or manifest_file.is_file():
-                manifest_file.unlink()
         yield LoadCopy(
             root=root,
             dbt_dir=dbt_copy,
@@ -1591,9 +1567,8 @@ def _copy_manifest(
     dbt_dir: Path, location: Path, *, not_before_ns: int | None = None
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """The manifest this load wrote inside the copy, or ``None`` with a reason
-    code and why. The folders it can be written to are left out of the copy,
-    and post-plan target folders are cleared before the load, so a manifest
-    found there and not predating the load is this load's."""
+    code and why. Pre-plan target folders are left out of the copy, and any
+    manifest whose modification time predates the load is ignored."""
 
     folders = manifest_folders(dbt_dir, location)
     if len(folders) > 1:
@@ -1666,11 +1641,13 @@ COMPONENT_FILES = ("defs.yaml", "defs.yml", "component.yaml")
 
 def _component_files(location: Path) -> list[Path]:
     found: list[Path] = []
-    wanted = set(COMPONENT_FILES)
+    wanted = {os.path.normcase(name) for name in COMPONENT_FILES}
     for dirpath, dirnames, filenames in os.walk(location):
         dirnames[:] = sorted(d for d in dirnames if not _skipped(d))
         base = Path(dirpath)
-        found.extend(base / name for name in filenames if name in wanted)
+        found.extend(
+            base / name for name in filenames if os.path.normcase(name) in wanted
+        )
     return sorted(found)
 
 

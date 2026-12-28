@@ -2545,8 +2545,13 @@ def _target_path_edit(root: Path, target_path: str) -> PlanEdit:
 def test_a_plan_moving_target_path_over_an_old_manifest_without_a_write_is_not_checked(
     tmp_path, monkeypatch, load
 ):
+    import os
+
     root = _repo(tmp_path, monkeypatch)
     _stale_manifest(root, "moved_target")
+    stale = root / "analytics" / "moved_target" / "manifest.json"
+    old_ns = stale.stat().st_mtime_ns - 5_000_000_000
+    os.utime(stale, ns=(old_ns, old_ns))
     load.manifest = False
     planned = _plan(root, MART_EDIT, _target_path_edit(root, "moved_target"))
     assert planned.orchestration["graph_check"] == {
@@ -2558,11 +2563,34 @@ def test_a_plan_moving_target_path_over_an_old_manifest_without_a_write_is_not_c
 def test_a_plan_moving_target_path_over_an_old_manifest_with_a_write_is_compared(
     tmp_path, monkeypatch, load
 ):
+    import os
+
     root = _repo(tmp_path, monkeypatch)
     _stale_manifest(root, "moved_target")
+    stale = root / "analytics" / "moved_target" / "manifest.json"
+    old_ns = stale.stat().st_mtime_ns - 5_000_000_000
+    os.utime(stale, ns=(old_ns, old_ns))
     load.manifest_dir = "moved_target"
     planned = _plan(root, MART_EDIT, _target_path_edit(root, "moved_target"))
     assert planned.orchestration["graph_check"]["status"] == "agree"
+
+
+def test_component_files_uses_os_normcase(tmp_path, monkeypatch):
+    import os
+
+    location = tmp_path / "loc"
+    lower = location / "src" / "a" / "defs.yaml"
+    mixed = location / "src" / "b" / "Defs.yaml"
+    lower.parent.mkdir(parents=True)
+    mixed.parent.mkdir(parents=True)
+    lower.write_text("", encoding="utf-8")
+    mixed.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(os.path, "normcase", str.lower)
+    assert olc._component_files(location) == sorted([lower, mixed])
+
+    monkeypatch.setattr(os.path, "normcase", lambda p: p)
+    assert olc._component_files(location) == [lower]
 
 
 def test_copy_manifest_rejects_a_manifest_predating_the_load(tmp_path):
