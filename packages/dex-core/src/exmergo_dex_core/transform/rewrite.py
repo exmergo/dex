@@ -1449,6 +1449,33 @@ def _column_blocks(
     return blocks
 
 
+def sole_column_removal(
+    content: str, span: tuple[int, int]
+) -> tuple[int, int, str] | None:
+    """The splice leaving ``columns: []``, when the entry at ``span`` is the only
+    one in its list. A bare ``columns:`` parses as None, which dbt refuses."""
+
+    pending = [yaml.compose(content)]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, yaml.SequenceNode):
+            pending.extend(node.value)
+            continue
+        for key, value in _mapping(node):
+            pending.append(value)
+            if (
+                key == "columns"
+                and isinstance(value, yaml.SequenceNode)
+                and len(value.value) == 1
+                and _entry_span(content, value.value[0]) == span
+            ):
+                key_node = next(k for k, v in node.value if v is value)
+                return _list_item_removal(
+                    content, key_node, value, value.value[0], "columns"
+                )
+    return None
+
+
 def stop_inheriting_column(
     content: str,
     base: str,

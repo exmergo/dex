@@ -63,6 +63,7 @@ from .rewrite import (
     jinja_names,
     narrow_quotes,
     rename_column_in_sql,
+    sole_column_removal,
     splice,
     stop_inheriting_column,
     unproject_column_in_sql,
@@ -961,6 +962,7 @@ class _Builder:
                     self._spans[path].append(span)
 
     def _yaml_removal(self, path: str, content: str) -> None:
+        sole: list[tuple[tuple[int, int, str], tuple[int, int, str]]] = []
         for block in yaml_blocks(content, versions=True):
             if not self._matches(block.name, block.kind):
                 continue
@@ -985,8 +987,24 @@ class _Builder:
                 elif not self._owned(block.owner, defining=True):
                     continue
             self.sites[block.form] += 1
+            emptied = None
+            if block.kind == "column":
+                try:
+                    emptied = sole_column_removal(content, block.span)
+                except RewriteError as exc:
+                    raise PropagationRefusedError(f"{path}: {exc}") from exc
             start = with_leading_comments(content, block.span[0])
-            self._spans[path].append((start, block.span[1], ""))
+            removal = (start, block.span[1], "")
+            self._spans[path].append(removal)
+            if emptied:
+                sole.append((removal, emptied))
+        # Only now is it known whether something else lands in such a list: a
+        # version that stops inheriting a column can add an `include` to it.
+        spans = self._spans.get(path, [])
+        for removal, emptied in sole:
+            start, end = emptied[:2]
+            if not any(s != removal and start <= s[0] <= end for s in spans):
+                spans[spans.index(removal)] = emptied
 
     def _version_scope(self, versions: list[str] | None) -> str | None:
         """How much of a versioned model's YAML entry the change reaches.

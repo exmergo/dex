@@ -1120,3 +1120,32 @@ class TestFilesThatBuildNoNode:
 
         with pytest.raises(PropagationRefusedError, match=r"analyses/mart_a\.sql"):
             _propagate(project, "column", "mart_a.amount")
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        "models:\n  - name: dim\n    columns:\n      - name: extra\n",
+        "models:\n  - name: dim\n    versions:\n      - v: 1\n        columns:\n"
+        "          - name: extra\n",
+    ],
+    ids=["model", "version"],
+)
+def test_removing_the_only_column_leaves_an_empty_list(tmp_path: Path, schema: str):
+    """An empty `columns:` key parses as None, which dbt refuses."""
+
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    versioned = "versions:" in schema
+    model = "models/dim_v1.sql" if versioned else "models/dim.sql"
+    _write(tmp_path / model, "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/schema.yml", schema)
+    new_sql = PlanEdit(
+        path=model, kind=EditKind.MODEL_SQL, new_content="select 1 as id\n"
+    )
+
+    target = "dim.v1.extra" if versioned else "dim.extra"
+    result = _propagate(tmp_path, "column", target, extra_edits=[new_sql])
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    entry = yaml.safe_load(written.new_content)["models"][0]
+    assert (entry["versions"][0] if versioned else entry)["columns"] == []
