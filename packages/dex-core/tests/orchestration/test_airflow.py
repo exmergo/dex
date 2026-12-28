@@ -133,9 +133,9 @@ def test_a_named_manifest_outlives_a_newer_one_for_another_target(tmp_path: Path
     assert _tasks(tmp_path, dbt, "deploy/manifest.json") == SCHEDULED
 
 
-def _built(root: Path, dbt: str) -> dict[tuple[str, str], list[str]]:
-    """The models dbt builds for each task, by its DAG's cron and its id, from the
-    flags the task runs with."""
+def _built(root: Path, dbt: str) -> dict[tuple[str, str, str], list[str]]:
+    """The models dbt builds for each task, by its DAG's clock and its id, from
+    the flags the task runs with."""
 
     project = root / "dbt"
     ls = [dbt, "--quiet", "ls", "--profiles-dir", str(project), "--target", "prod"]
@@ -145,7 +145,7 @@ def _built(root: Path, dbt: str) -> dict[tuple[str, str], list[str]]:
         for task in dag.tasks:
             flags = task.add_global_flags()
             assert "--models" not in flags
-            key = (dag.timetable.expression, task.task_id)
+            key = (dag.timetable.expression, str(dag.timezone), task.task_id)
             assert key not in selected
             selected[key] = flags[flags.index("--select") + 1]
     built = {}
@@ -234,10 +234,10 @@ def test_versions_snapshots_and_ephemeral_models_keep_their_edges(
     }
     # What a task runs is dbt's own selection, apart from which tasks there are.
     assert _built(tmp_path, dbt) == {
-        ("0 5 * * *", "models.base_run"): ["base"],
-        ("0 5 * * *", "models.from_shape_run"): ["from_shape"],
-        ("0 5 * * *", "models.from_history_run"): ["from_history"],
-        ("0 5 * * *", f"models.buyers_v{latest}_run"): [f"buyers.v{latest}"],
-        ("30 6 * * *", "models.base_run"): ["base"],
-        ("30 6 * * *", f"models.buyers_v{other}_run"): [f"buyers.v{other}"],
+        ("0 5 * * *", ROME, "models.base_run"): ["base"],
+        ("0 5 * * *", ROME, "models.from_shape_run"): ["from_shape"],
+        ("0 5 * * *", ROME, "models.from_history_run"): ["from_history"],
+        ("0 5 * * *", ROME, f"models.buyers_v{latest}_run"): [f"buyers.v{latest}"],
+        ("30 6 * * *", ROME, "models.base_run"): ["base"],
+        ("30 6 * * *", ROME, f"models.buyers_v{other}_run"): [f"buyers.v{other}"],
     }
