@@ -82,9 +82,12 @@ def test_a_text_log_lines_timestamp_is_read_past() -> None:
         (["nothing here"], "logged no answer"),
         ([_answer({MODEL: True}), _answer({MODEL: True})], "logged 2 answers"),
         ([f"{RELATIONS_MARKER} {{not json}}"], "not JSON"),
-        ([_answer({})], "true or false for each"),
-        ([_answer({MODEL: "yes"})], "true or false for each"),
-        ([_answer({MODEL: True, OTHER: True})], "true or false for each"),
+        ([_answer({})], "a relation type, null, or true/false for each"),
+        ([_answer({MODEL: 1})], "a relation type, null, or true/false for each"),
+        (
+            [_answer({MODEL: True, OTHER: True})],
+            "a relation type, null, or true/false for each",
+        ),
         ([f"{RELATIONS_MARKER} [true]"], "logged no answer"),
     ],
 )
@@ -93,7 +96,6 @@ def test_any_other_answer_refuses_the_run(messages: list, fragment: str) -> None
         read_relations(messages, [MODEL])
     # The macro's own text is never repeated.
     assert "not json" not in str(refused.value)
-    assert "yes" not in str(refused.value)
 
 
 def test_every_refusal_is_a_dex_error() -> None:
@@ -188,6 +190,9 @@ class _Log:
     lines: list[str] = field(default_factory=list)
 
     def info(self, text: str) -> None:
+        self.lines.append(text)
+
+    def warning(self, text: str) -> None:
         self.lines.append(text)
 
 
