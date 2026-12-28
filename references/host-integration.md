@@ -835,7 +835,7 @@ already names in it. For the findings `selection.shared_files` names, call it ag
 once the earlier plan is applied: a plan made for them before that conflicts
 ([Reconciling selected findings](command-contract.md#reconciling-selected-findings)).
 
-### Check a raw log's freshness on every run
+### Check raw log freshness on every run
 
 A source declared a raw log with a `freshness.max_lag` is stale when its latest complete
 load started longer ago than that. The check reads the relation that records loads and

@@ -356,4 +356,4 @@ See [checking production](host-integration.md#check-production-from-a-host-appli
 
 `verify_codes` also judges a declared raw log in the mode, with the claims
 `raw_log_claims` lists: see
-[checking a raw log's freshness](host-integration.md#check-a-raw-logs-freshness-on-every-run).
+[checking raw log freshness](host-integration.md#check-raw-log-freshness-on-every-run).
