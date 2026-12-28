@@ -31,6 +31,9 @@ from exmergo_dex_core.config import (
 )
 from exmergo_dex_core.envelope import Envelope, Paradigm
 from exmergo_dex_core.explore.results import MapResult, ProfileResult, QueryResult
+from exmergo_dex_core.guards.cost_guard import CostGate
+from exmergo_dex_core.guards.query_firewall import QueryRefusedError
+from exmergo_dex_core.values_free import ValuesFreeError
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "exmergo_dex_core"
 
@@ -238,6 +241,69 @@ def test_close_is_idempotent_and_the_context_manager_closes(duckdb_file: Path):
     # have to track whether someone else already closed.
     eng.close()
     eng.close()
+
+
+@pytest.mark.parametrize(
+    ("refused_sql", "result_mode", "refusal"),
+    [
+        ("select * from orders", "values_free", ValuesFreeError),
+        ("delete from orders", None, QueryRefusedError),
+    ],
+    ids=["values-free-shape", "not-a-select"],
+)
+def test_a_query_refused_before_it_runs_reports_no_earlier_spend(
+    duckdb_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refused_sql: str,
+    result_mode: str | None,
+    refusal: type[Exception],
+):
+    """On a reused engine, a statement refused before it runs billed nothing, so
+    ``settled_spend()`` must not read the previous statement's spend (#2142).
+
+    The DuckDB adapter is gated as a billed connector's is and books 5,000
+    bytes for the first statement that runs and 7,000 for the next. The map is
+    taken first and unbilled, so no profiling scan draws on those amounts.
+    """
+
+    eng = DexEngine(connector="duckdb", path=str(duckdb_file), confirmed=True)
+    eng.map()
+    amounts = iter([5_000.0, 7_000.0])
+    opened = eng._adapter
+
+    def billed(*args, **kwargs):
+        adapter = opened(*args, **kwargs)
+        adapter.cost_gate = CostGate(
+            paradigm=Paradigm.BYTES_SCANNED,
+            ceiling=10_000_000.0,
+            session_ceiling=100_000_000.0,
+            session_spent=0.0,
+            confirmed=True,
+            connector="bigquery",
+            command="explore query",
+        )
+        if "run_query" not in vars(adapter):
+            run = adapter.run_query
+
+            def booked(sql, *a, **k):
+                result = run(sql, *a, **k)
+                adapter.cost_gate.record_billed(next(amounts), statement=sql)
+                return result
+
+            adapter.run_query = booked
+        return adapter
+
+    monkeypatch.setattr(eng, "_adapter", billed)
+    with eng:
+        eng.query("select count(*) as n from orders")
+        assert eng.settled_spend()["bytes_billed"] == 5_000.0
+
+        with pytest.raises(refusal):
+            eng.query(refused_sql, result_mode=result_mode)
+        assert eng.settled_spend() is None
+
+        eng.query("select count(*) as n from orders")
+        assert eng.settled_spend()["bytes_billed"] == 7_000.0
 
 
 def test_no_connector_anywhere_refuses_instead_of_defaulting():
