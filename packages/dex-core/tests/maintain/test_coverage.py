@@ -490,6 +490,44 @@ def test_a_source_relationships_test_is_the_sources_own():
     assert _record(inv, "models", "customers")["downstream_tests"]["count"] == 1
 
 
+def test_a_relationships_test_between_two_sources_is_its_own_sources():
+    orders_id, customers_id = (
+        f"source.{PROJECT}.raw.{name}" for name in ("orders", "customers")
+    )
+    test = _generic(
+        "relationships", None, "customer_id", reads=[customers_id, orders_id]
+    )
+    test["test_metadata"]["kwargs"] = {
+        "to": "source('raw', 'customers')",
+        "field": "id",
+        "column_name": "customer_id",
+        "model": "{{ get_where_subquery(source('raw', 'orders')) }}",
+    }
+    manifest = _manifest(
+        nodes={
+            "test.r": test,
+            "model.utils.helper": _model("helper", package="utils"),
+            "test.q": _generic("not_null", "model.utils.helper", "x"),
+        },
+        sources={
+            orders_id: _source("orders", columns=["customer_id"]),
+            customers_id: _source("customers", columns=["id"]),
+        },
+    )
+    inv = coverage_mod.inventory(manifest)
+    orders = _record(inv, "sources", "raw.orders")
+    assert orders["own_tests"]["generic"] == 1
+    assert [(t["test"], t["column"]) for t in orders["tests"]] == [
+        ("relationships", "customer_id")
+    ]
+    assert inv.summary["tests"]["by_kind"]["generic"] == 1
+    customers = _record(inv, "sources", "raw.customers")
+    assert customers["tested"] is False
+    assert customers["downstream_tests"]["count"] == 1
+    # Only the test on the package's model.
+    assert inv.excluded["tests"]["on_excluded_resource"] == 1
+
+
 def test_the_incremental_branch_test_names_are_capped_and_counted():
     extra = 3
     units = {
