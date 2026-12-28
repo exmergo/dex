@@ -223,6 +223,9 @@
       "type": "integer",
       "minimum": 0,
       "description": "Declared names omitted by the per-node cap across returned nodes."
+    },
+    "comparison": {
+      "$ref": "#/$defs/comparison"
     }
   },
   "$defs": {
@@ -737,6 +740,21 @@
               }
             }
           }
+        },
+        "compare": {
+          "anyOf": [
+            {
+              "enum": [
+                "both",
+                "first",
+                "second"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "With --compare: which of the two selectors reads the node, or feeds it."
         }
       },
       "allOf": [
@@ -1260,6 +1278,51 @@
             "type": "string"
           },
           "description": "Edited files that are no graph node (a test, an analysis)."
+        }
+      }
+    },
+    "comparison": {
+      "type": "object",
+      "description": "The two selectors of --compare and how many nodes carry each mark, counted before any cap.",
+      "required": [
+        "first",
+        "second",
+        "walks",
+        "both_count",
+        "first_count",
+        "second_count"
+      ],
+      "properties": {
+        "first": {
+          "type": "string"
+        },
+        "second": {
+          "type": "string"
+        },
+        "walks": {
+          "anyOf": [
+            {
+              "enum": [
+                "ancestors",
+                "descendants"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "both_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "first_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "second_count": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     }

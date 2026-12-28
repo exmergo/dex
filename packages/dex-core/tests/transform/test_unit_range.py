@@ -14,6 +14,7 @@ the file it writes and the SQL it compiles to.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -202,6 +203,188 @@ def test_the_shipped_macro_passes_the_macro_file_check():
             new_content=_asset(),
         )
     )
+
+
+def test_the_macro_rejects_the_range_spellings_the_helper_rejects():
+    """The macro reads a column's type from the relation's metadata and
+    `explore/profile.py::is_numeric_type` reads the same spelling in Python,
+    so the range spellings the two reject have to be the same ones: a
+    Postgres range is a container and a domain over a number is not, and the
+    generated test and `maintain verify`'s check have to answer the same
+    question about the same column."""
+
+    from exmergo_dex_core.semantic_types import RANGE_TYPES
+
+    listed = set(re.findall(r"'([A-Z0-9]*RANGE)'", _asset()))
+    assert listed == set(RANGE_TYPES)
+
+
+def _classifier():
+    """The macro's `dex_unit_range_numeric` helper rendered with Jinja, so the
+    classification itself is what is compared with `is_numeric_type`, not a
+    Python re-reading of it. The helper is pure Jinja on the spelling, so a
+    plain `jinja2` environment compiles it without dbt."""
+
+    import jinja2
+
+    found = re.search(
+        r"\{%[-\s]*macro dex_unit_range_numeric.*?\{%[-\s]*endmacro\s*%\}",
+        _asset(),
+        re.DOTALL,
+    )
+    assert found, "dex_unit_range_numeric is missing from the shipped macro"
+    macro = jinja2.Environment(autoescape=True).from_string(found.group(0))
+    return lambda spelling: bool(
+        str(macro.module.dex_unit_range_numeric(spelling)).strip()
+    )
+
+
+def test_the_macro_classification_agrees_with_is_numeric_type():
+    """The unit-range macro and `maintain verify` answer the same question,
+    is this column's type a number, over the same spelling, so the macro's
+    `dex_unit_range_numeric` read has to agree with
+    `explore/profile.py::is_numeric_type` on every container, wrapper and
+    scalar spelling either can see. `NUMBER(38,0)` is the one expected
+    difference, and is asserted as such below: Snowflake's metadata reads
+    `FIXED` to verify while dbt's metadata spells it `NUMBER`."""
+
+    from exmergo_dex_core.explore.profile import is_numeric_type
+    from exmergo_dex_core.semantic_types import RANGE_TYPES
+
+    classify = _classifier()
+    spellings = [
+        # the containers a numeric element can hide inside
+        "ARRAY<INT64>",
+        "ARRAY(INTEGER)",
+        "MAP<STRING,INT64>",
+        "STRUCT<x INT64, y VARCHAR>",
+        "ROW(a INT64, b VARCHAR)",
+        "TUPLE(INT64, STRING)",
+        "UNIONTYPE<INT64,STRING>",
+        "JSON",
+        "VARIANT",
+        "OBJECT",
+        "GEOGRAPHY",
+        "GEOMETRY",
+        "INTERVAL",
+        "BLOB",
+        "BYTEA",
+        "BINARY",
+        "VARBINARY",
+        "BYTES",
+        "RECORD",
+        # the wrappers a composite or a scalar can sit under
+        "Nullable(Array(Int64))",
+        "Nullable(Int64)",
+        "LowCardinality(String)",
+        "LowCardinality(Array(Int64))",
+        "Nullable(LowCardinality(UInt64))",
+        # the list suffixes and parameterized spellings
+        "BIGINT[]",
+        "DECIMAL(10,2)[]",
+        "INTEGER[3]",
+        # the Postgres domains: a name the user chose is a number, not a
+        # container, whatever it looks like it ends or starts with
+        "int_price_range",
+        "row_int",
+        "tuple_float",
+        # the scalars each side has to call the same way
+        "INT64",
+        "BIGINT",
+        "DECIMAL(10,2)",
+        "DOUBLE PRECISION",
+        "FLOAT64",
+        "REAL",
+        "HUGEINT",
+        "FIXED",
+        "MONEY",
+        "VARCHAR",
+        "UUID",
+        "BOOL",
+        "BOOLEAN",
+        "DATE",
+        "DATETIME",
+        "TIMESTAMP",
+        "SUPER",
+        "ENUM",
+    ]
+    # every Postgres range and multirange name is a container in both reads
+    spellings += [*RANGE_TYPES, *(name.lower() for name in RANGE_TYPES)]
+
+    for spelling in spellings:
+        assert classify(spelling) == is_numeric_type(spelling), spelling
+
+    # the documented difference: `NUMBER` is dbt's Snowflake spelling where
+    # verify reads `FIXED`, so the macro calls it a number and Python does not
+    assert classify("NUMBER(38,0)") is True
+    assert is_numeric_type("NUMBER(38,0)") is False
+
+
+class _Column:
+    """One column as a relation's metadata spells it: `dtype` is the field's
+    type, `data_type` the column's. A BigQuery `REPEATED` column has the
+    `dtype` `INT64` and the `data_type` `ARRAY<INT64>`; a column whose
+    metadata carries no `data_type` has none."""
+
+    def __init__(self, name: str, dtype: str, data_type: str | None = None):
+        self.name = name
+        self.dtype = dtype
+        self.data_type = data_type
+
+
+class _Adapter:
+    """The one adapter call the unit-range macro makes."""
+
+    def __init__(self, columns):
+        self._columns = columns
+
+    def get_columns_in_relation(self, model):
+        return self._columns
+
+
+def _range_check_sql(column) -> str:
+    """The shipped `default__dex_unit_range` rendered over one column's
+    metadata, so the macro's own read of the column's type is what the test
+    pins. The dbt cases can only build DuckDB types, and a BigQuery
+    `REPEATED` column is not one of them, so the macro is rendered with plain
+    Jinja over a stub adapter instead."""
+
+    import jinja2
+
+    macros = re.findall(
+        r"\{%[-\s]*macro (?:default__dex_unit_range|dex_unit_range_numeric)"
+        r".*?\{%[-\s]*endmacro\s*%\}",
+        _asset(),
+        re.DOTALL,
+    )
+    assert len(macros) == 2, "the shipped macro lost a macro the test renders"
+    module = (
+        jinja2.Environment(autoescape=True)
+        .from_string("\n".join(macros))
+        .make_module({"execute": True, "adapter": _Adapter([column])})
+    )
+    return str(module.default__dex_unit_range("fct_orders", column.name))
+
+
+def test_the_macro_reads_data_type_so_a_repeated_column_is_not_checked():
+    """dbt-bigquery fills `dtype` from the field's type alone, so a repeated
+    numeric column arrives as `INT64` with the `REPEATED` mode and only
+    `data_type` spells it `ARRAY<INT64>`. The macro has to read `data_type`:
+    reading `dtype` would compile a range check against an array while
+    `is_numeric_type` reads the same column as no number."""
+
+    repeated = _range_check_sql(_Column("share", "INT64", "ARRAY<INT64>"))
+    assert "1 = 0" in repeated
+    assert "< 0 or" not in repeated
+
+    scalar = _range_check_sql(_Column("share", "INT64", "INT64"))
+    assert "< 0 or" in scalar
+    assert "1 = 0" not in scalar
+
+    # a column whose metadata carries no `data_type` falls back to `dtype`
+    fallback = _range_check_sql(_Column("share", "INT64"))
+    assert "< 0 or" in fallback
+    assert "1 = 0" not in fallback
 
 
 def _repo(tmp_path: Path, render_tests: str) -> Path:
@@ -494,3 +677,19 @@ models:
         [{"model": "m", "columns": {"x": {"range": {"min": 1}}}}]
     )
     assert _check_ranges(decl, files, "models/m.yml", None) == []
+
+
+def test_a_list_column_is_not_checked_as_is_numeric_type_does_not(tmp_path: Path):
+    """A container is not a number as ``is_numeric_type`` reads one, so the
+    test checks nothing on it rather than comparing a list to a scalar."""
+    status, failures, sql = _failures(tmp_path, _shares("[0.5]", "[1.5]"))
+    assert (status, failures) == ("pass", 0)
+    assert "1 = 0" in sql
+
+
+def test_a_struct_column_is_not_checked_as_is_numeric_type_does_not(
+    tmp_path: Path,
+):
+    status, failures, sql = _failures(tmp_path, _shares("{'x': 1}", "{'x': 2}"))
+    assert (status, failures) == ("pass", 0)
+    assert "1 = 0" in sql

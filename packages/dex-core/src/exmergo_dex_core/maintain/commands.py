@@ -51,6 +51,7 @@ from ..errors import (
     RequestError,
 )
 from ..guards import dialect as dialect_guard
+from ..guards.cost_guard import ConfirmationRequiredError
 from ..guards.dialect import DialectDependencyError
 from ..node_ids import NodeIds
 from ..results import ConfirmationRequest, to_envelope
@@ -1568,9 +1569,16 @@ def grain_drift(
     batched = drift_mod.batched_probes(adapter, plan)
     if plan.scans():
         estimate, per_table = drift_mod.grain_estimate(adapter, plan, batched)
-        command_args.billed_handshake(
-            "maintain grain", adapter, estimate, per_table=per_table
-        )
+        try:
+            command_args.billed_handshake(
+                "maintain grain", adapter, estimate, per_table=per_table
+            )
+        except ConfirmationRequiredError as exc:
+            # The ask is the answer an unconfirmed run gives, so it carries what
+            # the run leaves out as the result below does (#1690).
+            if exc.request is not None:
+                _left_out_of_ask(exc.request, left, "maintain grain")
+            raise
     findings = drift_mod.grain_drift(
         adapter,
         plan,
@@ -4967,6 +4975,17 @@ def _left_out(
     if left:
         result.notes.append(left.note(command))
     return result
+
+
+def _left_out_of_ask(
+    request: ConfirmationRequest, left: package_mod.LeftOut, command: str
+) -> None:
+    """The cost ask's copy of :func:`_left_out`: the ``excluded`` block in the
+    shape the result reports it, and the note where something was left out."""
+
+    request.data["excluded"] = left.excluded().model_dump(mode="json")
+    if left:
+        request.data["notes"] = [*request.data.get("notes", []), left.note(command)]
 
 
 def _drift_envelope(result: DriftResult) -> env.Envelope:

@@ -213,7 +213,8 @@ def downstream(
     nothing unread could be.
     """
 
-    from ..references import BUILT_KINDS, COMPLETE, INCOMPLETE, ReferenceIndex
+    from ..project_graph import BUILT_KINDS, COMPLETE, INCOMPLETE
+    from ..references import ReferenceIndex
 
     index = ReferenceIndex(view)
     edited = {

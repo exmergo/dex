@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -61,6 +60,7 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import ConnectorError, StatementStage
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from ..semantic_types import unwrapped
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -200,12 +200,6 @@ _CAPACITY_REFUSAL = (
     "system.asynchronous_metrics and system.clusters, then retry"
 )
 
-# Wrapper constructors that decorate a type without changing what it holds.
-_TYPE_WRAPPERS = ("Nullable", "LowCardinality")
-_WRAPPER_RE = re.compile(
-    r"^(?:" + "|".join(_TYPE_WRAPPERS) + r")\((.*)\)$", re.IGNORECASE
-)
-
 
 def unwrap_type(data_type: str) -> str:
     """The innermost ClickHouse type under any number of ``Nullable`` and
@@ -221,12 +215,7 @@ def unwrap_type(data_type: str) -> str:
     ``Nullable(Array(String))`` is never recognized as degraded at all.
     """
 
-    current = data_type.strip()
-    while True:
-        match = _WRAPPER_RE.match(current)
-        if match is None:
-            return current
-        current = match.group(1).strip()
+    return unwrapped(data_type)
 
 
 def is_nullable_type(data_type: str) -> bool:

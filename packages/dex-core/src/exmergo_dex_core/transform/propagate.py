@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from io import StringIO
 from typing import TYPE_CHECKING, Any
 
+import yaml
+
 from .. import model_versions as mv
 from ..dbt_project import (
     DbtProjectView,
@@ -296,7 +298,7 @@ def _refuse_unread_in_scope(
     elsewhere = {
         column_parse_limit(path)
         for path in index.column_unread
-        if node_name(path) not in scope.nodes
+        if index.reader_of(path) not in scope.nodes
     }
     limits = [limit for limit in dict.fromkeys(index.limits) if limit not in elsewhere]
     unresolved = [
@@ -680,16 +682,23 @@ def _version_has(
 
     nodes = index.version_nodes([label])
     if any(
-        hit.form == "select_column" and hit.owner in nodes
+        hit.form == "select_column" and index.reader_of(hit.path) in nodes
         for hit in index.references_to(column, "column")[0]
     ):
         return True
-    return any(
-        isinstance(declared, dict) and declared.get("name") == column
+    return column in _declared_columns(model, label)
+
+
+def _declared_columns(model: mv.VersionedModel, label: str) -> list[str]:
+    """The columns of the entry dbt builds version ``label`` from."""
+
+    return [
+        str(declared.get("name"))
         for variant, entry in mv.entry_variants(model.entry)
         if variant == label
         for declared in entry.get("columns") or []
-    )
+        if isinstance(declared, dict)
+    ]
 
 
 class _Builder:
@@ -739,6 +748,8 @@ class _Builder:
                 index.stem_of(node)
                 for node in index.below(root, kinds=BUILT_KINDS).nodes
             }
+        # A test, an analysis or a macro is no node, and is a file to edit.
+        self.lineage |= index.files_reading(self.lineage)
         #: A column rename goes only where the column does: the models whose SQL
         #: reads it, and the ones whose output, and so whose YAML, carries it.
         self.scope = ColumnScope(edited=self.lineage, carriers=self.lineage)
@@ -809,7 +820,7 @@ class _Builder:
             for spelling in (sorted(self._spellings()) if self.sources else [self.old])
             for reference in self.index.references_to(spelling, "column")[0]
             if reference.form == "macro_arg_column"
-            and (reference.owner in reached or reference.owner is None)
+            and self.index.reader_of(reference.path) in reached
         ]
         if not hits:
             return
@@ -835,7 +846,9 @@ class _Builder:
         """Refuse while the column is named where a rename does not reach: a
         ``config()``, a model's YAML ``config:``, a computed semantic expression."""
 
-        where = _named_as_text(self.view, self.column or "", self.scope.nodes)
+        where = _named_as_text(
+            self.view, self.index, self.column or "", self.scope.nodes
+        )
         if where:
             raise PropagationRefusedError(
                 f"'{self.column}' is named as text at {', '.join(where)}, which dex "
@@ -867,8 +880,9 @@ class _Builder:
         rewritten = content
 
         if self.kind == "column":
-            if node in self.lineage:
-                rewritten = self._column_sql(path, rewritten, node)
+            reader = self.index.reader_of(path)
+            if reader in self.lineage:
+                rewritten = self._column_sql(path, rewritten, reader)
         else:
             for name in jinja_names(content, node=node):
                 if not self._matches(name.name, name.kind):
@@ -996,7 +1010,8 @@ class _Builder:
         reach, and each version it does reach stops inheriting it, declaring its
         own entry under the new name for a rename. The name in an ``include``
         or ``exclude`` list goes with that edit. A test the versions share is
-        refused, since dex cannot split one test into two.
+        refused, since dex cannot split one test into two, and so is a rename on
+        a version that runs the shared entry's tests beside its own entry (#2100).
         """
 
         if found.form in ("yaml_version_include", "yaml_version_exclude"):
@@ -1013,10 +1028,20 @@ class _Builder:
                 f"split one {what} between versions: give each version its own "
                 f"{what}s, or change the column on every version, and re-run"
             )
+        copied_from = None
+        if self.new is not None:
+            for label in reached:
+                self._refuse_second_entry(f"{path}:{line}", found, label, others)
+            copied_from = self._with_related_fields_renamed(content)
         for label in reached:
             try:
                 spans = stop_inheriting_column(
-                    content, found.owner, label, found.name, self.new
+                    content,
+                    found.owner,
+                    label,
+                    found.name,
+                    self.new,
+                    copied_from=copied_from,
                 )
             except RewriteError as exc:
                 raise PropagationRefusedError(str(exc)) from exc
@@ -1032,6 +1057,60 @@ class _Builder:
             f"{', '.join(others)}, so it was kept; {', '.join(reached)} now "
             f"{'excludes' if len(reached) == 1 else 'exclude'} it and {verb}"
         )
+
+    def _refuse_second_entry(
+        self, where: str, found: Any, label: str, others: list[str]
+    ) -> None:
+        """Refuse a rename that would give version ``label`` a copy of the shared
+        entry beside an entry it already has under the old or the new name.
+
+        The new name is judged only where no other version takes the shared entry
+        as its own, which is where the entry would otherwise be renamed in place.
+        """
+
+        model = self.index.versions[found.owner]
+        takers = mv.column_versions(model.entry, found.name)
+        if label not in takers:
+            raise PropagationRefusedError(
+                f"{where}: '{label}' has its own entry for '{found.name}' and also "
+                f"runs the tests of the top-level one, which {', '.join(others)} "
+                "still uses. dex will not merge the two: take "
+                f"'{found.name}' out of the columns '{label}' includes, write the "
+                "tests it needs in its own entry, and re-run"
+            )
+        if set(others) & set(takers):
+            return
+        new = self._respelled(found.name).casefold()
+        if any(name.casefold() == new for name in _declared_columns(model, label)):
+            raise PropagationRefusedError(
+                f"{where}: '{label}' already declares a column '{self.new}' beside "
+                f"'{found.name}', so renaming one would declare it twice. Take "
+                f"'{self.new}' out of the columns '{label}' includes or declares, "
+                "and re-run"
+            )
+
+    def _with_related_fields_renamed(self, content: str) -> str:
+        """``content`` with the ``field:`` of each relationship test renamed where
+        the column it names is the one this rename changes, as it is in place."""
+
+        return splice(
+            content,
+            [
+                span
+                for name in yaml_names(content, self.index.versions)
+                if name.form == "yaml_test_column"
+                and name.relation is not None
+                and self._matches(name.name, name.kind)
+                and self._reaches(name)
+                and (span := self._replacement_span(name, content)) is not None
+            ],
+        )
+
+    def _reaches(self, name: Any) -> bool:
+        """Whether the whole of a YAML column occurrence is in the change's scope."""
+
+        scope = self._version_scope(name.versions)
+        return self._owned(name.owner) if scope is None else scope == "all"
 
     def _seed_file(self, path: str, content: str) -> None:
         """A seed's header row, and never a row below it.
@@ -1121,14 +1200,17 @@ class _Builder:
         )
 
     def final_outputs(self) -> list[str]:
-        """The carriers no model of this project reads."""
+        """The carriers nothing in this project reads. A test, an analysis or a
+        macro is named by its path, and has no output of its own."""
 
         return sorted(
             node
             for node in self.scope.carriers - self.sources
-            if not self.index.below(
+            if not node.endswith(".sql")
+            and not self.index.below(
                 self.index.node_id(node), depth=1, kinds=BUILT_KINDS
             ).nodes
+            and not self.index.files_reading({node})
         )
 
     def _owned(self, owner: str | None, *, defining: bool = False) -> bool:
@@ -1158,11 +1240,19 @@ class _Builder:
         replacement = self.new
         if self.kind == "column":
             replacement = self._respelled(name.name)
-            if self.sources and getattr(name, "implicit", None):
+            if getattr(name, "implicit", None):
                 # A semantic member named after its column keeps its name, which
                 # metrics and filters read, and states the column instead.
                 at, before = name.implicit
-                return at, at, before + replacement
+                # Dumped in a list, so that a name YAML would not read back as a
+                # string, such as `yes`, is quoted.
+                dumped = yaml.safe_dump(
+                    [replacement],
+                    default_flow_style=True,
+                    allow_unicode=True,
+                    width=float("inf"),
+                )
+                return at, at, before + dumped.strip()[1:-1]
         if self.kind == "source":
             # A source is named in two halves and either half can change. A
             # `source()` call spells them separately and gets the matching half; a
@@ -1252,7 +1342,9 @@ _LABEL_ARGUMENT = re.compile(
 )
 
 
-def _named_as_text(view: DbtProjectView, column: str, nodes: set[str]) -> list[str]:
+def _named_as_text(
+    view: DbtProjectView, index: ReferenceIndex, column: str, nodes: set[str]
+) -> list[str]:
     """``path:line`` of every place in ``nodes`` that names ``column`` as text."""
 
     quoted = re.compile(
@@ -1272,7 +1364,7 @@ def _named_as_text(view: DbtProjectView, column: str, nodes: set[str]) -> list[s
         return [str(value)]
 
     for path, source in sorted(view.files.items()):
-        if path.endswith(".sql") and node_name(path) in nodes:
+        if path.endswith(".sql") and index.reader_of(path) in nodes:
             found.extend(
                 f"{path}:{region.line} (config)"
                 for region in jinja_regions(source.content)[0]

@@ -100,6 +100,9 @@ REASON_CODES = (
     "evidence_not_in_document",
 )
 
+#: Which side of a comparison reads (or feeds) a node.
+COMPARE_SIDES = ("both", "first", "second")
+
 SCHEDULE_NOT_READ = {"read": False, "reason_code": "orchestration_not_configured"}
 
 
@@ -1227,6 +1230,8 @@ def lineage(
     downstream: int | bool | str | None = None,
     for_plan: str | None = None,
     for_plan_document: Any = None,
+    compare: Sequence[str] | None = None,
+    feeds: bool = False,
     full: bool = False,
     result_mode: ResultMode | None = None,
 ) -> LineageResult:
@@ -1247,6 +1252,7 @@ def lineage(
     # Read the request before the manifest, so a malformed one is refused
     # first and for free.
     _request(select, upstream, downstream)
+    _compare_request(compare, feeds, select, upstream, downstream)
 
     manifest, manifest_path, project_dir = _manifest(engine)
     plan: PlanInput | None = None
@@ -1271,6 +1277,8 @@ def lineage(
         downstream=downstream,
         plan=plan,
         cache=cache,
+        compare=compare,
+        feeds=feeds,
         newer_files=_newer_files(project_dir, manifest_path),
         full=full,
         result_mode=mode,
@@ -1334,6 +1342,8 @@ def cmd_lineage(args: Any, engine: DexEngine) -> Any:
             downstream=getattr(args, "downstream", None),
             for_plan=getattr(args, "for_plan", None),
             for_plan_document=document,
+            compare=getattr(args, "compare", None),
+            feeds=getattr(args, "feeds", False),
             full=getattr(args, "full", False),
         )
 
@@ -1359,6 +1369,34 @@ def _request(
             "--upstream and --downstream walk from a selection: pass --select"
         )
     return selectors, terms, up, down
+
+
+def _compare_request(
+    compare: Sequence[str] | None,
+    feeds: bool,
+    select: Sequence[str] | None,
+    upstream: int | bool | str | None,
+    downstream: int | bool | str | None,
+) -> list[tuple[str, list[list[select_mod.Criterion]]]]:
+    """Each side of ``--compare`` with its parsed selector, or an empty list."""
+
+    if compare is None:
+        if feeds:
+            raise select_mod.LineageSelectorError(
+                "--feeds says what a comparison walks: pass --compare"
+            )
+        return []
+    sides = [compare] if isinstance(compare, str) else [str(side) for side in compare]
+    if len(sides) != 2 or not all(side.strip() for side in sides):
+        raise select_mod.LineageSelectorError("--compare takes two selectors")
+    if any(str(s).strip() for s in (select or [])) or not (
+        _depth_value(upstream) is None and _depth_value(downstream) is None
+    ):
+        raise select_mod.LineageSelectorError(
+            "--compare selects and walks by itself: pass it without --select, "
+            "--upstream or --downstream"
+        )
+    return [(side, select_mod.parse([side])) for side in sides]
 
 
 def _declared_columns(
@@ -1417,6 +1455,8 @@ def compose(
     downstream: int | bool | str | None = None,
     plan: PlanInput | None = None,
     cache: DexCache | None = None,
+    compare: Sequence[str] | None = None,
+    feeds: bool = False,
     newer_files: int = 0,
     full: bool = False,
     result_mode: ResultMode | None = None,
@@ -1433,6 +1473,7 @@ def compose(
 
     mode = result_mode or Mode.FULL
     selectors, terms, up, down = _request(select, upstream, downstream)
+    sides = _compare_request(compare, feeds, select, upstream, downstream)
     graph = read_graph(manifest)
     notes: list[str] = []
     warnings: list[str] = []
@@ -1448,7 +1489,44 @@ def compose(
         warnings.append(message)
         warning_codes.append(entry)
 
-    if terms:
+    marks: dict[str, str] = {}
+    comparison: dict[str, Any] | None = None
+    if sides:
+        selected, unmatched = set(), []
+        reads: list[set[str]] = []
+        for selector, side_terms in sides:
+            starts, missing = select_mod.evaluate(
+                side_terms, graph.nodes, graph.parents, graph.children
+            )
+            if missing or not starts:
+                raise select_mod.LineageSelectorError(
+                    f"--compare: `{missing[0] if missing else selector}` matches no "
+                    "node in the manifest"
+                )
+            selected |= starts
+            reads.append(
+                select_mod.walk(starts, graph.children if feeds else graph.parents, -1)
+            )
+        first, second = reads
+        included = first | second
+        for uid in included:
+            marks[uid] = (
+                "both"
+                if uid in first and uid in second
+                else ("first" if uid in first else "second")
+            )
+        counts = dict.fromkeys(COMPARE_SIDES, 0)
+        for side in marks.values():
+            counts[side] += 1
+        comparison = {
+            "first": sides[0][0],
+            "second": sides[1][0],
+            "walks": "descendants" if feeds else "ancestors",
+            "both_count": counts["both"],
+            "first_count": counts["first"],
+            "second_count": counts["second"],
+        }
+    elif terms:
         selected, unmatched = select_mod.evaluate(
             terms, graph.nodes, graph.parents, graph.children
         )
@@ -1553,6 +1631,8 @@ def compose(
             "tests": {"count": len(tests), "items": shown_tests},
             "metric": metric,
         }
+        if comparison is not None:
+            record["compare"] = marks[uid]
         if metric is not None:
             unresolved_inputs += sum(1 for i in metric["inputs"] if i["node"] is None)
             if metric["type"] not in METRIC_TYPES:
@@ -1669,6 +1749,7 @@ def compose(
         elided_pii_count=elided_pii,
         schedule=dict(SCHEDULE_NOT_READ),
         plan=overlay.summary() if overlay is not None else None,
+        comparison=comparison,
         full=full,
         notes=notes,
         warnings=warnings,
@@ -1678,6 +1759,7 @@ def compose(
 
 
 __all__ = [
+    "COMPARE_SIDES",
     "KINDS",
     "METRIC_INPUT_KINDS",
     "METRIC_INPUT_REASON_CODES",

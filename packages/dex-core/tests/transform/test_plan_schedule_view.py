@@ -982,7 +982,8 @@ def test_on_redshift_serverless_the_same_probe_is_priced_without_a_connection():
     assert report["probe_cost"]["per_day"]["estimate"] == 60.0 * 96
 
 
-def test_on_a_provisioned_redshift_cluster_the_metadata_probe_is_free():
+def test_on_a_provisioned_redshift_cluster_the_metadata_probe_is_free(monkeypatch):
+    monkeypatch.delenv("REDSHIFT_HOST", raising=False)
     report, _ = _price(
         _engine(
             "redshift",

@@ -1180,6 +1180,19 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="the same for an exported plan document (edits only)",
                     )
                     sp.add_argument(
+                        "--compare",
+                        nargs=2,
+                        default=None,
+                        metavar="SELECTOR",
+                        help="mark what both selectors read and what only one reads",
+                    )
+                    sp.add_argument(
+                        "--feeds",
+                        action="store_true",
+                        default=False,
+                        help="with --compare: compare what each feeds instead",
+                    )
+                    sp.add_argument(
                         "--full",
                         action="store_true",
                         default=argparse.SUPPRESS,

@@ -22,7 +22,7 @@ step reads:
   observation sensor, the scheduled-checks job and the diagnosis sensor.
 - :func:`load_twice`: step 5, the batch delivered again.
 - :func:`read_incidents`: step 7, the instance served and read by ``maintain``.
-- :func:`partitioned_plan` and :func:`one_clock`: step 8's model and its range.
+- :func:`partitioned_plan` and :func:`partitioned`: step 8's model and its range.
 
 Every "ran" a test asserts is read from what Dagster, dbt or the warehouse did:
 the warehouse's relations, dbt's ``run_results.json``, Dagster's
@@ -1028,31 +1028,8 @@ def _range_run(
     )
 
 
-#: How close to a UTC midnight step 8's clock is not read: a run that crosses
-#: it sees one more daily partition than the range read before it (#1913).
-MIDNIGHT_MARGIN = timedelta(minutes=20)
 #: How far back step 8's partitions start: past the demo's oldest shipment.
 PARTITION_DAYS = 42
-
-
-def one_clock(margin: timedelta = MIDNIGHT_MARGIN) -> datetime:
-    """The one clock reading step 8's start, range and week are taken from.
-    Read clear of a UTC midnight: within ``margin`` of the next one, it waits
-    until it has passed, so every run that follows starts on the same day.
-
-    Dagster reads the clock again when it creates each run (the whole range a
-    full refresh is held to is read at the run's start), so this holds while
-    step 8, from its plan to its last run, takes less than ``margin``: a few
-    minutes against twenty."""
-
-    now = datetime.now(UTC)
-    midnight = datetime.combine(
-        now.date() + timedelta(days=1), datetime.min.time(), UTC
-    )
-    if midnight - now < margin:
-        time.sleep((midnight - now).total_seconds() + 5)
-        now = datetime.now(UTC)
-    return now
 
 
 def partitioned_plan(made: Demo, start: str) -> Any:
@@ -1109,9 +1086,12 @@ class Partitioned:
         return self.keys[-7], self.keys[-1]
 
 
-def partitioned(made: Demo) -> Partitioned:
+def partitioned(made: Demo, now: datetime | None = None) -> Partitioned:
     """Step 8's plan applied and its definitions loaded, with the range and
-    the week read from one clock.
+    the week read from one clock: ``now``, or the wall clock where none is
+    given. That same time is the create time :func:`run_partitions` gives
+    each run, so the whole range a run is held to is the range selected
+    here, whenever the run itself executes (#1927).
 
     A plan that writes a model's SQL withholds the ``dex_relations_exist``
     macro a partitioned run reads its relations through, and its warning names
@@ -1120,7 +1100,7 @@ def partitioned(made: Demo) -> Partitioned:
 
     from .partition_runs import assets_def
 
-    now = one_clock()
+    now = now if now is not None else datetime.now(UTC)
     start = (now.date() - timedelta(days=PARTITION_DAYS)).isoformat()
     plan = partitioned_plan(made, start)
     apply(made, plan.plan_id)
@@ -1135,6 +1115,27 @@ def partitioned(made: Demo) -> Partitioned:
     )
 
 
+def _created_at(patch: pytest.MonkeyPatch, at: datetime) -> None:
+    """Give every run record read while a run executes the create time ``at``.
+
+    Dagster stamps a run's ``create_timestamp`` from the wall clock when it
+    creates the run, and ``check_first_build`` reads the whole range at that
+    stamp (``run_started``). Step 8 selects its keys at one time, so its runs
+    are created at that same time here: only the stamp on the record read
+    back changes, and the full-range validation itself runs as it does in
+    production (#1927)."""
+
+    import dagster as dg
+
+    read = dg.DagsterInstance.get_run_record_by_id
+
+    def record(instance: Any, run_id: str) -> Any:
+        found = read(instance, run_id)
+        return None if found is None else found._replace(create_timestamp=at)
+
+    patch.setattr(dg.DagsterInstance, "get_run_record_by_id", record)
+
+
 def run_partitions(
     made: Demo,
     step: Partitioned,
@@ -1142,11 +1143,13 @@ def run_partitions(
     last: str,
     *,
     full_refresh: bool | None,
+    created_at: datetime | None = None,
     instance: Any = None,
 ) -> PartitionedRun:
     """One run of the model over ``first`` to ``last``, on ``instance`` where
     one is given (else an ephemeral one), every dbt command line it started
-    recorded.
+    recorded. The run is created at ``created_at``, or at the step's clock
+    where none is given: the time its keys were selected at (#1927).
 
     It is the one run Dagster launches for a backfill of the range under the
     assets' single-run backfill policy, which the test reads on the asset:
@@ -1159,6 +1162,7 @@ def run_partitions(
     before = run_results(made.root)
     with pytest.MonkeyPatch.context() as patch:
         started = record_invocations(patch)
+        _created_at(patch, step.now if created_at is None else created_at)
         if instance is None:
             result = run(
                 step.definitions,

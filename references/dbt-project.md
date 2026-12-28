@@ -110,6 +110,12 @@ node id, its manifest unique id, its file stem (a `defined_in` stem included) an
 its warehouse relation live in one module, `node_ids`; see "Naming a node" in
 [`project.md`](project.md).
 
+A version keeps the tests of every top-level column its include/exclude admits,
+even when it declares its own column of the same name. The inherited tests run
+before its own tests; its own column still supplies the other properties.
+At model level, an empty `tests: []` inherits the model's tests, while an empty
+`data_tests: []` explicitly states no tests, matching dbt's parser.
+
 A seed contributes its header row and never a data row: the header names columns,
 which is what an index is for, and the rows are project data, which never enters
 agent context.
@@ -195,8 +201,12 @@ the repo, never a relation from the warehouse.
 ## Running dbt (build, deps, parse)
 
 By default, Dex writes artifacts under `<target-path>/dex/<dbt-version>/`, and
-`data.artifact_directory` reports the directory used. This keeps artifacts from
-different dbt runtimes apart. `transform.artifacts: shared` selects the project's
+`data.artifact_directory` reports the directory used, as a path relative
+to the dbt project directory, not the repository root or the working
+directory (`data.artifact_directory_relative_to` is `dbt_project`). When the
+target path is outside the dbt project, `data.artifact_directory` is only the
+final directory name and `data.artifact_directory_relative_to` is
+`directory_name`. This keeps artifacts from different dbt runtimes apart. `transform.artifacts: shared` selects the project's
 normal target path, with compatibility checks before anything writes. The
 [command contract](command-contract.md) describes the artifact policy and the
 `transform build --full-refresh` option for rebuilding selected incremental

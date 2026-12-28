@@ -1147,13 +1147,11 @@ def reaches_history_test(manifest: Mapping[str, Any], test: Mapping[str, Any]) -
     return bool(_test_macros(manifest, [str(m) for m in depends]) & HISTORY_TESTS)
 
 
-# The first projection is the UTC deadline. Later timestamps in the same
-# CTE bound the target day. Adapters spell the timestamp cast differently.
-# BigQuery's regexp_replace adds two raw string arguments after the timestamp.
+# The first quoted value is the UTC deadline, regardless of how the adapter
+# casts it. Later timestamps in the same CTE bound the target day.
 _DEADLINE = re.compile(
-    r"\bsla_deadline\s+as\s*\(\s*select\s+[^',]*'"
-    r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}[^']*)'"
-    r"[^',]*(?:,\s*r'[^']*'[^',]*)*\bas\s+deadline_utc\b",
+    r"\bsla_deadline\s+as\s*\(\s*select\b[^']*"
+    r"'(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}[^']*)'",
     re.IGNORECASE,
 )
 

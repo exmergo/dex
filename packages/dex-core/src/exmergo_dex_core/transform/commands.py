@@ -5572,7 +5572,11 @@ class _DownstreamTests:
 
 
 def _descendants(manifest: dict, unique_id: str) -> set[str]:
-    """Every node downstream of ``unique_id``, transitively, through ``child_map``."""
+    """Every node downstream of ``unique_id``, transitively, through ``child_map``.
+
+    The manifest's graph, not the project graph: the static graph answers for a
+    plan not yet applied and the manifest for what runs (#1714). This reads the
+    tests a mutant build would run, which only the manifest holds."""
 
     children = manifest.get("child_map") or {}
     found: set[str] = set()
@@ -6973,7 +6977,12 @@ def build(
             None,
             {
                 **_completion_inputs(
-                    engine, for_plan, for_plan_document, None, project
+                    engine,
+                    for_plan,
+                    for_plan_document,
+                    None,
+                    project,
+                    build_target=target,
                 ),
                 "cold": exc.report,
                 # Nothing ran, so nothing here reads a manifest of this tree.
@@ -7103,8 +7112,8 @@ def _build_project(
     # submodule-path form resolves the module unambiguously.
     from . import dev_target
     from .artifact_runtime import (
+        artifact_directory_label,
         resolve_build_artifact_dir,
-        sanitize_artifact_directory,
     )
     from .build import assert_dev_target, assert_packages_installed
     from .build import (
@@ -7142,11 +7151,13 @@ def _build_project(
         # which readers of "the last build" keep finding.
         artifacts_dir = artifacts_dir / "cold"
         checkout = cold.path
+        cold_label, cold_relative_to = artifact_directory_label(
+            artifacts_dir, project_root=project
+        )
         cold_report = {
             **cold.report,
-            "artifact_directory": sanitize_artifact_directory(
-                artifacts_dir, project_root=project
-            ),
+            "artifact_directory": cold_label,
+            "artifact_directory_relative_to": cold_relative_to,
         }
     # A --connector flag governs this build, so the drift check must compare the
     # profile against that connector's config block, not the committed default.
@@ -7291,6 +7302,7 @@ def _build_project(
                 cold_report,
                 previous_run=previous_run,
                 orchestrated=orchestrated,
+                build_target=target,
             ),
         )
 
@@ -7576,6 +7588,7 @@ def _build_project(
             cold_report,
             previous_run=previous_run,
             orchestrated=orchestrated,
+            build_target=target,
         ),
     )
 
@@ -9244,6 +9257,7 @@ def _attach_prerequisites(
         edits=inputs.get("edits"),
         previous_run=inputs.get("previous_run"),
         install_dir=_install_dir(inputs.get("project")),
+        build_target=inputs.get("build_target"),
     )
     found.sort(
         key=lambda entry: (
@@ -9521,6 +9535,7 @@ def _completion_inputs(
     *,
     previous_run: dict[str, Any] | None = None,
     orchestrated: Any = None,
+    build_target: str | None = None,
 ) -> dict[str, Any]:
     """What the completion block reads beyond the result: the change it was
     asked to validate, the manifest's dependency edges (a skip's cause, a
@@ -9531,6 +9546,10 @@ def _completion_inputs(
         "project": project,
         "previous_run": previous_run,
         "orchestrated": orchestrated,
+        # The target this build read its parents from, resolved the way
+        # the build resolves it, so a missing parent's pointer names it
+        # rather than assuming dev (#1974).
+        "build_target": build_target or engine.config.dbt_target or "dev",
     }
     if cold_report is not None:
         inputs["cold"] = cold_report

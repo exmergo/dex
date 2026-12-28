@@ -26,6 +26,7 @@ jobs:
   # added there cannot be missing from the matrices below.
   test-groups:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Two parts, one job each: GitHub expands a job's matrix to at most 256
     # entries, and the merge queue runs every group on four Pythons. A push to
     # a pull request runs every group on the oldest and the newest supported;
@@ -125,8 +126,12 @@ jobs:
           --ci-group ${{ matrix.group }}
           --ci-group-report "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
           --junitxml "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml"
+      # Tried twice, since the gate fails a run that is missing one report and a
+      # network error can fail an upload.
       - name: Upload the group report
+        id: report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-group-${{ matrix.python-version }}-${{ matrix.group }}
@@ -137,6 +142,18 @@ jobs:
             ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml
           if-no-files-found: error
           retention-days: 3
+      - name: Upload the group report again
+        if: always() && steps.report.outcome != 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-group-${{ matrix.python-version }}-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+          # The first try can leave an artifact with this name behind.
+          overwrite: true
 
   # The orchestration fixture's groups (tests/orchestration/), the same step
   # as `test` in a job of their own, since one matrix holds at most 256 jobs.
@@ -200,8 +217,12 @@ jobs:
           --ci-group ${{ matrix.group }}
           --ci-group-report "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
           --junitxml "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml"
+      # Tried twice, since the gate fails a run that is missing one report and a
+      # network error can fail an upload.
       - name: Upload the group report
+        id: report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-group-${{ matrix.python-version }}-${{ matrix.group }}
@@ -212,6 +233,18 @@ jobs:
             ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml
           if-no-files-found: error
           retention-days: 3
+      - name: Upload the group report again
+        if: always() && steps.report.outcome != 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-group-${{ matrix.python-version }}-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json
+            ${{ runner.temp }}/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+          # The first try can leave an artifact with this name behind.
+          overwrite: true
 
   # The merge gate for the test groups: green only when every group passed and,
   # between them, they ran every test a single `pytest` would have, once each.
@@ -225,6 +258,7 @@ jobs:
     needs: [test, test-orchestration]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -300,6 +334,7 @@ jobs:
   # supported per push and on every supported version in the merge queue.
   safety:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: packages/dex-core
@@ -318,6 +353,7 @@ jobs:
   # here, so a group added there cannot be missing from the matrix below.
   eval-groups:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       groups: ${{ steps.groups.outputs.groups }}
     steps:
@@ -341,6 +377,8 @@ jobs:
     name: eval (${{ matrix.group }})
     needs: eval-groups
     runs-on: ubuntu-latest
+    # Well over the slowest group, which takes about four minutes.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -359,8 +397,12 @@ jobs:
           --eval-group ${{ matrix.group }}
           --eval-group-report "$RUNNER_TEMP/eval-group-${{ matrix.group }}.json"
           --junitxml "$RUNNER_TEMP/eval-group-${{ matrix.group }}.xml"
+      # Tried twice, since the gate fails a run that is missing one report and a
+      # network error can fail an upload.
       - name: Upload the group report
+        id: report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: eval-group-${{ matrix.group }}
@@ -371,6 +413,18 @@ jobs:
             ${{ runner.temp }}/eval-group-${{ matrix.group }}.xml
           if-no-files-found: error
           retention-days: 3
+      - name: Upload the group report again
+        if: always() && steps.report.outcome != 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-group-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/eval-group-${{ matrix.group }}.json
+            ${{ runner.temp }}/eval-group-${{ matrix.group }}.xml
+          if-no-files-found: error
+          retention-days: 3
+          # The first try can leave an artifact with this name behind.
+          overwrite: true
 
   # The merge gate for the eval groups: green only when every group passed and,
   # between them, they ran every eval once each with none skipped. always() so a
@@ -380,6 +434,7 @@ jobs:
     needs: eval
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -407,6 +462,7 @@ jobs:
   # unmistakable in the checks list.
   docs-checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

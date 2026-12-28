@@ -222,7 +222,11 @@ See the cost-controls reference for the shared budget mechanism.
     in one output column, as text: `kept`, `lost`, `gained` and both row counts.
     `identity_changed` holds even when the row counts are equal.
     `identity_reason_code` says why it is absent: `new_model`, `baseline_failed`
-    (the prior model does not run today), `no_shared_key_column`.
+    (the prior model does not run today), `no_shared_key_column`,
+    `unprofiled_input` (the prior model reads a relation missing from the
+    exploration cache, or there is no cache yet; the reason names the
+    `explore profile` or `explore map` to run) and
+    `unrenderable_sql` (the prior model could not be rendered or parsed).
   - `status`: `lossless`; `declared` when an assumption's `column` names the
     column (its evidence tier is under `assumption`); `undeclared`, also a
     warning listing the contract-compatible options (compare as text,
@@ -536,13 +540,22 @@ a seed header) and stores them as one plan. Kinds: `column`, `var`, `model`,
   consumers; `dim_teams.v2.<column>` renames v2 and its consumers only. A
   top-level column entry other versions still inherit is kept for them: the
   renamed version excludes it and declares its own entry under the new name,
-  and `notes` says so. A model-level test shared with a version the rename does
-  not reach is refused. `transform remove column` takes the same names.
+  and `notes` says so. A version that has its own entry of that name and also
+  includes the top-level one still uses it where it has tests, because dbt runs
+  those tests on that version too. Renaming the column on that version alone is
+  refused while another version uses the top-level entry; the message says what
+  to write instead. A version that excludes the top-level entry does not run its
+  tests, and its own entry is renamed in place. A model-level test shared with a
+  version the rename does not reach is refused.
+  `transform remove column` takes the same names.
 - It refuses on a reference it could not resolve statically, a name an installed
   package also defines, a column handed to a macro as a literal string, and a
   SELECT list it cannot read.
 - A bare `select *` is not a refusal: it carries the column through under the new
   name, and `notes` says so.
+- A semantic dimension or entity named after the column keeps its name, which
+  `agg_time_dimension` and metric filters read, and gets an `expr` with the new
+  column.
 - SQL is rewritten by splicing only the identifiers, so comments and formatting
   survive.
 - `data.sites` counts occurrences per reference form, in the same vocabulary as
@@ -551,7 +564,9 @@ a seed header) and stores them as one plan. Kinds: `column`, `var`, `model`,
 ## `transform remove <kind> <name> [--edits-file <f>]`
 
 Removes the definition and refuses while any read survives, naming each with a
-file and a line. Same kinds and refusals as `rename`. Hand-authored read edits
+file and a line. Same kinds and refusals as `rename`, except that its checks on
+the new name do not apply: a column is removed from a version that has its own
+entry even while another version uses the top-level one. Hand-authored read edits
 passed with `--edits-file` are validated and stored in the same plan, so the
 removal stays atomic. A YAML entry is removed with the comment lines written
 directly above it at its own indent; a comment set apart by a blank line stays.
@@ -899,7 +914,19 @@ covers the build, the compile that prices it, and the seed check.
   with Jinja and falls back to `target` for it; set `DBT_TARGET_PATH` to the
   rendered path so readers, and the `shared` policy, use the directory dbt
   does.
-- `data.artifact_directory` names the directory the build wrote. Readers such
+- `data.artifact_directory` names the directory the build wrote, as a
+  path relative to the dbt project directory (the directory that holds
+  `dbt_project.yml`), not to the repository root or the process working
+  directory. `data.artifact_directory_relative_to` is `dbt_project` and
+  names that base. When the artifacts sit outside the dbt project
+  (for example a `DBT_TARGET_PATH` that is not under it), only the
+  final directory name is published and
+  `data.artifact_directory_relative_to` is `directory_name`, because
+  the full path is withheld, so that label is a display name and cannot be
+  joined to anything. When the base is `dbt_project`, join the label with the
+  dbt project directory, not with the repository root: a project at
+  `analytics/` writes `target/dex/dbt-1.12.5`, which is
+  `analytics/target/dex/dbt-1.12.5` from the repository root. Readers such
   as `maintain verify`, local `explore semantic`, `transform ground` and
   `--use-project` take the newer of Dex's directory and the project's own, so
   they read a Dex build right after it, and your own `dbt parse` after that.

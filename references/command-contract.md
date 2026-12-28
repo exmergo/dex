@@ -250,14 +250,17 @@ dex explore lineage               -> the project graph from the dbt manifest on 
                                      model entities, dimensions and measures by name and
                                      type or aggregation code; identifiers, codes
    --for-plan-file <f>]              and counts only, versioned (schema dex.explore.lineage,
-  [--full]                           schema_version 2) against a shipped JSON schema; free
-                                     and connectionless (no parse, no warehouse); --select
+  [--compare <selector> <selector>   schema_version 2) against a shipped JSON schema; free
+   [--feeds]] [--full]               and connectionless (no parse, no warehouse); --select
                                      is dbt syntax evaluated in-process, and a method only
                                      dbt evaluates is refused by name; --for-plan marks each
                                      node edited, reached or outside, with comparison and
                                      build evidence per node, unchecked with a reason code
                                      where nothing checked it; budgeted (200 nodes, 400
                                      edges), every cut counted; --full lifts the caps.
+                                     --compare marks each node both, first or second, by
+                                     which of two selectors reads it (--feeds: feeds it),
+                                     with uncapped counts in data.comparison
                                      data.warning_codes lists lineage warnings in order
                                      (code, leaves_out and count when stated). Shared CLI
                                      notices may precede them in warnings
@@ -629,7 +632,12 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
              [--full-refresh]        model's logic changed: priced as the full rebuild, the
                                      rebuilt nodes named under data.full_refresh, recorded in
                                      data.evidence.invocation.full_refresh. Every dbt invocation
-                                     writes data.artifact_directory, which transform.artifacts
+                                     writes data.artifact_directory, a path relative to the
+                                     dbt project directory (data.artifact_directory_relative_to
+                                     is dbt_project), or only the final directory name when the
+                                     target path is outside the project
+                                     (data.artifact_directory_relative_to is directory_name),
+                                     which transform.artifacts
                                      sets: isolated (default) <target-path>/dex/<dbt-version>,
                                      or shared, refused when another runtime left it incompatible
                                      data.outcome says what the run established, which success cannot:
@@ -1099,7 +1107,9 @@ dex maintain coverage [<names>] [--full] [--mutate [--max-models N] [--target <t
                                      id (tests[].claim), an unclaimed one by kind and column
                                      (matched_by); a claim no declared fact states is listed in
                                      declarations.stale_claims and still counts where its kind
-                                     and column match, so a rename keeps its coverage (#1498).
+                                     and column match, so a rename keeps its coverage (#1498). A
+                                     test reaching an Elementary history test checks no declared
+                                     fact, whatever its name or claim (#1777).
                                      Columns a singular test
                                      reads are columns.referenced_columns (roles: predicate, join,
                                      aggregation, grouping, projection; the tests that read them),
@@ -2053,7 +2063,10 @@ default, or a filter or operator after it is refused. A key naming a location
   (`not_numeric`, #1670): the package's numeric monitors compute no metric
   on it, and its row names the cached type, the profile that typed it and
   the `explore profile` that would refresh it (`data_type`, `profile`,
-  `command`). A column the cache has not profiled is still written: its row
+  `command`). A numeric type that Elementary 0.26.1 does not list for the
+  connector (DuckDB `VARINT`, Snowflake `DECFLOAT`, ClickHouse 128-bit and
+  256-bit integers and `BFloat16`) gets none for the same reason, as
+  `type_not_monitored` (#1689), with the same row fields. A column the cache has not profiled is still written: its row
   carries the `explore profile` that would settle its type (`command`,
   `detail`) only where the type is unsettled, and the `profile` it has
   (`profile`) where a profile exists but carries no count. A
@@ -2536,8 +2549,19 @@ default, or a filter or operator after it is refused. A key naming a location
   in `dbt_project.yml`, then `target`. A templated `target-path` cannot be
   rendered here and falls back to `target`; setting `DBT_TARGET_PATH` to the
   rendered path points readers and the `shared` policy at the directory dbt
-  uses. `data.artifact_directory` is the project-relative label of
-  the directory written.
+  uses. `data.artifact_directory` is the label of the directory
+  written, relative to the dbt project directory (the directory that
+  holds `dbt_project.yml`), not to the repository root or the process
+  working directory. `data.artifact_directory_relative_to` is
+  `dbt_project` and names that base. When the artifacts sit outside
+  the dbt project (for example a `DBT_TARGET_PATH` that is not under
+  it), only the final directory name is published and
+  `data.artifact_directory_relative_to` is `directory_name`, because
+  the full path is withheld. A path such as
+  `target/dex/dbt-1.12.5` is therefore
+  `<dbt-project>/target/dex/dbt-1.12.5`, even when the project sits
+  in a subdirectory of the repository and the command was run from
+  the repository root.
 
   Readers do not know which tool wrote last. Every manifest, semantic-manifest
   and run-results reader (`maintain verify`, `--use-project`, local

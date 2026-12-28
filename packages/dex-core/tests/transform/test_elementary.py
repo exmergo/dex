@@ -943,6 +943,9 @@ def _write_sla_project(tmp_path: Path):
 @pytest.mark.parametrize(
     "deadline",
     [
+        "coalesce(try_cast('2026-11-15 10:00:00' as timestamp(6)), null)",
+        "coalesce(parseDateTimeBestEffortOrNull("
+        "toString('2026-11-15 10:00:00'), 'UTC'), null)",
         "cast('2026-11-15 10:00:00' as timestamp)",
         r"cast(regexp_replace(cast('2026-11-15 10:00:00' as string), "
         r"r'(\.\d{6})\d+', r'\1') as timestamp)",
@@ -981,7 +984,9 @@ def test_sla_uses_the_execution_time_of_this_build(tmp_path: Path, deadline: str
 
     def read():
         _write(tmp_path, "run_results.json", json.dumps(run))
-        inputs = _completion_inputs(None, None, None, tmp_path, tmp_path)
+        inputs = _completion_inputs(
+            None, None, None, tmp_path, tmp_path, build_target="dev"
+        )
         evidence = BuildEvidence(
             outcome=BuildOutcome.VALIDATED,
             invocation={"invocation_id": "this"},
@@ -1065,7 +1070,9 @@ def test_bad_sla_timing_preserves_manifest_exclusions(tmp_path, run, has_sla_pas
     built["metadata"]["invocation_id"] = "this"
     _write(tmp_path, "manifest.json", json.dumps(built))
     _write(tmp_path, "run_results.json", json.dumps(run))
-    inputs = _completion_inputs(None, None, None, tmp_path, tmp_path)
+    inputs = _completion_inputs(
+        None, None, None, tmp_path, tmp_path, build_target="dev"
+    )
     expected = {
         "test.shop.volume": "history_unmeasured",
         "test.shop.collect": "compiled_to_no_results",
