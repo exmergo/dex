@@ -241,6 +241,23 @@ def test_two_entries_for_one_model_are_a_warning_and_no_schedule(repo, capsys):
     assert "dim_customers" in warning and "dim_customers.v2" in warning
 
 
+@pytest.mark.parametrize("source_first", [True, False])
+def test_a_model_wins_over_a_source_on_its_table(repo, capsys, source_first):
+    manifest = _manifest()
+    source = manifest["sources"]["source.shop.shop.payments"]
+    source["relation_name"] = '"wh"."main"."fct_orders"'
+    (repo / "target" / "manifest.json").write_text(json.dumps(manifest), "utf-8")
+    if source_first:
+        head, orders, customers, payments, gone = _SCHEDULE.replace(
+            "  - ", "\0  - "
+        ).split("\0")
+        text = head + payments + orders + customers + gone
+        (repo / "orchestration" / "dex_schedule.yml").write_text(text, "utf-8")
+    payload = _map(repo, capsys, "--use-project")
+    assert _schedules(payload)["fct_orders"] == _ORDERS
+    assert not [w for w in payload.get("warnings", []) if "dex_schedule.yml" in w]
+
+
 def test_a_table_of_the_same_name_in_another_schema_carries_none(repo, capsys):
     manifest = _manifest()
     orders = manifest["nodes"]["model.shop.fct_orders"]
