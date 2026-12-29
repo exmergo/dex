@@ -483,11 +483,11 @@ def test_non_select_baseline_is_refused_before_describe(warehouse):
 
 def test_describe_failure_leaks_no_warehouse_text(warehouse):
     adapter, cache = warehouse
-    # DESCRIBE of a cast does not evaluate it on DuckDB 2. range() casts its
-    # argument while planning, so the conversion is a describe failure and the
-    # literal stays in the driver error, not on the result.
+    # DESCRIBE of a cast does not evaluate it on DuckDB 2. Comparing an integer
+    # column to a DATE literal fails during binding in DESCRIBE and includes the
+    # literal in the driver error, which must not leak onto the result.
     result = _compare(
-        "select * from range('secret@example.com')",
+        "select * from (select 1 as a) where a > date 'secret@example.com'",
         "select 1 as n",
         adapter,
         cache,
