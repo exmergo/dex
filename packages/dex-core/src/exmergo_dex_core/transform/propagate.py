@@ -776,6 +776,9 @@ class _Builder:
             for label in model.labels
             if index.version_nodes([label]) & self.scope.carriers
         }
+        #: Nested semantic definitions a column rename cannot rewrite, by
+        #: ``path:line``, collected across the walk so one refusal names each.
+        self._nested_refusals: list[str] = []
 
     # --- the walk ------------------------------------------------------------
 
@@ -791,6 +794,14 @@ class _Builder:
                 self._yaml_file(path, content)
             elif path.endswith(".csv"):
                 self._seed_file(path, content)
+        if self._nested_refusals:
+            raise PropagationRefusedError(
+                f"'{self.column}' is read by a nested semantic definition dex "
+                f"does not rewrite at {', '.join(self._nested_refusals)}. "
+                "Update each computed `expr` by hand together with the rename, "
+                "and give a metric with no `expr` an explicit one, through "
+                "`transform plan`, then re-run"
+            )
         if self.kind in _FILE_NODES:
             self._node_file()
         if allow_nothing:
@@ -856,6 +867,37 @@ class _Builder:
                 "does not rewrite. Update it by hand together with the rename, "
                 "through `transform plan`"
             )
+
+    def _nested_refusal(self, path: str, content: str, name: Any) -> None:
+        """Record a nested semantic ``expr`` this rename cannot rewrite (#2101).
+
+        A computed ``expr`` naming the column, and a simple metric with no
+        ``expr`` whose name is the column, would both be left reading the old
+        name by a rename that reported success. They are collected, with their
+        lines, and refused together at the end of the walk. One on a model the
+        column does not reach names some other model's column, so it is left
+        alone, as a bare ``expr`` there is.
+        """
+
+        if self.kind != "column" or self.column is None:
+            return
+        scope = self._version_scope(name.versions)
+        if scope == "none":
+            return
+        if scope is None and not self._owned(name.owner):
+            return
+        if name.form == "semantic_expr_implicit":
+            if not self._matches(name.name, "column"):
+                return
+            note = (
+                f" (metric '{name.name}' has no expr, so it reads the column by name)"
+            )
+        elif not re.search(rf"\b{re.escape(self.column)}\b", name.name, re.IGNORECASE):
+            return
+        else:
+            note = ""
+        line = content.count("\n", 0, name.span[0]) + 1
+        self._nested_refusals.append(f"{path}:{line}{note}")
 
     def _refuse_declared_twice(self, path: str, content: str, found: Any) -> None:
         if found.form != "yaml_column":
@@ -934,6 +976,9 @@ class _Builder:
             self._yaml_removal(path, content)
             return
         for name in yaml_names(content, self.index.versions):
+            if name.form in ("semantic_expr_computed", "semantic_expr_implicit"):
+                self._nested_refusal(path, content, name)
+                continue
             if not self._matches(name.name, name.kind):
                 continue
             if name.kind == "column":
@@ -1038,8 +1083,10 @@ class _Builder:
         others = sorted(set(found.versions) - self.in_scope)
         line = content.count("\n", 0, found.span[0]) + 1
         if found.form != "yaml_column" or found.version is not None:
-            declared = found.form == "yaml_declaration_column"
-            what = "declaration" if declared else "test"
+            what = {
+                "yaml_declaration_column": "declaration",
+                "semantic_expr": "semantic definition",
+            }.get(found.form, "test")
             raise PropagationRefusedError(
                 f"{path}:{line} names '{found.name}' for {', '.join(found.versions)}, "
                 f"and this change reaches only {', '.join(reached)}. dex will not "

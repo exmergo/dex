@@ -18,7 +18,11 @@ import yaml
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.dbt_project import EditOp, load
 from exmergo_dex_core.transform.plans import EditKind, PlanEdit
-from exmergo_dex_core.transform.propagate import PropagationRefusedError, propagate
+from exmergo_dex_core.transform.propagate import (
+    PropagationRefusedError,
+    SourceColumn,
+    propagate,
+)
 
 
 def _write(path: Path, text: str) -> None:
@@ -270,6 +274,227 @@ class TestColumnRename:
         by_amount = _propagate(project, "column", "stg_orders.amount", "total")
         other = next(e for e in by_amount.edits if e.path.endswith("other.yml"))
         assert "field: total" in other.new_content
+
+
+class TestNestedSemanticRename:
+    """dbt's latest spec nests the semantic layer under the model (#2101)."""
+
+    NESTED = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model:\n      enabled: true\n"
+        "    columns:\n"
+        "      - name: amount\n"
+        "        description: the amount itself\n"
+        "    derived_semantics:\n"
+        "      dimensions:\n"
+        "        - name: amount_band\n          type: categorical\n"
+        "          expr: amount\n"
+        "      entities:\n"
+        "        - name: amount_key\n          type: foreign\n          expr: amount\n"
+        "    metrics:\n"
+        "      - name: revenue\n        type: simple\n        agg: sum\n"
+        "        expr: amount\n"
+    )
+
+    def _semantic(self, project: Path, text: str) -> None:
+        _write(project / "models/staging/semantic.yml", text)
+
+    def test_a_bare_nested_expr_is_renamed_with_its_column(self, project: Path):
+        self._semantic(project, self.NESTED)
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert yml.new_content == self.NESTED.replace("amount\n", "total\n").replace(
+            "expr: amount", "expr: total"
+        )
+        assert "description: the amount itself" in yml.new_content
+        assert result.sites["semantic_expr"] == 3
+
+    def test_a_bare_measure_expr_in_the_older_spelling_still_renames(
+        self, project: Path
+    ):
+        self._semantic(
+            project,
+            "version: 2\n"
+            "semantic_models:\n"
+            "  - name: stg_orders\n"
+            "    model: ref('stg_orders')\n"
+            "    measures:\n"
+            "      - name: revenue_m\n        agg: sum\n        expr: amount\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "expr: total\n" in yml.new_content
+        assert result.sites["semantic_expr"] == 1
+
+    def test_a_computed_nested_expr_refuses_and_names_each_line(self, project: Path):
+        """The refusal names where each definition starts, not its ``expr``."""
+
+        text = self.NESTED.replace(
+            "expr: amount\n      entities:", "expr: amount * 2\n      entities:"
+        ).replace("        expr: amount\n", "        expr: amount * 2\n")
+        self._semantic(project, text)
+        lines = [
+            number
+            for number, line in enumerate(text.splitlines(), start=1)
+            if any(
+                marker in line
+                for marker in (
+                    "- name: amount_band",
+                    "- name: amount_key",
+                    "- name: revenue",
+                )
+            )
+        ]
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "column", "stg_orders.amount", "total")
+
+        for line in lines:
+            assert f"models/staging/semantic.yml:{line}" in str(exc.value)
+
+    def test_a_block_scalar_nested_expr_keeps_its_block(self, project: Path):
+        """``expr: |`` with the column below it renames in place (#2104)."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n      - name: revenue\n        type: simple\n"
+            "        expr: |\n          amount\n        agg: sum\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert yml.new_content == text.replace("amount\n", "total\n")
+        assert yaml.safe_load(yml.new_content)
+
+    def test_a_simple_metric_with_no_expr_refuses_by_line(self, project: Path):
+        """Its name is the column it reads, so renaming the column strands it."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n      - name: amount\n        type: simple\n"
+            "        agg: sum\n"
+        )
+        self._semantic(project, text)
+        line = max(
+            number
+            for number, written in enumerate(text.splitlines(), start=1)
+            if written == "      - name: amount"
+        )
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "column", "stg_orders.amount", "total")
+
+        assert f"models/staging/semantic.yml:{line}" in str(exc.value)
+        assert "has no expr" in str(exc.value)
+
+    def test_a_nested_expr_on_another_lineage_is_untouched(self, project: Path):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_customers\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+            "      - name: doubled\n        type: simple\n        agg: sum\n"
+            "        expr: amount * 2\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        assert "models/staging/semantic.yml" not in {e.path for e in result.edits}
+
+    def test_a_derived_metric_expr_names_metrics_not_columns(self, project: Path):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: amount\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+            "      - name: doubled\n        type: derived\n"
+            "        expr: amount * 2\n        input_metrics: [amount]\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "        expr: total\n" in yml.new_content
+        assert "        expr: amount * 2\n" in yml.new_content
+        assert result.sites["semantic_expr"] == 1
+
+    def test_a_flow_style_quoted_bare_expr_keeps_its_quoting(self, project: Path):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    columns:\n      - name: amount\n"
+            '    metrics: [{name: revenue, type: simple, agg: sum, expr: "amount"}]\n',
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert 'expr: "total"' in yml.new_content
+
+    def test_a_downstream_carriers_nested_expr_is_renamed(self, project: Path):
+        _write(
+            project / "models/marts/semantic.yml",
+            "version: 2\nmodels:\n  - name: mart_a\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("marts/semantic.yml"))
+        assert "expr: total\n" in yml.new_content
+
+    def test_a_source_column_rename_reaches_a_nested_expr(self, project: Path):
+        """`maintain reconcile` renames from the source, through the same walk."""
+
+        self._semantic(project, self.NESTED)
+
+        result = _propagate(
+            project,
+            "column",
+            "amount",
+            "total",
+            source=SourceColumn(
+                names=("raw.orders",),
+                columns=lambda _source: {"order_id", "customer_id", "amount"},
+            ),
+        )
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert yml.new_content.count("expr: total") == 3
+        assert "expr: amount" not in yml.new_content
+
+    def test_a_computed_expr_naming_another_column_does_not_refuse(self, project: Path):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+            "      - name: weighted\n        type: simple\n        agg: sum\n"
+            "        expr: quantity * 2\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "expr: total\n" in yml.new_content
+        assert "expr: quantity * 2\n" in yml.new_content
 
 
 class TestSameNameInAnotherInput:

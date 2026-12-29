@@ -704,7 +704,11 @@ class YamlName:
 
     ``form`` uses the same vocabulary ``references.Reference.form`` does, so a
     caller deciding which occurrences a given change touches reasons in one set
-    of terms across the report and the rewrite.
+    of terms across the report and the rewrite. Two forms are the rewrite's
+    alone, for a nested semantic ``expr`` a column rename must refuse rather
+    than rewrite: ``semantic_expr_computed`` (``name`` is the whole expression)
+    and ``semantic_expr_implicit`` (a simple metric with no ``expr``, reading
+    the column its own name spells).
     """
 
     name: str
@@ -757,7 +761,7 @@ def yaml_names(
                 _walk_unit_test(entry, found)
         elif key in ("models", "seeds", "snapshots"):
             for entry in _sequence(node):
-                _walk_node_entry(entry, found)
+                _walk_node_entry(entry, found, content)
         elif key == "sources":
             for entry in _sequence(node):
                 _walk_source_entry(entry, found)
@@ -827,7 +831,7 @@ def _walk_unit_test(entry: Any, found: list[YamlName]) -> None:
         )
 
 
-def _walk_node_entry(entry: Any, found: list[YamlName]) -> None:
+def _walk_node_entry(entry: Any, found: list[YamlName], content: str) -> None:
     fields = dict(_mapping(entry))
     owner = _scalar_value(fields.get("name"))
     parsed = _construct(entry)
@@ -841,6 +845,12 @@ def _walk_node_entry(entry: Any, found: list[YamlName]) -> None:
             )
         )
         _walk_versioned_entry(parsed, fields, found, owner)
+        labels = [
+            label
+            for item in _sequence(fields.get("versions"))
+            if (label := _version_label(owner, item)) is not None
+        ]
+        _walk_nested_semantic(fields, found, owner, content, labels or None)
         return
     if "name" in fields:
         found.append(
@@ -868,9 +878,111 @@ def _walk_node_entry(entry: Any, found: list[YamlName]) -> None:
             )
     _walk_columns(fields, found, owner)
     _walk_declaration(fields, found, owner)
+    _walk_nested_semantic(fields, found, owner, content)
     for key in ("tests", "data_tests"):
         for test in _sequence(fields.get(key)):
             _walk_test(test, found, owner)
+
+
+def _walk_nested_semantic(
+    fields: dict[str, Any],
+    found: list[YamlName],
+    owner: str | None,
+    content: str,
+    versions: list[str] | None = None,
+) -> None:
+    """The columns a model's nested semantic definitions read (#2101).
+
+    In dbt's latest spec a simple metric and a ``derived_semantics`` dimension
+    or entity sit under the model entry, not in a top-level ``semantic_models``
+    list, and each reads its column through ``expr``. A bare ``expr`` is a
+    ``semantic_expr`` like a measure's, so a column rename rewrites it. A
+    computed one, and a simple metric with no ``expr`` at all (which reads the
+    column its name spells), are recorded under their own forms so the rename
+    can refuse them by line instead of leaving the old name behind. Only a
+    simple metric's ``expr`` names a column: a derived metric's names other
+    metrics, so it is not read here. The entities and dimensions declared on
+    the columns themselves are not read here either; their names are the
+    column entries' own.
+    """
+
+    for key, node in fields.items():
+        if key == "metrics":
+            for item in _sequence(node):
+                item_fields = dict(_mapping(item))
+                metric_type = (
+                    _scalar_value(item_fields.get("type")) or "simple"
+                ).lower()
+                if metric_type == "simple":
+                    _nested_expr(
+                        item_fields, found, owner, versions, content, implicit=True
+                    )
+        elif key == "derived_semantics":
+            derived = dict(_mapping(node))
+            for role in ("dimensions", "entities"):
+                for item in _sequence(derived.get(role)):
+                    _nested_expr(dict(_mapping(item)), found, owner, versions, content)
+
+
+def _expr_span(expr_node: Any, column: str | None, content: str) -> tuple[int, int]:
+    """A bare ``expr``'s span, narrowed to the column inside a block scalar.
+
+    ``expr: |`` with the column on the next line spans the block header and
+    the trailing newline as well, so replacing the whole span would join the
+    new name to the key after the block and break the YAML. Narrowing to the
+    column itself keeps the block formatting exactly as written.
+    """
+
+    start, end = _span(expr_node)
+    if column is None or getattr(expr_node, "style", None) not in ("|", ">"):
+        return start, end
+    body = content.find("\n", start, end)
+    if body < 0:
+        return start, end
+    match = re.search(rf"\b{re.escape(column)}\b", content[body:end], re.IGNORECASE)
+    if match is None:
+        return start, end
+    return body + match.start(), body + match.end()
+
+
+def _nested_expr(
+    item_fields: dict[str, Any],
+    found: list[YamlName],
+    owner: str | None,
+    versions: list[str] | None,
+    content: str,
+    *,
+    implicit: bool = False,
+) -> None:
+    name = _scalar_value(item_fields.get("name"))
+    expr_node = item_fields.get("expr")
+    if expr_node is None:
+        if implicit and name and "name" in item_fields:
+            found.append(
+                YamlName(
+                    name=name,
+                    form="semantic_expr_implicit",
+                    kind="column",
+                    span=_span(item_fields["name"]),
+                    owner=owner,
+                    versions=versions,
+                )
+            )
+        return
+    expr = _scalar_value(expr_node)
+    if expr is None:
+        return
+    column = physical_column({"name": name, "expr": expr})
+    found.append(
+        YamlName(
+            name=column if column is not None else expr,
+            form="semantic_expr" if column is not None else "semantic_expr_computed",
+            kind="column",
+            span=_expr_span(expr_node, column, content),
+            owner=owner,
+            versions=versions,
+        )
+    )
 
 
 def _walk_declaration(
