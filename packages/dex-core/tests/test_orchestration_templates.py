@@ -26,6 +26,7 @@ from exmergo_dex_core.orchestration_templates import (
     component_file_problems,
     credential_name,
     expansion_problem,
+    store_backend_problem,
     without_allowed_templates,
 )
 
@@ -181,6 +182,47 @@ def test_a_file_of_type_and_attributes_alone_holds():
 )
 def test_a_credential_name_is_read_by_its_parts(name, credential):
     assert credential_name(name) is credential
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "filesystem",
+        "tenant+eu",
+        "tenant@eu",
+        "a++b",
+        "tenant+",
+        " \ttenant@eu\t ",
+        " exmergo_dex_core.storage.memory:MemoryStore.from_context ",
+    ],
+)
+def test_a_store_backend_name_passes_the_shared_guard(backend):
+    assert store_backend_problem(backend) is None
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "",
+        " \t ",
+        "module:",
+        ":attribute",
+        "module:1attribute",
+        "module:attribute:other",
+        "tenant+eu:factory",
+        "postgresql://user:pw@host/db",
+        "host=db password=not-real",
+        "tenant@eu PASSWD =not-real",
+        "tenant+ PWD=not-real",
+    ],
+)
+def test_a_store_backend_refusal_keeps_its_message_without_repeating_it(backend):
+    assert store_backend_problem(backend) == (
+        "attribute `store.backend` is a backend's name (a shipped or registered "
+        "name, or module:attribute); what is written there is not one, and may "
+        "carry a credential, so it is not repeated. Set a connection string in "
+        "the environment and name the variable with an option ending in _env"
+    )
 
 
 def test_only_the_refused_templates_survive_stripping():
