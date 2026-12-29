@@ -562,7 +562,9 @@ a seed header) and stores them as one plan. Kinds: `column`, `var`, `model`,
 - In dbt's latest semantic-layer spec, a bare `expr` in a nested simple metric
   or a `derived_semantics` dimension or entity is renamed with its column. A
   computed `expr` naming the column, and a simple metric with no `expr` whose
-  name is the column, are refused with each line named.
+  name is the column, are refused with each line named. An `entity` or
+  `dimension` on a column with no `name:` of its own keeps the column's old
+  name explicitly, so `agg_time_dimension` and `primary_entity` still name it.
 - SQL is rewritten by splicing only the identifiers, so comments and formatting
   survive.
 - `data.sites` counts occurrences per reference form, in the same vocabulary as

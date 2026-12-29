@@ -496,6 +496,155 @@ class TestNestedSemanticRename:
         assert "expr: total\n" in yml.new_content
         assert "expr: quantity * 2\n" in yml.new_content
 
+    def test_a_column_entity_or_dimension_keeps_its_inherited_name(self, project: Path):
+        """No explicit ``name:`` means the member is named after its column.
+
+        Renaming the column would rename the member with it and strand
+        ``agg_time_dimension`` and ``primary_entity``, which name the member.
+        The member keeps its old name explicitly instead, as a member in the
+        older spelling does.
+        """
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    primary_entity: order_id\n"
+            "    columns:\n"
+            "      - name: order_id\n        entity: primary\n"
+            "      - name: ordered_at\n        granularity: day\n"
+            "        dimension: time\n"
+            "      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert yml.new_content == text.replace(
+            "- name: ordered_at\n", "- name: placed_on\n"
+        ).replace("dimension: time\n", "dimension: {type: time, name: ordered_at}\n")
+        assert "agg_time_dimension: ordered_at\n" in yml.new_content
+
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "entity: {type: primary, name: order_id}\n" in yml.new_content
+        assert "primary_entity: order_id\n" in yml.new_content
+
+    def test_a_column_dimension_mapping_without_a_name_gains_one(self, project: Path):
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    columns:\n"
+            "      - name: ordered_at\n        granularity: day\n"
+            "        dimension:\n          type: time\n"
+            "      - name: amount\n"
+            "        dimension: {type: categorical, expr: amount}\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "dimension:\n          name: ordered_at\n          type: time\n" in (
+            yml.new_content
+        )
+        assert "agg_time_dimension: ordered_at\n" in yml.new_content
+        assert yaml.safe_load(yml.new_content)
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "dimension: {name: amount, type: categorical, expr: total}\n" in (
+            yml.new_content
+        )
+
+    def test_a_column_entity_with_an_explicit_name_is_left_alone(self, project: Path):
+        """An explicit name, even the column's own, already stays put: the
+        member then reads the renamed column by default."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    columns:\n"
+            "      - name: order_id\n"
+            "        entity: {type: primary, name: order}\n"
+            "      - name: ordered_at\n        granularity: day\n"
+            "        dimension: {type: time, name: ordered_at}\n"
+        )
+        self._semantic(project, text)
+
+        for column, new in (("order_id", "order_key"), ("ordered_at", "placed_on")):
+            result = _propagate(project, "column", f"stg_orders.{column}", new)
+
+            yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+            assert yml.new_content == text.replace(
+                f"- name: {column}\n", f"- name: {new}\n"
+            )
+
+    def test_a_column_entity_expr_renames_and_a_computed_one_refuses(
+        self, project: Path
+    ):
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    columns:\n"
+            "      - name: order_id\n"
+            "        entity: {type: primary, name: order, expr: order_id}\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "expr: order_key}" in yml.new_content
+
+        self._semantic(project, text.replace("expr: order_id", "expr: order_id * 2"))
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        assert "models/staging/semantic.yml:8" in str(exc.value)
+
+    def test_a_column_dimension_on_another_lineage_is_untouched(self, project: Path):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_customers\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: amount\n"
+            "    columns:\n"
+            "      - name: amount\n        granularity: day\n"
+            "        dimension: time\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        assert "models/staging/semantic.yml" not in {e.path for e in result.edits}
+
+    def test_a_kept_member_name_yaml_would_not_read_as_a_string_is_quoted(
+        self, project: Path
+    ):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            '    columns:\n      - name: "yes"\n'
+            "        dimension: categorical\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.yes", "affirmative")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        column = yaml.safe_load(yml.new_content)["models"][0]["columns"][0]
+        assert column["name"] == "affirmative"
+        assert column["dimension"] == {"type": "categorical", "name": "yes"}
+
 
 class TestSameNameInAnotherInput:
     """A rename is made by name, so every use has to be the renamed column."""

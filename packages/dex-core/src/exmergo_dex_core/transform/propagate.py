@@ -1309,6 +1309,11 @@ class _Builder:
             span = narrow_quotes(content, span)
         replacement = self.new
         if self.kind == "column":
+            if getattr(name, "keep", None):
+                # A column's entity or dimension with no name of its own keeps
+                # the column's old name explicitly, so what names the member,
+                # such as `agg_time_dimension`, still names it (#2101).
+                return name.keep
             replacement = self._respelled(name.name)
             if getattr(name, "implicit", None):
                 # A semantic member named after its column keeps its name, which

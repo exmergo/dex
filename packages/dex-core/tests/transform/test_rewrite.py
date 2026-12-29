@@ -238,6 +238,52 @@ class TestYaml:
             ("quantity", "semantic_expr_implicit", "orders", "quantity"),
         ]
 
+    def test_a_column_entity_or_dimension_is_read_with_its_column(self):
+        """A member with no ``name:`` of its own takes the column's (#2101).
+
+        Its occurrence carries the splice that states that name explicitly, so
+        a rename keeps the member's name. An explicit ``expr`` is read beside
+        it, bare or computed.
+        """
+
+        content = (
+            "version: 2\n"
+            "models:\n"
+            "  - name: orders\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    columns:\n"
+            "      - name: order_id\n        entity: primary\n"
+            "      - name: ordered_at\n        dimension: {type: time}\n"
+            "      - name: amount\n"
+            "        dimension: {type: categorical, expr: amount * 2}\n"
+            "      - name: customer_id\n"
+            "        entity: {type: foreign, name: customer, expr: customer_id}\n"
+            "      - name: shipped_at\n"
+            "        dimension: {name: ~, type: time}\n"
+        )
+
+        semantic = [
+            (name.name, name.form, name.owner, name.keep)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_expr")
+        ]
+
+        assert [(name, form, owner) for name, form, owner, _keep in semantic] == [
+            ("order_id", "semantic_expr", "orders"),
+            ("ordered_at", "semantic_expr", "orders"),
+            ("amount", "semantic_expr", "orders"),
+            ("amount * 2", "semantic_expr_computed", "orders"),
+            ("customer_id", "semantic_expr", "orders"),
+            ("shipped_at", "semantic_expr", "orders"),
+        ]
+        keeps = [keep for _name, _form, _owner, keep in semantic if keep]
+        assert [keep[2] for keep in keeps] == [
+            "{type: primary, name: order_id}",
+            "name: ordered_at, ",
+            "name: amount, ",
+            "shipped_at",
+        ]
+
     def test_a_versioned_models_nested_expr_applies_to_its_versions(self):
         content = (
             "version: 2\n"
