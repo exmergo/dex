@@ -116,7 +116,7 @@ dex demo [path]                   -> generate a seeded local DuckDB warehouse (t
                                      and not confirmable: an existing target refuses, no
                                      directory is ever created, and an existing config
                                      at or above the target is left alone with a warning
-dex procedure [--block] [--check <file>...]
+dex procedure [--block] [--check <file>... [--against-latest]]
                                   -> the agent procedure every skill and AGENTS.md
                                      carry, held once in the engine: data.text,
                                      data.digest, data.engine_version, data.markers.
@@ -127,6 +127,14 @@ dex procedure [--block] [--check <file>...]
                                      missing, malformed, absent or unreadable under
                                      data.copies, never echoing content; any copy that
                                      is not current is status error (reason request).
+                                     --against-latest also reads the latest release's
+                                     version (PyPI) and procedure (GitHub), under
+                                     data.latest: a copy that matches this engine but
+                                     not that release is behind (both versions, both
+                                     digests, upgrade), and one the lookup could not
+                                     settle is unchecked with a reason_code; both are
+                                     warnings and neither fails the check. The only
+                                     form that sends a request.
                                      Routed before any engine: no config, no connector
                                      extra, no connection; allowed in values-free mode
 dex feedback [--command <sub>]    -> what a bug report needs: data.environment (versions,

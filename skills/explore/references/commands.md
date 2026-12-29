@@ -62,7 +62,7 @@ found the way every command finds it, by walking up to the git root.
   under a credential-like name. The diff shows such a value as `<withheld>`, on a
   context line as on a changed one.
 
-## `procedure [--block] [--check <file>...]`
+## `procedure [--block] [--check <file>... [--against-latest]]`
 
 The procedure at the top of `SKILL.md`, as the engine holds it. Like `config`,
 it runs before the engine is built: no project, no connection, no connector
@@ -73,7 +73,11 @@ what a person or a harness pastes into a repository's `CLAUDE.md` or
 editing one. `--check <file>` reports each file's copy as `current`, `stale`,
 `missing` or `malformed` under `data.copies`, or the file itself as `absent` (no
 such file) or `unreadable` (it exists but could not be read), and the envelope is
-an error when any copy is not current.
+an error when any copy is not current. `--against-latest` also reads PyPI and
+GitHub to say whether a newer release changed the procedure: a matching copy is
+then `behind`, or `unchecked` with a `reason_code` where the lookup failed, both
+warnings only. Relay a `behind` row's `upgrade`, and do not refresh the copy
+before the engine is upgraded.
 
 ## `feedback [--command <subcommand>]`
 

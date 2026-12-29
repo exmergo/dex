@@ -12,6 +12,8 @@ Held here:
 - The text cannot cite a command or flag the CLI does not have, and its example
   declaration parses as a real payload. A renamed flag fails here, not in an
   agent's session.
+- `--against-latest` warns where a newer release changed the procedure, never
+  fails for it, and is the only form that sends a request (#1631).
 """
 
 from __future__ import annotations
@@ -19,11 +21,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from pathlib import Path
 
 import pytest
 
 from exmergo_dex_core import procedure
 from exmergo_dex_core.cli import COMMAND_SURFACE, _build_parser, main
+from exmergo_dex_core.procedure import commands
+from exmergo_dex_core.procedure import latest as latest_module
 from exmergo_dex_core.semantic_declarations import Evidence, parse_declarations
 
 
@@ -130,6 +135,159 @@ def test_the_package_ships_the_text():
     assert procedure.BEGIN not in text and procedure.END not in text, (
         "the text must not contain its own markers, or every copy is malformed"
     )
+
+
+# --- --against-latest: did a newer release change the rules a copy follows ---
+
+NEWER = "99.0.0"
+
+
+@pytest.fixture
+def copy_file(bare_dir, monkeypatch):
+    """A copy current for a 1.2.3 engine, and the URLs a run asks for."""
+
+    monkeypatch.setattr(commands, "_engine_version", lambda: "1.2.3")
+    monkeypatch.delenv(latest_module.ROUTE_VARIABLE, raising=False)
+    (bare_dir / "CLAUDE.md").write_text(procedure.block(), encoding="utf-8")
+    return "CLAUDE.md"
+
+
+def _serve(monkeypatch, *, version: str = NEWER, text: str | None = None) -> list[str]:
+    asked: list[str] = []
+
+    def get(url: str) -> bytes:
+        asked.append(url)
+        if url == latest_module.VERSION_URL:
+            return json.dumps({"info": {"version": version}}).encode()
+        return (procedure.text() if text is None else text).encode()
+
+    monkeypatch.setattr(latest_module, "http_get", get)
+    return asked
+
+
+def _against_latest(capsys, *files: str) -> tuple[int, dict]:
+    argv = ["procedure", "--against-latest"]
+    for file in files:
+        argv += ["--check", file]
+    return _run(argv, capsys)
+
+
+def test_without_the_flag_nothing_is_requested(copy_file, capsys, monkeypatch):
+    asked = _serve(monkeypatch, text="## Procedure\n\nNew rules.\n")
+    code, envelope = _run(["procedure", "--check", copy_file], capsys)
+    assert code == 0 and asked == []
+    assert envelope["data"]["copies"][0]["status"] == "current"
+    assert "latest" not in envelope["data"]
+
+
+def test_a_changed_procedure_reads_behind_and_only_warns(
+    copy_file, capsys, monkeypatch
+):
+    newer = "## Procedure\n\nNew rules.\n"
+    asked = _serve(monkeypatch, text=newer)
+    code, envelope = _against_latest(capsys, copy_file)
+    assert code == 0 and envelope["status"] == "ok" and not envelope["errors"]
+    (row,) = envelope["data"]["copies"]
+    assert row["status"] == "behind"
+    assert (row["engine_version"], row["latest_version"]) == ("1.2.3", NEWER)
+    assert row["digest"] == procedure.digest()
+    assert row["latest_digest"] == envelope["data"]["latest"]["digest"]
+    assert row["latest_digest"] != row["digest"]
+    (warning,) = envelope["warnings"]
+    assert copy_file in warning and NEWER in warning and row["upgrade"] in warning
+    assert asked == [
+        latest_module.VERSION_URL,
+        latest_module.PROCEDURE_URL.format(version=NEWER),
+    ]
+
+
+def test_an_older_version_alone_is_no_finding(copy_file, capsys, monkeypatch):
+    _serve(monkeypatch)
+    code, envelope = _against_latest(capsys, copy_file)
+    assert code == 0 and not envelope["warnings"]
+    assert envelope["data"]["copies"][0]["status"] == "current"
+    assert envelope["data"]["latest"] == {
+        "version": NEWER,
+        "digest": procedure.digest(),
+    }
+
+
+def test_an_engine_ahead_of_the_release_is_not_behind(copy_file, capsys, monkeypatch):
+    _serve(monkeypatch, version="1.2.2", text="## Procedure\n\nOld rules.\n")
+    code, envelope = _against_latest(capsys, copy_file)
+    assert code == 0 and not envelope["warnings"]
+    assert envelope["data"]["copies"][0]["status"] == "current"
+
+
+@pytest.mark.parametrize("reason", [latest_module.UNREACHABLE, latest_module.REFUSED])
+def test_a_failed_lookup_is_unchecked_never_a_finding(
+    copy_file, capsys, monkeypatch, reason
+):
+    def fail(_url: str) -> bytes:
+        raise latest_module.LookupFailedError(reason)
+
+    monkeypatch.setattr(latest_module, "http_get", fail)
+    code, envelope = _against_latest(capsys, copy_file)
+    assert code == 0 and envelope["status"] == "ok"
+    (row,) = envelope["data"]["copies"]
+    assert (row["status"], row["reason_code"]) == ("unchecked", reason)
+    assert envelope["data"]["latest"]["reason_code"] == reason
+    assert reason in envelope["warnings"][0]
+
+
+def test_an_engine_with_no_version_is_unchecked(copy_file, capsys, monkeypatch):
+    monkeypatch.setattr(commands, "_engine_version", lambda: "0.0.0")
+    _serve(monkeypatch, text="## Procedure\n\nNew rules.\n")
+    code, envelope = _against_latest(capsys, copy_file)
+    assert code == 0
+    (row,) = envelope["data"]["copies"]
+    assert row["reason_code"] == latest_module.ENGINE_UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"not json", b"[]", b'{"info": {}}', b'{"info": {"version": "1.0.0/../x"}}'],
+)
+def test_an_answer_that_is_no_release_is_never_put_in_a_url(body):
+    asked: list[str] = []
+
+    def get(url: str) -> bytes:
+        asked.append(url)
+        return body
+
+    found = latest_module.read_latest(get)
+    assert found.reason_code == latest_module.UNREADABLE and found.digest is None
+    assert asked == [latest_module.VERSION_URL]
+
+
+def test_a_copy_stale_for_its_own_engine_still_fails(copy_file, capsys, monkeypatch):
+    asked = _serve(monkeypatch, text="## Procedure\n\nNew rules.\n")
+    stale = procedure.block().replace("Dex works in one loop", "Edited")
+    Path("stale.md").write_text(stale, encoding="utf-8")
+    code, envelope = _against_latest(capsys, "stale.md")
+    assert code == 1 and asked == [], "it fails already, so nothing is asked"
+    code, envelope = _against_latest(capsys, "stale.md", copy_file)
+    assert code == 1 and len(envelope["errors"]) == 1
+    statuses = [row["status"] for row in envelope["data"]["copies"]]
+    assert statuses == ["stale", "behind"]
+
+
+def test_the_flag_needs_a_file_to_compare(bare_dir, capsys, monkeypatch):
+    asked = _serve(monkeypatch)
+    code, envelope = _against_latest(capsys)
+    assert code == 1 and envelope["reason"] == "request" and asked == []
+    assert "--check" in envelope["errors"][0]
+
+
+def test_the_upgrade_hint_names_the_install_route(tmp_path, monkeypatch):
+    monkeypatch.delenv(latest_module.ROUTE_VARIABLE, raising=False)
+    monkeypatch.setattr(latest_module.sys, "prefix", str(tmp_path))
+    assert "pip install -U exmergo-dex-core" in latest_module.upgrade_hint()
+    (tmp_path / "uv-receipt.toml").write_text("", encoding="utf-8")
+    assert "uv tool upgrade exmergo-dex-core" in latest_module.upgrade_hint()
+    monkeypatch.setenv(latest_module.ROUTE_VARIABLE, "skill")
+    assert "plugin" in latest_module.upgrade_hint()
+    assert "pip" not in latest_module.upgrade_hint()
 
 
 # --- the text cannot drift from the CLI it describes -----------------------

@@ -613,11 +613,15 @@ def _child_env() -> dict[str, str]:
     _WITHHELD_FROM_ENGINE and minus `VIRTUAL_ENV`: the engine runs in uv's own
     ephemeral environment, so an inherited one (the user's activated venv) is
     irrelevant there and only makes uv print a mismatch warning on every call.
-    A copy, so this process's own environment is left as it was found.
+    `DEX_INSTALL_ROUTE` tells the engine that a skill started it. A copy, so
+    this process's own environment is left as it was found.
     """
 
     withheld = {*_WITHHELD_FROM_ENGINE, "VIRTUAL_ENV"}
-    return {key: value for key, value in os.environ.items() if key not in withheld}
+    env = {key: value for key, value in os.environ.items() if key not in withheld}
+    # How this engine is upgraded: with the plugin, not with pip (#1631).
+    env["DEX_INSTALL_ROUTE"] = "skill"
+    return env
 
 
 # The first uv release whose vendored CA roots exclude the emSign ones withdrawn

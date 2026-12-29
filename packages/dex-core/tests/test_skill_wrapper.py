@@ -776,6 +776,8 @@ def test_the_child_env_withholds_unread_credentials_and_keeps_discovery(
     assert env["DATABASE_URL"] == "postgresql://dex_ro@localhost/app"
     assert env["SNOWFLAKE_PRIVATE_KEY_FILE"] == "/keys/k.p8"
     assert env["PATH"] == os.environ["PATH"]
+    # `dex procedure --against-latest` names the plugin as the upgrade (#1631).
+    assert env["DEX_INSTALL_ROUTE"] == "skill"
     # A copy: the wrapper's own environment is left as it was found.
     assert os.environ["GITHUB_TOKEN"] == "ghp_not_real"  # noqa: S105 (a dummy)
     assert os.environ["VIRTUAL_ENV"] == "/somewhere/.venv"
