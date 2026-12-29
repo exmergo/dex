@@ -187,8 +187,17 @@ def test_the_block_is_enough_without_a_vendor(repo, capsys):
         "version: 1\nentries: " + "[" * 2000,
         'version: 1\nentries: !!int ""\n',
         "version: 1\nentries: !!timestamp nope\n",
+        "version: 1\nentries: !!bool nope\n",
+        "version: 1\nentries: !!map [a]\n",
     ],
-    ids=["refused", "nested too deeply", "no integer", "no timestamp"],
+    ids=[
+        "refused",
+        "nested too deeply",
+        "no integer",
+        "no timestamp",
+        "no boolean",
+        "no mapping",
+    ],
 )
 def test_a_malformed_file_is_a_warning_that_names_it(repo, capsys, content):
     (repo / "orchestration" / "dex_schedule.yml").write_text(content, "utf-8")

@@ -327,7 +327,7 @@ def load_schedule(text: str, *, recorded: bool = False) -> ScheduleFile:
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: nested too deeply to be a schedule"
         ) from None
-    except (ValueError, IndexError, AttributeError):
+    except (ValueError, LookupError, AttributeError, TypeError):
         # A scalar YAML resolves and cannot construct, such as the date
         # 2026-02-30, raises before the schedule's own checks read it. An
         # explicit tag over text that is not one (`!!int ""`, `!!timestamp x`)
