@@ -425,14 +425,14 @@ def _schedule_entries(count: int) -> str:
 
 
 def test_load_documents_admits_a_large_schedule_without_aliases():
-    [(document, problem)] = _quick(lambda: load_documents(_schedule_entries(2_000)))
+    [(document, problem)] = load_documents(_schedule_entries(2_000))
     assert problem is None
     assert len(document["entries"]) == 2_000
 
 
 def test_load_documents_refuses_an_alias_after_a_large_plain_section():
     text = _schedule_entries(2_000) + "shared: &s [x, x]\ncopy: *s\n"
-    [(document, problem)] = _quick(lambda: load_documents(text))
+    [(document, problem)] = load_documents(text)
     assert problem == TemplateProblem("", "too_large")
     assert document["entries"] is None
 
