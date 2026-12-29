@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 
 from ..errors import DexError
 from ..orchestration_schedule import SCHEDULE_FILE, ScheduleEntry, load_schedule
-from . import relationships as rel_mod
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
@@ -43,6 +42,7 @@ def object_schedules(
         return {}, []
     if "orchestration" not in engine.config.model_fields_set:
         return {}, []
+    from ..maintain.raw_logs import resolve
     from ..transform.orchestration_edits import OrchestrationSurface
 
     surface = OrchestrationSurface(
@@ -52,17 +52,23 @@ def object_schedules(
     try:
         found = surface.read(path)
         entries = load_schedule(found.content).entries if found is not None else ()
-    except (DexError, OSError) as error:
+    except (DexError, OSError, RecursionError) as error:
         return {}, [f"{path} could not be read, so no object carries schedule: {error}"]
+
+    if entries and not (defs.model_relations or defs.source_relations):
+        # A name alone says neither the schema nor whether a source and a model
+        # of one name are the same table, so nothing is matched by it.
+        return {}, [
+            f"{path} was read, but no object carries schedule: which relation each "
+            "model builds comes from the project's compiled manifest, and there is "
+            "none (run `dbt parse`)"
+        ]
 
     known = list(identifiers)
     schedules: dict[str, dict[str, Any]] = {}
     # Models first: a source declared over a model's own table is not what builds it.
     for entry in sorted(entries, key=lambda e: e.kind != "model"):
-        relation = _relation(entry, defs)
-        if relation is None:
-            continue
-        identifier, _ambiguous = rel_mod.resolve_declared(relation, entry.name, known)
+        identifier = resolve(_relation(entry, defs), known)
         if identifier is not None:
             schedules.setdefault(identifier.lower(), _block(entry))
     return schedules, []
@@ -72,19 +78,13 @@ def _relation(entry: ScheduleEntry, defs: ProjectDefinitions) -> str | None:
     """The relation ``entry`` is about, or None where the project names none.
 
     A versioned model's bare name is the version an unversioned ``ref()`` reads,
-    as it is where the schedule is applied. With no compiled manifest there are
-    no relations, and a name the project's files build or read stands in.
+    as it is where the schedule is applied.
     """
 
     if entry.kind == "source":
-        relation = defs.source_relations.get(entry.name)
-    else:
-        label = defs.version_defaults.get(entry.name, entry.name)
-        relation = defs.model_relations.get(label)
-    if relation is None and not defs.manifest_loaded:
-        table = entry.name.rpartition(".")[2] if entry.kind == "source" else entry.name
-        return entry.name if table.lower() in defs.built_relation_names else None
-    return relation
+        return defs.source_relations.get(entry.name)
+    label = defs.version_defaults.get(entry.name, entry.name)
+    return defs.model_relations.get(label)
 
 
 def _block(entry: ScheduleEntry) -> dict[str, Any]:

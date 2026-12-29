@@ -180,10 +180,16 @@ def test_the_block_is_enough_without_a_vendor(repo, capsys):
     assert _schedules(_map(repo, capsys, "--use-project"))["fct_orders"] == _ORDERS
 
 
-def test_a_malformed_file_is_a_warning_that_names_it(repo, capsys):
-    (repo / "orchestration" / "dex_schedule.yml").write_text(
-        "version: 1\nentries:\n  - model: fct_orders\n    trigger: sometimes\n", "utf-8"
-    )
+@pytest.mark.parametrize(
+    "content",
+    [
+        "version: 1\nentries:\n  - model: fct_orders\n    trigger: sometimes\n",
+        "version: 1\nentries: " + "[" * 2000,
+    ],
+    ids=["refused", "nested too deeply"],
+)
+def test_a_malformed_file_is_a_warning_that_names_it(repo, capsys, content):
+    (repo / "orchestration" / "dex_schedule.yml").write_text(content, "utf-8")
     payload = _map(repo, capsys, "--use-project")
     assert len(payload["data"]["objects"]) == 5
     assert _schedules(payload) == {}
@@ -202,9 +208,31 @@ def test_an_edit_shows_at_once_and_is_never_cached(repo, capsys):
     assert not any("on_cron" in p.read_text(encoding="utf-8") for p in cached)
 
 
-def test_without_a_manifest_a_name_the_project_builds_stands_in(repo, capsys):
+def test_without_a_manifest_nothing_is_guessed(repo, capsys):
+    # A file name says neither which schema a model builds into nor whether a
+    # source and a model of one name are the same table.
     (repo / "target" / "manifest.json").unlink()
-    assert _schedules(_map(repo, capsys, "--use-project")) == {"fct_orders": _ORDERS}
+    payload = _map(repo, capsys, "--use-project")
+    assert _schedules(payload) == {}
+    [warning] = [w for w in payload["warnings"] if "dex_schedule.yml" in w]
+    assert "compiled manifest" in warning
+
+
+def test_a_table_of_the_same_name_in_another_schema_carries_none(repo, capsys):
+    manifest = _manifest()
+    orders = manifest["nodes"]["model.shop.fct_orders"]
+    orders["relation_name"] = '"wh"."marts"."fct_orders"'
+    (repo / "target" / "manifest.json").write_text(json.dumps(manifest), "utf-8")
+    assert "fct_orders" not in _schedules(_map(repo, capsys, "--use-project"))
+
+
+def test_another_database_name_still_matches(repo, capsys):
+    # The manifest's database routinely differs from the adapter's.
+    manifest = _manifest()
+    orders = manifest["nodes"]["model.shop.fct_orders"]
+    orders["relation_name"] = '"other"."main"."fct_orders"'
+    (repo / "target" / "manifest.json").write_text(json.dumps(manifest), "utf-8")
+    assert _schedules(_map(repo, capsys, "--use-project"))["fct_orders"] == _ORDERS
 
 
 def test_dagster_is_not_imported(repo, capsys, monkeypatch):
