@@ -444,7 +444,14 @@ def advance_models(
         path = current.model_paths.get(name)
         if path is not None and path in current.files:
             layer.files[path] = current.files[path]
-        for attribute in ("model_paths", "model_sources", "model_refs"):
+        # Selective advancement updates the selected model's physical
+        # identity too, or drops it if a current compile cannot establish it.
+        for attribute in (
+            "model_paths",
+            "model_sources",
+            "model_refs",
+            "model_relations",
+        ):
             setattr(
                 layer,
                 attribute,

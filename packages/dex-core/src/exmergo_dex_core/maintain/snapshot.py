@@ -851,14 +851,37 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
     model_relations: dict[str, str] = {}
     source_relations: dict[str, str] = {}
     if view.manifest and manifest_freshness(view)["stale"] is not True:
-        identities = NodeIds.from_manifest(view.manifest)
+        # Only the root project's editable nodes belong to this layer.
+        # NodeIds resolves by logical name/stem, so package collisions could
+        # otherwise pin the package's relation even for a root-project model.
+        identities = NodeIds.from_manifest(
+            {
+                "nodes": {
+                    uid: node
+                    for uid, node in (view.manifest.get("nodes") or {}).items()
+                    if isinstance(node, dict)
+                    and (
+                        node.get("package_name") == view.project_name
+                        or (
+                            not node.get("package_name")
+                            and uid.startswith(f"model.{view.project_name}.")
+                        )
+                    )
+                }
+            }
+        )
         for model in models:
             label = identities.from_stem(model).label
             relation = identities.to_relation(label) if label else None
             if relation:
                 model_relations[model] = relation
         for node in (view.manifest.get("sources") or {}).values():
-            if not isinstance(node, dict):
+            # The editable sources and source() calls above are root-project
+            # identities. A package's same-named source must not replace one.
+            if (
+                not isinstance(node, dict)
+                or node.get("package_name") != view.project_name
+            ):
                 continue
             name, table, relation = (
                 node.get("source_name"),

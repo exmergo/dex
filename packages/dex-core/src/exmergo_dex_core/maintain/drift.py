@@ -3628,7 +3628,7 @@ def cardinality_drift(
 
 
 def annotate_impacts(findings: list[DriftFinding], snap: Snapshot) -> None:
-    """Trace warehouse-level findings to the models and metrics they land on.
+    """Trace relation and logical model findings to their models and metrics.
 
     Impact flows source -> model (via recorded ``source()`` calls, closed over
     ``ref()`` dependents) and model -> semantic model -> metric (via the
@@ -3641,17 +3641,32 @@ def annotate_impacts(findings: list[DriftFinding], snap: Snapshot) -> None:
     semantic = snap.semantic_layer
     if transform is None:
         return
-    by_table = _models_by_table(transform)
+    dependents = _model_dependents(transform)
+    by_table = _models_by_table(transform, dependents)
+    by_model = {model.lower(): model for model in transform.models}
 
     for finding in findings:
         if finding.identifier is None or finding.code == "dangling_source":
             continue
-        parts = finding.identifier.lower().split(".")
-        models = sorted(
-            set().union(
-                *(by_table.get(".".join(parts[i:]), set()) for i in range(len(parts)))
+        if finding.code in (
+            DriftCode.MODEL_ADDED,
+            DriftCode.MODEL_REMOVED,
+            DriftCode.MODEL_CHANGED,
+        ):
+            # These findings identify a logical project node, not a warehouse
+            # relation. Do not mix its dependents with same-named source tables.
+            model = by_model.get(finding.identifier.lower())
+            models = sorted(_ref_closure({model}, dependents)) if model else []
+        else:
+            parts = finding.identifier.lower().split(".")
+            models = sorted(
+                set().union(
+                    *(
+                        by_table.get(".".join(parts[i:]), set())
+                        for i in range(len(parts))
+                    )
+                )
             )
-        )
         finding.impacted_models = models
         if semantic is None or not models:
             continue
@@ -3831,7 +3846,29 @@ def _backed_tables(transform: TransformLayer | None) -> set[str]:
     return names
 
 
-def _models_by_table(transform: TransformLayer) -> dict[str, set[str]]:
+def _model_dependents(transform: TransformLayer) -> dict[str, set[str]]:
+    dependents: dict[str, set[str]] = {}
+    for model, refs in transform.model_refs.items():
+        for ref in refs:
+            dependents.setdefault(ref, set()).add(model)
+    return dependents
+
+
+def _ref_closure(seed: set[str], dependents: dict[str, set[str]]) -> set[str]:
+    seen = set(seed)
+    stack = list(seed)
+    while stack:
+        model = stack.pop()
+        for dependent in dependents.get(model, ()):
+            if dependent not in seen:
+                seen.add(dependent)
+                stack.append(dependent)
+    return seen
+
+
+def _models_by_table(
+    transform: TransformLayer, dependents: dict[str, set[str]]
+) -> dict[str, set[str]]:
     """Physical relation (or its known suffix) -> every model built on it.
 
     Older or uncompiled snapshots can supply only a schema and table for a
@@ -3843,26 +3880,12 @@ def _models_by_table(transform: TransformLayer) -> dict[str, set[str]]:
     transitively.
     """
 
-    dependents: dict[str, set[str]] = {}
-    for model, refs in transform.model_refs.items():
-        for ref in refs:
-            dependents.setdefault(ref, set()).add(model)
-
-    def closure(seed: set[str]) -> set[str]:
-        seen = set(seed)
-        stack = list(seed)
-        while stack:
-            model = stack.pop()
-            for dependent in dependents.get(model, ()):
-                if dependent not in seen:
-                    seen.add(dependent)
-                    stack.append(dependent)
-        return seen
-
     declared_sources = {
         f"{source.source_name}.{source.table}".lower(): (
             f"{source.schema_name}.{source.table}"
             if source.schema_name
+            and "{{" not in source.schema_name
+            and "{%" not in source.schema_name
             else source.table
         ).lower()
         for source in transform.sources
@@ -3880,7 +3903,9 @@ def _models_by_table(transform: TransformLayer) -> dict[str, set[str]]:
     for model in transform.models:
         relation = transform.model_relations.get(model, model).lower()
         by_table.setdefault(relation, set()).add(model)
-    return {table: closure(models) for table, models in by_table.items()}
+    return {
+        table: _ref_closure(models, dependents) for table, models in by_table.items()
+    }
 
 
 def _metrics_from_metric(semantic, seed: str) -> list[str]:
