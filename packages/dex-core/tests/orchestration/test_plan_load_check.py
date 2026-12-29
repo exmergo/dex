@@ -21,6 +21,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 
 from exmergo_dex_core import DexEngine
 from exmergo_dex_core.transform import orchestration_load_check as olc
@@ -73,6 +74,23 @@ def _plan(fixture: OrchestrationFixture, *edits: PlanEdit):
 def _plan_ids(fixture: OrchestrationFixture) -> set[str]:
     with DexEngine.from_repo(str(fixture.root)) as engine:
         return {plan["plan_id"] for plan in engine.plans().plans}
+
+
+def _apply_eject(fixture: OrchestrationFixture) -> None:
+    with DexEngine.from_repo(str(fixture.root)) as engine:
+        ejected = engine.orchestration("eject")
+        assert not engine.apply(ejected.plan_id).conflicts
+
+
+def _set_install_deps(fixture: OrchestrationFixture, value: bool | None) -> None:
+    """The component's ``project.install_deps``; ``None`` leaves it unset."""
+
+    document = yaml.safe_load(fixture.defs_yaml.read_text("utf-8"))
+    project = document["attributes"]["project"]
+    project.pop("install_deps", None)
+    if value is not None:
+        project["install_deps"] = value
+    fixture.defs_yaml.write_text(yaml.safe_dump(document, sort_keys=False), "utf-8")
 
 
 def _dg_check_defs_in_place(fixture: OrchestrationFixture) -> None:
@@ -434,9 +452,7 @@ def test_a_plain_dbt_project_component_loads_and_is_not_compared(built, tmp_path
 
 def test_an_ejected_location_loads_and_is_not_compared(built, tmp_path):
     fixture = _copy(built("scheduled"), tmp_path)
-    with DexEngine.from_repo(str(fixture.root)) as engine:
-        ejected = engine.orchestration("eject")
-        assert not engine.apply(ejected.plan_id).conflicts
+    _apply_eject(fixture)
     planned = _plan(fixture, _model("stg_orders_extra", "select 1 as order_id\n"))
     assert planned.orchestration["load"]["status"] == "loaded"
     assert planned.orchestration["graph_check"] == {
@@ -474,6 +490,29 @@ def test_the_same_project_with_no_package_installed_is_refused_naming_it(
     message = str(raised.value)
     assert "dbt expects 1 declared package(s) and finds 0 installed" in message
     assert "dex transform deps" in message
+
+
+@pytest.mark.parametrize("install_deps", [None, False])
+def test_an_ejected_location_with_packages_loads_with_no_dbt_deps(
+    built, tmp_path, install_deps
+):
+    """#1845: the copy does not rewrite an ejected module, so the eject itself
+    writes `install_deps=False` where the component leaves it unset."""
+
+    fixture = _copy(built("packaged"), tmp_path)
+    _set_install_deps(fixture, install_deps)
+    _apply_eject(fixture)
+    planned = _plan(fixture, _model("stg_orders_extra", "select 1 as order_id\n"))
+    assert planned.orchestration["load"]["status"] == "loaded"
+
+
+def test_an_ejected_location_that_installs_packages_is_still_refused(built, tmp_path):
+    fixture = _copy(built("packaged"), tmp_path)
+    _set_install_deps(fixture, True)
+    _apply_eject(fixture)
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(fixture, _model("stg_orders_extra", "select 1 as order_id\n"))
+    assert "install_deps=False" in str(raised.value)
 
 
 def test_the_load_finds_the_dbt_beside_this_interpreter_first(tmp_path, monkeypatch):
