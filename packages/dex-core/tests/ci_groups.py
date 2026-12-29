@@ -76,7 +76,14 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "test_mutation_coverage.py",
         "test_a_stronger_suite_catches_more_planted_defects",
     ),
-    "mutation-equivalence": (f"{_T}test_mutation_equivalence.py",),  # 217s
+    # Equivalence (265s in one file on the 2026-12-29 pull request run), split
+    # by test.
+    "mutation-equivalence": (f"{_T}test_mutation_equivalence.py",),  # 132s
+    "mutation-equivalence-b": _tests(  # 129s
+        "test_mutation_equivalence.py",
+        "test_survivors_are_labelled_by_what_the_dev_data_can_tell_apart",
+        "test_a_model_that_does_not_reproduce_itself_is_caught_by_the_self_check",
+    ),
     # Downstream routing in one file, split by test.
     "mutation-downstream": (f"{_T}test_mutation_downstream.py",),  # 132s
     "mutation-downstream-routing": _tests(  # 137s
@@ -387,6 +394,20 @@ GROUPS: dict[str, tuple[str, ...]] = {
     # stamps and tags (154s), each a dbt parse per case.
     "transform-monitors": (f"{_T}test_monitors.py",),  # 174s
     "transform-pii": (f"{_T}test_pii_",),  # 185s
+    # Staging recipes for a declared raw log (#2113): each case a plan and a
+    # dbt build, split by test. The file reached the catch-all after the
+    # 2026-12-28 runs and took it to 364s; its figures are the pull request
+    # run's of 2026-12-29, Python 3.11.
+    "transform-raw-log": (f"{_T}test_raw_log_recipes.py",),  # 142s
+    "transform-raw-log-b": _tests(  # 148s
+        "test_raw_log_recipes.py",
+        "test_the_unit_test_of_the_next_run_passes_on_a_correct_model",
+        "test_each_recipe_holds_its_rows_through_every_load",
+        "test_a_wide_number_keeps_its_row_and_a_broken_payload_fails_the_test",
+        "test_a_model_declared_in_another_file_keeps_its_payload_and_unit_tests",
+        "test_a_payload_path_after_observed_at_and_a_payload_with_a_space",
+        "test_a_project_with_no_test_path_still_scaffolds",
+    ),
     # The fast mutation command doubles and what no group above names; also
     # catches every new transform file by default.
     "transform": (_T,),  # 134s
