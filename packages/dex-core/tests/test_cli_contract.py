@@ -37,6 +37,9 @@ def _all_commands() -> list[list[str]]:
                     # A missing repo-root means no .dex cache, so the firewall
                     # refuses cleanly and nothing is written anywhere.
                     argv += ["SELECT 1", "--repo-root", "missing-dex-fixture-dir"]
+                if group == "explore" and sub == "shape":
+                    argv += ["some_table", "--column", "c"]
+                    argv += ["--repo-root", "missing-dex-fixture-dir"]
                 if group == "explore" and sub == "cluster":
                     argv += ["some_table", "--repo-root", "missing-dex-fixture-dir"]
                 if group == "transform" and sub == "references":
@@ -69,6 +72,10 @@ def _all_commands() -> list[list[str]]:
             # not exist so the contract is exercised through its clean refusal
             # rather than by seeding a warehouse into the checkout.
             argvs.append([group, "missing-dex-fixture-dir/demo.duckdb"])
+        elif group == "mirror":
+            # The other verb that creates a file (#1793). With no config there it
+            # refuses before any token check, open or write.
+            argvs.append([group, "--repo-root", "missing-dex-fixture-dir"])
         else:
             argvs.append([group])
     return argvs
@@ -215,6 +222,28 @@ def test_connect_test_against_duckdb_is_ok(duckdb_file: Path, capsys):
     }
 
 
+def test_connect_test_reports_how_far_the_spend_lock_reaches(duckdb_file, capsys):
+    """The CLI's store is the repo's `.dex/`, whose file lock reaches every
+    process on this machine and no further, so that is what it reports (#1727)."""
+
+    # Its own repo root, bounded by a `.git` marker so discovery cannot walk up
+    # to a `.dex/config.yml` (and a `cache.backend`) above the fixture.
+    (duckdb_file.parent / ".git").mkdir(exist_ok=True)
+    rc = main(
+        [
+            "--repo-root",
+            str(duckdb_file.parent),
+            "connect",
+            "test",
+            "--path",
+            str(duckdb_file),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["data"]["lock_scope"] == "host"
+
+
 @pytest.mark.parametrize(
     "argv_builder",
     [
@@ -332,6 +361,8 @@ def test_scope_is_accepted_on_every_subcommand():
                 argv.append("t")
             elif group == "explore" and sub == "query":
                 argv.append("select 1")
+            elif group == "explore" and sub == "shape":
+                argv += ["t", "--column", "c"]
             elif group == "transform" and sub == "references":
                 argv.append("some_name")
             elif group == "transform" and sub == "rename":
@@ -756,6 +787,8 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "for_plan": "for_plan",
             # Read from the file into `for_plan_document`.
             "for_plan_file": _TRANSLATED,
+            "compare": "compare",
+            "feeds": "feeds",
             "full": "full",
         },
     },
@@ -768,6 +801,17 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             # Comma-separated and repeatable on the CLI, a list on the engine.
             "across": "targets",
             # The dbt dev target (#1133), not an `--across` dataset.
+            "target": "target",
+        },
+    },
+    ("explore", "shape"): {
+        "method": "shape",
+        "args": {
+            "relation": "relation",
+            "column": "column",
+            "depth": "depth",
+            "max_paths": "max_paths",
+            "map_keys": "map_keys",
             "target": "target",
         },
     },
@@ -808,6 +852,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "argument": _TRANSLATED,
             "layered_schemas": "layered_schemas",
             "in_place": "in_place",
+            "orchestrator": "orchestrator",
         },
     },
     ("transform", "plan"): {
@@ -870,6 +915,10 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     ("transform", "graph-check"): {
         "method": "graph_check",
         "args": {"graph_file": "graph_file", "full": "full"},
+    },
+    ("transform", "orchestration"): {
+        "method": "orchestration",
+        "args": {"action": "action", "component": "component"},
     },
     ("transform", "rename"): {
         "method": "rename",
@@ -1015,7 +1064,11 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     },
     ("maintain", "snapshot"): {
         "method": "snapshot",
-        "args": {"project_only": "project_only"},
+        "args": {
+            "project_only": "project_only",
+            "findings": "findings",
+            "relations": "relations",
+        },
     },
     ("maintain", "check"): {
         "method": "check",
@@ -1033,13 +1086,22 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
         "method": "grain_drift",
         "args": {"objects": "objects", "include_elementary": "include_elementary"},
     },
+    ("maintain", "shape"): {
+        "method": "shape_drift",
+        "args": {"objects": "objects"},
+    },
     ("maintain", "semantic"): {
         "method": "semantic_drift",
         "args": {"objects": "objects"},
     },
     ("maintain", "verify"): {
         "method": "verify",
-        "args": {"objects": "objects", "target": "target"},
+        "args": {
+            "objects": "objects",
+            "target": "target",
+            "api": "api",
+            "local": "local",
+        },
     },
     ("maintain", "coverage"): {
         "method": "coverage",
@@ -1061,7 +1123,12 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     },
     ("maintain", "reconcile"): {
         "method": "reconcile",
-        "args": {"drift_class": "drift_class"},
+        "args": {
+            "drift_class": "drift_class",
+            "findings": "findings",
+            "relations": "relations",
+            "renames": "renames",
+        },
     },
     ("demo", None): {
         "reason": (
@@ -1069,6 +1136,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "command a library caller drives through DexEngine"
         ),
     },
+    ("mirror", None): {"method": "mirror", "args": {}},
     ("procedure", None): {
         "reason": (
             "package text, not an engine operation: a library caller reads "

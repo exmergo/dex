@@ -42,7 +42,7 @@ from __future__ import annotations
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import sqlglot
 from sqlglot import expressions as exp
@@ -335,9 +335,19 @@ class _Projected(dict[str, set[_Taint]]):
     Two projections may share a name, and then the dict holds fewer entries
     than the select has columns; a set operation, which pairs columns by
     position, cannot pair them by these names (see :func:`_query_outputs`).
+    ``width`` is :data:`_UNKNOWN_WIDTH` where the select's own text does not
+    say how many columns it projects.
     """
 
     width: int = 0
+    #: A ``*`` was expanded from the cache, whose column order is not the
+    #: table's by any promise, so no output may be renamed by its position.
+    starred: bool = False
+
+
+#: Never equal to a number of names, so whatever pairs columns by position
+#: falls back to every column carrying every taint.
+_UNKNOWN_WIDTH = -1
 
 
 _Source = Dataset | dict
@@ -546,6 +556,7 @@ def inspect_query(
 
     known = {d.identifier: d for d in cache.datasets}
     _refuse_protected_relations(root, known)
+    _refuse_ambiguous_cte_names(root, known)
     tables: set[str] = set()
     outputs = _query_outputs(root, {}, known, tables, dialect)
 
@@ -637,6 +648,40 @@ def _refuse_protected_relations(
         for identifier in [name, *match_identifier(name, list(known))]:
             if elementary_values.protected_relation(identifier):
                 _refuse_protected(identifier)
+
+
+def _refuse_ambiguous_cte_names(
+    root: exp.Expression, known: dict[str, Dataset]
+) -> None:
+    """Refuse a reference that may read a CTE or a cached table by its quoting.
+
+    CTE names are matched here without case. Postgres and Snowflake match a
+    quoted name with its case and fold an unquoted one, so ``"Orders"`` and
+    ``orders`` can be a CTE and a table. Where the two spellings differ in that
+    way and a cached table has the name too, which one is read depends on the
+    dialect, so the query is asked to say.
+    """
+
+    ctes: dict[str, set[tuple[str, bool]]] = {}
+    for cte in root.find_all(exp.CTE):
+        alias = cte.args.get("alias")
+        name = alias.this if alias is not None else None
+        if isinstance(name, exp.Identifier):
+            spelling = (name.name, bool(name.args.get("quoted")))
+            ctes.setdefault(name.name.lower(), set()).add(spelling)
+    for table in root.find_all(exp.Table):
+        name = table.this
+        if table.catalog or table.db or not isinstance(name, exp.Identifier):
+            continue
+        quoted = bool(name.args.get("quoted"))
+        for cte_name, cte_quoted in ctes.get(name.name.lower(), ()):
+            same = quoted == cte_quoted and (not quoted or name.name == cte_name)
+            if not same and match_identifier(name.name, list(known)):
+                raise QueryRefusedError(
+                    f"'{name.name}' may name the CTE '{cte_name}' or a cached table, "
+                    "depending on how the dialect reads quoted names; give the CTE "
+                    "a name of its own"
+                )
 
 
 def _refuse_protected(identifier: str) -> None:
@@ -878,51 +923,7 @@ def _declared_columns(cte: exp.CTE, outputs: _Outputs) -> _Outputs:
     then carries every taint.
     """
 
-    alias = cte.args.get("alias")
-    return _rename_columns(
-        alias.args.get("columns") if alias is not None else None, outputs
-    )
-
-
-def _rename_columns(columns: list | None, outputs: _Outputs) -> _Outputs:
-    """``outputs`` renamed by position to a declared ``columns`` list, if any."""
-
-    if not columns:
-        return outputs
-    names = [identifier.name.lower() for identifier in columns]
-    taints = list(outputs.values())
-    if len(names) != len(taints) or getattr(outputs, "width", len(taints)) != len(
-        taints
-    ):
-        everything = set().union(*taints)
-        return {name: set(everything) for name in (*names, *outputs)}
-    renamed: _Outputs = {}
-    for name, taint in zip(names, taints, strict=True):
-        renamed[name] = renamed.get(name, set()) | taint
-    return renamed
-
-
-def _aliased_source(node: exp.Table, source: _Source) -> _Source:
-    """``source`` under the column alias list on a table reference, if any.
-
-    ``FROM t AS r(b, a)`` renames ``t``'s columns by position, so ``r.b`` holds
-    what ``t``'s first column holds. A CTE's outputs are in order and take the
-    rule of :func:`_declared_columns`. A cached table's columns are not known to
-    be in the table's own order (the profile keeps no ordinal), so a position
-    cannot be trusted there: every name, new or old, carries every column's
-    taint, which keeps a PII column held under whatever it is renamed to.
-    """
-
-    alias = node.args.get("alias")
-    columns = alias.args.get("columns") if alias is not None else None
-    if not columns:
-        return source
-    if not isinstance(source, Dataset):
-        return _rename_columns(columns, source)
-    outputs = {c.name.lower(): _column_taint(source, c.name) for c in source.columns}
-    everything = set().union(*outputs.values())
-    names = [identifier.name.lower() for identifier in columns]
-    return {name: set(everything) for name in (*names, *outputs)}
+    return cast(_Outputs, _rename_columns(_alias_columns(cte), outputs))
 
 
 #: How many times one statement may evaluate a recursive CTE's anchor or body.
@@ -1008,6 +1009,49 @@ def _recursive_cte_seed(
     )
 
 
+def _everything(*outputs: _Outputs) -> set[_Taint]:
+    """Every taint any of these outputs carries."""
+
+    return set().union(*(taint for each in outputs for taint in each.values()))
+
+
+def _alias_columns(node: exp.Expression) -> list[exp.Expression]:
+    """The column list on an alias: the ``(b, a)`` of ``AS t(b, a)``."""
+
+    alias = node.args.get("alias")
+    return list(alias.args.get("columns") or []) if alias is not None else []
+
+
+def _rename_columns(columns: list[exp.Expression], source: _Source) -> _Source:
+    """``source`` under a declared column list, which renames by position.
+
+    Where positions cannot be told, every name, new or old, carries every
+    taint: a cached table's columns (the profile promises no order), a ``*``
+    over one, two outputs that share a name, or a list of another length.
+    """
+
+    if not columns:
+        return source
+    names = [column.name.lower() for column in columns]
+    if isinstance(source, Dataset):
+        outputs = _expand_star(source, "")
+        exact = False
+    else:
+        outputs = source
+        exact = (
+            len(names) == len(outputs)
+            and getattr(outputs, "width", len(outputs)) == len(outputs)
+            and not getattr(outputs, "starred", False)
+        )
+    if not exact:
+        everything = _everything(outputs)
+        return {name: set(everything) for name in (*names, *outputs)}
+    renamed: _Outputs = {}
+    for name, taint in zip(names, outputs.values(), strict=True):
+        renamed[name] = renamed.get(name, set()) | taint
+    return renamed
+
+
 def _query_outputs(
     node: exp.Expression,
     env: dict[str, _Source],
@@ -1033,6 +1077,10 @@ def _query_outputs(
         right = _query_outputs(
             node.right, local_env, known, tables, dialect, correlated
         )
+        if node.args.get("by_name"):
+            # Paired by name, and either side may name a column the other lacks.
+            everything = _everything(left, right)
+            return {name: set(everything) for name in (*left, *right)}
         # Column names come from the left side; taints merge positionally, and a
         # length mismatch (invalid SQL anyway) merges everything conservatively.
         left_items = list(left.items())
@@ -1042,11 +1090,15 @@ def _query_outputs(
             or getattr(left, "width", len(left)) != len(left)
             or getattr(right, "width", len(right)) != len(right)
         ):
-            everything = set().union(*left.values(), *right.values())
+            everything = _everything(left, right)
             return {name: set(everything) for name, _ in left_items}
-        return {
-            name: taint | right_taints[i] for i, (name, taint) in enumerate(left_items)
-        }
+        merged = _Projected(
+            (name, taint | right_taints[i])
+            for i, (name, taint) in enumerate(left_items)
+        )
+        merged.width = len(merged)
+        merged.starred = any(getattr(side, "starred", False) for side in (left, right))
+        return merged
     if isinstance(node, exp.Subquery):
         return _query_outputs(node.this, local_env, known, tables, dialect, correlated)
 
@@ -1090,10 +1142,27 @@ def _register_ctes(
                         cte,
                         _query_outputs(cte.this, local_env, known, tables, dialect),
                     )
-                    grown = {
+                    combined = {
                         column: seed.get(column, set()) | taint
                         for column, taint in outputs.items()
                     }
+                    grown: _Outputs = combined
+                    if isinstance(seed, _Projected) or isinstance(outputs, _Projected):
+                        # Keep whether the columns can be renamed by position:
+                        # a * over a cached table does not fix their order.
+                        projected = _Projected(combined)
+                        projected.width = (
+                            len(combined)
+                            if all(
+                                getattr(side, "width", len(side)) == len(combined)
+                                for side in (seed, outputs)
+                            )
+                            else _UNKNOWN_WIDTH
+                        )
+                        projected.starred = any(
+                            getattr(side, "starred", False) for side in (seed, outputs)
+                        )
+                        grown = projected
                     if grown == seed:
                         break
                     seed = grown
@@ -1192,21 +1261,41 @@ def _select_outputs(
         outputs[name] = outputs.get(name, set()) | taint
         outputs.width += 1
 
+    def star(node: exp.Star, over: dict[str, _Source]) -> None:
+        nonlocal width_known
+        outputs.starred = True
+        for alias, source in over.items():
+            for name, taint in _expand_star(source, alias).items():
+                add(name, taint)
+        for item in node.args.get("replace") or []:
+            name = item.alias_or_name.lower()
+            taint = _expr_taint(item, sources, known, tables, dialect)
+            outputs[name] = outputs.get(name, set()) | taint
+        for item in node.args.get("rename") or []:
+            name, old = item.alias_or_name.lower(), item.this.name.lower()
+            outputs[name] = outputs.get(name, set()) | outputs.get(old, set())
+        # EXCLUDE, RENAME and ILIKE are not applied to the names above, so the
+        # number of columns there is not the number the star projects.
+        if any(value for key, value in node.args.items() if key != "replace"):
+            width_known = False
+
+    width_known = True
     for projection in select.expressions:
         if isinstance(projection, exp.Star):
-            for alias, source in sources.items():
-                for name, taint in _expand_star(source, alias).items():
-                    add(name, taint)
+            star(projection, sources)
             continue
         if isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
             alias = projection.table.lower()
             if alias not in sources:
                 raise QueryRefusedError(f"unknown table or alias '{projection.table}'")
-            for name, taint in _expand_star(sources[alias], alias).items():
-                add(name, taint)
+            star(projection.this, {alias: sources[alias]})
             continue
         name = (projection.alias_or_name or projection.sql()).lower()
         add(name, _expr_taint(projection, sources, known, tables, dialect))
+        if projection.find(exp.Columns, exp.Apply):
+            width_known = False  # one projection, as many columns as it matches
+    if not width_known:
+        outputs.width = _UNKNOWN_WIDTH
     return outputs
 
 
@@ -1253,15 +1342,16 @@ def _resolve_sources(
         if isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier):
             dotted = ".".join(p for p in (node.catalog, node.db, node.name) if p)
             if node.name.lower() in env and not (node.catalog or node.db):
-                # a CTE shadows tables
-                sources[alias] = _aliased_source(node, env[node.name.lower()])
-                continue
-            sources[alias] = _aliased_source(
-                node, _resolve_dataset(dotted, known, tables)
-            )
+                source = env[node.name.lower()]  # a CTE shadows tables
+            else:
+                source = _resolve_dataset(dotted, known, tables)
+            sources[alias] = _rename_columns(_alias_columns(node), source)
         elif isinstance(node, exp.Subquery):
             merged = env | sources
-            sources[alias] = _query_outputs(node.this, merged, known, tables, dialect)
+            sources[alias] = _rename_columns(
+                _alias_columns(node),
+                _query_outputs(node.this, merged, known, tables, dialect),
+            )
         elif isinstance(
             node, (exp.Unnest, exp.Lateral, exp.TableFromRows, exp.Table)
         ) or (isinstance(node, exp.Pivot) and node.args.get("unpivot")):
@@ -1473,9 +1563,13 @@ def _expr_taint(
 ) -> set[_Taint]:
     if isinstance(node, exp.Column):
         return _resolve_column(node, sources)
-    if isinstance(node, exp.Star):
+    if isinstance(node, (exp.Star, exp.Columns, exp.PositionalColumn)) or (
+        isinstance(node, exp.Parameter) and node.this.is_int
+    ):
         # A bare * as a function argument: conservatively the union of every
-        # source column (COUNT(*) never gets here; COUNT is cut first).
+        # source column (COUNT(*) never gets here; COUNT is cut first). The same
+        # for columns chosen by a pattern (`COLUMNS('...')`) or by position (`#2`,
+        # Snowflake's `$2`), which name no column to look up.
         taint: set[_Taint] = set()
         for alias, source in sources.items():
             for sub in _expand_star(source, alias).values():

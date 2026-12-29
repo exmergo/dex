@@ -17,7 +17,9 @@ from .conftest import (
     assert_downstream_run,
     assert_generated_test_parity,
     assert_ok,
+    assert_raw_log_recipes,
     assert_unpivot_build,
+    beside_parity,
     downstream_probe_edits,
     integration_budget,
     unpivot_fixture_edits,
@@ -320,9 +322,9 @@ def test_mutation_coverage_prices_the_batch_then_measures_the_tests(
 
     client = bigquery.Client(project=bq_project)
     try:
-        before = {
+        before = beside_parity(
             t.table_id for t in client.list_tables(f"{bq_project}.{bq_scratch_dataset}")
-        }
+        )
 
         # Unconfirmed: one estimate for the whole batch, and nothing has run.
         rc, unconfirmed = run_cli(
@@ -397,9 +399,9 @@ def test_mutation_coverage_prices_the_batch_then_measures_the_tests(
         assert data["spend"]["bytes_billed"] is not None
 
         # Ephemeral mutants materialize nothing, so the dataset is unchanged.
-        after = {
+        after = beside_parity(
             t.table_id for t in client.list_tables(f"{bq_project}.{bq_scratch_dataset}")
-        }
+        )
         assert after == before
 
         client.delete_table(
@@ -453,9 +455,9 @@ def test_mutation_downstream_tests_catch_what_the_models_own_miss_live(
 
     client = bigquery.Client(project=bq_project)
     dataset = f"{bq_project}.{bq_scratch_dataset}"
-    before = {t.table_id for t in client.list_tables(dataset)}
+    before = beside_parity(t.table_id for t in client.list_tables(dataset))
     assert_downstream_run(run_cli, capsys, root, 4 * MAX_BYTES)
-    assert {t.table_id for t in client.list_tables(dataset)} == before
+    assert beside_parity(t.table_id for t in client.list_tables(dataset)) == before
 
 
 def test_generated_tests_agree_with_maintain_verify_live(
@@ -491,3 +493,39 @@ def test_generated_tests_agree_with_maintain_verify_live(
             )
     finally:
         client.close()
+
+
+def test_the_raw_log_recipes_hold_their_rows_live(
+    tmp_path: Path, capsys, bq_project: str, bq_scratch_dataset: str
+):
+    """Each staging recipe of a declared raw log (#2113) on BigQuery: the rows owed on
+    DuckDB, through three rounds of loads."""
+    pytest.importorskip("dbt.adapters.bigquery")
+    _seed_transform_repo(tmp_path, bq_project, bq_scratch_dataset)
+    rc, envelope = run_cli(
+        ["--repo-root", str(tmp_path), "transform", "init", "analytics"], capsys
+    )
+    assert_ok(rc, envelope)
+    from transform.raw_log_harness import LIVE_RELATIONS
+
+    try:
+        assert_raw_log_recipes(
+            run_cli,
+            capsys,
+            tmp_path,
+            connector="bigquery",
+            schema=bq_scratch_dataset,
+            database=bq_project,
+            budget=MAX_BYTES * 24,
+        )
+    finally:
+        from google.cloud import bigquery
+
+        client = bigquery.Client(project=bq_project)
+        try:
+            for name in LIVE_RELATIONS:
+                client.delete_table(
+                    f"{bq_project}.{bq_scratch_dataset}.{name}", not_found_ok=True
+                )
+        finally:
+            client.close()

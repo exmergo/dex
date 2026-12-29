@@ -926,6 +926,27 @@ def test_stale_semantic_files_names_only_newer_semantic_yaml(tmp_path: Path):
     assert dbt_project_module.stale_semantic_files(project) == []
 
 
+def test_stale_semantic_files_names_latest_spec_semantic_yaml(tmp_path: Path):
+    # dbt's latest spec writes the layer under a model (#1790), so a file with
+    # no top-level semantic key can still be one the manifest has not seen.
+    project = _applied_after_parse(tmp_path)
+    (project / "models" / "orders.yml").write_text(
+        "models:\n  - name: orders\n    semantic_model:\n      enabled: true\n"
+    )
+    (project / "models" / "metrics_only.yml").write_text(
+        "models:\n  - name: payments\n    metrics:\n      - name: paid\n"
+    )
+    assert dbt_project_module.stale_semantic_files(project) == [
+        "models/metrics_only.yml",
+        "models/orders.yml",
+    ]
+    (project / "models" / "odd.yml").write_text("models: 1\n")
+    assert dbt_project_module.stale_semantic_files(project) == [
+        "models/metrics_only.yml",
+        "models/orders.yml",
+    ]
+
+
 def test_stale_semantic_files_reads_a_null_model_paths_as_unreadable(tmp_path: Path):
     project = _applied_after_parse(tmp_path)
     (project / "dbt_project.yml").write_text("name: proj\nmodel-paths:\n")
@@ -2945,6 +2966,8 @@ def test_a_source_returning_nothing_is_refused_not_fallen_back_from(no_ambient_t
     instead of as this request's principal, which is the failure the seam exists to
     prevent, so an empty token is a refusal."""
 
+    pytest.importorskip("httpx", reason="needs the [semantic-api] extra")
+
     from exmergo_dex_core import SemanticSource
 
     engine = _engine(_hosted_config(), semantic_source=SemanticSource(token=lambda: ""))
@@ -2957,6 +2980,8 @@ def test_missing_hosted_coordinates_name_the_config_not_the_environment(
 ):
     """The fix a host has is editing the object it passed, so telling it to export
     a variable would be wrong advice."""
+
+    pytest.importorskip("httpx", reason="needs the [semantic-api] extra")
 
     from exmergo_dex_core import SemanticSource
 

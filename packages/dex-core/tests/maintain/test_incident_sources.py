@@ -708,8 +708,10 @@ def test_a_dbt_run_after_the_window_is_placed_after_it(tmp_path: Path):
     assert data["window"]["after_window"] == [
         {
             "invocation_id": "dbt-later",
+            # The run's start, a minute before its generated_at in the fixture:
+            # a run is dated at its start now, not at when it finished.
+            "at": "2026-11-30T23:59:00+00:00",
             "sequence": 4,
-            "at": "2026-12-01T00:00:00+00:00",
         }
     ]
 
@@ -1078,6 +1080,7 @@ def test_no_manifest_is_reported_for_every_source(tmp_path: Path):
     assert {name: s["reason_code"] for name, s in data["sources"].items()} == {
         "elementary": "no_manifest",
         "dbt_run_results": "no_manifest",
+        "dagster": "no_manifest",
     }
     assert data["incidents"] == []
 
@@ -1090,8 +1093,8 @@ def test_no_run_results_is_missing_rather_than_an_empty_history(tmp_path: Path):
     assert (dbt["status"], dbt["reason_code"]) == ("missing", "no_run_results")
 
 
-def test_the_command_lists_both_sources_in_their_precedence():
-    assert incident_sources.SOURCES == ("elementary", "dbt_run_results")
+def test_the_command_lists_its_sources_in_their_precedence():
+    assert incident_sources.SOURCES == ("elementary", "dbt_run_results", "dagster")
 
 
 # --- an installed package that holds nothing to read --------------------------------

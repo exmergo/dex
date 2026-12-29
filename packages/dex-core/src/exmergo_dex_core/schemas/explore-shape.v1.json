@@ -1,0 +1,385 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/exmergo/dex/schemas/explore-shape.v1.json",
+  "title": "dex explore shape, data payload, version 1",
+  "description": "The structure of one JSON column: paths, types and counts of rows. No value of the column is in it, and the keys of an object used as a map are withheld. Version 1 grows only by addition: a new optional field at any level, or a new value of any code. A consumer ignores a key it does not know and treats a code it does not know as unknown; each code lists its known values under anyOf. A removal, a rename or a change of meaning moves the version.",
+  "type": "object",
+  "required": [
+    "schema",
+    "schema_version",
+    "object",
+    "column",
+    "column_type",
+    "pii",
+    "limits",
+    "content",
+    "counts",
+    "scan",
+    "elided",
+    "withheld_fields",
+    "paths",
+    "notes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dex.explore.shape"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "object": {
+      "type": "string"
+    },
+    "column": {
+      "type": "string"
+    },
+    "column_type": {
+      "type": "string"
+    },
+    "pii": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "category",
+        "confidence"
+      ],
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "refinement": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "required": [
+        "depth",
+        "max_paths",
+        "map_keys"
+      ],
+      "properties": {
+        "depth": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_paths": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "map_keys": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "content": {
+      "description": "What the column holds. json: at least one document is an object or an array. scalars: every value is JSON, and none is an object or an array. not_json: no document is an object or an array, and some text did not parse. empty: every row is null or blank.",
+      "anyOf": [
+        {
+          "enum": [
+            "json",
+            "scalars",
+            "not_json",
+            "empty"
+          ]
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "read",
+        "valid",
+        "null",
+        "empty",
+        "invalid"
+      ],
+      "properties": {
+        "read": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "valid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "null": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "empty": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "invalid": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "description": "Rows read, and how many fell in each state. The four states add up to read."
+    },
+    "scan": {
+      "type": "object",
+      "required": [
+        "mode",
+        "sample_percent",
+        "reads"
+      ],
+      "properties": {
+        "mode": {
+          "anyOf": [
+            {
+              "enum": [
+                "full",
+                "sample"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "sample_percent": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "reads": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "description": "Whether every row was read or a block sample, and how many times the column was read."
+    },
+    "elided": {
+      "type": "object",
+      "required": [
+        "cut_at_depth",
+        "beyond_max_paths"
+      ],
+      "properties": {
+        "cut_at_depth": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Listed paths holding something below the depth limit that was not walked."
+        },
+        "beyond_max_paths": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Paths within the depth limit that are not listed."
+        }
+      }
+    },
+    "withheld_fields": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "enum": [
+              "map_keys"
+            ]
+          },
+          {
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "paths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "depth",
+          "kind",
+          "present",
+          "types"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "root",
+                  "field",
+                  "elements",
+                  "map"
+                ]
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "present": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Rows in which the path is present."
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "type",
+                "count"
+              ],
+              "properties": {
+                "type": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "object",
+                        "array",
+                        "string",
+                        "number",
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Rows holding this type at the path. One row can hold several under an array or a map."
+                },
+                "formats": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "format",
+                      "count"
+                    ],
+                    "properties": {
+                      "format": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "integer",
+                              "number",
+                              "iso_date",
+                              "iso_timestamp",
+                              "uuid"
+                            ]
+                          },
+                          {
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "count": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Rows in which every value of this type at the path reads as the format. An integer string is also a number."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "map": {
+            "type": "object",
+            "required": [
+              "distinct_keys",
+              "rule"
+            ],
+            "properties": {
+              "distinct_keys": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "rule": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "identifier_keys",
+                      "distinct_keys"
+                    ]
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "pii": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "category",
+              "confidence"
+            ],
+            "properties": {
+              "category": {
+                "type": "string"
+              },
+              "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "refinement": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "result_mode": {
+      "type": "string"
+    },
+    "spend": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "session_ceiling_cap": {}
+  }
+}

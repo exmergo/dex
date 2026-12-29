@@ -21,7 +21,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .errors import DexError, StatementStage, WarehouseQueryError
+from .errors import DexError, ShapeRefusedError, StatementStage, WarehouseQueryError
+from .payload_columns import PayloadDeclarationError
+from .raw_log import RawLogError
 from .value_mask import mask_values
 from .values_free import ValuesFreeError, error_code
 
@@ -417,12 +419,22 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
         WarehouseQueryError,
     )
     from .guards.dialect import DialectDependencyError
+    from .mirror.writer import (
+        MirrorDependencyError,
+        MirrorGuardError,
+        MirrorInterruptedError,
+        MirrorRequestError,
+    )
     from .slayer.dependency import SlayerDependencyError
 
     overrides: list[tuple[type[BaseException], Reason]] = [
         (DemoTargetExistsError, Reason.GUARD),
         (DemoDependencyError, Reason.PREREQUISITE),
         (DemoPathError, Reason.REQUEST),
+        (MirrorGuardError, Reason.GUARD),
+        (MirrorDependencyError, Reason.PREREQUISITE),
+        (MirrorInterruptedError, Reason.GUARD),
+        (MirrorRequestError, Reason.REQUEST),
         (DialectDependencyError, Reason.PREREQUISITE),
         (SlayerDependencyError, Reason.PREREQUISITE),
         (DagsterDependencyError, Reason.PREREQUISITE),
@@ -472,6 +484,10 @@ def _reason_overrides() -> list[tuple[type[BaseException], Reason]]:
         (DemoTargetExistsError, Reason.GUARD),
         (DemoDependencyError, Reason.PREREQUISITE),
         (DemoPathError, Reason.REQUEST),
+        (MirrorGuardError, Reason.GUARD),
+        (MirrorDependencyError, Reason.PREREQUISITE),
+        (MirrorInterruptedError, Reason.GUARD),
+        (MirrorRequestError, Reason.REQUEST),
         (SemanticQueryRefusedError, Reason.GUARD),  # policy, not backend failure
         (ClusterDependencyError, Reason.PREREQUISITE),  # install the extra, retry
         (DialectDependencyError, Reason.PREREQUISITE),
@@ -560,6 +576,13 @@ def stage_for(exc: BaseException) -> StatementStage | None:
     return None
 
 
+def _is_recipe_refusal(exc: BaseException) -> bool:
+    """Whether ``exc`` refuses a declared raw log its staging recipe (#2113). Read by
+    name, since importing the transform package here would load it on every error."""
+
+    return any(kind.__name__ == "RawLogRecipeError" for kind in type(exc).__mro__)
+
+
 def error_for(
     exc: BaseException, message: str | None = None, **kwargs: Any
 ) -> Envelope:
@@ -573,6 +596,20 @@ def error_for(
     can reach, the CLI's catch-all included, and absent from every other one.
     """
 
+    if getattr(exc, "reason_code", None) and hasattr(exc, "hook"):
+        kwargs["data"] = {
+            **(kwargs.get("data") or {}),
+            "reason_code": exc.reason_code,
+            "node": exc.node,
+            "hook": exc.hook,
+        }
+    elif isinstance(
+        exc, ShapeRefusedError | RawLogError | PayloadDeclarationError
+    ) or _is_recipe_refusal(exc):
+        kwargs["data"] = {
+            **(kwargs.get("data") or {}),
+            "reason_code": exc.reason_code,
+        }
     stage = stage_for(exc)
     if stage is not None:
         kwargs["data"] = {**(kwargs.get("data") or {}), "stage": stage.value}
@@ -631,6 +668,11 @@ _QUERY_SECRET = re.compile(
 )
 
 
+# A JSON Web Token anywhere in a message (MotherDuck's tokens are JWTs, #822):
+# three base64url parts, the first of which always opens with `eyJ` (`{"`).
+_JWT = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+")
+
+
 # Re-exported for callers that build messages and want to avoid leaking secrets
 # into error/warning strings (e.g. a DSN that embeds a password). `emit` also
 # runs it over every error and warning, so a missed call site prints nothing.
@@ -646,6 +688,7 @@ def redact(text: str) -> str:
     text = _BEARER.sub(r"\1***", text)
     text = _QUERY_SECRET.sub(r"\1***", text)
     text = _KEY_VALUE.sub(r"\1\2***", text)
+    text = _JWT.sub("***", text)
     return text
 
 

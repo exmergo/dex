@@ -40,6 +40,8 @@ remedy as advisory.
 
 from __future__ import annotations
 
+from ..maintain.drift_codes import DriftCode
+
 # First, before any SLayer import: importing SLayer rewrites sqlglot's reserved
 # keywords process-wide, and this module undoes that (see `sqlglot_keywords`).
 from .sqlglot_keywords import slayer_keywords
@@ -307,9 +309,9 @@ def _column_findings(
         col = model.get_column(name)
         physical = physical_column_sql(sql=col.sql, name=col.name) if col else name
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="schema",
-                code="declared_column_missing",
+                code=DriftCode.DECLARED_COLUMN_MISSING,
                 identifier=identifier,
                 column=physical,
                 severity="high",
@@ -428,9 +430,9 @@ def _retype_finding(
         element = list_element(live_type)
         typed = data_type(element) if element else None
         data["element_type"] = typed.value if typed is not None else "UNKNOWN"
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="schema",
-        code="declared_type_conflict",
+        code=DriftCode.DECLARED_TYPE_CONFLICT,
         identifier=identifier,
         column=physical,
         severity="high",
@@ -448,9 +450,9 @@ def _retype_finding(
 def _relation_missing(
     model: Any, identifier: str | None, context: dict[str, Any]
 ) -> DriftFinding:
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="schema",
-        code="declared_relation_missing",
+        code=DriftCode.DECLARED_RELATION_MISSING,
         identifier=identifier,
         severity="high",
         detail=(
@@ -467,9 +469,9 @@ def _cascaded(
 ) -> DriftFinding:
     reasons = [f"{reason.target}: {reason.reason}" for reason in drop.reasons]
     whole = context["removal"].get("whole_model")
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="schema",
-        code="declared_dependency_dropped",
+        code=DriftCode.DECLARED_DEPENDENCY_DROPPED,
         identifier=identifier,
         severity="medium",
         detail=(

@@ -234,6 +234,20 @@ _LOCK_MESSAGE = (
             "connection has it open",
             True,
         ),
+        # Windows: the operating system refuses the open before DuckDB's lock.
+        (
+            'IO Error: Cannot open file "C:\\dev.duckdb": The process cannot '
+            "access the file because it is being used by another process.\n\n"
+            "File is already open in C:\\python.exe (PID 7)",
+            True,
+        ),
+        # As dbt reports it: the first line only.
+        (
+            "[ERROR]: Encountered an error: IO Error: Cannot open file "
+            '"C:\\dev.duckdb": The process cannot access the file because it is '
+            "being used by another process.",
+            True,
+        ),
         # dbt's own verdict on the project wins over a lock it happens to mention.
         (
             "Compilation Error in model team_activity (models/team_activity.sql)\n"

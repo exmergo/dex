@@ -26,6 +26,8 @@ supplied by the caller. Earlier statuses never revise the graph's plan relation.
 
 from __future__ import annotations
 
+import re
+import shlex
 from collections.abc import Iterable, Mapping
 from pathlib import PurePosixPath
 from typing import Any
@@ -158,6 +160,9 @@ def _plan_relation(
 def _reaches_any_node(edit: PlanEdit) -> bool:
     """Whether an edit can change a node its own path or entry does not name."""
 
+    if edit.kind is EditKind.ORCHESTRATION_YML:
+        # Not the dbt project's file (#1721): it changes no node.
+        return False
     if edit.kind in PREREQUISITE_GLOBAL_KINDS or edit.op is EditOp.DELETE:
         return True
     if edit.kind is not EditKind.SCHEMA_YML:
@@ -288,9 +293,168 @@ def repair_command(name: str) -> str:
     return f"dex transform repair {name}"
 
 
+#: How the supported warehouses say a relation is not there, beside the
+#: relation's name (#1974): DuckDB's ``Table with name x does not exist``,
+#: Postgres' and Trino's ``relation "dev.x" does not exist``, Snowflake's
+#: ``Object 'DEV.X' does not exist``, BigQuery's ``Table p.d.x was not
+#: found`` and ``Not found: Table p:d.x``, Databricks' ``table or view
+#: `d.x` cannot be found``, ClickHouse's ``Table dev.x doesn't exist``.
+_MISSING_RELATION = re.compile(
+    r"does not exist|doesn't exist|was not found|not found|cannot be found"
+    r"|table_or_view_not_found|unknown table|no such table",
+    re.IGNORECASE,
+)
+
+#: Snowflake says ``does not exist or not authorized`` for a missing object
+#: and for a missing grant alike, so that wording cannot drop the repair
+#: routes a grant fault needs (#1974).
+_AUTHORIZATION = re.compile(
+    r"not authorized|not authorised|permission|access denied"
+    r"|insufficient privilege",
+    re.IGNORECASE,
+)
+
+#: A suggestion names a relation the error is not about: DuckDB's ``Table
+#: with name stgg does not exist! Did you mean "stg"?`` reports ``stgg``
+#: missing, and only the clause before the suggestion says so.
+_SUGGESTION = re.compile(r"did you mean", re.IGNORECASE)
+
+#: ``column "stg" does not exist`` names a column that happens to share the
+#: parent's name; building the parent cannot repair that reference. The
+#: guard covers one optional qualifier segment (``column "rpt.stg"``).
+_COLUMN_NAME = re.compile(
+    r"\bcolumn\s+(?:[\"'`\[]?[A-Za-z0-9_-]+[\"'`\]]?\s*[.:]\s*)?[\"'`\[]?$",
+    re.IGNORECASE,
+)
+
+#: A name after ``Referenced table`` or ``inside`` is a defect in the
+#: model's SQL, not a missing relation: DuckDB's ``Referenced table "stg"
+#: not found!`` is a query that aliased the table and used the old name, and
+#: BigQuery's ``Name foo not found inside stg`` is a column the parent does
+#: not have. Building the parent repairs neither (#1974).
+_SQL_DEFECT_NAME = re.compile(
+    r"\b(?:referenced\s+table|inside)\s+"
+    r"(?:[\"'`\[]?[A-Za-z0-9_-]+[\"'`\]]?\s*[.:]\s*)*[\"'`\[]?$",
+    re.IGNORECASE,
+)
+
+#: ClickHouse 24.3+ analyzer reports a missing relation as
+#: ``Unknown table expression identifier 'dev.stg' in scope SELECT ...``,
+#: placing ``unknown table`` more than 30 characters ahead of the name and
+#: echoing the query right after it. Anchoring to the identifier slot
+#: matches the missing table and ignores any parent named only in the
+#: ``in scope`` clause (#2097).
+_UNKNOWN_TABLE_EXPR = re.compile(
+    r"\bunknown\s+table\s+expression\s+identifier\s+"
+    r"(?:[\"'`\[]?[A-Za-z0-9_-]+[\"'`\]]?\s*[.:]\s*)*[\"'`\[]?$",
+    re.IGNORECASE,
+)
+
+#: dbt prefixes node failures with the failing node and its file path
+#: (``Database Error in model refunds (models/orders/refunds.sql)``).
+#: Drop that header before scanning so a parent-named folder in the path
+#: is not mistaken for the missing relation (#2097).
+_DBT_ERROR_HEADER = re.compile(
+    r"^\s*[A-Za-z][A-Za-z ]*Error\s+in\s+\w+\s+\S+\s+\([^)\r\n]+\)\s*",
+    re.IGNORECASE,
+)
+
+#: Every qualifier segment before the name, outermost first:
+#: ``RAW.DEV.stg``, ``proj:dev.stg`` and ``"raw"."stg"`` each carry theirs.
+_QUALIFIER_CHAIN = re.compile(
+    r"((?:[\"'`\[]?[A-Za-z0-9_-]+[\"'`\]]?\s*[.:]\s*)+)[\"'`\[]?$"
+)
+
+
+def _missing_parent(
+    unique_id: str,
+    message: str | None,
+    graph: Mapping[str, list[str]],
+    nodes: Mapping[str, Any],
+) -> str | None:
+    """The parent whose relation the failure says is missing, if it names one.
+
+    A ``--for-plan`` build builds only the plan's models and reads their
+    parents from dev, so a parent nobody built yet fails the child with a
+    missing-relation error that is not a defect in the child's SQL (#1974).
+    Only a model, seed or snapshot parent counts: a missing source is the
+    loader's to land, not a dev build's to make, and an ephemeral parent
+    compiles to a CTE, never a warehouse relation a build could create. The
+    missing phrase must sit beside the parent's relation name, its alias
+    where it has one, so a column error that merely mentions the parent does
+    not claim it. The occurrence must name the relation itself:
+    ``stg.shipped_at`` names a column of it, a name inside a ``Did you
+    mean`` suggestion is not the
+    missing relation, a name after ``Referenced table`` or ``inside`` is a
+    defect in the model's SQL, and a qualified ``raw.dev.stg`` is a
+    namesake where the manifest knows the parent's own database and schema.
+    """
+
+    if not message:
+        return None
+    message = _DBT_ERROR_HEADER.sub("", message, count=1)
+    suggestion = _SUGGESTION.search(message)
+    if suggestion is not None:
+        message = message[: suggestion.start()]
+    for parent_id in graph.get(unique_id, []):
+        if not parent_id.startswith(("model.", "seed.", "snapshot.")):
+            continue
+        parent = nodes.get(parent_id)
+        parent = parent if isinstance(parent, Mapping) else {}
+        config = parent.get("config")
+        if isinstance(config, Mapping) and config.get("materialized") == "ephemeral":
+            continue
+        # The relation is the alias where the parent has one; the model
+        # name then names something else, or nothing.
+        name = str(parent.get("alias") or parent.get("name") or _name_of(parent_id))
+        # Outermost first, as a qualified name spells them; either may be
+        # unknown, and an unknown segment cannot disprove a match.
+        qualifiers = [
+            str(parent[key]).lower() if parent.get(key) else None
+            for key in ("database", "schema")
+        ]
+        for match in re.finditer(
+            rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])",
+            message,
+            re.IGNORECASE,
+        ):
+            prefix = message[: match.start()]
+            # ``stg.shipped_at`` is a column reference, not the relation:
+            # the name is a qualifier there, not the tail.
+            if re.match(r"\.[A-Za-z_\"'`\[]", message[match.end() :]):
+                continue
+            # ``column "stg" does not exist`` is a column sharing the
+            # parent's name, and a name after ``Referenced table`` or
+            # ``inside`` is a defect in the model's SQL: neither is the
+            # missing relation.
+            if _COLUMN_NAME.search(prefix) or _SQL_DEFECT_NAME.search(prefix):
+                continue
+            # Compare every qualifier segment, not only the one beside
+            # the name: ``RAW.DEV.STG`` is not a parent in ``proj.dev``
+            # however well its schema segment matches.
+            chain = _QUALIFIER_CHAIN.search(prefix)
+            if chain is not None:
+                segments = re.findall(r"[A-Za-z0-9_-]+", chain.group(1))
+                if any(
+                    segment.lower() != qualifier
+                    for segment, qualifier in zip(
+                        reversed(segments), reversed(qualifiers), strict=False
+                    )
+                    if qualifier is not None
+                ):
+                    continue
+            window = message[max(0, match.start() - 30) : match.end() + 50]
+            if _UNKNOWN_TABLE_EXPR.search(prefix) or _MISSING_RELATION.search(window):
+                return _label(parent_id, parent)
+    return None
+
+
 def _next(entry: Mapping[str, Any]) -> str | None:
     """The one line a truncating reader keeps: the command that repairs it."""
 
+    if entry.get("missing_parent"):
+        target = shlex.quote(str(entry.get("build_target") or "dev"))
+        return f"build: dex transform build --target {target}"
     for option in entry.get("options") or ():
         if option.get("kind") == "project_override" and option.get("supported"):
             return f"repair: {option['repair']}"
@@ -386,9 +550,15 @@ def diagnose(
     edits: list[PlanEdit] | None = None,
     previous_run: dict[str, Any] | None = None,
     install_dir: str | None = None,
+    build_target: str | None = None,
 ) -> list[dict[str, Any]]:
     """One entry per failed node: ``(unique_id, status, message)`` in, the owner,
-    plan relation, historical context, what it blocks and repair routes out."""
+    plan relation, historical context, what it blocks and repair routes out.
+
+    ``build_target`` is the target the build read its parents from, so a
+    missing parent's pointer names that target rather than assuming dev:
+    a project whose configured target is ``ci`` reads ``ci`` (#1974).
+    """
 
     manifest = manifest or {}
     from .previous_build import node_context
@@ -440,10 +610,37 @@ def diagnose(
             entry["path"] = posix(node["original_file_path"])
         if message:
             entry["message"] = message[:_MESSAGE]
+        missing_parent = _missing_parent(unique_id, message, graph, nodes)
+        if missing_parent is not None:
+            entry["missing_parent"] = missing_parent
+            entry["build_target"] = build_target or "dev"
         if owner != "unknown":
-            entry["options"] = _options(
-                unique_id, node, owner, nodes, macros, root, install_dir
-            )
+            if missing_parent is None:
+                entry["options"] = _options(
+                    unique_id, node, owner, nodes, macros, root, install_dir
+                )
+            else:
+                target = entry["build_target"]
+                entry["options"] = [
+                    {
+                        "kind": "build_parent",
+                        "supported": True,
+                        "how": (
+                            f"{missing_parent} is a parent of {entry['node']} and "
+                            f"its relation does not exist in {target}, so this "
+                            "failure is not a defect in the model's SQL: build "
+                            f"{target} first (dex transform build --target "
+                            f"{shlex.quote(str(target))}), then build again"
+                        ),
+                    }
+                ]
+                # Authorization wording covers a missing grant on an
+                # existing parent too, and a target build does not repair
+                # that: keep the usual routes beside the build (#1974).
+                if message and _AUTHORIZATION.search(message):
+                    entry["options"] += _options(
+                        unique_id, node, owner, nodes, macros, root, install_dir
+                    )
         if (pointer := _next(entry)) is not None:
             entry["next"] = pointer
         out.append(entry)

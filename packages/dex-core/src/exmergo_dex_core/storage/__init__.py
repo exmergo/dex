@@ -7,7 +7,9 @@ store; only the entry point picks which one.
 
 It also holds five separate, optional contracts that sit alongside the tiers
 rather than inside them: :class:`~.base.SpendLock`, which lets the cost gate make
-the spend admission atomic so the cumulative ceiling binds under concurrency;
+the spend admission atomic so the cumulative ceiling binds under concurrency
+(each store declares how far that lock reaches as a :class:`~.base.LockScope`,
+read back with :func:`~.base.lock_scope_of`);
 :class:`~.base.CacheLock`, which keeps one command's cache write from reverting
 another's;
 :class:`~.base.MutationRecords`, which keeps the latest mutation score
@@ -31,6 +33,7 @@ from .base import (
     CacheUnreadableError,
     Document,
     ExploreStore,
+    LockScope,
     MaintainStore,
     MutationRecords,
     SpendHistory,
@@ -38,6 +41,7 @@ from .base import (
     Store,
     StoreContext,
     StoreFactory,
+    lock_scope_of,
     readable_cache,
     spend_total,
 )
@@ -53,6 +57,7 @@ __all__ = [
     "Document",
     "ExploreStore",
     "FilesystemStore",
+    "LockScope",
     "MaintainStore",
     "MemoryStore",
     "MutationRecords",
@@ -63,6 +68,7 @@ __all__ = [
     "StoreContext",
     "StoreFactory",
     "build_store",
+    "lock_scope_of",
     "readable_cache",
     "resolve_store_factory",
     "spend_total",

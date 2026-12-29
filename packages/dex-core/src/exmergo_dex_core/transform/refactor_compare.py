@@ -344,6 +344,8 @@ def _compare(
             repo_root,
             store=store,
             connection=engine.connection,
+            # A comparison compiles and reads; it materializes nothing.
+            writes=False,
         )
     )
 
@@ -759,7 +761,7 @@ def _chosen_model(stored: TransformPlan, project: Path, model: str | None) -> st
 
 def _stale_paths(stored: TransformPlan, project: Path) -> list[str]:
     stale = []
-    for edit in stored.edits:
+    for edit in _dbt_edits(stored):
         path = project / edit.path
         found = (
             content_hash(path.read_text(encoding="utf-8")) if path.is_file() else None
@@ -767,6 +769,15 @@ def _stale_paths(stored: TransformPlan, project: Path) -> list[str]:
         if found != edit.old_content_hash:
             stale.append(edit.path)
     return stale
+
+
+def _dbt_edits(stored: TransformPlan) -> list[PlanEdit]:
+    """The plan's edits to the dbt project: an orchestration file (#1721)
+    is not in it, is not compiled, and does not change a model's results."""
+
+    return [
+        edit for edit in stored.edits if edit.kind is not EditKind.ORCHESTRATION_YML
+    ]
 
 
 def _touched(stored: TransformPlan) -> list[PlanEdit]:
@@ -835,7 +846,7 @@ def _compile_proposed(
     view = load_project(project)
     paths: dict[str, str] = {}
     with _shadow(engine, project, target, connector) as shadow:
-        for edit in stored.edits:
+        for edit in _dbt_edits(stored):
             if edit.op is EditOp.DELETE:
                 shadow.remove(edit.path)
             else:
@@ -846,7 +857,7 @@ def _compile_proposed(
         if not any(Path(path).stem == model for path in paths):
             deleted = any(
                 edit.op is EditOp.DELETE and Path(edit.path).stem == model
-                for edit in stored.edits
+                for edit in _dbt_edits(stored)
             )
             if deleted:
                 raise _NotComparableError(
@@ -1278,8 +1289,17 @@ def _upstream_seeds(
 #: What DuckDB says when dbt cannot take the file's write lock because another
 #: connection holds it: ``Could not set lock on file "<path>": Conflicting lock is
 #: held in <executable> (PID <n>) by user <name>``. Both halves are matched, so a
-#: release that rewords one still classifies.
-_LOCK_CONFLICT_MARKERS = ("could not set lock on file", "conflicting lock")
+#: release that rewords one still classifies. On Windows the operating system
+#: refuses the open itself, and DuckDB says ``Cannot open file "<path>": The
+#: process cannot access the file because it is being used by another process.
+#: File is already open in <executable> (PID <n>)``, of which dbt keeps only the
+#: first line, the operating system's sharing violation.
+_LOCK_CONFLICT_MARKERS = (
+    "could not set lock on file",
+    "conflicting lock",
+    "being used by another process",
+    "file is already open in",
+)
 
 #: Fixed text: the warehouse's own message names the path, the executable and the
 #: PID holding the lock, none of which belongs in a result.

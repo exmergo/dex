@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import json
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -74,12 +74,15 @@ _AXIS_CLASSES: dict[str, frozenset[str]] = {
     # suppresses some of them ("nothing declares a unit") while running others.
     "declaration": frozenset(
         {
+            "range",
             "unit",
+            "date_format",
             "additivity",
             "population",
             "parent_population",
             "temporal",
             "freshness",
+            "not_future",
         }
     ),
 }
@@ -88,7 +91,9 @@ _AXIS_CLASSES: dict[str, frozenset[str]] = {
 #: code prefix. ``population_delta`` is never named in ``suppressed`` (#1228),
 #: so a baseline that swept the model ran it.
 _CODE_CLASSES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("range_out_of_bounds", frozenset({"range"})),
     ("unit_out_of_range", frozenset({"unit"})),
+    ("date_format_mismatch", frozenset({"date_format"})),
     ("additivity_contradicted", frozenset({"additivity"})),
     ("population_contradicted", frozenset({"population"})),
     ("population_delta", frozenset()),
@@ -98,6 +103,7 @@ _CODE_CLASSES: tuple[tuple[str, frozenset[str]], ...] = (
     ("policy_missing", frozenset({"temporal"})),
     ("freshness_exceeded", frozenset({"freshness"})),
     ("deadline_missed", frozenset({"freshness"})),
+    ("future_values", frozenset({"not_future"})),
 )
 
 
@@ -162,6 +168,9 @@ class Baseline:
     #: False for a sweep recorded before per-model coverage was: its silence
     #: on a model then proves nothing, so nothing is `introduced` by it.
     coverage_known: bool = True
+    #: Findings that sweep reported as acknowledged (#646), so not among
+    #: ``fingerprints``: there before the plan, unless their share moved since.
+    acknowledged: frozenset[str] = frozenset()
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -189,8 +198,10 @@ def record_sweep(
     suppressed: Iterable[str],
     fingerprints: Iterable[str],
     unchecked: Iterable[str] = (),
+    acknowledged: Iterable[str] = (),
     invocation_id: str | None = None,
     plan_id: str | None = None,
+    document_digest: str | None = None,
     now: datetime | None = None,
 ) -> None:
     """Append one sweep to the history, keeping the latest :data:`MAX_SWEEPS`.
@@ -209,10 +220,12 @@ def record_sweep(
             # The plan a `--for-plan` build answered for: that plan never takes
             # its own sweep as its baseline, applied or not.
             "plan_id": plan_id,
+            **({"document_digest": document_digest} if document_digest else {}),
             "scope": sorted(set(scope)),
             "suppressed": sorted(set(suppressed)),
             "fingerprints": sorted(set(fingerprints)),
             "unchecked": sorted(set(unchecked)),
+            "acknowledged": sorted(set(acknowledged)),
         }
         sweeps = [*_read(directory), entry][-MAX_SWEEPS:]
         body = json.dumps({"schema_version": 1, "sweeps": sweeps}, indent=1)
@@ -232,16 +245,24 @@ _RECORD_AXES = (
     ("parent_population", "declaration"),
     ("temporal_contracts", "declaration"),
     ("freshness", "declaration"),
+    ("not_future", "declaration"),
     ("population_delta", "declaration"),
 )
+
+
+def _not_future_key(column: Any) -> str:
+    """What stands for one column's ``not_future`` where a join's label would."""
+
+    return f"not_future:{str(column or '').lower()}"
 
 
 def unchecked_keys(verification: Mapping[str, Any]) -> list[str]:
     """``axis|model|join`` for every per-model check a sweep left unchecked.
 
     ``verification`` is a sweep's payload. A join record keys on its join, so
-    another join on the same model that was measured still counts as checked;
-    the other records key on the model.
+    another join on the same model that was measured still counts as checked,
+    and a ``not_future`` record on its column, for the same reason; the other
+    records key on the model.
     """
 
     keys: list[str] = []
@@ -250,7 +271,13 @@ def unchecked_keys(verification: Mapping[str, Any]) -> list[str]:
             if not isinstance(record, Mapping) or record.get("status") != "unchecked":
                 continue
             join = record.get("join") if kind == "join_coverage" else None
+            if kind == "not_future":
+                join = _not_future_key(record.get("column"))
             keys.append(f"{axis}|{record.get('model') or ''}|{join or ''}")
+    keys.extend(
+        f"range|{item['model']}|{item['column'].lower()}"
+        for item in verification.get("unchecked_ranges") or []
+    )
     contract = verification.get("column_contract") or {}
     keys.extend(
         f"build|{item.get('model') or ''}|"
@@ -303,6 +330,7 @@ def load_baseline(
         fingerprints=frozenset(str(s) for s in sweep.get("fingerprints") or ()),
         unchecked=frozenset(str(s) for s in sweep.get("unchecked") or ()),
         coverage_known="unchecked" in sweep,
+        acknowledged=frozenset(str(s) for s in sweep.get("acknowledged") or ()),
     )
 
 
@@ -390,6 +418,10 @@ def plan_reach(edits: Iterable[Any], manifest: Mapping[str, Any] | None) -> Reac
     bounded = True
     for edit in edits:
         kind = _kind(edit)
+        if kind == "orchestration_yml":
+            # A file of the orchestration project, not the dbt project (#1721):
+            # writing or deleting it reaches no node.
+            continue
         path = PurePosixPath(str(getattr(edit, "path", ""))).as_posix()
         if _op(edit) == "delete" or kind in ATTRIBUTION_UNBOUNDED_KINDS:
             bounded = False
@@ -434,6 +466,15 @@ def plan_reach(edits: Iterable[Any], manifest: Mapping[str, Any] | None) -> Reac
 def _children(
     manifest: Mapping[str, Any], nodes: Mapping[str, Any]
 ) -> dict[str, list[str]]:
+    """The children of each node as dbt compiled them: ``child_map``, else
+    each node's ``depends_on``.
+
+    The manifest's graph, not the project graph: the static graph answers
+    for a plan not yet applied and the manifest for what runs (#1714), and
+    this walks the nodes a ``--verify`` build's findings were raised on,
+    by ``unique_id``.
+    """
+
     child_map = manifest.get("child_map")
     if isinstance(child_map, Mapping) and child_map:
         return {str(k): [str(c) for c in v or ()] for k, v in child_map.items()}
@@ -470,7 +511,10 @@ class Attribution:
 
 
 def classify(
-    finding: Any, baseline: Baseline | None, reach: Reach | None
+    finding: Any,
+    baseline: Baseline | None,
+    reach: Reach | None,
+    moved: Collection[str] = (),
 ) -> Attribution:
     """``introduced``, ``unattributed`` or ``existing``, with its ``basis``.
 
@@ -483,6 +527,10 @@ def classify(
     ``introduced`` (``baseline``); anything else is ``unattributed``
     (``no_baseline``, or ``baseline_suppressed`` where the baseline swept the
     model and did not run that check).
+
+    A finding the baseline held as acknowledged is ``existing`` too, unless its
+    id is in ``moved``: its share has since left the tolerance (#646), which the
+    baseline did not see, so the rules after it decide.
     """
 
     identifier = str(_value(finding, "identifier") or "")
@@ -491,6 +539,12 @@ def classify(
     if _value(finding, "axis") == "downstream_impact":
         return Attribution(INTRODUCED, "measured")
     if baseline is not None and fingerprint(finding) in baseline.fingerprints:
+        return Attribution(EXISTING, "baseline")
+    if (
+        baseline is not None
+        and fingerprint(finding) in baseline.acknowledged
+        and _value(finding, "finding_id") not in moved
+    ):
         return Attribution(EXISTING, "baseline")
     if reach is not None:
         if identifier in reach.created:
@@ -520,28 +574,38 @@ def _left_unchecked(finding: Any, identifier: str, baseline: Baseline) -> bool:
     """Whether the baseline swept the model and left this one check unrun.
 
     A column-contract finding is a ``build`` finding with a ``column_`` code; a
-    join finding matches its own join, or a record that named none.
+    join finding matches its own join, or a record that named none; a
+    ``future_values`` finding matches its own column's record only.
     """
 
     axis = str(_value(finding, "axis") or "")
     code = str(_value(finding, "code") or "")
     if axis == "build" and not code.startswith("column_"):
         return False
+    if code == "future_values":
+        rule = _not_future_key(_value(finding, "column"))
+        return f"{axis}|{identifier}|{rule}" in baseline.unchecked
     data = _value(finding, "data") or {}
     join = data.get("join") if isinstance(data, Mapping) else None
     keys = {f"{axis}|{identifier}|"}
+    if code == "range_out_of_bounds":
+        column = str(_value(finding, "column") or "").lower()
+        keys.add(f"range|{identifier}|{column}")
     if isinstance(join, str):
         keys.add(f"{axis}|{identifier}|{join}")
     return bool(keys & baseline.unchecked)
 
 
 def attribute(
-    findings: list[Any], baseline: Baseline | None, reach: Reach | None
+    findings: list[Any],
+    baseline: Baseline | None,
+    reach: Reach | None,
+    moved: Collection[str] = (),
 ) -> tuple[list[Any], list[Attribution]]:
     """The findings in reading order (introduced, unattributed, existing),
     keeping each class's own ranking, and each one's attribution."""
 
-    judged = [(f, classify(f, baseline, reach)) for f in findings]
+    judged = [(f, classify(f, baseline, reach, moved)) for f in findings]
     judged.sort(key=lambda pair: ORDER[pair[1].attribution])
     return [f for f, _ in judged], [a for _, a in judged]
 

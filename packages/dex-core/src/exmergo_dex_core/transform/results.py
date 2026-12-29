@@ -36,9 +36,13 @@ class InitResult(Result):
     # inside the repo, absolute when it is not (issue #642).
     warehouse_path: str | None = None
     created: list[str] = Field(default_factory=list)
+    # `--orchestrator dagster` (#1722): the orchestration project written or
+    # adopted, what was found and kept, and the `dex config set` proposed.
+    # None, and left out of the payload, without the flag.
+    orchestration: dict[str, Any] | None = None
 
     def data(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "project_name": self.project_name,
             "project_dir": self.project_dir,
             "connector": self.connector,
@@ -46,6 +50,9 @@ class InitResult(Result):
             "warehouse_path": self.warehouse_path,
             "created": self.created,
         }
+        if self.orchestration is not None:
+            data["orchestration"] = self.orchestration
+        return data
 
 
 class PlanResult(Result):
@@ -111,6 +118,11 @@ class PlanResult(Result):
     # that already exists (#856). Planning scans nothing for it. Absent when the
     # plan rewrites none.
     refactor_comparison_offer: dict[str, Any] | None = None
+    # Per declared raw log the plan scaffolds (#2113): its table and model, the
+    # recipe its delete rule chose, how the model is materialized, the macros it
+    # calls, and the payload paths written as columns or left to the author. Absent
+    # when the plan scaffolds none.
+    staging_recipes: list[dict[str, Any]] | None = None
     # Each conversion this plan adds to an identifier column (a cast, a safe
     # cast, a lower/upper/trim), with what it does to the entities the model
     # holds: counts with their denominator, and a status of lossless,
@@ -132,6 +144,11 @@ class PlanResult(Result):
     # project on both values, the producers of the governed columns, and what
     # could not be judged. Absent when the plan carries no toggle.
     toggle: dict[str, Any] | None = None
+    # The schedule derived from the declarations (#1723): the file, what Dex
+    # last wrote it compared with, one row per entry with its status and
+    # notes, and the hand edits that stand (`divergences`). Absent where
+    # orchestration is off or the plan edits no dbt file.
+    orchestration: dict[str, Any] | None = None
 
     def data(self) -> dict[str, Any]:
         """The plan envelope's ``data``, carrying each optional section only where it
@@ -150,6 +167,8 @@ class PlanResult(Result):
             payload["toggle"] = self.toggle
         if self.refactor_comparison_offer is not None:
             payload["refactor_comparison_offer"] = self.refactor_comparison_offer
+        if self.staging_recipes is not None:
+            payload["staging_recipes"] = self.staging_recipes
         if self.identifier_conversions is not None:
             payload["identifier_conversions"] = self.identifier_conversions
         if self.change_scope is not None:
@@ -170,6 +189,8 @@ class PlanResult(Result):
             payload["monitors"] = self.monitors
         if self.pii_tags is not None:
             payload["pii_tags"] = self.pii_tags
+        if self.orchestration is not None:
+            payload["orchestration"] = self.orchestration
         if self.defined is not None:
             payload["defined"] = self.defined
         if self.updated is not None:

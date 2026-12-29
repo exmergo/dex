@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from ..maintain.advisory_codes import AdvisoryCode
 from ..yaml_spans import sequence_item_span
 from .validator import canonical_key
 from .yaml_items import element_node
@@ -124,7 +125,7 @@ def proposals_and_edits(
             proposals.extend(
                 _proposal(
                     finding,
-                    "advisory",
+                    AdvisoryCode.SEMANTIC_EDIT_NOT_PLACED,
                     f"remove {describe(removals[_key(finding)])} from "
                     f"{_element(finding)} ({path}) with `semantic cube update`",
                 )
@@ -137,7 +138,7 @@ def proposals_and_edits(
         proposals.extend(
             _proposal(
                 finding,
-                "mechanical",
+                None,
                 f"remove {describe(removals[_key(finding)])} from "
                 f"{_element(finding)}, everything that reads what the warehouse "
                 "no longer has; review the diff before applying it"
@@ -195,7 +196,9 @@ def _advisory(finding: DriftFinding, path: str) -> Proposal:
 
     removal = finding.data.get("removal") or {}
     name = finding.data.get("semantic_model")
+    code = AdvisoryCode.SEMANTIC_REFERENCE_UNDECIDED
     if removal.get("whole_model"):
+        code = AdvisoryCode.RELATION_GONE
         action = (
             f"cube '{name}' ({path}) reads a relation that is gone. Point its "
             "sql_table at wherever the table went, or remove the cube and what "
@@ -228,7 +231,7 @@ def _advisory(finding: DriftFinding, path: str) -> Proposal:
             "selects the dropped column. Edit the query, then remove "
             f"{describe(removal)} with `semantic cube update`"
         )
-    return _proposal(finding, "advisory", action)
+    return _proposal(finding, code, action)
 
 
 def describe(removal: Mapping[str, Any]) -> str:
@@ -527,19 +530,26 @@ def _cut(
 
 
 def _proposal(
-    finding: DriftFinding, kind: str, action: str, *, paths: list[str] | None = None
+    finding: DriftFinding,
+    code: AdvisoryCode | None,
+    action: str,
+    *,
+    paths: list[str] | None = None,
 ) -> Proposal:
-    """Construct a proposal for a schema drift finding."""
+    """A proposal for one finding: advisory for the reason ``code`` gives, and
+    mechanical where there is none."""
 
     from ..maintain.reconcile import Proposal
 
-    return Proposal(
-        axis=finding.axis,
-        kind=kind,
-        finding_code=finding.code,
-        identifier=finding.identifier,
-        column=finding.column,
-        action=action,
-        paths=paths or [],
-        finding=finding,
-    )
+    fields = {
+        "axis": finding.axis,
+        "finding_code": finding.code,
+        "identifier": finding.identifier,
+        "column": finding.column,
+        "action": action,
+        "paths": paths or [],
+        "finding": finding,
+    }
+    if code is None:
+        return Proposal(kind="mechanical", **fields)
+    return Proposal.advisory(code=code, **fields)

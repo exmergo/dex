@@ -648,6 +648,38 @@ def is_string_type(data_type: str) -> bool:
     return any(h in upper for h in ("CHAR", "TEXT", "STRING", "VARCHAR"))
 
 
+_PLAIN_TEXT_TYPES = frozenset(
+    {"VARCHAR", "TEXT", "STRING", "CHAR", "BPCHAR", "CHARACTER VARYING", "CHARACTER"}
+)
+
+
+def is_plain_text_type(data_type: str) -> bool:
+    """A scalar text column, whatever its length. Unlike :func:`is_string_type`,
+    a list of text, a struct holding text and an enum are not."""
+
+    return data_type.upper().split("(", 1)[0].strip() in _PLAIN_TEXT_TYPES and (
+        not data_type.endswith("]")
+    )
+
+
+def is_json_type(data_type: str) -> bool:
+    """A native JSON column. Matched whole, so ``ARRAY<JSON>`` is not one."""
+
+    return data_type.upper().strip() in {"JSON", "JSONB"}
+
+
+def json_column_kind(
+    data_type: str, native: frozenset[str] = frozenset({"JSON", "JSONB"})
+) -> str | None:
+    """How ``explore shape`` reads a column: ``text`` it parses, ``native`` JSON it
+    takes as it is, or ``None`` where the type holds no document. An adapter whose
+    warehouse names its own types defines ``json_column_kind(data_type)``."""
+
+    if data_type.upper().strip() in native:
+        return "native"
+    return "text" if is_plain_text_type(data_type) else None
+
+
 def is_integer_type(data_type: str) -> bool:
     """``"INT"`` substring after excluding boolean/temporal (``INTERVAL``
     contains ``"INT"``). Deliberately excludes Snowflake's ``"FIXED"`` (its
@@ -1189,6 +1221,21 @@ class Adapter(Protocol):
       metadata bills (Redshift Serverless wakes its workgroup, with a 60-second
       minimum), so a plan reports a production size as unknown rather than
       spend unasked. Absent reads as free.
+    - ``metadata_probe_estimate(*, serverless)``: a static method, read off
+      the class with no connection: what one ``metadata`` probe of an observed
+      source (one relation's catalog entry, no row) costs per tick, in the
+      paradigm's unit (#1724). ``0.0`` only where the connector's catalog read
+      is free; ``serverless`` says whether the deployment is a serverless one,
+      where a catalog query is billed activity. Absent, a plan reports the
+      rung's cost as unknown (``rung_cost_unknown``), never as zero.
+    - ``last_modified(identifier)``: when the relation's data last changed,
+      read from catalog metadata a ``metadata`` probe reads (#1729), a
+      timezone-aware ``datetime``, or ``None`` where the catalog keeps none for
+      it; ``LookupError`` where there is no such relation. Offered only where
+      the read bills nothing and reads no row (BigQuery's ``tables.get``).
+      Absent, a source observation sensor reads a ``metadata`` probe through
+      the ``scan`` statement on a connector that bills nothing, and records it
+      ``unchecked`` (``metadata_unavailable``) on one that bills.
     """
 
     #: Stable connector name, e.g. "duckdb", "snowflake".

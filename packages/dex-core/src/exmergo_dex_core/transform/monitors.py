@@ -96,6 +96,7 @@ import yaml
 
 from ..errors import RequestError
 from ..semantic_declarations import Additivity, Declaration, PopulationFilter, Role
+from ..semantic_types import spelled, unwrapped
 from .plans import PlanEdit
 
 #: The vendors this release writes monitors for (``monitors.vendor``).
@@ -195,6 +196,35 @@ PII_FLAGGED = "pii_flagged"
 #: ``data_type`` is not numeric, so the package's numeric monitors would
 #: compute no metric on the column and always pass.
 NOT_NUMERIC = "not_numeric"
+#: Why a column monitor was not written (#1689): the column is numeric, but
+#: Elementary's ``data_type_list`` for the connector does not list its type,
+#: so the package computes no metric on it.
+TYPE_NOT_MONITORED = "type_not_monitored"
+_TYPE_WITHHELD = (NOT_NUMERIC, TYPE_NOT_MONITORED)
+#: The types ``is_numeric_type`` reads as numeric and Elementary 0.26.1 does
+#: not list, per connector, spelled as the cache holds them.
+_UNLISTED_TYPES = {
+    "duckdb": ("VARINT",),
+    "motherduck": ("VARINT",),
+    "snowflake": ("DECFLOAT",),
+    "clickhouse": ("INT128", "INT256", "UINT128", "UINT256", "BFLOAT16"),
+}
+
+
+def _type_withholds(data_type: str | None, dialect: str | None) -> str | None:
+    """Why a column of ``data_type`` on the ``dialect`` connector gets no
+    column monitor, or ``None`` where it can have one or the type is unknown."""
+
+    from ..explore.profile import is_numeric_type
+
+    if data_type is None:
+        return None
+    if not is_numeric_type(data_type):
+        return NOT_NUMERIC
+    if spelled(unwrapped(data_type)) in _UNLISTED_TYPES.get(dialect or "", ()):
+        return TYPE_NOT_MONITORED
+    return None
+
 
 #: The declaration field a ``where_expression`` is written from.
 FILTER_FIELD = "population.filters"
@@ -788,21 +818,23 @@ class Domains:
     created: frozenset[str] = frozenset()
     note: str | None = None
 
-    def read(self, model: str, column: str) -> DomainReading:
+    def read(
+        self, model: str, column: str, dialect: str | None = None
+    ) -> DomainReading:
         """``column`` of ``model`` (a version label reads that version).
 
         A versioned model's bare name is its shared entry, whose tests every
         version inherits, so each version's relation is read and the column
         qualifies only where it does on all of them: flagged on any is flagged,
-        unread on any is unread, and the count is the largest. A non-numeric
-        type on any version withholds the shared monitor, while the count
+        unread on any is unread, and the count is the largest. A type on any
+        version that a column monitor cannot use on the ``dialect`` connector
+        (:func:`_type_withholds`) withholds the shared monitor, while the count
         stays the largest: the type is aggregated across versions separately
         from the reading the count selects, and the reading that typed the
         column is kept as ``typed_by``.
         """
 
         from .. import model_versions as mv
-        from ..explore.profile import is_numeric_type
 
         base, version = mv.split_label(model)
         versions = _version_relations(self.files, base)
@@ -817,7 +849,7 @@ class Domains:
             for reading in readings:
                 if reading.pii:
                     return reading
-            # A non-numeric type known on any version withholds the shared
+            # An unusable type known on any version withholds the shared
             # monitor, even where another version is unread: the type is
             # aggregated across versions separately from the reading the
             # count selects, so it is collected before the unread reading
@@ -825,30 +857,29 @@ class Domains:
             # profile command. The reading that typed the column is kept
             # as ``typed_by``, so a row naming the type names that
             # profile and its refresh command, not the unread one's.
-            non_numeric = next(
+            unusable = next(
                 (
                     reading
                     for reading in readings
-                    if reading.data_type is not None
-                    and not is_numeric_type(reading.data_type)
+                    if _type_withholds(reading.data_type, dialect) is not None
                 ),
                 None,
             )
             for reading in readings:
                 if reading.status != MEASURED:
-                    if non_numeric is None:
+                    if unusable is None:
                         return reading
                     return replace(
                         reading,
-                        data_type=non_numeric.data_type,
-                        typed_by=non_numeric,
+                        data_type=unusable.data_type,
+                        typed_by=unusable,
                     )
             largest = max(readings, key=lambda r: r.distinct_count or 0)
-            if non_numeric is not None:
+            if unusable is not None:
                 return replace(
                     largest,
-                    data_type=non_numeric.data_type,
-                    typed_by=non_numeric,
+                    data_type=unusable.data_type,
+                    typed_by=unusable,
                 )
             return largest
         from .drafting import _alias_of_model
@@ -1218,18 +1249,17 @@ def _column_monitors(
     where: str | None,
     unwritable: str | None,
     marked: frozenset[str],
+    dialect: str | None,
 ) -> list[Monitor]:
     """One ``column_anomalies`` per column whose unit or additivity gives
     monitors (#1485, #1591; :func:`column_sources`), each withheld where it
     does not qualify. The checks run in this order, so the reason given is
     the first that holds: the column is output, there is one time column and
     the model outputs it, the column is not personal data, its cached type
-    is numeric where the cache types it (#1670), and the population filter
-    can be written. A column the cache has not profiled keeps today's
-    behaviour: the monitor is written, and its row names the profile that
-    would settle its type."""
-
-    from ..explore.profile import is_numeric_type
+    is numeric where the cache types it (#1670) and one Elementary lists for
+    the connector (#1689), and the population filter can be written. A column
+    the cache has not profiled keeps today's behaviour: the monitor is written,
+    and its row names the profile that would settle its type."""
 
     model = declaration.model
     timestamp = times[0] if len(times) == 1 else None
@@ -1238,7 +1268,7 @@ def _column_monitors(
         sources = column_sources(name, column)
         if not sources:
             continue
-        reading = domains.read(model, name) if domains is not None else None
+        reading = domains.read(model, name, dialect) if domains is not None else None
         withheld: str | None = None
         if outputs is not None and name.lower() not in outputs:
             withheld = COLUMN_NOT_OUTPUT
@@ -1252,14 +1282,9 @@ def _column_monitors(
             reading.pii if reading is not None else _named_as_pii(name)
         ):
             withheld = PII_FLAGGED
-        elif (
-            reading is not None
-            and reading.data_type is not None
-            and not is_numeric_type(reading.data_type)
-        ):
-            withheld = NOT_NUMERIC
         else:
-            withheld = unwritable
+            data_type = reading.data_type if reading is not None else None
+            withheld = _type_withholds(data_type, dialect) or unwritable
         out.append(
             Monitor(
                 model,
@@ -1303,8 +1328,9 @@ def planned(
     ``column_anomalies`` on it (#1485, #1591; :func:`_column_monitors`), on the
     same time column rule, listed under the column rather than the model.
     Read against ``domains`` where there is one (#1670): a non-numeric
-    cached type withholds it as ``not_numeric``, and a column the cache has
-    not profiled keeps today's behaviour.
+    cached type withholds it as ``not_numeric``, a numeric type Elementary
+    does not list for ``dialect`` as ``type_not_monitored`` (#1689), and a
+    column the cache has not profiled keeps today's behaviour.
 
     Each time column declaring a ``freshness.deadline`` gives a
     ``data_freshness_sla`` on it (#1486; :func:`_sla_monitors`), withheld
@@ -1335,7 +1361,7 @@ def planned(
         if domains is not None
         else []
     ) + _column_monitors(
-        declaration, times, outputs, domains, where, unwritable, marked
+        declaration, times, outputs, domains, where, unwritable, marked, dialect
     )
     if not times:
         return [
@@ -1783,18 +1809,18 @@ def _domain_fields(monitor: Monitor) -> dict[str, Any]:
 def _column_domain_fields(monitor: Monitor) -> dict[str, Any]:
     """What the cache said about a column monitor's column (#1670): the
     profile that decided it, where the cache typed it, and the profile that
-    would settle its type, where the cache has not. A withheld `not_numeric`
-    row names the cached type, the profile that typed it and the profile
-    that would refresh it, so a stale cache is visible (#1683 review); a
-    written monitor on a column whose type is unsettled names the profile
-    that would settle it, as a dimension row does (#1484); a written monitor
-    whose type the cache already settled names the profile it has, never a
-    refresh, since a column monitor reads no count."""
+    would settle its type, where the cache has not. A row withheld on its type
+    (`not_numeric`, `type_not_monitored`) names the cached type, the profile
+    that typed it and the profile that would refresh it, so a stale cache is
+    visible (#1683 review); a written monitor on a column whose type is
+    unsettled names the profile that would settle it, as a dimension row does
+    (#1484); a written monitor whose type the cache already settled names the
+    profile it has, never a refresh, since a column monitor reads no count."""
 
     reading = monitor.domain
     if reading is None:
         return {}
-    if monitor.withheld == NOT_NUMERIC:
+    if monitor.withheld in _TYPE_WITHHELD:
         out: dict[str, Any] = {}
         if reading.data_type is not None:
             out["data_type"] = reading.data_type
@@ -2059,7 +2085,7 @@ def _stale_dimension(
 
 #: Why a column no longer gives its column monitor at all, so one Dex wrote
 #: on it earlier is stale on the column itself.
-_COLUMN_GONE = (PII_FLAGGED, COLUMN_NOT_OUTPUT, NOT_NUMERIC)
+_COLUMN_GONE = (PII_FLAGGED, COLUMN_NOT_OUTPUT, *_TYPE_WITHHELD)
 
 
 def _stale_column(
@@ -2213,6 +2239,7 @@ _COLUMN_CAUSE = {
     PII_FLAGGED: "the column is now flagged as personal data",
     COLUMN_NOT_OUTPUT: "the model no longer outputs the column",
     NOT_NUMERIC: "the column's cached type is not numeric",
+    TYPE_NOT_MONITORED: "Elementary computes no metric on the column's cached type",
 }
 
 

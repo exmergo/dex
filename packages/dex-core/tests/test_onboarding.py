@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 import yaml
 
-from exmergo_dex_core import DexEngine, procedure
+from exmergo_dex_core import DexEngine, onboarding, procedure
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.onboarding import setup_envelope
 from exmergo_dex_core.onboarding_docs import ENTERPRISE, README_BEGIN, README_END
@@ -138,6 +139,189 @@ def test_complete_demo_and_repeat_preserve_authored_content(tmp_path, capsys):
         tmp_path / "dex_demo.duckdb"
     ).stat().st_mtime_ns == warehouse_stat.st_mtime_ns
     assert repeat["data"]["created"] == []
+
+
+def windows_text_mode(monkeypatch):
+    """Emulate a Windows text-mode write, so Linux checks can see CR doubling.
+
+    Pull requests are tested on Linux only, where a text-mode write leaves
+    ``\\n`` alone. As on Windows, a ``write_text`` with no ``newline`` here
+    translates every ``\\n`` to ``\\r\\n``; passing ``newline=""`` writes the
+    bytes as they stand. Asserting the written bytes under this emulation
+    pins both write branches.
+    """
+    posix_write_text = Path.write_text
+
+    def windows_write_text(self, data, encoding=None, errors=None, newline=None):
+        if newline is None:
+            data, newline = data.replace("\n", "\r\n"), "\n"
+        return posix_write_text(self, data, encoding, errors, newline)
+
+    monkeypatch.setattr(Path, "write_text", windows_write_text)
+
+
+def stale_agents(root, capsys, before, after):
+    """A generated AGENTS.md with a stale section between hand-written lines."""
+    code, result = run(root, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    agents = root / "AGENTS.md"
+    document = agents.read_text(encoding="utf-8")
+    start = document.index(procedure.BEGIN) + len(procedure.BEGIN)
+    stale = (
+        document[:start]
+        + "\nOutdated section body.\n"
+        + document[document.index(procedure.END) :]
+    )
+    agents.write_bytes(before + stale.encode("utf-8") + after)
+    return agents
+
+
+def test_read_normalizes_line_endings(tmp_path):
+    path = tmp_path / "AGENTS.md"
+    path.write_bytes(b"# Notes\r\n\r\nHand written line.\r\n")
+    assert onboarding._text(onboarding._read(path)) == "# Notes\n\nHand written line.\n"
+
+
+def test_managed_section_update_keeps_crlf_line_endings(tmp_path, capsys, monkeypatch):
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    agents = tmp_path / "AGENTS.md"
+    document = agents.read_text(encoding="utf-8")
+    start = document.index(procedure.BEGIN) + len(procedure.BEGIN)
+    stale = (
+        document[:start]
+        + "\nOutdated section body.\n"
+        + document[document.index(procedure.END) :]
+    )
+    agents.write_bytes(stale.replace("\n", "\r\n").encode("utf-8"))
+    assert (
+        procedure.check(agents.read_text(encoding="utf-8"))
+        is not procedure.CopyStatus.CURRENT
+    )
+
+    windows_text_mode(monkeypatch)
+    code, result = run(tmp_path, capsys)
+    assert code == 0, result
+
+    data = agents.read_bytes()
+    # The managed section is refreshed, and every line keeps the CRLF the file used
+    assert (
+        procedure.check(agents.read_text(encoding="utf-8"))
+        is procedure.CopyStatus.CURRENT
+    )
+    assert data.count(b"\n") == data.count(b"\r\n")
+    assert b"\r\r" not in data
+
+
+def test_managed_section_update_keeps_a_mixed_files_lf_lines(
+    tmp_path, capsys, monkeypatch
+):
+    # Hand-written lines end CRLF, LF, CRLF, LF. Only the managed section
+    # takes the file's CRLF; every line outside it keeps its own ending.
+    agents = stale_agents(tmp_path, capsys, b"One\r\nTwo\n", b"Three\r\nFour\n")
+    windows_text_mode(monkeypatch)
+
+    code, result = run(tmp_path, capsys)
+    assert code == 0, result
+
+    data = agents.read_bytes()
+    assert data.startswith(b"One\r\nTwo\n")
+    assert data.endswith(b"Three\r\nFour\n")
+    assert procedure.BEGIN.encode("utf-8") + b"\r\n" in data
+    assert b"\r\n" + procedure.END.encode("utf-8") in data
+    assert b"\r\r" not in data
+    assert (
+        procedure.check(agents.read_text(encoding="utf-8"))
+        is procedure.CopyStatus.CURRENT
+    )
+
+
+def test_managed_section_update_keeps_an_lf_file_lf(tmp_path, capsys, monkeypatch):
+    agents = stale_agents(tmp_path, capsys, b"One\nTwo\n", b"Three\nFour\n")
+    windows_text_mode(monkeypatch)
+
+    code, result = run(tmp_path, capsys)
+    assert code == 0, result
+
+    data = agents.read_bytes()
+    assert data.startswith(b"One\nTwo\n")
+    assert data.endswith(b"Three\nFour\n")
+    # Written in text mode, the emulated Windows translation would have
+    # turned every LF into CRLF.
+    assert b"\r" not in data
+    assert (
+        procedure.check(agents.read_text(encoding="utf-8"))
+        is procedure.CopyStatus.CURRENT
+    )
+
+
+def test_repeat_leaves_a_crlf_document_alone(tmp_path, capsys):
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    agents = tmp_path / "AGENTS.md"
+    agents.write_bytes(
+        agents.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    )
+    before = agents.read_bytes()
+    code, result = run(tmp_path, capsys)
+    assert code == 0, result
+    assert agents.read_bytes() == before
+    assert b"\r\r" not in agents.read_bytes()
+
+
+def test_repeat_leaves_a_crlf_config_alone(tmp_path, capsys):
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    config_path = tmp_path / ".dex/config.yml"
+    config_path.write_bytes(
+        config_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    )
+    before = config_path.read_bytes()
+    code, repeat = run(tmp_path, capsys)
+    assert code == 0, repeat
+    assert config_path.read_bytes() == before
+    assert ".dex/config.yml" not in repeat["data"]["updated"]
+    assert all(diff["path"] != ".dex/config.yml" for diff in repeat["diffs"])
+
+
+@pytest.mark.parametrize("hand", [b"One\r\nTwo\r\n", b"One\r\nTwo\n"])
+def test_first_init_and_repeat_keep_hand_written_endings(
+    tmp_path, capsys, monkeypatch, hand
+):
+    windows_text_mode(monkeypatch)
+    for name in ("AGENTS.md", "README.md"):
+        (tmp_path / name).write_bytes(hand)
+
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    for name in ("AGENTS.md", "README.md"):
+        data = (tmp_path / name).read_bytes()
+        assert data.startswith(hand)
+        added = data[len(hand) :]
+        assert added.count(b"\n") == added.count(b"\r\n")
+        assert b"\r\r" not in data
+
+    code, repeat = run(tmp_path, capsys)
+    assert code == 0, repeat
+    assert repeat["data"]["updated"] == []
+
+
+def test_a_crlf_setup_file_keeps_its_endings(tmp_path, capsys, monkeypatch):
+    windows_text_mode(monkeypatch)
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    state = tmp_path / ".dex/setup.json"
+    crlf = state.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+    state.write_bytes(crlf)
+    code, repeat = run(tmp_path, capsys)
+    assert code == 0, repeat
+    assert repeat["data"]["updated"] == []
+
+    state.write_bytes(crlf + b"\r\n")
+    code, changed = run(tmp_path, capsys)
+    assert code == 0, changed
+    assert state.read_bytes() == crlf
 
 
 @pytest.mark.parametrize(
@@ -531,7 +715,7 @@ def test_invalid_existing_project_metadata_is_actionable_before_writes(
 # --- the Elementary install (#1464) --------------------------------------------
 
 
-def _adoptable(root, duckdb_file, *, packages=None, installed=None):
+def _adoptable(root, duckdb_file, *, packages=None, installed=None, outputs=None):
     (root / "dbt_project.yml").write_text(
         "name: authored\nprofile: authored\n# kept as written\n"
     )
@@ -540,7 +724,10 @@ def _adoptable(root, duckdb_file, *, packages=None, installed=None):
             {
                 "authored": {
                     "target": "dev",
-                    "outputs": {"dev": {"type": "duckdb", "path": str(duckdb_file)}},
+                    "outputs": {
+                        "dev": {"type": "duckdb", "path": str(duckdb_file)},
+                        **(outputs or {}),
+                    },
                 }
             }
         )
@@ -1124,3 +1311,153 @@ def test_a_project_without_the_package_hears_nothing_about_its_schema(
     assert code == 0, result
     assert "allowlist" not in result["data"]["elementary"]
     assert result["data"]["missing_inputs"] == []
+
+
+# --- dbt_prod_target proposed from the profile (#1658) ---------------------------
+
+# A field only an output's body carries, so its absence from the envelope shows
+# the proposal read output names alone.
+PROFILE_ONLY = "s3cr3t-profile-password"
+
+
+def _output(duckdb_file):
+    return {"type": "duckdb", "path": str(duckdb_file), "password": PROFILE_ONLY}
+
+
+def test_one_production_looking_output_is_proposed_as_prod_target(
+    tmp_path, capsys, duckdb_file
+):
+    import shlex
+
+    from exmergo_dex_core.onboarding import PROD_TARGET_COMMENT
+
+    _adoptable(
+        tmp_path,
+        duckdb_file,
+        outputs={"prod": _output(duckdb_file), "ci": _output(duckdb_file)},
+    )
+    code, result = run(tmp_path, capsys, "--no-elementary")
+    assert code == 0, result
+    assert result["status"] == "ok"
+    command = f"dex config set dbt_prod_target prod --comment '{PROD_TARGET_COMMENT}'"
+    assert result["data"]["prod_target"] == {
+        "status": "proposed",
+        "target": "prod",
+        "command": command,
+    }
+    (missing,) = result["data"]["missing_inputs"]
+    assert (missing["name"], missing["blocking"], missing["command"]) == (
+        "dbt_prod_target",
+        False,
+        command,
+    )
+    assert command in [step["command"] for step in result["data"]["next_steps"]]
+    # Nothing is written without confirmation.
+    assert "dbt_prod_target" not in config(tmp_path)
+    assert PROFILE_ONLY not in json.dumps(result)
+    # The proposal, confirmed, writes the target with its comment.
+    argv = shlex.split(command)[1:]
+    assert main(["--repo-root", str(tmp_path), *argv, "--confirm"]) == 0
+    capsys.readouterr()
+    assert config(tmp_path)["dbt_prod_target"] == "prod"
+    assert "# The dbt target production runs use." in (
+        tmp_path / ".dex/config.yml"
+    ).read_text(encoding="utf-8")
+
+
+def test_several_production_looking_outputs_are_listed_none_chosen(
+    tmp_path, capsys, duckdb_file
+):
+    _adoptable(
+        tmp_path,
+        duckdb_file,
+        outputs={"prod": _output(duckdb_file), "PRD": _output(duckdb_file)},
+    )
+    code, result = run(tmp_path, capsys, "--no-elementary")
+    assert code == 0, result
+    assert result["status"] == "ok"
+    prod_target = result["data"]["prod_target"]
+    assert (prod_target["status"], prod_target["candidates"]) == (
+        "unresolved",
+        ["PRD", "prod"],
+    )
+    (missing,) = result["data"]["missing_inputs"]
+    assert missing["blocking"] is False
+    assert missing["choices"] == ["PRD", "prod"]
+    assert "<the production target name>" in missing["command"]
+    assert not [
+        step
+        for step in result["data"]["next_steps"]
+        if "dbt_prod_target" in step["command"]
+    ]
+    assert "dbt_prod_target" not in config(tmp_path)
+    assert PROFILE_ONLY not in json.dumps(result)
+
+
+def test_no_production_looking_output_proposes_nothing(tmp_path, capsys, duckdb_file):
+    _adoptable(tmp_path, duckdb_file, outputs={"ci": _output(duckdb_file)})
+    code, result = run(tmp_path, capsys, "--no-elementary")
+    assert code == 0, result
+    assert result["data"]["prod_target"] is None
+    assert result["data"]["missing_inputs"] == []
+
+
+def test_a_set_prod_target_is_not_proposed_again(tmp_path, capsys, duckdb_file):
+    _adoptable(
+        tmp_path,
+        duckdb_file,
+        outputs={"production": _output(duckdb_file), "live": _output(duckdb_file)},
+    )
+    (tmp_path / ".dex").mkdir()
+    (tmp_path / ".dex/config.yml").write_text(
+        f"connector: duckdb\nduckdb:\n  path: {duckdb_file}\n"
+        "dbt_prod_target: production\n"
+    )
+    code, result = run(tmp_path, capsys, "--no-elementary", "--confirm")
+    assert code == 0, result
+    assert result["data"]["prod_target"] is None
+    assert result["data"]["missing_inputs"] == []
+
+
+def test_a_proposed_prod_target_is_the_one_ask_for_the_allowlist(tmp_path, monkeypatch):
+    """The issue's scenario: profile outputs dev and prod, bigquery.prod unset.
+    The allowlist asks for the proposed dbt_prod_target, not bigquery.prod."""
+
+    from exmergo_dex_core.config import DexConfig
+    from exmergo_dex_core.onboarding import (
+        SetupResult,
+        _elementary_allowlist,
+        _prod_target,
+    )
+
+    (tmp_path / "dbt_project.yml").write_text(
+        yaml.safe_dump({"name": "shop", "profile": "shop", "models": ELEMENTARY_MODELS})
+    )
+    output = {"type": "bigquery", "project": "acme", "dataset": "analytics"}
+    (tmp_path / "profiles.yml").write_text(
+        yaml.safe_dump(
+            {
+                "shop": {
+                    "target": "dev",
+                    "outputs": {
+                        "dev": {**output, "dataset": "dbt_dev"},
+                        "prod": output,
+                    },
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(tmp_path))
+    config = DexConfig.model_validate(_bigquery(prod=None))
+    result = SetupResult(connector="bigquery", project_dir=".")
+    _prod_target(config, tmp_path, result)
+    command = result.prod_target["command"]
+    report = {"install": "present"}
+    _elementary_allowlist(config, tmp_path, result, report, planned=False)
+    assert report["allowlist"]["command"] == command
+    (schema_input,) = [
+        row for row in result.missing_inputs if row["name"] == "elementary_schema"
+    ]
+    assert schema_input["command"] == command
+    assert [step["command"] for step in result.next_steps].count(command) == 1
+    assert "bigquery.prod" not in json.dumps(result.next_steps)

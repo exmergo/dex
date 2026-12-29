@@ -415,6 +415,14 @@ class ProjectDefinitions(BaseModel):
     primary_entities: dict[str, str] = Field(default_factory=dict)
     declared_grains: dict[str, list[str]] = Field(default_factory=dict)
     model_declarations: dict[str, ModelDeclaration] = Field(default_factory=dict)
+    #: The source tables declared as append-only raw logs (#2112), one that could
+    #: not be read included, with why. Empty for a format that has no sources. Each
+    #: is a :class:`~.raw_log.DeclaredRawLog`, untyped here because this module
+    #: imports nothing of dex's own.
+    raw_logs: list[Any] = Field(default_factory=list)
+    #: The columns whose JSON shape is watched for drift (#2111), each a
+    #: :class:`~.payload_columns.DeclaredPayload`, a raw log's payload included.
+    payload_columns: list[Any] = Field(default_factory=list)
     #: What a native layer's ``dex`` metadata held that could not be read (#977).
     declaration_notes: list[str] = Field(default_factory=list)
     metric_models: list[str] = Field(default_factory=list)
