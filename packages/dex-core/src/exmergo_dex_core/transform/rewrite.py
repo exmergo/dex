@@ -706,9 +706,11 @@ class YamlName:
     caller deciding which occurrences a given change touches reasons in one set
     of terms across the report and the rewrite. Two forms are the rewrite's
     alone, for a nested semantic ``expr`` a column rename must refuse rather
-    than rewrite: ``semantic_expr_computed`` (``name`` is the whole expression)
-    and ``semantic_expr_implicit`` (a simple metric with no ``expr``, reading
-    the column its own name spells).
+    than rewrite: ``semantic_expr_computed`` (``name`` is the whole expression),
+    ``semantic_expr_implicit`` (a simple metric with no ``expr``, reading the
+    column its own name spells), and ``semantic_member_shared`` (a column
+    member reused through a YAML anchor, whose inherited name cannot be
+    stated for one occurrence alone).
     """
 
     name: str
@@ -759,16 +761,17 @@ def yaml_names(
         return []
 
     found: list[YamlName] = []
+    shared = _shared_node_ids(root)
     for key, node in _mapping(root):
         if key == "unit_tests":
             for entry in _sequence(node):
                 _walk_unit_test(entry, found)
         elif key in ("models", "seeds", "snapshots"):
             for entry in _sequence(node):
-                _walk_node_entry(entry, found, content)
+                _walk_node_entry(entry, found, content, shared)
         elif key == "sources":
             for entry in _sequence(node):
-                _walk_source_entry(entry, found, content)
+                _walk_source_entry(entry, found, content, shared)
         elif key == "semantic_models":
             for entry in _sequence(node):
                 _walk_semantic_model(entry, found, versioned or {})
@@ -835,7 +838,9 @@ def _walk_unit_test(entry: Any, found: list[YamlName]) -> None:
         )
 
 
-def _walk_node_entry(entry: Any, found: list[YamlName], content: str) -> None:
+def _walk_node_entry(
+    entry: Any, found: list[YamlName], content: str, shared: set[int]
+) -> None:
     fields = dict(_mapping(entry))
     owner = _scalar_value(fields.get("name"))
     parsed = _construct(entry)
@@ -848,7 +853,7 @@ def _walk_node_entry(entry: Any, found: list[YamlName], content: str) -> None:
                 span=_span(fields["name"]),
             )
         )
-        _walk_versioned_entry(parsed, fields, found, owner, content)
+        _walk_versioned_entry(parsed, fields, found, owner, content, shared)
         labels = [
             label
             for item in _sequence(fields.get("versions"))
@@ -880,7 +885,7 @@ def _walk_node_entry(entry: Any, found: list[YamlName], content: str) -> None:
                     span=_relation_span(relation_node),
                 )
             )
-    _walk_columns(fields, found, owner, content=content)
+    _walk_columns(fields, found, owner, content=content, shared=shared)
     _walk_declaration(fields, found, owner)
     _walk_nested_semantic(fields, found, owner, content)
     for key in ("tests", "data_tests"):
@@ -1045,7 +1050,9 @@ def _walk_declaration(
             )
 
 
-def _walk_source_entry(entry: Any, found: list[YamlName], content: str) -> None:
+def _walk_source_entry(
+    entry: Any, found: list[YamlName], content: str, shared: set[int]
+) -> None:
     fields = dict(_mapping(entry))
     source_name = _scalar_value(fields.get("name"))
     for table in _sequence(fields.get("tables")):
@@ -1061,7 +1068,7 @@ def _walk_source_entry(entry: Any, found: list[YamlName], content: str) -> None:
                 )
             )
         owner = f"{source_name}.{table_name}" if source_name and table_name else None
-        _walk_columns(table_fields, found, owner, content=content)
+        _walk_columns(table_fields, found, owner, content=content, shared=shared)
 
 
 def _walk_columns(
@@ -1072,6 +1079,7 @@ def _walk_columns(
     version: str | None = None,
     test_versions: Any = None,
     content: str = "",
+    shared: set[int] | None = None,
 ) -> None:
     for column in _sequence(fields.get("columns")):
         column_fields = dict(_mapping(column))
@@ -1092,7 +1100,14 @@ def _walk_columns(
             )
         )
         _walk_column_semantic(
-            column_fields, name, found, owner, reached, version, content
+            column_fields,
+            name,
+            found,
+            owner,
+            reached,
+            version,
+            content,
+            shared or set(),
         )
         for key in ("tests", "data_tests"):
             for test in _sequence(column_fields.get(key)):
@@ -1115,7 +1130,11 @@ def _dumped_scalar(value: str) -> str:
 
 
 def _keep_member_name(
-    node: Any, item_fields: dict[str, Any], column: str, content: str
+    node: Any,
+    item_fields: dict[str, Any],
+    column: str,
+    content: str,
+    shared: set[int],
 ) -> tuple[int, int, str] | None:
     """The splice stating a column member's inherited name explicitly (#2101).
 
@@ -1128,12 +1147,25 @@ def _keep_member_name(
     dumped = _dumped_scalar(column)
     if "name" in item_fields:
         name_node = item_fields["name"]
-        if not isinstance(name_node, yaml.ScalarNode):
+        if not isinstance(name_node, yaml.ScalarNode) or id(name_node) in shared:
             return None
         start, end = _span(name_node)
+        if name_node.style in ("|", ">"):
+            # An empty block scalar spans its header and the newline after
+            # it, and a comment may sit between them. Replace the header
+            # alone, so the newline before the next key survives.
+            header = re.match(r"[|>][+-]?[0-9]*|[|>][0-9]*[+-]?", content[start:end])
+            if header is None:
+                return None
+            return start, start + header.end(), dumped
         return start, end, dumped if content[start:end] else f" {dumped}"
     if node.flow_style:
-        at = node.start_mark.index + 1
+        # An anchor or tag sits before the brace, and the node's start mark
+        # points at that, not at the brace itself.
+        brace = content.find("{", node.start_mark.index, node.end_mark.index)
+        if brace < 0:
+            return None
+        at = brace + 1
         return at, at, f"name: {dumped}, " if node.value else f"name: {dumped}"
     if not node.value:
         return None
@@ -1150,6 +1182,7 @@ def _walk_column_semantic(
     versions: list[str] | None,
     version: str | None,
     content: str,
+    shared: set[int],
 ) -> None:
     """The ``entity`` or ``dimension`` a column declares (#2101).
 
@@ -1169,9 +1202,25 @@ def _walk_column_semantic(
         if node is None:
             continue
         if isinstance(node, yaml.ScalarNode):
-            if node.style in ("|", ">"):
-                continue
             start, end = _span(node)
+            if id(node) in shared:
+                found.append(
+                    YamlName(
+                        name=column,
+                        form="semantic_member_shared",
+                        kind="column",
+                        span=(start, end),
+                        owner=owner,
+                        versions=versions,
+                        version=version,
+                    )
+                )
+                continue
+            if node.style in ("|", ">"):
+                # The span runs through the newline after the block's last
+                # line. Splice up to that newline, not over it, or the next
+                # key is pulled onto this line.
+                end -= len(content[start:end]) - len(content[start:end].rstrip("\n"))
             found.append(
                 YamlName(
                     name=column,
@@ -1184,7 +1233,7 @@ def _walk_column_semantic(
                     keep=(
                         start,
                         end,
-                        f"{{type: {content[start:end]}, "
+                        f"{{type: {_dumped_scalar(node.value.strip())}, "
                         f"name: {_dumped_scalar(column)}}}",
                     ),
                 )
@@ -1203,23 +1252,41 @@ def _walk_column_semantic(
             else None
         )
         if not explicit:
-            keep = _keep_member_name(node, item_fields, column, content)
-            if keep is not None:
-                found.append(
-                    YamlName(
-                        name=column,
-                        form="semantic_expr",
-                        kind="column",
-                        span=_span(node),
-                        owner=owner,
-                        versions=versions,
-                        version=version,
-                        keep=keep,
-                    )
+            keep = (
+                None
+                if id(node) in shared
+                else _keep_member_name(node, item_fields, column, content, shared)
+            )
+            found.append(
+                YamlName(
+                    name=column,
+                    form="semantic_expr"
+                    if keep is not None
+                    else "semantic_member_shared",
+                    kind="column",
+                    span=_span(node),
+                    owner=owner,
+                    versions=versions,
+                    version=version,
+                    keep=keep,
                 )
+            )
         expr_node = item_fields.get("expr")
         expr = _scalar_value(expr_node)
         if expr_node is None or expr is None:
+            continue
+        if id(node) in shared or id(expr_node) in shared:
+            found.append(
+                YamlName(
+                    name=expr,
+                    form="semantic_member_shared",
+                    kind="column",
+                    span=_span(expr_node),
+                    owner=owner,
+                    versions=versions,
+                    version=version,
+                )
+            )
             continue
         physical = physical_column({"name": explicit or column, "expr": expr})
         found.append(
@@ -1243,6 +1310,7 @@ def _walk_versioned_entry(
     found: list[YamlName],
     owner: str,
     content: str,
+    shared: set[int],
 ) -> None:
     """A versioned model's columns, each placed in the versions it applies to.
 
@@ -1261,6 +1329,7 @@ def _walk_versioned_entry(
         lambda c: mv.column_entry_versions(parsed, c),
         test_versions=lambda c: mv.column_versions(parsed, c, tests=True),
         content=content,
+        shared=shared,
     )
     shared = mv.versions_inheriting_tests(parsed)
     for key in ("tests", "data_tests"):
@@ -1294,7 +1363,13 @@ def _walk_versioned_entry(
                 if isinstance(node, yaml.ScalarNode)
             )
         _walk_columns(
-            item_fields, found, owner, lambda _c, lb=label: [lb], label, content=content
+            item_fields,
+            found,
+            owner,
+            lambda _c, lb=label: [lb],
+            label,
+            content=content,
+            shared=shared,
         )
         for key in ("tests", "data_tests"):
             for test in _sequence(item_fields.get(key)):
@@ -1532,6 +1607,31 @@ def _relation_span(node: Any) -> tuple[int, int]:
                 if span is not None:
                     return (shift + span[0], shift + span[1])
     return outer
+
+
+def _shared_node_ids(root: Any) -> set[int]:
+    """Ids of composed nodes an alias reuses somewhere in the document.
+
+    ``yaml.compose`` hands back the same node object at an anchor and at
+    every alias of it, so a node reached twice is written once and read in
+    several places. Editing its span edits every reader.
+    """
+
+    counts: dict[int, int] = {}
+    expanded: set[int] = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        counts[id(node)] = counts.get(id(node), 0) + 1
+        if id(node) in expanded:
+            continue
+        expanded.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                stack.extend((key, value))
+        elif isinstance(node, yaml.SequenceNode):
+            stack.extend(node.value)
+    return {node_id for node_id, count in counts.items() if count > 1}
 
 
 def _mapping(node: Any, *, spans: bool = False) -> list[Any]:

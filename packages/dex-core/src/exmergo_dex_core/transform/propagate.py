@@ -892,6 +892,18 @@ class _Builder:
             note = (
                 f" (metric '{name.name}' has no expr, so it reads the column by name)"
             )
+        elif name.form == "semantic_member_shared":
+            if not re.search(
+                rf"\b{re.escape(self.column)}\b", name.name, re.IGNORECASE
+            ):
+                return
+            note = (
+                " (a column entity or dimension there is shared through a YAML"
+                " anchor, or written in a form dex cannot state a name in, so"
+                " keeping its inherited name would rename it wherever it is"
+                " reused; give that member an explicit name, or unshare it,"
+                " then re-run)"
+            )
         elif not re.search(rf"\b{re.escape(self.column)}\b", name.name, re.IGNORECASE):
             return
         else:
@@ -976,7 +988,11 @@ class _Builder:
             self._yaml_removal(path, content)
             return
         for name in yaml_names(content, self.index.versions):
-            if name.form in ("semantic_expr_computed", "semantic_expr_implicit"):
+            if name.form in (
+                "semantic_expr_computed",
+                "semantic_expr_implicit",
+                "semantic_member_shared",
+            ):
                 self._nested_refusal(path, content, name)
                 continue
             if not self._matches(name.name, name.kind):

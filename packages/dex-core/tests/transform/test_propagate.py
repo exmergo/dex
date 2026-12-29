@@ -645,6 +645,110 @@ class TestNestedSemanticRename:
         assert column["name"] == "affirmative"
         assert column["dimension"] == {"type": "categorical", "name": "yes"}
 
+    def test_a_member_with_an_empty_block_scalar_name_keeps_it(self, project: Path):
+        """The empty block spans its header and the newline after it.
+
+        Replacing the whole span would pull the next key onto the name's
+        line and leave YAML that does not parse.
+        """
+
+        for header in ("|", ">", "| # keep"):
+            text = (
+                "version: 2\nmodels:\n  - name: stg_orders\n"
+                "    semantic_model:\n      enabled: true\n"
+                "    agg_time_dimension: ordered_at\n"
+                "    columns:\n      - name: ordered_at\n"
+                "        granularity: day\n"
+                f"        dimension:\n          name: {header}\n"
+                "          type: time\n"
+            )
+            self._semantic(project, text)
+
+            result = _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
+            yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+            parsed = yaml.safe_load(yml.new_content)
+            column = parsed["models"][0]["columns"][0]
+            assert column["name"] == "placed_on"
+            assert column["dimension"] == {"name": "ordered_at", "type": "time"}
+            assert "agg_time_dimension: ordered_at\n" in yml.new_content
+
+    def test_an_anchored_flow_member_gains_its_name_after_the_brace(
+        self, project: Path
+    ):
+        """The node's start mark points at the anchor, not at the brace."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    columns:\n      - name: amount\n"
+            "        dimension: &dim {type: categorical}\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "dimension: &dim {name: amount, type: categorical}\n" in (
+            yml.new_content
+        )
+        assert yaml.safe_load(yml.new_content)
+
+    def test_a_block_scalar_member_keeps_its_inherited_name(self, project: Path):
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    columns:\n      - name: ordered_at\n"
+            "        granularity: day\n"
+            "        dimension: >-\n          time\n"
+            "      - name: amount\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        parsed = yaml.safe_load(yml.new_content)
+        columns = parsed["models"][0]["columns"]
+        assert columns[0]["name"] == "placed_on"
+        assert columns[0]["dimension"] == {"type": "time", "name": "ordered_at"}
+        assert columns[1] == {"name": "amount"}
+        assert "agg_time_dimension: ordered_at\n" in yml.new_content
+
+    def test_a_shared_member_refuses_rather_than_renaming_every_reader(
+        self, project: Path
+    ):
+        """Stating the name in the anchor would rename the member at the
+        alias too, stranding the other model's ``agg_time_dimension``."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    columns:\n      - name: ordered_at\n"
+            "        granularity: day\n"
+            "        dimension: &dim\n          type: time\n"
+            "  - name: stg_customers\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: signed_up_at\n"
+            "    columns:\n      - name: signed_up_at\n"
+            "        granularity: day\n"
+            "        dimension: *dim\n"
+        )
+        self._semantic(project, text)
+
+        with pytest.raises(PropagationRefusedError, match="shared through a YAML"):
+            _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
+        scalar = text.replace(
+            "dimension: &dim\n          type: time\n", "dimension: &dim time\n"
+        )
+        self._semantic(project, scalar)
+
+        with pytest.raises(PropagationRefusedError, match="shared through a YAML"):
+            _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
 
 class TestSameNameInAnotherInput:
     """A rename is made by name, so every use has to be the renamed column."""
