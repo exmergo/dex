@@ -37,7 +37,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -351,6 +351,34 @@ def verify_plan_document(
     return plan
 
 
+def _contained_project(repo_root: Path | str, declared: str) -> Path:
+    """The project directory ``declared`` names, refused outside the repository.
+
+    The value comes from the document or its caller, and every edit path is then
+    held to it, so it has to be held to the repository first. Symlinks are
+    resolved for the comparison: a link inside the repository that points out of
+    it is outside.
+
+    A document exported on Windows before `project_dir` was recorded with
+    forward slashes carries `wh\\dbt`, which POSIX reads as one directory name.
+    Its digest covers that spelling, so the backslash is normalized only here,
+    where the path is joined, the same rule `contained_key` applies to edits.
+    """
+
+    relative = declared.replace("\\", "/")
+    project = Path(repo_root) / relative
+    if (
+        PurePosixPath(relative).is_absolute()
+        or PureWindowsPath(relative).drive
+        or not project.resolve().is_relative_to(Path(repo_root).resolve())
+    ):
+        raise PlanDocumentError(
+            f"the plan's project directory '{declared}' is not inside this "
+            "repository; a plan document applies only to a project within it"
+        )
+    return project
+
+
 def apply_document(
     document: PortablePlan | dict[str, Any] | str | bytes,
     repo_root: Path | str = ".",
@@ -364,7 +392,8 @@ def apply_document(
     """Apply a plan document in this checkout. Verifies before it writes.
 
     ``project_dir`` overrides the document's own, for a checkout that lays the
-    project out differently; omitting it uses what the document declares.
+    project out differently; omitting it uses what the document declares. Either
+    has to name a directory inside ``repo_root``.
 
     Containment and kind placement are re-checked against *this* checkout's
     declared surface rather than trusted from the document, for the same reason
@@ -384,11 +413,7 @@ def apply_document(
     from .plans import assert_kind_placement, refuse_orchestration_in_dbt_paths
 
     plan = verify_plan_document(document, expect_digest=expect_digest)
-    # A document exported on Windows before `project_dir` was recorded with
-    # forward slashes carries `wh\dbt`, which POSIX reads as one directory name.
-    # Its digest covers that spelling, so the backslash is normalized only here,
-    # where the path is joined, the same rule `contained_key` applies to edits.
-    project = Path(repo_root) / (project_dir or plan.project_dir).replace("\\", "/")
+    project = _contained_project(repo_root, project_dir or plan.project_dir)
     edits: list[Edit] = [edit.as_edit() for edit in plan.edits]
 
     if plan.edit_target == "orchestration" or any(

@@ -511,6 +511,9 @@ def _worker(
         subprocess.Popen(  # noqa: S603 (fixed interpreter/module, no shell)
             [
                 sys.executable,
+                # The project is the working directory, and `-m` alone would put
+                # it first on the worker's import path.
+                "-P",
                 "-m",
                 "exmergo_dex_core.transform.compile_worker",
                 str(spec),

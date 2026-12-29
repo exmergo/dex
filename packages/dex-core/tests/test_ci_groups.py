@@ -13,12 +13,18 @@ against it, and both are held here:
   scripts/check_test_groups.py, whose verdicts on an overlap, an orphan, a
   missing group, a test selected but not run, and a Python the event expects
   that sent no reports are checked against hand-built reports.
+
+A third thing is held here since CI holds it: the time a group takes. Every
+group's report says how long its run took, and a step of its job has the same
+script warn past five minutes and fail the job past ten.
 """
 
 from __future__ import annotations
 
 import json
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 
 import ci_groups
@@ -89,6 +95,20 @@ def test_the_longest_prefix_decides():
         "transform-toggle"
     )
     assert ci_groups.group_of("tests/transform/test_toggle.py") == "transform"
+    # A file named whole takes no other file its name begins.
+    assert ci_groups.group_of("tests/transform/test_plan.py") == "transform-plan"
+    assert ci_groups.group_of("tests/transform/test_plan_id_resolution.py") == (
+        "transform"
+    )
+    assert ci_groups.group_of("tests/maintain/test_reconcile_rename.py") == (
+        "maintain-reconcile"
+    )
+    assert ci_groups.group_of("tests/maintain/test_snapshot_partial.py") == (
+        "maintain-drift"
+    )
+    assert ci_groups.group_of("tests/maintain/test_brand_new.py") == "maintain"
+    assert ci_groups.group_of("tests/demo/test_orchestration.py") == "demo"
+    assert ci_groups.group_of("tests/guards/test_brand_new.py") == "guards"
 
 
 @pytest.mark.parametrize("area", ["coverage", "equivalence", "downstream"])
@@ -162,11 +182,30 @@ def test_the_matrix_comes_from_ci_groups_rather_than_a_list_of_its_own(jobs):
     assert len(parts) == len(set(parts)) == len(ci_groups.PARTS)
 
 
-def test_every_test_job_has_a_time_limit(jobs):
-    # Clear of the slowest groups, which take about nine minutes, and far under
-    # GitHub's 360-minute default, so a hung test fails in minutes.
+def test_every_test_job_has_a_time_limit_over_the_one_a_group_fails_at(jobs):
+    # The limit is for a run that hangs: far under GitHub's 360-minute default,
+    # so it fails in minutes. A slow group is failed by name once its tests
+    # have run past FAIL_AFTER, so the job outlasts that, with three minutes
+    # for a checkout and a sync on a cold cache.
+    fail_after = runpy.run_path(str(CHECKER))["FAIL_AFTER"] / 60
     for name, job in _grouped_jobs(jobs):
-        assert 10 <= job.get("timeout-minutes", 360) <= 30, name
+        assert fail_after + 3 <= job.get("timeout-minutes", 360) <= 30, name
+
+
+def test_every_group_is_timed_after_its_tests_whatever_their_result(jobs):
+    for name, job in _grouped_jobs(jobs):
+        steps = job["steps"]
+        (tests,) = [i for i, s in enumerate(steps) if "--ci-group " in s.get("run", "")]
+        timed = steps[tests + 1]
+        assert "check_test_groups.py time " in timed.get("run", ""), name
+        # A group whose tests failed is timed too, and a failure here fails
+        # the job: the report uploads below run either way.
+        assert timed["if"] == "always()"
+        assert "continue-on-error" not in timed
+        # The report read is the one this group's run wrote.
+        written = steps[tests]["run"].split("--ci-group-report ", 1)[1].split()[0]
+        read = timed["run"].split("check_test_groups.py time ", 1)[1].split()[0]
+        assert read == written, name
 
 
 def test_each_part_fits_one_matrix_and_together_they_hold_every_group():
@@ -413,3 +452,99 @@ def test_the_evals_expect_no_python(tmp_path, checked):
     # The eval groups run on one pinned Python and name no event.
     _every_group_on(tmp_path, "3.13")
     assert _missing(checked(tmp_path, "evals")) == []
+
+
+# --- the time a group takes ----------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def checker() -> dict:
+    return runpy.run_path(str(CHECKER))
+
+
+@pytest.fixture
+def timed(tmp_path, checker):
+    """The checker's verdict on a group whose report states ``seconds``: the
+    exit code and the line it prints."""
+
+    def _timed(seconds: float | None, suite: str = "engine") -> tuple[int, str]:
+        report = {"group": "one", "python": "3.13"}
+        if seconds is not None:
+            report["seconds"] = seconds
+        path = tmp_path / "ci-group-3.13-one.json"
+        path.write_text(json.dumps(report), encoding="utf-8")
+        return checker["group_time"](path, suite)
+
+    return _timed
+
+
+def test_the_limits_are_five_and_ten_minutes(checker):
+    assert (checker["WARN_AFTER"], checker["FAIL_AFTER"]) == (300, 600)
+
+
+def test_a_group_under_five_minutes_passes_with_no_annotation(timed, checker):
+    for seconds in (180.0, checker["WARN_AFTER"]):
+        code, line = timed(seconds)
+        assert code == 0
+        assert not line.startswith("::")
+    assert "one ran for 3m00s on Python 3.13" in timed(180.0)[1]
+
+
+def test_a_group_past_five_minutes_is_warned_and_still_passes(timed, checker):
+    for seconds in (checker["WARN_AFTER"] + 0.1, 480.0, checker["FAIL_AFTER"]):
+        code, line = timed(seconds)
+        assert code == 0
+        assert line.startswith("::warning title=Slow test group::one ran for ")
+    # The warning names what to edit.
+    assert "packages/dex-core/tests/ci_groups.py" in timed(480.0)[1]
+    assert "evals/tests/eval_groups.py" in timed(480.0, "evals")[1]
+
+
+def test_a_group_past_ten_minutes_fails_its_job(timed, checker):
+    code, line = timed(checker["FAIL_AFTER"] + 0.1)
+    assert code == 1
+    assert line.startswith("::error title=Test group over its time limit::one ran for ")
+    assert "packages/dex-core/tests/ci_groups.py" in line
+
+
+def test_a_run_that_left_no_time_fails_its_job(timed, tmp_path, checker):
+    # A report with no time, and no report at all: nothing says the group was
+    # under the limit, so neither passes.
+    code, line = timed(None)
+    assert code == 1 and line.startswith("::error ")
+    code, line = checker["group_time"](tmp_path / "never-written.json")
+    assert code == 1 and line.startswith("::error ")
+
+
+def test_the_command_prints_the_verdict_and_exits_with_it(
+    timed, tmp_path, checker, capsys
+):
+    timed(checker["FAIL_AFTER"] + 60.0)
+    report = str(tmp_path / "ci-group-3.13-one.json")
+    assert checker["main"](["time", report]) == 1
+    assert capsys.readouterr().out.startswith("::error ")
+    timed(60.0)
+    assert checker["main"](["time", report, "--suite", "evals"]) == 0
+    assert "one ran for 1m00s" in capsys.readouterr().out
+
+
+def test_a_groups_report_says_how_long_its_run_took(tmp_path, checker):
+    # The real conftest, in a run of its own that only collects one small file.
+    report = tmp_path / "report.json"
+    subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            *("-m", "pytest", "-q", "--collect-only", "-p", "no:cacheprovider"),
+            "tests/test_ci_time_limits.py",
+            *("--ci-group", ci_groups.CATCH_ALL, "--ci-group-report", str(report)),
+        ],
+        cwd=PACKAGE,
+        check=True,
+        capture_output=True,
+    )
+    written = json.loads(report.read_text(encoding="utf-8"))
+    assert written["group"] == ci_groups.CATCH_ALL
+    assert isinstance(written["seconds"], float)
+    assert 0 <= written["seconds"] < checker["WARN_AFTER"]
+    # And it is the report the check reads.
+    assert checker["group_time"](report)[0] == 0

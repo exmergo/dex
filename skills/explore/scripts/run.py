@@ -37,6 +37,14 @@ it, writes a `.venv/` and a `uv.lock` into their repo, and puts their dependenci
 the engine's import path: dex would be leaving unreviewed artifacts in a repo it was
 asked only to read, and running against a closure it did not pin.
 
+Neither uv nor Python may take anything from the directory the caller stands in.
+`--project` points uv's own configuration search at this file's directory, so a
+`uv.toml` in the caller's repo cannot choose where the engine is installed from,
+while the user's own uv configuration still applies. `python -P` keeps that directory
+off the engine's import path, so a file there is never imported in place of a module
+the engine or its dependencies name. The working directory itself does not change:
+the engine still finds the project from it.
+
 The interpreter is uv's choice too, bounded to Python 3.11 to 3.14, the versions dex
 is tested on: by the `requires-python` above for this wrapper, and by
 SUPPORTED_PYTHON for the engine's own environment, which is a second uv invocation
@@ -85,7 +93,7 @@ from pathlib import Path
 # Rewritten by scripts/prepare_release.sh to the tagged version. The connector
 # extra is deliberately NOT part of this pin: it is chosen at runtime (see
 # _resolve_connector), so a release artifact is connector-neutral.
-DEX_CORE_VERSION = "1.20.3"
+DEX_CORE_VERSION = "1.20.4"
 
 # Connector id -> packaging extra. The engine's connector ids and the pyproject
 # extras share names, so this is the identity set today. An unknown or unset
@@ -576,12 +584,26 @@ def _uv_run(engine_spec: list[str], tail: list[str]) -> list[str]:
     from the same thing, because installing the caller's project is far more work
     than resolving the engine.
 
+    `--project` moves only where uv looks for its configuration, from the caller's
+    directory to this file's. `--no-config` would also drop the user's own
+    configuration, and with it a package mirror they depend on.
+
     `--python` bounds the engine's interpreter to SUPPORTED_PYTHON, unless the
     caller set `UV_PYTHON`: an explicit interpreter is theirs to choose, and the
     flag would silently override it."""
 
     python = [] if os.environ.get("UV_PYTHON") else ["--python", SUPPORTED_PYTHON]
-    return ["uv", "run", "--no-project", *python, *engine_spec, *tail]
+    config_root = str(Path(__file__).resolve().parent)
+    return [
+        "uv",
+        "run",
+        "--no-project",
+        "--project",
+        config_root,
+        *python,
+        *engine_spec,
+        *tail,
+    ]
 
 
 def _child_env() -> dict[str, str]:
@@ -699,7 +721,7 @@ def _warm(argv: list[str]) -> int:
     # Captured rather than inherited: uv narrates resolution and installation, and
     # stdout here carries one envelope and nothing else.
     completed = subprocess.run(
-        _uv_run(spec, ["python", "-c", "import exmergo_dex_core"]),
+        _uv_run(spec, ["python", "-P", "-c", "import exmergo_dex_core"]),
         capture_output=True,
         text=True,
         env=_child_env(),
@@ -771,7 +793,7 @@ def main() -> int:
     # light for every repo that runs neither.
     cmd = _uv_run(
         _engine_spec(",".join(_extras(argv))),
-        ["python", "-m", "exmergo_dex_core", *argv],
+        ["python", "-P", "-m", "exmergo_dex_core", *argv],
     )
     if os.name != "posix":
         # Windows keeps the spawn: exec there hands control back to the shell

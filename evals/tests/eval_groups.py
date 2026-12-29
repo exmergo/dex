@@ -16,12 +16,15 @@ in a test name matches that test and its parameters, never a longer name it
 happens to begin. The longest matching prefix decides, and the catch-all takes
 every test no prefix names, so a new eval always lands somewhere and runs.
 
-Rebalance by moving prefixes when one job becomes the long pole. The target for a
-job is five minutes, so each group is cut to at most about three minutes of tests.
-CI does not check the target: ``timeout-minutes`` in ci.yml is well over it, and is
-there to stop a job that hangs. The figures beside the groups below are seconds of
-test time on CI from the 2026-11-09 run (1,300s in total), measured with
-``--junitxml``.
+Rebalance by moving prefixes when one job becomes the long pole. A group's time is
+its pytest run, from collection to the last teardown, which its report records as
+``seconds``, and CI holds it to two limits (``scripts/check_test_groups.py time``,
+a step of every group's job): past five minutes the job carries a warning naming
+the group, and past ten it fails. ``timeout-minutes`` in ci.yml is over both, and
+is there to stop a job that hangs. Each group is cut to at most about three
+minutes of tests; on 2026-12-28 the slowest run of any group took 230s. The
+figures beside the groups below are seconds of test time on CI from the
+2026-11-09 run (1,300s in total), measured with ``--junitxml``.
 """
 
 from __future__ import annotations

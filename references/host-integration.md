@@ -105,6 +105,10 @@ the digest across the boundary through a channel it trusts and passing it as
 host knows which channel that is. A digest presented as tamper-proof is worse
 than no digest, since it invites skipping the pinning that does the work.
 
+The project directory a document names has to resolve inside the repository it is
+applied in, pinned or not. An absolute path, a `..` that walks out and a symlink
+that points out raise `PlanDocumentError`, and nothing is written.
+
 Three refusals, and they are different:
 
 | what happened | what you get |
