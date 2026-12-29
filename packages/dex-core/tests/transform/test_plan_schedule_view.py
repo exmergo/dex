@@ -544,20 +544,29 @@ def test_the_day_after_a_miss_is_judged_too():
     assert _misses(entry)[:3] == ["2027-01-11", "2027-01-12", "2027-01-13"]
 
 
-def test_a_window_longer_than_the_year_is_not_judged_and_never_raises():
+def test_a_minute_cron_against_long_and_short_windows_is_judged_quickly():
     import time
 
     began = time.monotonic()
-    for window in ("1000000d", "10000d", "367d"):
-        answer = view.judge(_lag_entry("* * * * *", window), NOW)
-        assert answer is not None
-        assert "longer than the year" in answer["not_judged"]
-    assert time.monotonic() - began < 5
+    for window in ("366d", "367d", "10000d", "1000000d"):
+        assert view.judge(_lag_entry("* * * * *", window), NOW) is None
+    assert time.monotonic() - began < 0.5
+
+    # A short window that holds all year still completes well under a second.
+    short_start = time.monotonic()
+    assert view.judge(_lag_entry("* * * * *", "2h", tz=ROME), NOW) is None
+    assert time.monotonic() - short_start < 1.0
+
+    # A cron that never ticks with an extreme window never overflows date.min.
+    never_start = time.monotonic()
+    never = view.judge(_lag_entry("0 0 30 2 *", "1000000d", tz="UTC"), NOW)
+    assert never is not None and "does not tick" in never["detail"]
+    assert time.monotonic() - never_start < 0.5
 
 
-def test_a_leap_day_cron_against_a_two_year_window_is_said_as_not_judged():
+def test_a_leap_day_cron_against_a_two_year_window_is_judged():
     # The 2024-02-29 run expires on 2026-02-28, within the year from
-    # 2025-03-01: the judge does not read it, and the plan says so.
+    # 2025-03-01: the judge finds the miss instead of skipping it (#1851).
     entry = _lag_entry("0 0 29 2 *", "730d", tz="UTC")
     schedule = SimpleNamespace(models=lambda: [entry])
     found, warnings = view.outside_window(
@@ -567,12 +576,32 @@ def test_a_leap_day_cron_against_a_two_year_window_is_said_as_not_judged():
         path=SCHEDULE,
         now=datetime(2025, 3, 1, tzinfo=UTC),
     )
-    assert found == []
-    (warning,) = warnings
-    assert "model m" in warning and "was not judged" in warning
-    assert "fail_window of 730d is longer than the year" in warning
-    # A window the year holds is judged, and its miss listed: the 2024 run
-    # expires against 366d on 2025-03-01 itself.
+    assert [d["day"] for d in found] == ["2026-02-28"]
+    assert not any("was not judged" in w for w in warnings)
+
+    # From 2024-03-01 the 2024-02-29 run's 730d window passes on 2026-02-28,
+    # after the coming year ends on 2025-03-02: no miss within the year.
+    after_year_found, after_year_warnings = view.outside_window(
+        schedule,
+        [{"kind": "model", "name": "m", "reason": "edited"}],
+        od.Derivation(entries=[]),
+        path=SCHEDULE,
+        now=datetime(2024, 3, 1, tzinfo=UTC),
+    )
+    assert after_year_found == []
+    assert after_year_warnings == []
+
+    # A window wider than the four-year leap gap never misses.
+    assert (
+        view.judge(
+            _lag_entry("0 0 29 2 *", "1500d", tz="UTC"),
+            datetime(2025, 3, 1, tzinfo=UTC),
+        )
+        is None
+    )
+
+    # Against 366d from 2025-03-01 the 2024-02-29 run still expires on
+    # 2025-03-01 itself.
     inside = _lag_entry("0 0 29 2 *", "366d", tz="UTC")
     judged, said = view.outside_window(
         SimpleNamespace(models=lambda: [inside]),
