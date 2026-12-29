@@ -674,8 +674,12 @@ def test_a_plan_refuses_a_list_in_a_pairs_key_past_the_bounds(repo, key, message
         f"      - ? {key}\n"
         "        : x\n"
     )
-    with pytest.raises(PlanError, match=message):
-        _within_a_second(lambda: _plan(repo, _edit(DEFS, content)))
+
+    def refused():
+        with pytest.raises(PlanError, match=message):
+            _plan(repo, _edit(DEFS, content))
+
+    _within_a_second(refused)
 
 
 def test_a_plan_takes_a_defs_yaml_with_a_few_aliases(repo):
