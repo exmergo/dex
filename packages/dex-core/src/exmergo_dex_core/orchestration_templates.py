@@ -260,7 +260,13 @@ def _node_problem(root: Any) -> tuple[str | None, bool]:
     def size(node: Any, level: int) -> tuple[int, int] | str:
         nonlocal has_alias
         if isinstance(node, yaml.MappingNode):
-            children = [value for _key, value in node.value]
+            # `!!pairs` and `!!omap` build a key that is itself a mapping or list.
+            children = [
+                child
+                for key, value in node.value
+                for child in (key, value)
+                if child is value or not isinstance(key, yaml.ScalarNode)
+            ]
         elif isinstance(node, yaml.SequenceNode):
             children = list(node.value)
         else:

@@ -619,14 +619,20 @@ def test_an_orchestration_edit_leaves_a_builds_coverage_determined(dbt_project_d
 # --- values YAML aliases expand (#1785's second review) ------------------------------
 
 
-def _aliased(depth: int, *, component: bool = True) -> str:
-    """A file whose `deep` value doubles at each of ``depth`` levels of YAML
-    aliases: 2**depth items, from ``depth`` short lines."""
+def _doubled(depth: int) -> str:
+    """A flow list that doubles at each of ``depth`` levels of YAML aliases:
+    2**depth items, from ``depth`` short anchors."""
 
     anchors = ["&l0 [x, x]"] + [
         f"&l{i} [*l{i - 1}, *l{i - 1}]" for i in range(1, depth)
     ]
-    deep = f"[{', '.join(anchors)}]"
+    return f"[{', '.join(anchors)}]"
+
+
+def _aliased(depth: int, *, component: bool = True) -> str:
+    """A file whose `deep` value is :func:`_doubled`."""
+
+    deep = _doubled(depth)
     if component:
         return DEX_DEFS + f"  store: {{backend: filesystem, deep: {deep}}}\n"
     return SCHEDULE_TEXT + f"jobs_note: {deep}\n"
@@ -650,6 +656,26 @@ def test_a_plan_refuses_a_value_that_contains_itself(repo):
     content = DEX_DEFS + "  store: &s {backend: filesystem, again: *s}\n"
     with pytest.raises(PlanError, match="contains itself through a YAML alias"):
         _plan(repo, _edit(DEFS, content))
+
+
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [
+        pytest.param("&a [*a]", "contains itself through a YAML alias", id="cycle"),
+        pytest.param(_doubled(22), "YAML aliases expand it past", id="doubled-aliases"),
+        pytest.param("[" * 150 + "]" * 150, "nests deeper than", id="deep"),
+    ],
+)
+def test_a_plan_refuses_a_list_in_a_pairs_key_past_the_bounds(repo, key, message):
+    content = DEX_DEFS + (
+        "  store:\n"
+        "    backend: filesystem\n"
+        "    deep: !!pairs\n"
+        f"      - ? {key}\n"
+        "        : x\n"
+    )
+    with pytest.raises(PlanError, match=message):
+        _within_a_second(lambda: _plan(repo, _edit(DEFS, content)))
 
 
 def test_a_plan_takes_a_defs_yaml_with_a_few_aliases(repo):

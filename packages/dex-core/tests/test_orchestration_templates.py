@@ -443,3 +443,38 @@ def test_load_documents_refuses_alias_free_nesting_past_the_depth_bound():
     [(document, problem)] = _quick(lambda: load_documents(text))
     assert problem == TemplateProblem("", "too_deep")
     assert document == {"a": None}
+
+
+def _doubled_flow(depth: int) -> str:
+    """A flow list that doubles at each of ``depth`` levels of YAML aliases."""
+
+    anchors = ["&l0 [x, x]"] + [
+        f"&l{i} [*l{i - 1}, *l{i - 1}]" for i in range(1, depth)
+    ]
+    return f"[{', '.join(anchors)}]"
+
+
+#: A list built as a mapping key, which only `!!pairs` and `!!omap` allow, and
+#: the problem that stops it.
+KEYS = [
+    pytest.param("&a [*a]", "alias_cycle", id="contains-itself"),
+    pytest.param(_doubled_flow(22), "too_large", id="doubled-aliases"),
+    pytest.param("[" * 150 + "]" * 150, "too_deep", id="deep-without-an-alias"),
+]
+
+
+@pytest.mark.parametrize("tag", ["!!pairs", "!!omap"])
+@pytest.mark.parametrize(("key", "code"), KEYS)
+def test_load_documents_checks_a_list_built_as_a_key(tag, key, code):
+    text = f"a: {tag}\n  - ? {key}\n    : x\n"
+    [(document, problem)] = _quick(lambda: load_documents(text))
+    assert problem == TemplateProblem("", code)
+    assert document == {"a": None}
+
+
+@pytest.mark.parametrize("tag", ["!!pairs", "!!omap"])
+def test_load_documents_builds_a_short_list_as_a_key(tag):
+    text = f"a: {tag}\n  - ? [b, c]\n    : x\n"
+    [(document, problem)] = load_documents(text)
+    assert problem is None
+    assert document == {"a": [(["b", "c"], "x")]}
