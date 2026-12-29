@@ -154,6 +154,39 @@ def test_the_canary_tries_the_next_python(supported):
     assert canary["jobs"]["python-next"]["env"]["NEXT_PYTHON"] == _next(supported)
 
 
+def test_canary_workflows_mirror_ci_sync_and_upgrade_sqlglotc():
+    upstream = yaml.safe_load(
+        (WORKFLOWS / "upstream-deps-canaries.yml").read_text(encoding="utf-8")
+    )
+    os_canaries = yaml.safe_load(
+        (WORKFLOWS / "os-canaries.yml").read_text(encoding="utf-8")
+    )
+    for job_name in ("sqlglot-canary", "duckdb-canary", "duckdb-1x"):
+        runs = [step.get("run", "") for step in upstream["jobs"][job_name]["steps"]]
+        assert any("uv sync --locked --extra all --extra dev" in r for r in runs), (
+            job_name
+        )
+    sqlglot_runs = [
+        step.get("run", "") for step in upstream["jobs"]["sqlglot-canary"]["steps"]
+    ]
+    assert any("uv pip install --upgrade sqlglot sqlglotc" in r for r in sqlglot_runs)
+    windows_runs = [
+        step.get("run", "") for step in os_canaries["jobs"]["windows"]["steps"]
+    ]
+    assert any("uv sync --locked --extra all --extra dev" in r for r in windows_runs)
+    next_steps = {
+        key: step
+        for step in upstream["jobs"]["python-next"]["steps"]
+        if (key := step.get("id") or step.get("name")) is not None
+    }
+    assert next_steps["install"]["continue-on-error"] is True
+    assert "steps.install.outcome == 'success'" in next_steps["Import the stack"]["if"]
+    assert (
+        "steps.install.outcome == 'success'"
+        in next_steps["Suite on the next Python"]["if"]
+    )
+
+
 def test_contributors_default_to_a_supported_python():
     # The range rather than one version, so a contributor's `.venv` on any
     # supported Python is kept and a new one lands on the newest supported.
