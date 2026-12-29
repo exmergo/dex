@@ -36,6 +36,27 @@ that reads sources must be populated before the build can succeed. Follow the
 
 </Accordion>
 
+<Accordion title="Stage a raw log">
+
+A loader that appends every version of every record needs a staging model that
+picks the right rows: the newest version of each key, without the keys that are
+gone. Declare the table as a raw log in its dbt source (its key, what orders its
+versions, and what a deletion looks like), then scaffold it:
+
+```bash
+dex transform plan "Stage orders" --scaffold orders
+```
+
+Dex writes the model the delete rule calls for, with the macros it reads the log
+through, and leaves mapping the payload to typed columns to you. Where the log marks
+deletions, a deleted key stays in the model with a flag, so filter on the flag to
+count records that exist. The
+[command reference](https://docs.exmergo.com/dex/reference/command-reference) names
+each recipe. A table with no
+such declaration gets a plain staging model that selects its columns.
+
+</Accordion>
+
 ## 2. Review the plan
 
 The agent submits the edits and declarations together:

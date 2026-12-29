@@ -149,6 +149,7 @@ _EXPORTS = {
     "UndeclaredPopulationChangeError": "errors",
     "Result": "results",
     "ScaffoldError": "transform.scaffold",
+    "RawLogRecipeError": "transform.raw_log_recipes",
     "ScheduleFileError": "orchestration_schedule",
     "ScaffoldPrerequisiteError": "transform.scaffold",
     "ScopeError": "connect",
@@ -305,6 +306,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .transform.package_repair import RepairRefusedError
     from .transform.plans import PlanError, PlanNotFoundError
     from .transform.portable import PlanDigestMismatchError, PlanDocumentError
+    from .transform.raw_log_recipes import RawLogRecipeError
     from .transform.scaffold import (
         ScaffoldError,
         ScaffoldPrerequisiteError,
@@ -410,6 +412,7 @@ __all__ = [
     "QueryNotAllowedError",
     "QueryRefusedError",
     "RawLogError",
+    "RawLogRecipeError",
     "Relationship",
     "RepairRefusedError",
     "RepoRootRequiredError",

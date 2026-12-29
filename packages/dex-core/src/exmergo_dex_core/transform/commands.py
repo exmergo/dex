@@ -495,13 +495,44 @@ def plan(
             # against. `_make_plan` below raises this same error with its own
             # message once it needs a project directory to store the plan.
             scaffold_project_dir = None
-        generated, scaffold_notes = _keep_one_entry(
-            scaffold_project_dir,
-            scaffold_mod.scaffold_edits(scaffold, engine.store, scaffold_project_dir),
+        scaffolded = scaffold_mod.scaffold(
+            scaffold, engine.store, scaffold_project_dir, authored=edits
         )
+        generated, scaffold_notes = _keep_one_entry(
+            scaffold_project_dir, scaffolded.edits
+        )
+        kept = {edit.path for edit in generated}
+        for path, instead in scaffolded.beside_entry.items():
+            if path in kept:
+                continue
+            generated.extend(instead)
+            if not any(edit.kind is EditKind.TEST_SQL for edit in instead):
+                scaffold_notes.append(
+                    f"no test of the payload was written for {Path(path).stem}: its "
+                    "YAML entry is in another file and the project has no test path. "
+                    "Add `dex_payload_parsed` to its parsed column, where it has one"
+                )
+        scaffold_notes = scaffold_notes + scaffolded.notes
+        staging_recipes = scaffolded.recipes or None
+        # What a recipe's model means follows from its log's declaration. One the
+        # caller declares keeps the caller's words.
+        stated = {
+            str(
+                entry.get("model")
+                if isinstance(entry, dict)
+                else getattr(entry, "model", "")
+            )
+            for entry in declarations or []
+        }
+        derived_declarations = [
+            entry for entry in scaffolded.declarations if entry["model"] not in stated
+        ]
+        if derived_declarations:
+            declarations = [*(declarations or []), *derived_declarations]
         edits = generated + edits
     else:
         scaffold_notes = []
+        staging_recipes = None
 
     # The orchestration project's files ride the same plan, but no dbt step
     # reads them, the toggle and the declarations included: a schedule is YAML
@@ -558,6 +589,7 @@ def plan(
                 intent=intent,
                 notes=["every edit matches the tree, so no plan was stored"],
                 warnings=unchanged_notes + scaffold_notes + declaration_notes,
+                staging_recipes=staging_recipes,
             ),
             schedule,
         )
@@ -748,6 +780,7 @@ def plan(
     )
     result.warnings.extend(unchanged_notes)
     result.warnings.extend(scaffold_notes)
+    result.staging_recipes = staging_recipes
     result.warnings.extend(declaration_notes)
     result.warnings.extend(parse_notes)
     result.warnings.extend(version_notes)
