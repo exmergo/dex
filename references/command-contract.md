@@ -128,8 +128,10 @@ dex procedure [--block] [--check <file>... [--against-latest]]
                                      data.copies, never echoing content; any copy that
                                      is not current is status error (reason request).
                                      --against-latest also reads the latest release's
-                                     version (PyPI) and procedure (GitHub), under
-                                     data.latest: a copy that matches this engine but
+                                     version (PyPI) and procedure (GitHub), and adds
+                                     data.latest (version and digest, never the text;
+                                     absent when no copy is current, since nothing is
+                                     looked up then): a copy that matches this engine but
                                      not that release is behind (both versions, both
                                      digests, upgrade), and one the lookup could not
                                      settle is unchecked with a reason_code; both are

@@ -42,7 +42,7 @@ TIMEOUT_SECONDS = 10.0
 MAX_RESPONSE_BYTES = 20_000_000
 
 # Why the latest procedure is not known.
-UNREACHABLE = "latest_unreachable"  # nothing answered: offline, a proxy, a timeout
+UNREACHABLE = "latest_unreachable"  # no connection: offline, a proxy, no CA bundle
 REFUSED = "latest_refused"  # an answer other than 200
 UNREADABLE = "latest_unreadable"  # an answer dex cannot read
 ENGINE_UNKNOWN = "engine_version_unknown"  # the running engine carries no version
@@ -78,11 +78,12 @@ def http_get(url: str) -> bytes:
     request = urllib.request.Request(  # noqa: S310  (both URLs are https constants)
         url, headers={"User-Agent": USER_AGENT}
     )
-    context = ssl.create_default_context(cafile=certifi.where())
-    opener = urllib.request.build_opener(
-        _NoRedirect(), urllib.request.HTTPSHandler(context=context)
-    )
     try:
+        # Inside the handler: a missing or damaged CA bundle raises an OSError.
+        context = ssl.create_default_context(cafile=certifi.where())
+        opener = urllib.request.build_opener(
+            _NoRedirect(), urllib.request.HTTPSHandler(context=context)
+        )
         with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
             body = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as error:
@@ -151,12 +152,13 @@ def is_older(running: str, latest: str) -> bool | None:
 
 
 def upgrade_hint() -> str:
-    """How this install is upgraded: the plugin, a uv tool, or a package."""
+    """How this install is upgraded: the skills, a uv tool, or a package."""
 
     if os.environ.get(ROUTE_VARIABLE) == "skill":
         return (
-            "update the Dex plugin, which pins the engine (in Claude Code, "
-            "`/plugin marketplace update exmergo`)"
+            "update the Dex skills, which pin the engine (`/plugin marketplace "
+            "update exmergo` for the Claude Code plugin, `npx skills add "
+            "exmergo/dex` for skills installed that way)"
         )
     if (Path(sys.prefix) / "uv-receipt.toml").is_file():
         return "run `uv tool upgrade exmergo-dex-core`"

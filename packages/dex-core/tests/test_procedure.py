@@ -279,6 +279,16 @@ def test_the_flag_needs_a_file_to_compare(bare_dir, capsys, monkeypatch):
     assert "--check" in envelope["errors"][0]
 
 
+@pytest.mark.parametrize("bundle", [None, "not a certificate"])
+def test_an_unusable_ca_bundle_leaves_the_copy_unchecked(tmp_path, monkeypatch, bundle):
+    path = tmp_path / "ca.pem"
+    if bundle is not None:
+        path.write_text(bundle, encoding="utf-8")
+    monkeypatch.setattr("certifi.where", lambda: str(path))
+    latest = latest_module.read_latest()
+    assert latest == latest_module.Latest(reason_code=latest_module.UNREACHABLE)
+
+
 def test_the_upgrade_hint_names_the_install_route(tmp_path, monkeypatch):
     monkeypatch.delenv(latest_module.ROUTE_VARIABLE, raising=False)
     monkeypatch.setattr(latest_module.sys, "prefix", str(tmp_path))
@@ -286,7 +296,8 @@ def test_the_upgrade_hint_names_the_install_route(tmp_path, monkeypatch):
     (tmp_path / "uv-receipt.toml").write_text("", encoding="utf-8")
     assert "uv tool upgrade exmergo-dex-core" in latest_module.upgrade_hint()
     monkeypatch.setenv(latest_module.ROUTE_VARIABLE, "skill")
-    assert "plugin" in latest_module.upgrade_hint()
+    assert "/plugin marketplace update exmergo" in latest_module.upgrade_hint()
+    assert "npx skills add exmergo/dex" in latest_module.upgrade_hint()
     assert "pip" not in latest_module.upgrade_hint()
 
 
