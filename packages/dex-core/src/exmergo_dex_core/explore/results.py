@@ -384,7 +384,7 @@ class MapResult(Result):
                     mode="json",
                     exclude={
                         name
-                        for name in ("declaration", "raw_log")
+                        for name in ("declaration", "raw_log", "schedule")
                         if getattr(o, name) is None
                     },
                 )

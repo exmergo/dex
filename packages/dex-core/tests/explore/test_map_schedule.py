@@ -1,0 +1,214 @@
+"""`explore map` carries when each object runs, from `dex_schedule.yml` (#1750)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from exmergo_dex_core.cli import main
+
+_SCHEDULE = """\
+version: 1
+entries:
+  - model: fct_orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: Europe/Rome
+    freshness:
+      kind: materialized_by
+      deadline_cron: "0 7 * * *"
+      lower_bound_delta: 2h
+    evidence: {kind: declaration, field: freshness.deadline, basis: capture}
+  - model: dim_customers
+    trigger: downstream
+    evidence: {kind: consumer}
+  - source: shop.payments
+    trigger: observation
+    probe: {rung: metadata, column: loaded_at}
+    evidence: {kind: declaration, field: loaded_at_field}
+  - model: gone_model
+    trigger: none
+"""
+
+_ORDERS = {
+    "trigger": "on_cron",
+    "cron": "0 5 * * *",
+    "tz": "Europe/Rome",
+    "freshness": "materialized_by",
+    "evidence": {
+        "kind": "declaration",
+        "field": "freshness.deadline",
+        "basis": "capture",
+    },
+}
+
+
+def _model(name: str, table: str, **extra: object) -> tuple[str, dict]:
+    version = extra.get("version")
+    unique_id = f"model.shop.{name}" + (f".v{version}" if version else "")
+    return unique_id, {
+        "resource_type": "model",
+        "unique_id": unique_id,
+        "name": name,
+        "package_name": "shop",
+        "relation_name": f'"wh"."main"."{table}"',
+        "original_file_path": f"models/{name}.sql",
+        "path": f"{name}.sql",
+        "config": {"materialized": "table"},
+        "columns": {},
+        "depends_on": {"nodes": []},
+        **extra,
+    }
+
+
+def _manifest() -> dict:
+    versions = [
+        _model("dim_customers", f"dim_customers_v{v}", version=v, latest_version=2)
+        for v in (1, 2)
+    ]
+    return {
+        "metadata": {"project_name": "shop", "adapter_type": "duckdb"},
+        "nodes": dict([_model("fct_orders", "fct_orders"), *versions]),
+        "sources": {
+            "source.shop.shop.payments": {
+                "resource_type": "source",
+                "unique_id": "source.shop.shop.payments",
+                "source_name": "shop",
+                "name": "payments",
+                "package_name": "shop",
+                "relation_name": '"wh"."main"."payments"',
+                "original_file_path": "models/sources.yml",
+                "columns": {},
+                "config": {},
+            }
+        },
+    }
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    duckdb = pytest.importorskip("duckdb")
+    conn = duckdb.connect(str(tmp_path / "wh.duckdb"))
+    for table in (
+        "fct_orders",
+        "dim_customers_v1",
+        "dim_customers_v2",
+        "payments",
+        "by_hand",
+    ):
+        conn.execute(f"CREATE TABLE {table} AS SELECT range AS id FROM range(5)")  # noqa: S608
+    conn.close()
+    root = tmp_path / "repo"
+    (root / "models").mkdir(parents=True)
+    (root / "models" / "fct_orders.sql").write_text("select 1 as id\n", "utf-8")
+    (root / "dbt_project.yml").write_text(
+        'name: shop\nversion: "1.0.0"\nmodel-paths: ["models"]\n', encoding="utf-8"
+    )
+    (root / "target").mkdir()
+    (root / "target" / "manifest.json").write_text(json.dumps(_manifest()), "utf-8")
+    (root / ".dex").mkdir()
+    (root / ".dex" / "config.yml").write_text(
+        "orchestration:\n  vendor: dagster\n  path: orchestration\n", encoding="utf-8"
+    )
+    (root / "orchestration").mkdir()
+    (root / "orchestration" / "dex_schedule.yml").write_text(_SCHEDULE, "utf-8")
+    return root
+
+
+def _map(repo: Path, capsys, *extra: str) -> dict:
+    db = repo.parent / "wh.duckdb"
+    argv = ["explore", "map", "--path", str(db), "--repo-root", str(repo), *extra]
+    assert main(argv) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok", payload
+    return payload
+
+
+def _schedules(payload: dict) -> dict[str, dict]:
+    return {
+        o["identifier"].rpartition(".")[2]: o["schedule"]
+        for o in payload["data"]["objects"]
+        if "schedule" in o
+    }
+
+
+def test_each_object_carries_its_entry(repo, capsys):
+    payload = _map(repo, capsys, "--use-project")
+    assert _schedules(payload) == {
+        "fct_orders": _ORDERS,
+        # A bare name is the version an unversioned ref() reads.
+        "dim_customers_v2": {
+            "trigger": "downstream",
+            "evidence": {"kind": "consumer"},
+        },
+        "payments": {
+            "trigger": "observation",
+            "probe": "metadata",
+            "evidence": {"kind": "declaration", "field": "loaded_at_field"},
+        },
+    }
+
+
+def test_the_schedule_adds_nothing_else(repo, capsys):
+    with_schedule = _map(repo, capsys, "--use-project")
+    (repo / "orchestration" / "dex_schedule.yml").unlink()
+    without = _map(repo, capsys, "--use-project")
+    assert _schedules(without) == {}
+    for shown in with_schedule["data"]["objects"]:
+        shown.pop("schedule", None)
+    assert with_schedule["data"]["objects"] == without["data"]["objects"]
+    assert with_schedule.get("warnings") == without.get("warnings")
+
+
+@pytest.mark.parametrize("off", ["project", "orchestration"])
+def test_no_schedule_unless_both_are_read(repo, capsys, off):
+    if off == "orchestration":
+        (repo / ".dex" / "config.yml").write_text("{}\n", encoding="utf-8")
+    payload = _map(repo, capsys, *(["--use-project"] if off != "project" else []))
+    assert payload["data"]["objects"]
+    assert _schedules(payload) == {}
+
+
+def test_the_block_is_enough_without_a_vendor(repo, capsys):
+    # As the demo writes it: the vendor decides what a plan derives.
+    (repo / ".dex" / "config.yml").write_text(
+        "orchestration:\n  path: orchestration\n", encoding="utf-8"
+    )
+    assert _schedules(_map(repo, capsys, "--use-project"))["fct_orders"] == _ORDERS
+
+
+def test_a_malformed_file_is_a_warning_that_names_it(repo, capsys):
+    (repo / "orchestration" / "dex_schedule.yml").write_text(
+        "version: 1\nentries:\n  - model: fct_orders\n    trigger: sometimes\n", "utf-8"
+    )
+    payload = _map(repo, capsys, "--use-project")
+    assert len(payload["data"]["objects"]) == 5
+    assert _schedules(payload) == {}
+    [warning] = [w for w in payload["warnings"] if "dex_schedule.yml" in w]
+    assert warning.startswith("orchestration/dex_schedule.yml could not be read")
+
+
+def test_an_edit_shows_at_once_and_is_never_cached(repo, capsys):
+    _map(repo, capsys, "--use-project")
+    path = repo / "orchestration" / "dex_schedule.yml"
+    path.write_text(_SCHEDULE.replace("0 5 * * *", "0 6 * * *"), encoding="utf-8")
+    payload = _map(repo, capsys, "--use-project")
+    assert _schedules(payload)["fct_orders"]["cron"] == "0 6 * * *"
+    cached = list((repo / ".dex").rglob("*.json"))
+    assert cached
+    assert not any("on_cron" in p.read_text(encoding="utf-8") for p in cached)
+
+
+def test_without_a_manifest_a_name_the_project_builds_stands_in(repo, capsys):
+    (repo / "target" / "manifest.json").unlink()
+    assert _schedules(_map(repo, capsys, "--use-project")) == {"fct_orders": _ORDERS}
+
+
+def test_dagster_is_not_imported(repo, capsys, monkeypatch):
+    for name in [n for n in sys.modules if n.partition(".")[0] == "dagster"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "dagster", None)
+    assert _schedules(_map(repo, capsys, "--use-project"))

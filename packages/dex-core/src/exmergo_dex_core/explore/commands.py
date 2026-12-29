@@ -141,6 +141,7 @@ from .results import (
     RelationshipsResult,
     ShapeResult,
 )
+from .schedule import object_schedules
 from .summary import (
     MAX_DECLARED_COLUMNS,
     ExcludedObjects,
@@ -3506,7 +3507,15 @@ def map(
             displayed.datasets, values_free=values_free
         )
         notes.extend(raw_log_notes)
-    view = summarize_map(displayed, detail=detail, excluded=left_out)
+    # The schedule file is the repository's too, so it is read here for the same
+    # reason and reaches the payload only (#1750).
+    schedules, schedule_warnings = object_schedules(
+        engine, defs, [d.identifier for d in displayed.datasets]
+    )
+    warnings.extend(schedule_warnings)
+    view = summarize_map(
+        displayed, detail=detail, excluded=left_out, schedules=schedules
+    )
     notes.extend(view.notes)
     if elementary:
         notes.append(elementary_mod.note(elementary, command="explore map"))

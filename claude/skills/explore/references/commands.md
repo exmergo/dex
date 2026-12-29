@@ -158,6 +158,12 @@ column named `window`, which DuckDB reserves and dbt must quote).
   read the newest version of each record, and never join to the log as it is. On a
   billed connector with everything cached, the load is `not_confirmed` and its price is
   under `data.offer`.
+- With `--use-project` and an `orchestration:` block, `explore map` shows when an object
+  runs: `schedule`, read from the orchestration project's `dex_schedule.yml` without
+  Dagster. It holds what the entry states: `trigger`, `cron`, `tz`, `freshness`
+  (`materialized_by` or `materialized_within`), `evidence`, and an observed source's `probe`
+  rung. An object with no entry has no `schedule`. A file that does not load is a warning
+  naming it, and the rest of the map is unchanged.
 - `--target dev` also reads the dev namespace for this one command, as
   `maintain verify --target dev` does. Use it when a model's only build is the
   dev one and the source allowlist does not reach the namespace dbt writes into:
