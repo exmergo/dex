@@ -481,7 +481,8 @@ fetches the engine's dependencies from PyPI or your configured index.
    runs, `transform graph-check` compares the two edge for edge.
 3. **Author and plan.** Write the content into an edits file and run
    `transform plan "<intent>" --edits-file <path|->`
-   (`--scaffold <table>` drafts a staging model from the `.dex/` cache). The
+   (`--scaffold <table>` drafts a staging model from the `.dex/` cache, and for a
+   source declared a raw log the one its delete rule calls for). The
    payload shape and each `kind`'s rules are in
    `${CLAUDE_SKILL_DIR}/references/edit-kinds.md`. Add a `declarations` entry
    for every model you create or change, beside `edits` in the same payload (shape

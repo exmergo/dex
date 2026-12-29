@@ -275,10 +275,44 @@ complete composite, never one column at a time. Aggregates only.
   `cardinality` or Cube's `relationship`, does not hold: the side it says is
   unique is not).
 - A join that declares no cardinality is named in `warnings` as unchecked.
+- No measured key of a source declared a raw log is held to uniqueness: a record's
+  columns are unique one load deep and repeat after the next.
 - A key or join whose table nothing counted (no free row count, and a scan
   that does not count, as on Databricks) is named in `warnings` as not
   verified, never passed. Where the scan counts (Postgres, Trino), the check
   runs without a free count.
+
+## `maintain shape [<objects>]`: shape drift of a JSON column
+
+A table of JSON text keeps its columns when the source changes, so the schema axis sees
+nothing and the staging model returns NULL. This axis compares paths, types and presence
+with the shape the snapshot pinned.
+
+- **Only a declared column is watched**: `meta.dex.payload` on the column of a source
+  table or a model, or the `payload` a raw log names. How to state it:
+  [declarations](../../transform/references/declarations.md#a-json-column-whose-shape-is-watched).
+- **Read `data.shape_coverage` before saying nothing moved.** `not_pinned` means no shape
+  was ever pinned, and `unchecked` carries why: neither is unchanged. `maintain snapshot`
+  pins a shape, and on a billed connector only once its scan is confirmed.
+- Findings: `payload_path_added` (`low`), `payload_path_dropped` (`high`),
+  `payload_path_retyped` (`high`, `medium` where a type only went away, `low` where a
+  path that had only held `null` got its first value) and
+  `payload_path_presence_fell` (`medium`). Each is at the outermost path that explains
+  it, with the paths that came or went with it in `data.paths_below`.
+- `data.basis: added_rows` judges the rows added since the baseline, while old rows still
+  hold the path. On `payload_path_dropped` none of them hold it: relay that the source
+  seems to have stopped sending it. On `payload_path_presence_fell` some do: relay that it
+  arrives less often. The counts suggest either and prove neither (`exact: false`).
+- Map keys are never compared. An object listed under `became_maps` crossed the cap on
+  keys: its fields are no longer compared one by one. If they are field names, declare a
+  higher `map_keys` and pin again.
+- Accept one path with `maintain snapshot --finding <finding_id>`: it scans nothing and
+  leaves the column's other findings outstanding.
+- `reconcile` answers with an advisory (`payload_path_undecided`) and no edit: find what
+  reads the path with `transform references`, and plan the staging change.
+- It runs on every connector, with the limits of `explore shape`: a text column on
+  Postgres before 16 is `engine_version_unsupported`, and a declared `depth` past 8 on
+  Redshift is `depth_unsupported`. Declare a smaller depth and pin again.
 
 ## `maintain semantic [<objects>]`: definition drift
 
@@ -633,6 +667,24 @@ Needs no baseline. The classes of finding:
   format declares none (in scope), declares nothing readable, or the warehouse
   is unreachable.
 
+- **Raw logs**: each source table declared an append-only log (how to declare one:
+  [declarations.md](../../transform/references/declarations.md#a-source-table-that-is-an-append-only-raw-log))
+  gets one record under `data.declared_logs`, with two halves:
+  - `raw_log`: the columns it names exist, on the log and on the relation that records
+    its loads (`raw_log_column_missing`), and no row lacks the record key
+    (`raw_log_key_null`). `null_keys.evidence` is `not_null_constraint` where the
+    warehouse rules it out for free, else `counted`.
+  - `load_freshness`, where it declares `freshness.max_lag`: `raw_log_load_stale` when
+    the latest complete load started longer ago, by the warehouse's clock
+    (`data.reason: older_than_limit`), or there is none (`no_complete_load`). A recent
+    load that failed or was incomplete does not count. A quiet log with a recent load is
+    fresh, however old its newest row is.
+
+  All three are high, and `impacted_models` names the models that read the log. The fix
+  for a stale one is upstream, in the loader: no model edit loads data. `unchecked`
+  carries a `reason_code` and is never fresh. `maintain verify <source>.<table>` checks
+  one log.
+
 - **Orchestration contract**: where `orchestration.vendor` is set,
   whether the project runs when it says, read from the repository alone (the
   schedule file, the project's graph and its declarations; no warehouse, no
@@ -728,6 +780,16 @@ it refreshes stale and missing mutation scores, and that runs dbt (see below).
 A generic test is named by the test it applies (`not_null`,
 `dbt_utils.unique_combination_of_columns`) and its column, never by its node
 name: dbt names an `accepted_values` test after the values it accepts.
+
+Every test entry carries a `test_id`, which says which test it is: a digest of
+the resource's label, the test as the YAML names it, its column and its
+definition. It stays the same across runs, checkouts and a moved YAML file,
+changes when an argument, the column or a `where` changes but not a
+description, and holds no value. `dbt_tests.test_id(manifest, test)` returns it
+for a test node, so an entry joins to its definition in the manifest; a test
+listed on several resources (a singular test reading more than one, a unit test
+covering more than one model) needs `resource_id=` to say which entry. A
+source's `freshness` entry carries one on the same rule.
 
 Lists are capped (25 resources per section with untested ones first, 12 tests
 and 12 column names per resource, 10 downstream names, 25 excluded resources),
@@ -853,7 +915,8 @@ one coverage number.
   names no fact the declaration states (a stale render, or a test of a model or
   column renamed since, which keeps its claim) is listed apart under
   `data.declarations.stale_claims`, and still counts where its kind and column
-  match. Where the declared fact changed, remove the test and declare the fact
+  match. A test reaching an Elementary history test checks no declared fact,
+  whatever its name or claim (any stale claim on it is still listed). Where the declared fact changed, remove the test and declare the fact
   again to render it with a current claim. A test of a renamed model or
   column keeps its claim on purpose, so its history stays with it: leave it as
   it is.
@@ -1111,6 +1174,8 @@ that no metric downstream reads the column.
 | `verify` row counts | free object metadata, except a view, which keeps no count: those are batched into one aggregate-only statement, priced, and returned in `data.offer` |
 | `coverage` | free everywhere: a `dbt parse` of a copy, no connection |
 | `coverage --mutate` | one `transform test --mutate` per stale or missing model, priced and confirmed once for the batch on a metered connector; free on DuckDB |
+| `shape` | one read of each declared JSON column, and one more per nested level of maps the baseline does not know; its own confirm handshake, and one offer with the other scans on `check`. On `snapshot` it is offered and never waited on |
+| `verify` raw logs | columns free; one aggregate over the key where no constraint proves it, and one over the loads relation for all the logs that share it, never the log; priced into the same single `data.offer` |
 | `verify` declared facts | one aggregate statement per declared relation, plus one window probe per relation with an `additive` column; priced into the same single `data.offer` |
 
 On DuckDB there is no gate, so `verify` measures every count and its findings
