@@ -29,9 +29,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 from collections import Counter
 from collections.abc import Collection, Mapping
-from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -66,7 +66,9 @@ from . import foreign_keys as fk_mod
 from . import metric_limits as limits_mod
 from . import package_relations as package_mod
 from . import provenance as provenance_mod
+from . import raw_logs as raw_logs_mod
 from . import selection as selection_mod
+from . import shape_drift as shape_mod
 from . import snapshot as snapshot_mod
 from . import stale_profiles as stale_mod
 from . import verify as verify_mod
@@ -726,6 +728,7 @@ def snapshot(
     profile_check: stale_mod.ProfileCheck | None = None
     warehouse_pinned_at: str | None = None
     advanced: dict[str, str] = {}
+    shapes: _PinnedShapes | None = None
 
     if project_only:
         previous = _require_baseline(store)
@@ -739,6 +742,8 @@ def snapshot(
         cache_updated_at = previous.cache_updated_at
         warehouse_pinned_at = previous.warehouse_time()
         advanced = dict(previous.advanced)
+        if warehouse.shapes:
+            shapes = _PinnedShapes.carried(warehouse.shapes)
         warnings.append(
             "warehouse baseline was carried forward without re-measuring it; no "
             "warehouse connection was opened and zero warehouse bytes were billed"
@@ -784,6 +789,11 @@ def snapshot(
                     "(schema and volume axes); run `explore map` and re-snapshot "
                     "to give the grain and cardinality axes a baseline"
                 )
+
+        shapes = _pin_shapes(engine, store, connector, values_free)
+        if shapes is not None:
+            warehouse.shapes = shapes.shapes
+            warnings.extend(shapes.warnings)
 
     before = provenance_mod.read_revision(engine)
     transform_layer, semantic_layer, no_project = _read_layers(engine)
@@ -833,13 +843,207 @@ def snapshot(
     )
     locator = store.save_snapshot(snap)
 
-    return _snapshot_result(
+    result = _snapshot_result(
         snap,
         locator,
         warnings=warnings,
         mode=mode,
         carried_forward=project_only,
         profile_check=profile_check,
+    )
+    return shapes.stamp(result) if shapes is not None else result
+
+
+@dataclasses.dataclass
+class _PinnedShapes:
+    """The shapes a snapshot holds (#2111), what became of each declared column, and
+    the scan on offer where it was not confirmed."""
+
+    shapes: list[shape_mod.PayloadShape] = dataclasses.field(default_factory=list)
+    records: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    warnings: list[str] = dataclasses.field(default_factory=list)
+    offer: ConfirmationRequest | None = None
+    #: The columns read just now, as (relation, column).
+    read: set[tuple[str, str]] = dataclasses.field(default_factory=set)
+    adapter: Any = None
+
+    @classmethod
+    def carried(cls, shapes: list[shape_mod.PayloadShape]) -> _PinnedShapes:
+        """Every pinned shape as it was, on a snapshot that looks at none."""
+
+        return cls(
+            shapes=list(shapes),
+            records=[
+                {
+                    "relation": shape.relation,
+                    "column": shape.column,
+                    "status": "carried_forward",
+                    "pinned_at": shape.measured_at,
+                }
+                for shape in shapes
+            ],
+        )
+
+    def stamp(self, result: SnapshotResult) -> SnapshotResult:
+        result.shape_coverage = self.records
+        result.pending_offer = self.offer
+        if self.adapter is not None:
+            return command_args.stamp_spend(result, self.adapter)
+        return result
+
+
+def _payload_columns(
+    engine: DexEngine, project: ExploreProject | None = None
+) -> list[Any]:
+    """The JSON columns the project declares as payloads (#2111), or none."""
+
+    if project is None:
+        project, _reason = _read_project(engine)
+    return list(project.definitions().payload_columns) if project is not None else []
+
+
+def _pin_shapes(
+    engine: DexEngine,
+    store: MaintainStore,
+    connector: str | None,
+    values_free: bool,
+) -> _PinnedShapes | None:
+    """The shape of every declared JSON column, for a whole snapshot (#2111).
+
+    ``None`` where none is declared and none was pinned, and then nothing is opened.
+    The rest of a snapshot is free, so on a billed connector an unconfirmed one never
+    waits on this: a shape already pinned is carried forward as it was, one never
+    pinned says so, and the scan is offered.
+    """
+
+    try:
+        previous = store.load_snapshot()
+    except ValueError:
+        previous = None  # it is being replaced, whatever it held
+    earlier = (
+        previous.warehouse.shapes
+        if previous is not None and previous.connector in (None, connector)
+        else []
+    )
+    project, _reason = _read_project(engine)
+    if project is None or not project.definitions().present:
+        # Whether a column is still declared is not known, so none is dropped.
+        return _PinnedShapes.carried(earlier) if earlier else None
+    declared = _payload_columns(engine, project)
+    if not declared:
+        return None
+    reads = shape_mod.ShapeReads(
+        declared, earlier, pinning=True, values_free=values_free
+    )
+    if stale_mod.metadata_read_billed(engine, connector):
+        if not engine.confirmed:
+            # Not even the price can be had for free, so there is no offer to make.
+            reads.unreachable(
+                "reading the catalog bills on this connector, so the scan was not "
+                "priced; a snapshot run with --confirm and a --budget reads it",
+                shape_mod.METADATA_BILLED,
+            )
+            return _collected(reads, None, None)
+        _admit_catalog_read(engine, connector)
+    try:
+        adapter = engine._adapter("maintain snapshot")
+    except Exception:  # no connection carries the shapes forward
+        reads.unreachable("no connection could be opened")
+        return _collected(reads, None, None)
+    reads.prepare(adapter, adapter_identifiers(adapter))
+    return _collected(reads, _read_or_offer(engine, reads, adapter), adapter)
+
+
+def _admit_catalog_read(engine: DexEngine, connector: str | None) -> None:
+    """Refuse a catalog read the budget does not cover, before a connection is opened:
+    opening one is already billed here, and no gate exists until it is."""
+
+    from .. import connect
+    from ..adapters.redshift import RedshiftAdapter
+
+    gate = connect.new_cost_gate(
+        str(connector),
+        engine.config,
+        engine.store,
+        budget=engine.budget,
+        confirmed=engine.confirmed,
+        command="maintain snapshot",
+    )
+    try:
+        gate.preflight_command(RedshiftAdapter.metadata_probe_estimate(serverless=True))
+    finally:
+        # The connection's own gate books what the command really spends.
+        gate.settle()
+
+
+def _read_or_offer(
+    engine: DexEngine,
+    reads: shape_mod.ShapeReads,
+    adapter: Any,
+    named: Collection[str] = (),
+) -> ConfirmationRequest | None:
+    """Read the shapes a snapshot pins where that is free or confirmed, else price it
+    and leave them. A ceiling the scan does not fit never refuses the snapshot, unless
+    the scan was confirmed."""
+
+    from ..guards.cost_guard import CostGuardError
+
+    if not reads.jobs:
+        return None
+    estimate, per_table = reads.cost()
+    try:
+        offer = command_args.confirmation_request(
+            # What to run again: over a selection, only its relations.
+            "maintain snapshot" + "".join(f" --relation {n}" for n in sorted(named)),
+            adapter,
+            estimate,
+            per_table=per_table,
+            axes=[shape_mod.AXIS],
+            notes=[
+                "the rest of the baseline is written; the estimate buys the shape of "
+                "the declared JSON column(s) on top of it"
+            ],
+        )
+    except CostGuardError as exc:
+        if engine.confirmed:
+            raise
+        reads.decline(shape_mod.OVER_CEILING, str(exc))
+        return None
+    if offer is not None:
+        reads.decline(
+            shape_mod.NOT_CONFIRMED,
+            "reading it scans the column, and the scan was not confirmed",
+        )
+        return offer
+    reads.run("maintain snapshot")
+    return None
+
+
+def _collected(
+    reads: shape_mod.ShapeReads, offer: ConfirmationRequest | None, adapter: Any
+) -> _PinnedShapes:
+    shapes: list[shape_mod.PayloadShape] = []
+    for watched in reads.columns:
+        earlier = reads.baseline(watched)
+        fresh = reads.read.get(watched.key)
+        if fresh is not None:
+            comparable = earlier is not None and earlier.limits == fresh.limits
+            shapes.append(
+                shape_mod.repinned(
+                    earlier if comparable else None,
+                    fresh,
+                    append_only=watched.declared.append_only,
+                )
+            )
+        elif earlier is not None:
+            shapes.append(earlier)
+    return _PinnedShapes(
+        shapes=shapes,
+        records=reads.records,
+        warnings=reads.say(),
+        offer=offer,
+        read=set(reads.read),
+        adapter=adapter,
     )
 
 
@@ -966,7 +1170,7 @@ def _advance(
     if wanted_relations is not None:
         named = _resolve_scope(wanted_relations, live, previous) or set()
         parts.relations |= named
-    named_relations = advance_mod.Parts(relations=named)
+    named_relations = advance_mod.Parts(relations=named, whole=True)
 
     transform, semantic, no_project = _read_layers(engine)
     orchestration = (
@@ -977,7 +1181,7 @@ def _advance(
     unread = [
         what
         for what, wanted, layer in (
-            ("the dbt project", parts.models, transform),
+            ("the dbt project", parts.models | parts.sources, transform),
             ("the semantic layer", parts.definitions, semantic),
             ("the orchestration project", parts.files, orchestration),
         )
@@ -1019,6 +1223,18 @@ def _advance(
         now=now,
         reported=reported,
     )
+    shapes, accepted_paths = _advanced_shapes(
+        engine,
+        previous,
+        report,
+        parts,
+        named,
+        [d.identifier for d in live],
+        adapter,
+        values_free,
+    )
+    if shapes is not None:
+        snap.warehouse.shapes = shapes.shapes
     if values_free:
         snap = snap.without_values()
 
@@ -1036,6 +1252,9 @@ def _advance(
             before_snap, snap, parts.relations, semantic, reported
         )
     )
+    accepted.update(
+        {f.finding_id: f for f in reported if f.finding_id in accepted_paths}
+    )
     # A reported finding the warehouse or the project no longer shows is answered
     # too: it was undone since the check.
     standing = {f.finding_id for f in after}
@@ -1046,6 +1265,7 @@ def _advance(
             part is not None
             and (part[0] != "definition" or comparable)
             and finding.code not in advance_mod._SCANNED_CODES
+            and finding.code not in shape_mod.CODES
             and finding.finding_id not in standing
         ):
             accepted.setdefault(finding.finding_id, finding)
@@ -1095,6 +1315,8 @@ def _advance(
             "advance it again from a connection that lists it"
         )
     warnings.extend(remedies)
+    if shapes is not None:
+        warnings.extend(shapes.warnings)
     kept: int | None = None
     locator = store.save_snapshot(snap)
     if report is not None:
@@ -1108,7 +1330,7 @@ def _advance(
             "there was no drift report measured against the earlier baseline, so what "
             "is still outstanding is not known; run `maintain check`"
         )
-    return _snapshot_result(
+    result = _snapshot_result(
         snap,
         locator,
         warnings=warnings,
@@ -1122,6 +1344,76 @@ def _advance(
             findings_kept=kept,
         ),
     )
+    return shapes.stamp(result) if shapes is not None and shapes.records else result
+
+
+def _advanced_shapes(
+    engine: DexEngine,
+    previous: snapshot_mod.Snapshot,
+    report: drift_mod.DriftReport | None,
+    parts: advance_mod.Parts,
+    named: set[str],
+    live: list[str],
+    adapter: Any,
+    values_free: bool,
+) -> tuple[_PinnedShapes | None, set[str]]:
+    """The baseline's shapes once a selection advanced (#2111), and the ids of the
+    findings that accepts.
+
+    A selected finding's path is pinned from the reading it was reported on, so
+    accepting it scans nothing and pins what was shown. A named relation's columns are
+    read again, where that is free or confirmed.
+    """
+
+    earlier = previous.warehouse.shapes
+    declared = _payload_columns(engine) if parts.paths or named else []
+    if not parts.paths and not (named and (declared or earlier)):
+        return None, set()
+    logs = set(shape_mod.iter_append_only(declared, live))
+    out = _PinnedShapes()
+    held: dict[tuple[str, str], shape_mod.PayloadShape] = {s.key: s for s in earlier}
+    accepted: set[str] = set()
+    reported = report.shapes if report is not None else []
+    for key in sorted({(relation, column) for relation, column, _path in parts.paths}):
+        pinned = held.get(key)
+        current = shape_mod.held(reported, *key)
+        if pinned is None or current is None:
+            continue
+        append_only = (key[0], key[1].lower()) in logs
+        paths = {p for relation, column, p in parts.paths if (relation, column) == key}
+        held[key] = shape_mod.accept(pinned, current, paths, append_only=append_only)
+        before, after = (
+            {
+                f.finding_id
+                for f in shape_mod.findings(
+                    shape_mod.compare(shape, current, append_only=append_only),
+                    current,
+                    sampled=False,
+                )
+            }
+            for shape in (pinned, held[key])
+        )
+        accepted |= before - after
+    gone = {key for key in held if key[0] in named and key[0] not in live}
+    for key in gone:
+        del held[key]
+    if named and declared:
+        reads = shape_mod.ShapeReads(
+            declared, list(held.values()), pinning=True, values_free=values_free
+        )
+        reads.prepare(adapter, live, named)
+        offer = _read_or_offer(engine, reads, adapter, named)
+        out = _collected(reads, offer, adapter)
+        held |= {shape.key: shape for shape in out.shapes}
+    answered = out.read | gone
+    accepted |= {
+        f.finding_id
+        for axis in (report.axes.values() if report is not None else ())
+        for f in axis.findings
+        if f.code in shape_mod.CODES and (f.identifier, f.column) in answered
+    }
+    out.shapes = [held[key] for key in sorted(held)]
+    return out, accepted
 
 
 def _advanced_snapshot(
@@ -1172,6 +1464,7 @@ def _advanced_snapshot(
             ),
             transform,
             parts.models,
+            parts.sources,
         ),
         "semantic_layer": advance_mod.advance_definitions(
             previous.semantic_layer, semantic, parts.definitions
@@ -1246,13 +1539,22 @@ def _still_reported_warnings(
         return name_list([f"{e.finding_id} ({e.code})" for e in entries])
 
     said: list[str] = []
-    if held := by_reason.get("evidence_not_refreshed"):
-        relations = sorted(
-            {i for e in held if (i := findings[e.finding_id].identifier) is not None}
-        )
-        joins = any(e.code == DriftCode.JOIN_ORPHANS_INCREASED for e in held)
+    if paths := [e for e in still if e.code in shape_mod.CODES]:
         said.append(
-            f"{listed(held)} would still be reported: the profile to pin was measured "
+            f"{listed(paths)} would still be reported: the column was not read again. "
+            "Confirm the scan on offer, or accept each path with `--finding`"
+        )
+    if stale := [
+        e
+        for e in by_reason.get("evidence_not_refreshed", ())
+        if e.code not in shape_mod.CODES
+    ]:
+        relations = sorted(
+            {i for e in stale if (i := findings[e.finding_id].identifier) is not None}
+        )
+        joins = any(e.code == DriftCode.JOIN_ORPHANS_INCREASED for e in stale)
+        said.append(
+            f"{listed(stale)} would still be reported: the profile to pin was measured "
             f"before the change. Run `explore profile {' '.join(relations)} --refresh`"
             + (" and `explore relationships --verify`" if joins else "")
             + ", then advance again"
@@ -1290,6 +1592,7 @@ def _advanced_parts(
         for d in (getattr(semantic, attribute) if semantic is not None else ())
     }
     files = set(orchestration.definitions) if orchestration is not None else set()
+    sources = set(transform.source_declarations or ()) if transform else set()
 
     def part(kind: Any, name: str, held: bool, at: str) -> advance_mod.AdvancedPart:
         return advance_mod.AdvancedPart(
@@ -1310,6 +1613,17 @@ def _advanced_parts(
         *(
             part("orchestration_definition", n, n in files, at)
             for n in sorted(parts.files)
+        ),
+        *(part("source", n, n in sources, at) for n in sorted(parts.sources)),
+        *(
+            part(
+                "payload_path",
+                f"{relation}.{column} {path}",
+                path in shape.paths,
+                shape.accepted.get(path, shape.measured_at),
+            )
+            for relation, column, path in sorted(parts.paths)
+            if (shape := shape_mod.held(snap.warehouse.shapes, relation, column))
         ),
     ]
 
@@ -1630,16 +1944,132 @@ def cmd_grain(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     )
 
 
+def shape_drift(
+    engine: DexEngine,
+    objects: list[str] | None = None,
+    *,
+    result_mode: ResultMode | None = None,
+) -> DriftResult:
+    """What moved in the shape of each watched JSON column since the baseline (#2111).
+
+    A column is watched where the project declares it as a payload, and compared where
+    a snapshot pinned its shape: ``shape_coverage`` says which was, and why another was
+    not. The read scans the column, so on a billed connector it goes through the
+    confirm handshake.
+    """
+
+    mode = engine.resolve_result_mode(result_mode)
+    values_free = mode is ResultMode.VALUES_FREE
+    store = _maintain_store(engine)
+    snap, baseline_values, warnings = _baseline_in(store, values_free)
+    project, no_project = _read_project(engine)
+    declared = _payload_columns(engine, project)
+
+    adapter = engine._adapter("maintain shape")
+    cost = command_args.preflight_cost(adapter)
+    scope_names = list(objects or [])
+    listed = adapter.list_objects()
+    reads = shape_mod.ShapeReads(
+        declared, snap.warehouse.shapes, pinning=False, values_free=values_free
+    )
+    reads.prepare(
+        adapter,
+        [meta.identifier for meta in listed],
+        _resolve_scope(scope_names, listed, snap),
+    )
+    if reads.jobs:
+        estimate, per_table = reads.cost()
+        try:
+            command_args.billed_handshake(
+                "maintain shape", adapter, estimate, per_table=per_table
+            )
+        except ConfirmationRequiredError as exc:
+            # A column that was never pinned is said here too: confirming buys nothing
+            # for it.
+            if exc.request is not None:
+                reads.decline(shape_mod.NOT_CONFIRMED, "the scan was not confirmed")
+                exc.request.data["shape_coverage"] = reads.records
+            raise
+        reads.run("maintain shape")
+    by_axis = _record_shapes(store, snap, adapter.name, reads, scope_names)
+    if no_project is not None:
+        warnings.append(
+            "no project could be read, so no JSON column is known to be watched"
+            f": {_DETAIL_WITHHELD if values_free else no_project}"
+        )
+    result = _drift_result(
+        engine,
+        by_axis,
+        snap,
+        store,
+        warnings=warnings
+        + reads.say()
+        + _baseline_warnings(store, snap, engine.config.profile_freshness_hours),
+    )
+    if not declared and no_project is None:
+        result.notes.append(
+            "no column is declared as a JSON payload, so there was nothing to compare: "
+            "state `meta.dex.payload: true` on the column of a source table or a model"
+        )
+    result.cost = cost
+    result.shape_coverage = reads.records
+    result.baseline_values = baseline_values
+    result.result_mode = mode
+    return command_args.stamp_spend(result, adapter)
+
+
+def _shape_findings(
+    reads: shape_mod.ShapeReads, snap: snapshot_mod.Snapshot
+) -> list[drift_mod.DriftFinding]:
+    """The findings, each traced to the models that read its relation. They hold
+    paths, type names and counts, so values-free mode returns them as they are."""
+
+    found = reads.findings()
+    drift_mod.annotate_impacts(found, snap)
+    return drift_mod.rank_findings(found)
+
+
+def _record_shapes(
+    store: MaintainStore,
+    snap: snapshot_mod.Snapshot,
+    connector: str | None,
+    reads: shape_mod.ShapeReads,
+    scope_names: list[str],
+) -> dict[str, drift_mod.AxisResult]:
+    """The axis, recorded where at least one column was compared: an axis that
+    compared nothing did not run, and an empty one would read as no drift."""
+
+    found = _shape_findings(reads, snap)
+    if not reads.compared():
+        return {}
+    return _record_axes(
+        store,
+        snap,
+        connector,
+        {shape_mod.AXIS: (found, scope_names)},
+        shapes=reads.compared_shapes(),
+    )
+
+
+def cmd_shape(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
+    return _drift_envelope(shape_drift(engine, getattr(args, "objects", None)))
+
+
 def _combined_scan_handshake(
-    adapter, join_cost, facts_cost=None, fk_cost=None, limits_cost=None
+    adapter,
+    join_cost,
+    facts_cost=None,
+    fk_cost=None,
+    limits_cost=None,
+    raw_logs_cost=None,
 ):
-    """Five handshakes, ``(row_ask, join_ask, facts_ask, fk_ask, limits_ask)``,
-    sharing one
+    """Six handshakes, ``(row_ask, join_ask, facts_ask, fk_ask, limits_ask,
+    raw_logs_ask)``, sharing one
     cached decision for the paid scans `maintain verify` can run: row
     population's row counts, join contract's overlap probe (#228), the
     declared-fact checks (#496), a project format's declared foreign keys
-    (#1197), and the queries that compute a metric held to a limit
-    (#2055).
+    (#1197), the queries that compute a metric held to a limit
+    (#2055), and the counts that hold a declared raw log (#2112).
 
     ``VerifyResult.pending_offer`` holds exactly one offer. Without this,
     whichever axis asked last would silently discard the others' price the
@@ -1655,11 +2085,11 @@ def _combined_scan_handshake(
     axis again double-counted it (#228's own review).
 
     `verify()` calls the axes in this order: row population, join contract,
-    declared facts, foreign keys, metric limits. Whichever asks first prices
+    declared facts, foreign keys, metric limits, raw logs. Whichever asks first prices
     every axis after it lazily (``join_cost``, ``facts_cost``, ``fk_cost``,
-    ``limits_cost``: zero-argument callables) and caches the combined decision,
-    which every later ask reads rather than asking again. An axis before it
-    never asked at all, which only happens when it had nothing to scan -- a
+    ``limits_cost``, ``raw_logs_cost``: zero-argument callables) and caches the
+    combined decision, which every later ask reads rather than asking again. An axis
+    before it never asked at all, which only happens when it had nothing to scan -- a
     real, legitimate zero contribution, not a number this needs to compute a
     second time.
     """
@@ -1670,6 +2100,7 @@ def _combined_scan_handshake(
         "declared_facts",
         fk_mod.CLASS,
         limits_mod.CLASS,
+        raw_logs_mod.AXIS,
     )
     keys = {
         "row_population": "(row counts)",
@@ -1677,6 +2108,7 @@ def _combined_scan_handshake(
         "declared_facts": "(declared facts)",
         fk_mod.CLASS: "(foreign key probes)",
         limits_mod.CLASS: "(metric limits)",
+        raw_logs_mod.AXIS: "(raw logs)",
     }
 
     def nothing() -> tuple[float, int]:
@@ -1687,6 +2119,7 @@ def _combined_scan_handshake(
         "declared_facts": facts_cost if facts_cost is not None else nothing,
         fk_mod.CLASS: fk_cost if fk_cost is not None else nothing,
         limits_mod.CLASS: limits_cost if limits_cost is not None else nothing,
+        raw_logs_mod.AXIS: raw_logs_cost if raw_logs_cost is not None else nothing,
     }
     cache: dict[str, object] = {}
 
@@ -1745,6 +2178,17 @@ def _combined_scan_handshake(
                 final = "the free findings"
                 bought = f"{limit_count} metric limit(s)"
                 judged = "a metric outside its declared limit"
+        if log_count := numbers.get(raw_logs_mod.AXIS, (0.0, 0))[1]:
+            others = (row_count, join_count, facts_count, fk_count, limit_count)
+            bought = (
+                f"{bought}, and {log_count} raw log count(s)"
+                if any(others)
+                else f"{log_count} raw log count(s)"
+            )
+            broken = "a raw log with a missing key or no recent complete load"
+            judged = f"{judged}, and {broken}" if any(others) else broken
+            if not any(others):
+                final = "the free findings"
         offer = command_args.confirmation_request(
             "maintain verify",
             adapter,
@@ -1776,6 +2220,7 @@ def _combined_scan_handshake(
         asker("declared_facts"),
         asker(fk_mod.CLASS),
         asker(limits_mod.CLASS),
+        asker(raw_logs_mod.AXIS),
     )
 
 
@@ -1839,6 +2284,7 @@ SELECTABLE_CLASSES = frozenset(
         "join_contract",
         "grain",
         *facts_mod.CLASSES,
+        *raw_logs_mod.CLASSES,
     }
 )
 
@@ -1875,7 +2321,10 @@ def verify(
     whose keys find almost nothing on the other side, or fewer but still
     materially many. Declared facts (#496) hold each declaration's unit,
     additivity and population to the built relation
-    (:mod:`~.declared_facts`). A project format with no dbt artifacts also has
+    (:mod:`~.declared_facts`). Raw logs (#2112) hold each source table declared
+    as an append-only log to its relations and to the limit on its latest
+    complete load (:mod:`~.raw_logs`); a scope names one as ``source.table``, or
+    by a model that reads it. A project format with no dbt artifacts also has
     each declared foreign key measured against its parent (#1197,
     :mod:`~.foreign_keys`), since it has no `relationships` test result for
     build status to read.
@@ -2009,6 +2458,7 @@ def verify(
                 "grain": reason,
                 "join_contract": reason,
                 **dict.fromkeys(facts_mod.CLASSES, reason),
+                **dict.fromkeys(raw_logs_mod.CLASSES, reason),
                 "compile": reason,
                 **dict.fromkeys(orchestration_contract.CLASSES, reason),
             },
@@ -2046,6 +2496,7 @@ def verify(
             "column_contract",
             "join_contract",
             *facts_mod.CLASSES,
+            *raw_logs_mod.CLASSES,
         ):
             suppressed[finding_class] = artifact_reason
         seam_checks = (
@@ -2078,6 +2529,7 @@ def verify(
                     "grain": reason,
                     "join_contract": reason,
                     **dict.fromkeys(facts_mod.CLASSES, reason),
+                    **dict.fromkeys(raw_logs_mod.CLASSES, reason),
                     **dict.fromkeys(orchestration_contract.CLASSES, reason),
                 },
                 warnings=[
@@ -2127,6 +2579,8 @@ def verify(
     grain_coverage: list[dict] | None = None
     foreign_key_coverage: list[dict] | None = None
     fk_offer: ConfirmationRequest | None = None
+    declared_logs: list[dict] | None = None
+    raw_log_labels: set[str] = set()
     unreachable: str | None = None
     if not definitions.present:
         reason = "the project format returned no readable project declarations"
@@ -2139,6 +2593,7 @@ def verify(
             suppressed["column_contract"] = reason
             suppressed["join_contract"] = reason
             suppressed.update(dict.fromkeys(facts_mod.CLASSES, reason))
+            suppressed.update(dict.fromkeys(raw_logs_mod.CLASSES, reason))
     else:
         model_relations = dict(definitions.model_relations)
         if limits is not None:
@@ -2188,7 +2643,10 @@ def verify(
                 suppressed["column_contract"] = f"warehouse unreachable: {exc}"
                 suppressed["join_contract"] = f"warehouse unreachable: {exc}"
                 suppressed.update(
-                    dict.fromkeys(facts_mod.CLASSES, f"warehouse unreachable: {exc}")
+                    dict.fromkeys(
+                        (*facts_mod.CLASSES, *raw_logs_mod.CLASSES),
+                        f"warehouse unreachable: {exc}",
+                    )
                 )
         else:
             cost = command_args.preflight_cost(adapter)
@@ -2327,7 +2785,7 @@ def verify(
                 else:
                     # The only paid axis such a format runs, asked through the
                     # same combined handshake as the rest so one offer names it.
-                    fk_ask, limits_ask = _combined_scan_handshake(
+                    fk_ask, limits_ask, _logs_ask = _combined_scan_handshake(
                         adapter,
                         lambda: (0.0, 0),
                         fk_cost=lambda: fk_mod.cost(adapter, fk_plan),
@@ -2384,6 +2842,20 @@ def verify(
                     tested_grain=True,
                     pii_overrides=pii_override_paths(engine.config.pii_overrides),
                 )
+                declared, read_by = raw_logs_mod.judged_logs(
+                    project_dir, definitions.raw_logs
+                )
+                logs = raw_logs_mod.RawLogCheck(
+                    declared,
+                    read_by,
+                    scope=wanted,
+                    # A caller holding one claim per check names the log itself, so
+                    # a model's claims never price the logs it happens to read.
+                    by_reader=classes is None,
+                    classes=raw_logs_mod.CLASSES if classes is None else classes,
+                    classes_of=classes_by_model,
+                )
+                logs.prepare(adapter, [o.identifier for o in live])
                 asks = _combined_scan_handshake(
                     adapter,
                     (
@@ -2399,8 +2871,9 @@ def verify(
                     else (lambda: (0.0, 0)),
                     lambda: facts_mod.cost(adapter, prepared),
                     limits_cost=(lambda: limits.cost(adapter)) if limits else None,
+                    raw_logs_cost=logs.cost,
                 )
-                row_ask, join_ask, facts_ask, _fk_ask, limits_ask = asks
+                row_ask, join_ask, facts_ask, _fk_ask, limits_ask, logs_ask = asks
                 if decline_paid and engine.paradigm not in (
                     None,
                     env.Paradigm.FREE_LOCAL,
@@ -2408,7 +2881,7 @@ def verify(
                     # An offer nobody takes: every count that would be paid
                     # for is deferred, and only the free ones are read. A
                     # connector that bills nothing has nothing to decline.
-                    row_ask = join_ask = facts_ask = _declined
+                    row_ask = join_ask = facts_ask = logs_ask = _declined
                 if selected("row_population"):
                     row_findings, row_warnings, row_notes, row_reason, offer = (
                         _row_population(
@@ -2470,6 +2943,15 @@ def verify(
                 grain_coverage.extend(facts.grain_coverage)
                 if limits is not None:
                     limits.run(adapter, limits_ask)
+                held = logs.run(
+                    adapter,
+                    logs_ask,
+                    timeout_seconds=engine.config.query.timeout_seconds,
+                )
+                findings.extend(held.findings)
+                warnings.extend(held.warnings)
+                suppressed.update(held.suppressed)
+                declared_logs, raw_log_labels = held.records, logs.labels
                 # Every grain is judged by now, so a fan-out on a model whose
                 # declared grain held is ranked as the expansion it is (#841).
                 findings = verify_mod.damp_fanout(
@@ -2486,11 +2968,13 @@ def verify(
                     )
                 # Every axis asks through the same shared cache, so a non-None
                 # offer from any names them all; take whichever answered.
-                offer = offer or join_offer or facts.offer
+                offer = offer or join_offer or facts.offer or held.offer
             offer = offer or fk_offer
 
     if wanted:
-        findings = [f for f in findings if (f.identifier or "").lower() in wanted]
+        # A log is in scope by a model that reads it, and is named by its source.
+        named = wanted | raw_log_labels
+        findings = [f for f in findings if (f.identifier or "").lower() in named]
 
     if wanted and join_coverage is not None:
         join_coverage = [r for r in join_coverage if r["model"].lower() in wanted]
@@ -2541,6 +3025,7 @@ def verify(
         temporal_contracts=temporal_contracts,
         freshness=freshness,
         not_future=not_future,
+        declared_logs=declared_logs,
         grain_coverage=grain_coverage,
         foreign_key_coverage=foreign_key_coverage,
         model_relations=found.get("resolved", {}),
@@ -2566,7 +3051,7 @@ def _only_selected(model: Any, chosen: frozenset[str]) -> Any:
         if finding_class not in chosen
         and not (finding_class == "population" and "parent_population" in chosen)
     }
-    return replace(model, **unselected)
+    return dataclasses.replace(model, **unselected)
 
 
 def _declined(_estimate: float, _count: int) -> object:
@@ -3352,7 +3837,8 @@ def check(
 
     Two-phase by construction: the free axes (schema, volume, semantic
     references) always run and their findings always return; the scanning axes
-    (grain, cardinality) run immediately on free connectors and behind one
+    (grain, cardinality, and the shape of a watched JSON column) run immediately
+    on free connectors and behind one
     combined estimate on billed ones. An unconfirmed call on a billed connector
     is therefore a complete answer for three axes rather than a pending charge,
     and says so: ``ok``, with ``axes_run`` naming what finished and ``offer``
@@ -3477,18 +3963,27 @@ def check(
     # is reported whether the scans run or stop at the handshake.
     warnings.extend(plan.notes)
     checks = drift_mod.cardinality_plan(current_semantic, snap, names)
-    scans_needed = plan.scans() or bool(checks)
+    # The watched JSON columns (#2111): priced here, read below with the other scans.
+    reads = shape_mod.ShapeReads(
+        _payload_columns(engine, project), snap.warehouse.shapes, pinning=False
+    )
+    if reads.columns:
+        reads.prepare(adapter, [d.identifier for d in current_datasets], scope)
+    scans_needed = plan.scans() or bool(checks) or bool(reads.jobs)
     # The grain probes and the dimension-cardinality counts share each table's
     # one statement where the adapter can take it (#275), so they share one map
     # for the estimate and the run alike.
     batched = drift_mod.batched_probes(adapter, plan, checks)
     offer: ConfirmationRequest | None = None
+    grain_total = card_total = 0.0
     if scans_needed and command_args.cost_gate(adapter) is not None:
         grain_total, grain_per = drift_mod.grain_estimate(adapter, plan, batched)
         card_total, card_per = drift_mod.cardinality_estimate(adapter, checks, batched)
         per_table = dict(grain_per)
         for identifier, estimate in card_per.items():
             per_table[identifier] = per_table.get(identifier, 0.0) + estimate
+        shape_total, shape_per = reads.cost()
+        per_table |= shape_per
         # Only the axes with work planned, so the offer names what the estimate
         # actually buys rather than the pair it usually covers.
         grain_planned = plan.scans()
@@ -3497,19 +3992,25 @@ def check(
             for axis, planned in (
                 ("grain", grain_planned),
                 ("semantic_cardinality", bool(checks)),
+                (shape_mod.AXIS, bool(reads.jobs)),
             )
             if planned
         ]
         offer = command_args.confirmation_request(
             "maintain check",
             adapter,
-            grain_total + card_total,
+            grain_total + card_total + shape_total,
             per_table=per_table,
             axes=offered_axes,
             notes=[
                 "the schema, volume, and semantic reference findings in this "
-                "envelope are final; the estimate buys the grain and "
-                "dimension-cardinality scans on top of them"
+                "envelope are final; the estimate buys the "
+                + (
+                    "grain, dimension-cardinality and JSON shape"
+                    if reads.jobs
+                    else "grain and dimension-cardinality"
+                )
+                + " scans on top of them"
             ],
         )
 
@@ -3528,6 +4029,8 @@ def check(
 
     if offer is not None:
         drift_mod.annotate_impacts(schema_findings + volume_findings, checked)
+        reads.decline(shape_mod.NOT_CONFIRMED, "the scan was not confirmed")
+        warnings.extend(reads.say())
         by_axis = {
             "schema": drift_mod.rank_findings(schema_findings),
             "volume": drift_mod.rank_findings(volume_findings),
@@ -3553,8 +4056,13 @@ def check(
         )
         result.declaration_drift = declaration_status
         result.pending_offer = offer
+        result.shape_coverage = reads.records or None
         return _left_out(result, left, "maintain check")
 
+    # The grain and cardinality scans below were admitted with these reads.
+    reads.run("maintain check", reserved=grain_total + card_total)
+    shape_findings = _shape_findings(reads, snap)
+    warnings.extend(reads.say())
     probes = drift_mod.run_batched_probes(adapter, batched)
     planned_notes = len(plan.notes)
     grain_findings = left.findings(
@@ -3581,6 +4089,8 @@ def check(
         "volume": drift_mod.rank_findings(volume_findings),
         "grain": drift_mod.rank_findings(grain_findings),
     }
+    if reads.compared():
+        by_axis[shape_mod.AXIS] = shape_findings
     if project_available:
         by_axis["semantic"] = drift_mod.rank_findings(semantic_findings)
     if orchestration is not None:
@@ -3591,6 +4101,7 @@ def check(
         connector,
         {a: (f, scope_names) for a, f in by_axis.items()},
         left=left,
+        shapes=reads.compared_shapes(),
     )
     result = _drift_result(
         engine,
@@ -3602,6 +4113,7 @@ def check(
         looked=_grain_looked(plan, scope_names),
     )
     result.declaration_drift = declaration_status
+    result.shape_coverage = reads.records or None
     return command_args.stamp_spend(_left_out(result, left, "maintain check"), adapter)
 
 
@@ -5031,6 +5543,7 @@ def _record_axes(
     results: dict[str, tuple[list[drift_mod.DriftFinding], list[str]]],
     *,
     left: package_mod.LeftOut = package_mod.NOTHING,
+    shapes: Collection[shape_mod.PayloadShape] = (),
 ) -> dict[str, drift_mod.AxisResult]:
     """Merge this run's axes into the stored drift report. Axes merge across runs so
     a focused detector refreshes only itself, but never across baselines:
@@ -5048,6 +5561,8 @@ def _record_axes(
     report.snapshot_created_at = snap.created_at
     run_at = datetime.now(UTC).isoformat()
     current: dict[str, drift_mod.AxisResult] = {}
+    held_shapes = report.axes.get(shape_mod.AXIS)
+    earlier = held_shapes.findings if held_shapes is not None else []
     for axis, (findings, scope_names) in results.items():
         current[axis] = drift_mod.AxisResult(
             run_at=run_at, scope=scope_names or None, findings=findings
@@ -5058,6 +5573,20 @@ def _record_axes(
             kept = report.axes.get(axis)
             if kept is not None:
                 kept.findings = left.findings(kept.findings)
+    if shapes:
+        fresh = {shape.key: shape for shape in shapes}
+        # A column this run did not compare keeps its open findings with the reading
+        # they were made on, so each can still be accepted.
+        report.axes[shape_mod.AXIS] = current[shape_mod.AXIS].model_copy(
+            update={
+                "findings": [
+                    *current[shape_mod.AXIS].findings,
+                    *(f for f in earlier if (f.identifier, f.column) not in fresh),
+                ]
+            }
+        )
+        kept_shapes = [s for s in report.shapes if s.key not in fresh]
+        report.shapes = sorted([*kept_shapes, *fresh.values()], key=lambda s: s.key)
     store.save_drift(report)
     return current
 
@@ -5425,18 +5954,30 @@ def _transform_declaration_status(
             return status, []
         status["baseline_declared_models"] = len(baseline.declarations or {})
         status["declared_models"] = len(current_transform.declarations or {})
+        notes: list[str] = []
+        if current_transform.source_declarations and not (
+            drift_mod.source_declarations_comparable(current_transform, snap)
+        ):
+            status["unchecked_sources"] = sorted(current_transform.source_declarations)
+            notes.append(
+                "declaration drift was not checked for the declared raw log(s) "
+                + ", ".join(sorted(current_transform.source_declarations))
+                + ": the baseline was pinned before they were read; re-run `maintain "
+                "snapshot --project-only` to baseline them"
+            )
         rekeyed = drift_mod.rekeyed_versioned_declarations(current_transform, snap)
         if not rekeyed:
-            return status, []
+            return status, notes
         status["unchecked_models"] = rekeyed
         status["unchecked_reason"] = "baseline_predates_versions"
         return status, [
+            *notes,
             "declaration drift was not checked for "
             + ", ".join(rekeyed)
             + ": the baseline keyed each versioned model's declaration by its "
             "bare name, and declarations are now read per version "
             "(`<model>.v<N>`); re-run `maintain snapshot --project-only` to "
-            "baseline them per version"
+            "baseline them per version",
         ]
     status["reason"] = reason
     if baseline is None and current_transform is None:

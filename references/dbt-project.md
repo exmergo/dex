@@ -71,6 +71,12 @@ No model materialization runs during planning.
   project it is, so a package that configures its own path families is read the
   way dbt reads it.
 
+- `meta.dex` in the schema YAML: a model's declaration, and on a source table the
+  `raw_log` that says the table is an append-only log and how to read it, which
+  `transform plan --scaffold` writes its staging model from
+  (`skills/transform/references/declarations.md`). A source's or a model's
+  `config.meta` wins over its `meta`, as in dbt.
+
 ### The reference index
 
 One projection over all of the above answers "where is this name used", and

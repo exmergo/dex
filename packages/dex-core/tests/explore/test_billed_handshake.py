@@ -25,7 +25,7 @@ from exmergo_dex_core.config import (
 from exmergo_dex_core.engine import DexEngine
 from exmergo_dex_core.envelope import Paradigm, Reason
 from exmergo_dex_core.explore import commands as explore_cmds
-from exmergo_dex_core.guards.cost_guard import CostGate
+from exmergo_dex_core.guards.cost_guard import ConfirmationRequiredError, CostGate
 from exmergo_dex_core.storage import FilesystemStore
 
 MB = 1024 * 1024
@@ -200,6 +200,26 @@ def test_unconfirmed_profile_returns_needs_confirmation(
     assert "--confirm" in envelope.data["hint"]
     # Nothing executed: only free metadata and dry-runs happened.
     assert all(c.dry_run for c in fake_bq_client.query_calls)
+
+
+def test_profiling_one_table_reads_the_metadata_of_that_table_only(
+    fake_bq_client, route_adapter, tmp_path, monkeypatch
+):
+    """Naming one table resolves it from the table listing, so the time a
+    command takes follows the tables named, not the tables beside them (#2136)."""
+
+    fetched: list[str] = []
+    get_table = fake_bq_client.get_table
+
+    def counting_get_table(ref):
+        fetched.append(str(ref))
+        return get_table(ref)
+
+    monkeypatch.setattr(fake_bq_client, "get_table", counting_get_table)
+    route_adapter(fake_bq_client)
+    envelope = _dispatch(tmp_path, subcommand="profile", objects=["customers"])
+    assert envelope.status.value == "needs_confirmation"
+    assert set(fetched) == {"test-proj.shop.customers"}
 
 
 def test_confirmed_profile_runs_and_stamps_spend(
@@ -599,6 +619,80 @@ def test_a_second_shape_read_runs_inside_the_budget_or_asks(
     assert "read 2 of the column" in envelope.data["hint"]
     # The budget it quotes is one the whole re-run fits in.
     assert envelope.cost.estimate == 20 * MB
+
+
+@pytest.fixture
+def shape_on(monkeypatch):
+    """Run ``explore shape`` over the customers table of a time-priced connector's
+    standard fake."""
+
+    def run(adapter):
+        monkeypatch.setattr(DexEngine, "_adapter", lambda self, *a, **k: adapter)
+        engine = DexEngine(
+            connector=adapter.name, config=DexConfig(connector=adapter.name)
+        )
+        table = next(
+            o.identifier
+            for o in adapter.list_objects()
+            if o.identifier.lower().endswith("customers")
+        )
+        return engine.shape(table, column="email")
+
+    return run
+
+
+def test_a_second_shape_read_asks_on_a_connector_priced_in_time(
+    fake_pg_connection, shape_on
+):
+    from adapters.test_connect_postgres import make_adapter
+
+    reads: list[str] = []
+
+    def resolve(sql):
+        if "found" not in sql:
+            return [{"version_num": "160000"}]
+        reads.append(sql)
+        return _shape_rows(unsettled=len(reads) == 1)
+
+    fake_pg_connection.row_resolver = resolve
+    with pytest.raises(ConfirmationRequiredError) as ask:
+        shape_on(make_adapter(fake_pg_connection, ceiling=None, confirmed=False))
+    quote = ask.value.cost.estimate
+    assert quote > 0
+    assert not reads
+
+    held = shape_on(make_adapter(fake_pg_connection, ceiling=quote * 1.5))
+    assert held.pending_confirmation is not None
+    assert held.shape is None
+    assert len(reads) == 1
+
+    reads.clear()
+    done = shape_on(make_adapter(fake_pg_connection, ceiling=quote * 2.5))
+    assert done.scan["reads"] == len(reads) == 2
+
+
+def test_a_databricks_quote_covers_the_probe_that_prices_the_read(
+    fake_databricks, shape_on
+):
+    """The catalog holds no size there, so the quote is a floor, and one small
+    statement inside the budget learns what the read is really priced at."""
+
+    from adapters.test_connect_databricks import make_adapter
+
+    fake_databricks.connection.row_resolver = lambda sql: _shape_rows(unsettled=False)
+    asked = make_adapter(fake_databricks, confirmed=False)
+    with pytest.raises(ConfirmationRequiredError) as ask:
+        shape_on(asked)
+    table = asked.list_objects()[0].identifier
+    assert ask.value.cost.estimate >= 3.0 + asked.json_shape_probe_estimate(table)
+    assert not fake_databricks.connection.statements
+
+    probed = make_adapter(fake_databricks, ceiling=100_000.0)
+    assert shape_on(probed).scan["mode"] == "full"
+    ran = [s.sql for s in fake_databricks.connection.statements]
+    assert sum("DESCRIBE DETAIL" in sql for sql in ran) == 1
+    (sql,) = [sql for sql in ran if "GROUPING SETS" in sql]
+    assert probed.query_estimate(sql) > ask.value.cost.estimate
 
 
 def test_unconfirmed_cluster_returns_needs_confirmation(route_adapter, tmp_path):

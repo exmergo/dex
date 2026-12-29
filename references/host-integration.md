@@ -105,6 +105,10 @@ the digest across the boundary through a channel it trusts and passing it as
 host knows which channel that is. A digest presented as tamper-proof is worse
 than no digest, since it invites skipping the pinning that does the work.
 
+The project directory a document names has to resolve inside the repository it is
+applied in, pinned or not. An absolute path, a `..` that walks out and a symlink
+that points out raise `PlanDocumentError`, and nothing is written.
+
 Three refusals, and they are different:
 
 | what happened | what you get |
@@ -834,6 +838,29 @@ plan answers, so do not publish the same edit again for a finding another plan
 already names in it. For the findings `selection.shared_files` names, call it again
 once the earlier plan is applied: a plan made for them before that conflicts
 ([Reconciling selected findings](command-contract.md#reconciling-selected-findings)).
+
+### Check raw log freshness on every run
+
+A source declared a raw log with a `freshness.max_lag` is stale when its latest complete
+load started longer ago than that. The check reads the relation that records loads and
+never the log, so it is cheap enough to run each time. `raw_log_claims` lists the claims,
+apart from `verify_claims`, whose claims are on models:
+
+```python
+from exmergo_dex_core.verify_claims import Cadence, ClaimKind, raw_log_claims
+
+manifest = json.loads((artifacts / "manifest.json").read_text())
+claims = [c for c in raw_log_claims(manifest) if c.kind is ClaimKind.LOAD_FRESHNESS]
+engine = DexEngine.from_repo(".", result_mode="values_free", confirmed=True)
+entries = engine.verify_codes(claims, cadence=Cadence.SCHEDULED, artifacts=artifacts)
+billed = engine.settled_spend()
+```
+
+`entry.model` is the log as `source.table`. A stale one is `failed` with
+`raw_log_load_stale` and a `reason` of `older_than_limit` or `no_complete_load`. An
+`unchecked` one was not measured and is not fresh. `settled_spend()` is what the last
+`verify_codes` call billed, or `None` where it billed nothing. The other kind, `raw_log`,
+holds the declaration to its columns and its key, and can scan the log.
 
 ### Range verification
 

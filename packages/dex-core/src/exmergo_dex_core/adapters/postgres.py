@@ -40,9 +40,10 @@ from typing import Any
 
 from ..config import PostgresTarget
 from ..envelope import EstimateQuality, Paradigm
-from ..errors import ConnectorError
+from ..errors import ConnectorError, ShapeRefusedError
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape_dialects
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -56,6 +57,7 @@ from .base import (
     is_blob_type,
     is_integer_type,
     is_string_type,
+    json_column_kind,
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
@@ -71,6 +73,7 @@ from .base import (
     warehouse_refusal,
     with_dev_target,
 )
+from .json_shape import JsonShapeStatement, walk_seconds
 
 PARADIGM = "db_load"
 DIALECT = "postgres"
@@ -171,6 +174,11 @@ class PostgresConnectionError(ConnectorError):
     scope. The message always names the fix, never a credential."""
 
 
+#: The first version with ``pg_input_is_valid``, which tests text for JSON without
+#: failing the statement.
+_INPUT_CHECK_VERSION = 160000
+
+
 class PostgresAdapter:
     """Holds one Postgres connection plus the cost gate for one command.
 
@@ -204,6 +212,8 @@ class PostgresAdapter:
         clock: Callable[[], float] = time.monotonic,
         owns_connection: bool = True,
     ):
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self._conn = connection
         self._owns_connection = owns_connection
         self.cost_gate = cost_gate
@@ -662,6 +672,8 @@ class PostgresAdapter:
         return self._statement_estimate(checked)
 
     def _statement_estimate(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         cost = self._plan_cost(sql)
         if cost is not None:
             return max(
@@ -1142,6 +1154,58 @@ class PostgresAdapter:
         return result
 
     # --- execution (the single billed door) --------------------------------------
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``: the whole column, or
+        the block sample ``max_full_profile_bytes`` asks of a profile."""
+
+        checked = self._server_version_num() >= _INPUT_CHECK_VERSION
+        kind = json_column_kind(column.data_type)
+        if kind == "text" and not checked:
+            raise ShapeRefusedError(
+                f"column '{column.name}' is text, and before version 16 Postgres "
+                "has no way to test text for JSON inside a SELECT, so one value that "
+                "is not JSON would fail the read. A column of type json or jsonb is "
+                "read on any version: point the command at a view that casts this "
+                "one, if every value in it is JSON",
+                reason_code="engine_version_unsupported",
+            )
+        meta, _ = self.table_metadata(identifier)
+        percent = self._sample_percent(identifier, meta.byte_size)
+        source = self._quote(identifier)
+        if percent is not None:
+            source += f" TABLESAMPLE SYSTEM ({percent})"
+        statement = JsonShapeStatement(
+            json_shape_dialects.postgres_statement(
+                source,
+                _quote_ident(column.name),
+                checked=checked and column.data_type.lower() != "jsonb",
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+            percent,
+        )
+        self._walk_seconds[statement.sql] = walk_seconds(
+            self.name, meta.row_count, meta.byte_size, percent
+        )
+        return statement
+
+    def _server_version_num(self) -> int:
+        row = self._catalog(
+            "SELECT current_setting('server_version_num') AS version_num"
+        )[0]
+        return int(row["version_num"])
 
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, from a ``LIMIT 0`` that reads no rows."""

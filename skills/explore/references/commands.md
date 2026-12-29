@@ -152,6 +152,12 @@ column named `window`, which DuckDB reserves and dbt must quote).
   malformed part is left out and named in `notes`, never raised. Where a dbt
   model and a layer declare one relation, the dbt declaration is reported whole,
   and `notes` names both and any grain they disagree on.
+- With `--use-project`, a relation a source declares an append-only raw log carries
+  `raw_log`: its record `key`, `order`, delete rule and, where the project names the
+  relation that records its loads, `latest_complete_load`. Its key repeats by design, so
+  read the newest version of each record, and never join to the log as it is. On a
+  billed connector with everything cached, the load is `not_confirmed` and its price is
+  under `data.offer`.
 - `--target dev` also reads the dev namespace for this one command, as
   `maintain verify --target dev` does. Use it when a model's only build is the
   dev one and the source allowlist does not reach the namespace dbt writes into:
@@ -530,7 +536,7 @@ user rather than looking for a way around it.
 ## `explore shape <relation> --column <column> [--depth N] [--max-paths N] [--map-keys N] [--target dev]`
 
 The structure of one text or JSON column that holds JSON documents, over every row
-(or the block sample a profile of the table would read). No value is in it.
+(or the sample a profile of the table would read). No value is in it.
 
 - `content` is the first thing to read: `json`, `scalars` (every value is JSON, none
   an object or an array), `not_json`, or `empty`. `counts` splits the rows `read` into
@@ -553,16 +559,21 @@ The structure of one text or JSON column that holds JSON documents, over every r
 - A path with no `[]` and no `.*` in it is one `JSON_VALUE` accepts as it stands,
   unless a key holds a control character such as a newline, which is shown escaped.
 - `elided.cut_at_depth` counts listed paths that hold something deeper, each marked
-  `truncated`; `--depth` (6, at most 12) walks further. `elided.beyond_max_paths`
+  `truncated`; `--depth` (6, at most 12, and 8 on Redshift) walks further. `elided.beyond_max_paths`
   counts paths left out; `--max-paths` lists more. Relay both when they are not zero.
 - `scan.mode: sample` means a rare path may be missing. Say so.
 - `pii` on the column or a path is a label for the columns you will build. Nothing is
   refused or hidden because of it.
-- It refuses with `reason_code` `unsupported_on_connector` outside DuckDB and BigQuery
-  (a MotherDuck table works through `dex mirror`), `column_not_found`,
-  `column_not_text_or_json`, or `partition_filter_required` (point it at a view that
-  filters the partitions).
-- On BigQuery one read is priced. A map found by its number of keys takes one more
+- It runs on every connector. Its `reason_code` when it refuses: `column_not_found`;
+  `column_not_text_or_json`; `partition_filter_required` (BigQuery: point it at a view
+  that filters the partitions); `engine_version_unsupported` (a text column on Postgres
+  before 16: point it at a view that casts the column to `jsonb`, if every value is
+  JSON); `depth_unsupported` (Redshift past 8 levels: lower `--depth`).
+- A document one warehouse's parser refuses is counted `invalid` there: one holding
+  `\u0000` on Postgres, one that repeats a key on Redshift. A number written `1.0` or
+  `1e3` can count under `integer` on Snowflake, ClickHouse, Redshift and Postgres, so
+  do not take that format as proof that no value has a decimal point.
+- On a billed connector one read is priced. A map found by its number of keys takes one more
   read per nested level, inside the confirmed budget or as a new `needs_confirmation`
   with no paths. Nothing is cached, so a second call pays again.
 - It runs in values-free mode with the same payload.

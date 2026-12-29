@@ -23,12 +23,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from importlib import resources
 from typing import Any
 
-from ..adapters.base import is_json_type, is_plain_text_type
+from ..adapters.base import json_column_kind
 from ..adapters.json_shape import (
     COLUMNS,
     ELEMENTS,
@@ -92,6 +92,7 @@ class ShapeRead:
     reads: int
     #: The objects the cap made maps, as encoded paths.
     map_parents: frozenset[str]
+    notes: tuple[str, ...] = ()
 
 
 def schema(version: int = SCHEMA_VERSION) -> dict[str, Any]:
@@ -111,10 +112,10 @@ def strict_schema() -> dict[str, Any]:
     return close_schema(schema())
 
 
-def check_column_type(column: str, data_type: str) -> None:
-    """Refuse a column that is neither text nor JSON."""
+def check_column_type(adapter: Any, column: str, data_type: str) -> None:
+    """Refuse a column that is neither text nor JSON on this connector."""
 
-    if not (is_json_type(data_type) or is_plain_text_type(data_type)):
+    if getattr(adapter, "json_column_kind", json_column_kind)(data_type) is None:
         raise ShapeRefusedError(
             f"column '{column}' is neither text nor JSON, so it holds no JSON "
             "document to read; `explore profile` describes it",
@@ -122,20 +123,46 @@ def check_column_type(column: str, data_type: str) -> None:
         )
 
 
+def price(adapter: Any, sql: str) -> float:
+    """What one read costs, and nothing on a connector that prices no query."""
+
+    estimate = getattr(adapter, "query_estimate", None)
+    return float(estimate(sql)) if estimate is not None else 0.0
+
+
+def probe_price(adapter: Any, identifier: str) -> float:
+    """What the small statement costs that tells how big a table is, on a connector
+    whose catalog does not say. Owed once per table, whatever is read of it."""
+
+    estimate = getattr(adapter, "json_shape_probe_estimate", None)
+    return float(estimate(identifier)) if estimate is not None else 0.0
+
+
+def probe(adapter: Any, identifier: str) -> None:
+    """Run that small statement, where the connector has one. Only once the read is
+    admitted: it bills inside the same budget."""
+
+    learn = getattr(adapter, "json_shape_probe", None)
+    if learn is not None:
+        learn(identifier)
+
+
 def settle(
     statement: Callable[[list[str]], JsonShapeStatement],
     run: Callable[[str], list[list[Any]]],
     admit: Callable[[str, int], bool],
     limits: ShapeLimits,
+    known: Sequence[str] = (),
 ) -> ShapeRead | None:
     """Read until every object over the cap is known to be a map.
 
     ``statement`` builds the read for the maps known so far, ``run`` executes one,
     and ``admit`` is asked before each read after the first, with its SQL and its
-    number. ``None`` means a read was not admitted.
+    number. ``None`` means a read was not admitted. ``known`` are maps an earlier
+    read settled, as encoded paths: they stay maps, and cost no read to find again.
     """
 
-    parents: list[str] = []
+    parents: list[str] = list(known)
     # One read more than the levels there are to settle. Only a block sample can
     # reach the end: each read draws its own, so an object near the cap can cross
     # it late.
@@ -152,7 +179,9 @@ def settle(
             if not any(path != other and path.startswith(other) for other in over)
         ]
         if not found:
-            return ShapeRead(rows, built.sample_percent, number, frozenset(parents))
+            return ShapeRead(
+                rows, built.sample_percent, number, frozenset(parents), built.notes
+            )
         parents.extend(found)
     raise DexError(
         "the column's maps did not settle: each read draws its own block sample, "
@@ -180,6 +209,31 @@ def render_path(segments: tuple[str, ...]) -> str:
             plain = _PLAIN_KEY.match(key) is not None
             text += f".{key if plain else json.dumps(key, ensure_ascii=False)}"
     return text
+
+
+_SEGMENT = re.compile(
+    r'\[\]|\.\*|\.(?P<plain>[A-Za-z_][A-Za-z0-9_]*)|\.(?P<quoted>"(?:[^"\\]|\\.)*")',
+    re.DOTALL,
+)
+
+
+def parse_path(text: str) -> tuple[str, ...]:
+    """The segments of a rendered path: the inverse of :func:`render_path`."""
+
+    segments: list[str] = []
+    at = 1
+    while at < len(text):
+        found = _SEGMENT.match(text, at)
+        if not text.startswith("$") or found is None:
+            raise ValueError("not a payload path")
+        if found["plain"] is not None:
+            segments.append(KEY + found["plain"])
+        elif found["quoted"] is not None:
+            segments.append(KEY + json.loads(found["quoted"]))
+        else:
+            segments.append(ELEMENTS if found[0] == "[]" else MAP_VALUES)
+        at = found.end()
+    return tuple(segments)
 
 
 def content_of(counts: dict[str, int], root_types: set[str]) -> str:

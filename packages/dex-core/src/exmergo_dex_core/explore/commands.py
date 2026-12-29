@@ -150,6 +150,7 @@ from .summary import (
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
+    from ..raw_log import DeclaredRawLog, RawLog
 
 # Below this many objects, profile everything: enumeration is cheap and complete.
 # Above it, profile only the top-ranked unless --full is passed.
@@ -951,6 +952,9 @@ def profile(
         values_free=values_free,
     )
     estimate, per_table = _profile_estimate(adapter, stale, include_blobs=blob_paths)
+    raw_logs = _RawLogs(engine, adapter, defs, identifiers)
+    if stale:
+        estimate, per_table = raw_logs.priced_with(estimate, per_table)
     handshake_notes = None
     if fresh_reused:
         handshake_notes = [
@@ -1001,6 +1005,7 @@ def profile(
     # what to test, so it runs after the base profile is already saved and can
     # come back pending rather than discarding it.
     cumulative_pending: ConfirmationRequest | None = None
+    loads_offer: ConfirmationRequest | None = None
     if check_cumulative:
         candidates, candidate_notes = _cumulative_candidates(datasets)
         notes.extend(candidate_notes)
@@ -1097,6 +1102,13 @@ def profile(
             values_free=values_free,
         )
         notes.extend(declaration_notes)
+        loads_offer = raw_logs.settle(
+            "explore profile",
+            asked=bool(stale),
+            blocked=cumulative_pending is not None,
+        )
+        datasets, raw_log_notes = raw_logs.apply(datasets, values_free=values_free)
+        notes.extend(raw_log_notes)
         if not show_all_columns:
             notes.extend(_declared_column_cap_notes(datasets, "--columns all"))
     if values_free:
@@ -1117,6 +1129,7 @@ def profile(
             *_override_mismatches(datasets, config.pii_overrides),
         ],
         pending_confirmation=cumulative_pending,
+        pending_offer=loads_offer,
         result_mode=mode,
     )
     return command_args.stamp_spend(result, adapter)
@@ -2917,6 +2930,9 @@ def map(
     # them on re-issue; only the profiling scans below need the handshake.
     blob_paths = blob_override_paths(config.blob_overrides)
     estimate, per_table = _profile_estimate(adapter, stale, include_blobs=blob_paths)
+    raw_logs = _RawLogs(engine, adapter, defs, [m.identifier for m in metas])
+    if stale:
+        estimate, per_table = raw_logs.priced_with(estimate, per_table)
     handshake_notes: list[str] = []
     if verify:
         handshake_notes.append(
@@ -3479,6 +3495,17 @@ def map(
             values_free=values_free,
         )
         notes.extend(declaration_notes)
+    loads_offer = raw_logs.settle(
+        "explore map",
+        asked=bool(stale),
+        blocked=verify_pending is not None or overlap_pending is not None,
+    )
+    if raw_logs:
+        displayed = displayed.model_copy(deep=True)
+        displayed.datasets, raw_log_notes = raw_logs.apply(
+            displayed.datasets, values_free=values_free
+        )
+        notes.extend(raw_log_notes)
     view = summarize_map(displayed, detail=detail, excluded=left_out)
     notes.extend(view.notes)
     if elementary:
@@ -3522,6 +3549,7 @@ def map(
         pending_confirmation=verify_pending
         if verify_pending is not None
         else overlap_pending,
+        pending_offer=loads_offer,
         result_mode=mode,
     )
     return command_args.stamp_spend(result, adapter)
@@ -3590,14 +3618,9 @@ def shape(
         adapter = engine._adapter(command)
     build = getattr(adapter, "json_shape_statement", None)
     if not callable(build):
-        mirror = (
-            "; `dex mirror` copies the table into a local file this command reads"
-            if adapter.name == "motherduck"
-            else ""
-        )
         raise ShapeRefusedError(
-            f"`{command}` reads DuckDB and BigQuery, and this connection is "
-            f"{adapter.name}{mirror}",
+            f"`{command}` cannot read this connection: the {adapter.name} adapter "
+            "defines no `json_shape_statement`",
             reason_code="unsupported_on_connector",
         )
 
@@ -3606,7 +3629,7 @@ def shape(
         raise RequestError(f"`{command}` reads one relation, and one column of it")
     identifier = identifiers[0]
     meta = _shape_column(adapter, identifier, column)
-    json_shape_mod.check_column_type(meta.name, meta.data_type)
+    json_shape_mod.check_column_type(adapter, meta.name, meta.data_type)
 
     def statement(map_parents: list[str]) -> JsonShapeStatement:
         return build(
@@ -3618,13 +3641,9 @@ def shape(
             limit=ROW_LIMIT,
         )
 
-    query_estimate = getattr(adapter, "query_estimate", None)
-
-    def price(sql: str) -> float:
-        return query_estimate(sql) if query_estimate else 0.0
-
-    first = statement([])
-    estimate = price(first.sql)
+    estimate = json_shape_mod.price(
+        adapter, statement([]).sql
+    ) + json_shape_mod.probe_price(adapter, identifier)
     command_args.billed_handshake(
         command,
         adapter,
@@ -3639,6 +3658,7 @@ def shape(
             "not fit"
         ],
     )
+    json_shape_mod.probe(adapter, identifier)
 
     def run(sql: str) -> list[list[Any]]:
         return adapter.run_query(
@@ -3653,7 +3673,7 @@ def shape(
         ask = command_args.phase_handshake(
             command,
             adapter,
-            price(sql),
+            json_shape_mod.price(adapter, sql),
             phase="map_values",
             hint=partial(_map_values_hint, number=number),
         )
@@ -3695,6 +3715,7 @@ def shape(
     }
     if any(entry["kind"] == "map" for entry in result.shape["paths"]):
         result.withheld_fields = ["map_keys"]
+    result.notes.extend(read.notes)
     result.notes.extend(_shape_notes(result, limits))
     return command_args.stamp_spend(result, adapter)
 
@@ -3743,7 +3764,7 @@ def _shape_notes(result: ShapeResult, limits: json_shape_mod.ShapeLimits) -> lis
     percent = result.scan["sample_percent"]
     if percent is not None:
         notes.append(
-            f"read from a ~{percent}% block sample (the table exceeds "
+            f"read from a ~{percent}% sample (the table exceeds "
             "max_full_profile_bytes): counts describe the sample, and a path rare "
             "enough to miss it is not listed"
         )
@@ -5040,6 +5061,153 @@ def _compose_semantic_catalogs(
             **local_view.computed_columns,
         },
     )
+
+
+class _RawLogs:
+    """The source tables declared as raw logs among the relations a profile or a
+    map read (#2112): their latest complete load priced with the rest, and the
+    block each one's dataset carries.
+
+    Applied at output time to copies, as :func:`_apply_declarations` is, and for
+    its reason: the declaration is the repository's current word and is never
+    cached. Empty, and free, where the project declares none.
+    """
+
+    def __init__(
+        self,
+        engine: DexEngine,
+        adapter: Adapter,
+        defs: dbt_project.ProjectDefinitions,
+        identifiers: list[str],
+    ) -> None:
+        from ..maintain import raw_logs as checks
+
+        self._adapter = adapter
+        self._timeout = engine.config.query.timeout_seconds
+        self._logs = {
+            identifier.lower(): log
+            for log in defs.raw_logs
+            if (identifier := checks.resolve(log.relation, identifiers)) is not None
+        }
+        self._loads = (
+            checks.latest_loads(adapter, defs.raw_logs, set(self._logs_shown()))
+            if self._logs
+            else None
+        )
+
+    def _logs_shown(self) -> list[str]:
+        return [log.label for log in self._logs.values()]
+
+    def __bool__(self) -> bool:
+        return bool(self._logs)
+
+    def priced_with(
+        self, estimate: float, per_table: dict[str, float] | None
+    ) -> tuple[float, dict[str, float] | None]:
+        """The command's estimate with the loads read folded into it."""
+
+        if self._loads is None or not self._loads.estimate:
+            return estimate, per_table
+        return estimate + self._loads.estimate, {
+            **(per_table or {}),
+            "(raw log loads)": self._loads.estimate,
+        }
+
+    def settle(
+        self, command: str, *, asked: bool, blocked: bool
+    ) -> ConfirmationRequest | None:
+        """Read the loads, or hand back the offer to. ``asked``: this command's own
+        confirmation already covered the read. ``blocked``: it is waiting on
+        another answer, and a result carries one question."""
+
+        from ..guards.cost_guard import CostGuardError
+        from ..maintain.raw_logs import BUDGET_EXHAUSTED
+
+        loads = self._loads
+        if loads is None or not loads.statements:
+            return None
+        if blocked:
+            loads.decline()
+            return None
+        if not asked:
+            offer = command_args.confirmation_request(
+                command,
+                self._adapter,
+                loads.estimate,
+                per_table={"(raw log loads)": loads.estimate},
+                axes=["raw_log_loads"],
+                notes=[
+                    "everything in this envelope is final; the estimate buys the age "
+                    "of each declared raw log's latest complete load, read from the "
+                    "relation that records its loads"
+                ],
+            )
+            if offer is not None:
+                loads.decline()
+                return offer
+        try:
+            loads.read(self._timeout)
+        except CostGuardError:
+            # The profiles are saved and complete; only this read is missing.
+            loads.decline(BUDGET_EXHAUSTED)
+        return None
+
+    def apply(
+        self, datasets: list[Dataset], *, values_free: bool
+    ) -> tuple[list[Dataset], list[str]]:
+        out: list[Dataset] = []
+        applied = 0
+        for dataset in datasets:
+            log = self._logs.get(dataset.identifier.lower())
+            if log is None:
+                out.append(dataset)
+                continue
+            applied += 1
+            copy = dataset.model_copy(deep=True)
+            copy.raw_log = self._block(log, values_free)
+            if log.raw_log is not None:
+                _read_as_log(copy, log.raw_log)
+            out.append(copy)
+        if not applied:
+            return out, []
+        return out, [
+            f"{applied} object(s) are declared append-only raw logs (see raw_log on "
+            "each): every version of a record is a row, so the record key repeats by "
+            "design. Reduce one to its newest versions before joining to it"
+        ]
+
+    def _block(self, log: DeclaredRawLog, values_free: bool) -> dict[str, Any]:
+        block: dict[str, Any] = {"source": log.label}
+        if log.raw_log is None:
+            block |= {"status": "unreadable", "reason_code": log.reason_code}
+            if not values_free:
+                block["reason"] = log.problem
+            return block
+        block |= {"status": "declared", **log.raw_log.report()}
+        if self._loads is not None and log.label in self._loads.answers:
+            block["latest_complete_load"] = self._loads.answers[log.label]
+        return block
+
+
+def _read_as_log(dataset: Dataset, declared: RawLog) -> None:
+    """Take back what a profile says of a table with one row per record and is not
+    true of a log: that its record key is broken, or that it has no key at all."""
+
+    dataset.data_quality = [
+        note
+        for note in dataset.data_quality
+        if rel_mod.NOT_UNIQUE_NOTE not in note
+        and not note.startswith(rel_mod.NO_KEY_NOTE)
+    ]
+    if dataset.grain and not (
+        {name.lower() for name in dataset.grain} & declared.positions()
+    ):
+        # One load deep, every record is there once. That is not what a row is, so
+        # what was found about that grain goes with it.
+        dataset.grain = None
+        dataset.findings = [
+            found for found in dataset.findings if found.code != "nullable_grain_column"
+        ]
 
 
 def _apply_declarations(
@@ -6707,7 +6875,14 @@ def _resolve_identifiers(adapter: Adapter, requested: list[str]) -> list[str]:
     space-separated ones, so both are accepted.
     """
 
-    known = [m.identifier for m in adapter.list_objects()]
+    # A names-only listing where the adapter has one (BigQuery, #2136): the
+    # metadata of every table in scope is not needed to match a name.
+    list_identifiers = getattr(adapter, "list_identifiers", None)
+    known = (
+        list_identifiers()
+        if list_identifiers is not None
+        else [m.identifier for m in adapter.list_objects()]
+    )
     names = [part.strip() for raw in requested for part in raw.split(",")]
     resolved: list[str] = []
     for name in (n for n in names if n):

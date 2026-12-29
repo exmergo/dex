@@ -8,7 +8,9 @@ Lookup detail for the transform subcommands. What you must and must not do is in
 Validates the edits and returns them as diffs with a plan id; nothing is applied.
 `--scaffold <table>` (repeatable) generates a staging skeleton (`stg_<table>.sql`
 plus per-model YAML with key tests and PII meta) from the `.dex/` cache, instead
-of or on top of hand-authored edits.
+of or on top of hand-authored edits. A table declared a raw log gets the model its
+delete rule calls for instead, reported under `data.staging_recipes`: see
+[the staging model it calls for](declarations.md#the-staging-model-it-calls-for).
 
 An edit whose content is identical to the file already on disk is left out
 of the plan, its diffs, `data.paths`, the comparison offer and `transform
@@ -545,8 +547,9 @@ a seed header) and stores them as one plan. Kinds: `column`, `var`, `model`,
   those tests on that version too. Renaming the column on that version alone is
   refused while another version uses the top-level entry; the message says what
   to write instead. A version that excludes the top-level entry does not run its
-  tests, and its own entry is renamed in place. A model-level test shared with a
-  version the rename does not reach is refused.
+  tests, and its own entry is renamed in place. A rename on one version is
+  refused when that version already has its own entry for the new name. A
+  model-level test shared with a version the rename does not reach is refused.
   `transform remove column` takes the same names.
 - It refuses on a reference it could not resolve statically, a name an installed
   package also defines, a column handed to a macro as a literal string, and a

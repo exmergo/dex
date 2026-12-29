@@ -63,6 +63,7 @@ from .rewrite import (
     jinja_names,
     narrow_quotes,
     rename_column_in_sql,
+    sole_column_removal,
     splice,
     stop_inheriting_column,
     unproject_column_in_sql,
@@ -961,6 +962,7 @@ class _Builder:
                     self._spans[path].append(span)
 
     def _yaml_removal(self, path: str, content: str) -> None:
+        sole: list[tuple[tuple[int, int, str], tuple[int, int, str]]] = []
         for block in yaml_blocks(content, versions=True):
             if not self._matches(block.name, block.kind):
                 continue
@@ -986,7 +988,23 @@ class _Builder:
                     continue
             self.sites[block.form] += 1
             start = with_leading_comments(content, block.span[0])
-            self._spans[path].append((start, block.span[1], ""))
+            emptied = None
+            if block.kind == "column":
+                try:
+                    emptied = sole_column_removal(content, block.span, start)
+                except RewriteError as exc:
+                    raise PropagationRefusedError(f"{path}: {exc}") from exc
+            removal = (start, block.span[1], "")
+            self._spans[path].append(removal)
+            if emptied:
+                sole.append((removal, emptied))
+        # Only now is it known whether something else lands in such a list: a
+        # version that stops inheriting a column can add an `include` to it.
+        spans = self._spans.get(path, [])
+        for removal, emptied in sole:
+            start, end = emptied[:2]
+            if not any(s != removal and start <= s[0] <= end for s in spans):
+                spans[spans.index(removal)] = emptied
 
     def _version_scope(self, versions: list[str] | None) -> str | None:
         """How much of a versioned model's YAML entry the change reaches.
@@ -1064,8 +1082,10 @@ class _Builder:
         """Refuse a rename that would give version ``label`` a copy of the shared
         entry beside an entry it already has under the old or the new name.
 
-        The new name is judged only where no other version takes the shared entry
-        as its own, which is where the entry would otherwise be renamed in place.
+        An entry the version writes itself under the new name always refuses, since
+        dbt keeps one of the two (#2119). A new name it only inherits is judged
+        where no other version takes the shared entry as its own, which is where
+        the entry would otherwise be renamed in place.
         """
 
         model = self.index.versions[found.owner]
@@ -1079,9 +1099,12 @@ class _Builder:
                 "tests it needs in its own entry, and re-run"
             )
         if set(others) & set(takers):
-            return
+            item = dict(mv.version_items(model.entry))[label]
+            declared = [str(own["name"]) for own in mv.own_columns(item)]
+        else:
+            declared = _declared_columns(model, label)
         new = self._respelled(found.name).casefold()
-        if any(name.casefold() == new for name in _declared_columns(model, label)):
+        if any(name.casefold() == new for name in declared):
             raise PropagationRefusedError(
                 f"{where}: '{label}' already declares a column '{self.new}' beside "
                 f"'{found.name}', so renaming one would declare it twice. Take "

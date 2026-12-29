@@ -118,6 +118,11 @@ class PlanResult(Result):
     # that already exists (#856). Planning scans nothing for it. Absent when the
     # plan rewrites none.
     refactor_comparison_offer: dict[str, Any] | None = None
+    # Per declared raw log the plan scaffolds (#2113): its table and model, the
+    # recipe its delete rule chose, how the model is materialized, the macros it
+    # calls, and the payload paths written as columns or left to the author. Absent
+    # when the plan scaffolds none.
+    staging_recipes: list[dict[str, Any]] | None = None
     # Each conversion this plan adds to an identifier column (a cast, a safe
     # cast, a lower/upper/trim), with what it does to the entities the model
     # holds: counts with their denominator, and a status of lossless,
@@ -162,6 +167,8 @@ class PlanResult(Result):
             payload["toggle"] = self.toggle
         if self.refactor_comparison_offer is not None:
             payload["refactor_comparison_offer"] = self.refactor_comparison_offer
+        if self.staging_recipes is not None:
+            payload["staging_recipes"] = self.staging_recipes
         if self.identifier_conversions is not None:
             payload["identifier_conversions"] = self.identifier_conversions
         if self.change_scope is not None:

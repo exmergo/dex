@@ -1086,6 +1086,10 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
         "method": "grain_drift",
         "args": {"objects": "objects", "include_elementary": "include_elementary"},
     },
+    ("maintain", "shape"): {
+        "method": "shape_drift",
+        "args": {"objects": "objects"},
+    },
     ("maintain", "semantic"): {
         "method": "semantic_drift",
         "args": {"objects": "objects"},

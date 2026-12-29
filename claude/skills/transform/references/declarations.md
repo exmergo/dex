@@ -1226,8 +1226,10 @@ models:
   confidence after `pii_overrides`, on any relation the model's name matches
   where the cache holds several, or an unprofiled name the detector flags
   outright), or one whose cached profile types it as non-numeric
-  (`not_numeric`), gets none (`column_not_output`, `pii_flagged`,
-  `not_numeric`): the monitors store the column's minimum, maximum and sum.
+  (`not_numeric`), or a numeric type Elementary does not list for the
+  connector (`type_not_monitored`), gets none (`column_not_output`,
+  `pii_flagged`, `not_numeric`, `type_not_monitored`): the monitors store the
+  column's minimum, maximum and sum.
 - **Dex chooses no statistic.** Only `timestamp_column`, `dimensions`, a
   column monitor's list, a deadline's `sla_time`, `timezone` and
   `day_of_week`, and the population's `where_expression` are written.
@@ -1279,7 +1281,7 @@ models:
   changed. A `column_anomalies` Dex wrote is `stale` with `changed: column`
   and its `cause` where the column no longer gives one (`not_declared`: its
   unit and additivity give no monitor; `pii_flagged`; `column_not_output`;
-  `not_numeric`),
+  `not_numeric`; `type_not_monitored`),
   and with `changed: column_anomalies` and the current `monitors` where the
   unit or the additivity changed the list, beside its `replacement`. A
   `data_freshness_sla` Dex wrote is `stale` with `changed: deadline` where the
@@ -2270,6 +2272,212 @@ it, and a derived semantic definition lists it under `not_carried`.
 
 The statements are aggregate-only, priced with `(declared facts)`, and go through
 the same handshake and session ceiling. They return counts, never a row or a value.
+
+## A source table that is an append-only raw log
+
+Many raw tables are logs: every version of every record is a row, and nothing is
+updated. Reading one takes facts the table does not state, so state them on the
+source table, under `config.meta.dex.raw_log`, as an ordinary `schema_yml` edit:
+
+```yaml
+sources:
+  - name: shop_raw
+    tables:
+      - name: orders
+        config:
+          meta:
+            dex:
+              raw_log:
+                key: _dex_key
+                payload: _dex_payload
+                operation: _dex_op
+                order:
+                  - {payload_path: updated_at, type: timestamp}
+                  - _dex_observed_at
+                  - _dex_seq
+                observed_at: _dex_observed_at
+                load: _dex_run_id
+                loads:
+                  relation: source('shop_raw_ledger', 'runs')
+                  id: run_id
+                  match: {stream: shop.orders}
+                  started_at: started_at
+                  complete: {event: committed, complete: true}
+                  full: {refresh: full}
+                  window: slice
+                deletes: absent_from_full
+                freshness: {max_lag: 26h}
+```
+
+Every column name is an argument, so any loader's log can be declared. Only `key`,
+`order` and `deletes` are always required.
+
+| Field | States |
+|---|---|
+| `key` | the column that identifies a record, or a list of them |
+| `order` | which version of a record is newest, the strongest first, each greatest first: a column, or `{payload_path, type}` with `type` one of `timestamp`, `date`, `integer`, `number`, `string` |
+| `deletes` | what a reader may conclude from absence: see below |
+| `payload` | the column holding the record as JSON text |
+| `operation` | the column marking what a row did. A name alone means the value `delete` marks a deletion; `{column: op, delete: [D, removed]}` names other markers |
+| `observed_at` | the timestamp column saying when the loader saw the row. `order` cannot say it, since its first column may be the source's own version time. With it, the staging model of a log whose keys are never dropped is incremental |
+| `load` | the column holding the id of the load that wrote the row; required with `loads` |
+| `loads` | the relation with one row per load, or per event of one |
+| `freshness.max_lag` | how old the latest complete load may be |
+
+| `deletes` | A key is gone when | Needs |
+|---|---|---|
+| `none` | never, as in an event log | |
+| `tombstone` | its newest row is a delete | `operation` |
+| `absent_from_full` | it was not seen since the latest complete full load started | `loads.full` |
+| `absent_from_slice` | its row is not in the latest complete load of its window | `loads.window` |
+
+In `loads`, `relation` is `source('<source>', '<table>')` or `ref('<model>')`, `id`
+holds the value `load` holds, and `started_at` is a date or timestamp. The rest are
+conditions, a column to the value or values it must hold, all of them together:
+
+- `match` picks out this log's loads. Where several logs share the relation, each one
+  has to state it. Write `match: {}` where every load writes this log.
+- `complete` says a load read all it set out to. A column name alone means that column
+  is true.
+- `full` says a load read everything; `full: true` where every load does.
+
+### What a plan refuses
+
+`transform plan` refuses a declaration it cannot read, naming the file, the table and
+the path of the key, with `data.reason_code`: `unknown_key`, `invalid_value`,
+`misplaced` (stated on a source, a column or a model), `loads_required`,
+`loads_required_for_freshness`, `load_required`, `full_required`, `window_required`,
+`operation_required`, `payload_required` or `loads_not_separated`. One already on disk
+stops nothing: `explore` reports it `unreadable` and `maintain verify` leaves it
+`unchecked`, each with the same code.
+
+### What reads it
+
+- `explore profile` and `explore map` with `--use-project` add a `raw_log` block with
+  the declaration and `latest_complete_load`: `found` with `age_seconds`, `none`, or
+  `unchecked` with a `reason_code`. A record key that repeats is no longer reported as
+  a broken key, and a missing key is not reported at all.
+- `maintain verify` holds it to the warehouse: see
+  [the raw log checks](../../maintain/references/axes.md#maintain-verify-selector-is-the-project-right-now).
+- `maintain semantic` reports a changed field as `declaration_changed` with
+  `data.layer: source`, and `maintain grain` holds no measured key of the log to
+  uniqueness.
+
+No report carries a literal from `match`, `complete`, `full` or `operation`: they are
+values of the data, so only their columns are named. The staging model does carry
+them, as the SQL that reads the log.
+
+### The staging model it calls for
+
+`transform plan "<intent>" --scaffold <table>` reads the declaration, one written in
+the same payload included, and writes the staging model its delete rule calls for.
+The key and the order come from the declaration; Dex infers neither.
+
+| `deletes` | Recipe | Rows | Built as |
+|---|---|---|---|
+| `none`, `tombstone` | `newest_version` | the newest version of each key. A deleted key stays, with `is_deleted` true | incremental with `observed_at`, else a table |
+| `absent_from_full`, `full: true` | `latest_load` | the latest complete load, one row per key | a table |
+| `absent_from_full`, `full` a condition | `still_present` | the newest version of each key seen since the latest complete full load started; every key until there is one | a table |
+| `absent_from_slice` | `latest_slices` | the latest complete load of each window, one row per window and key | incremental, with a post-hook |
+
+What to know before editing one:
+
+- **Filter on the deleted flag** to count records that exist, where
+  `data.staging_recipes[].deleted_flag` names one: `is_deleted`, or `is_deleted_2`
+  where the log has a column of that name. The key stays because an older version that
+  lands late would otherwise bring it back.
+- **`lookback_days`** (3) is how far behind its newest row an incremental
+  `newest_version` reads again. It has to be longer than a row can take to land after
+  it was observed. A row later than that is read by a `--full-refresh` only.
+- **A delete often has no payload**, so no version of its own where `order` starts with
+  a `payload_path`. It takes the newest version seen before it. The model keeps that
+  value as `version_<path>`, and the next run reads it back: leave it in.
+- **Keep the log's columns** in an incremental model, for the same reason. To add or
+  drop one, change the macro's `columns` list and the final select together, then
+  build once with `--full-refresh`. `maintain reconcile` says so and writes no edit.
+- **Keep the post-hook** of `latest_slices`. The merge alone never removes a row that a
+  later read of its window no longer has. DuckDB, Postgres and Redshift run the two in
+  one transaction. On the others a query between them sees both versions. A load that
+  completes while the model builds is taken by the next run, and until then its window
+  keeps the rows it had.
+- **A load reads one window.** Where one load id carries two, every row of the load
+  counts in both.
+
+The payload is parsed beside its text as `<payload>_json` (`<payload>_json_2` where the
+log has that column: read the name in the model), and the `dex_payload_parsed`
+test fails where a row's payload did not parse. Mapping its paths to typed columns is
+yours to finish: where the payload's shape is pinned (below), each path holding one
+type is written as a column and the rest are listed in a comment. Otherwise the model
+shows one example of `dex_payload_value`.
+
+The plan also declares the model: its grain, and the records it holds as a `contract`
+assumption from the delete rule. A declaration of yours for the model replaces that. An
+incremental model comes with a unit test of its next run.
+
+`data.staging_recipes` holds one entry per log: `table`, `model`, `recipe`,
+`materialized`, `unique_key`, `macros`, `payload_columns`, `payload_paths_unmapped`,
+`payload_shape` (`baseline` or `not_pinned`) and `incremental_unit_test` (`written`,
+`owed` where a column's type has no example Dex can write, or `not_applicable`).
+
+A declaration the recipes cannot serve is refused and nothing is planned, with
+`data.reason_code`: `declaration_unreadable`, `declared_column_missing`,
+`payload_path_unsupported` (it has to name one value, by keys that hold no double quote
+or backslash), `column_name_reserved` (a column is named as the macros name theirs, such
+as `dex_version`), `source_relation_unresolved` (its schema is known once dbt has parsed
+the project), `loads_relation_undeclared` or `loads_not_separated`.
+
+Where the project already has a YAML entry for the model, the scaffold writes no second
+one: the payload's test comes as `tests/<model>_payload_parsed.sql`, and the unit test in
+a file of its own.
+
+**Per connector.** The recipes return the same rows on every connector.
+
+| Connector | Replaces rows with | A parsed payload is | Needs |
+|---|---|---|---|
+| DuckDB, MotherDuck | `delete+insert` | JSON | |
+| BigQuery | `merge` | JSON | |
+| Snowflake | `merge` | VARIANT | |
+| Databricks | `merge` | VARIANT | a runtime or SQL warehouse with VARIANT |
+| Redshift | `delete+insert` | the checked text | an empty string at a path reads as NULL |
+| Postgres | `delete+insert` | jsonb | version 16 |
+| ClickHouse | `delete_insert` | the checked text | |
+| Trino | `merge` | the checked text | for an incremental recipe, a catalog that can merge and delete, such as Iceberg. Elsewhere build it as a table and drop the post-hook |
+
+`latest_load`, `still_present` and `latest_slices` read the whole log on each run on a
+warehouse that bills bytes. An incremental `newest_version` reads the partitions of its
+window where the log is partitioned on `observed_at`.
+
+## A JSON column whose shape is watched
+
+A column that holds JSON documents can be declared so on the column itself, of a source
+table or of a model, as an ordinary `schema_yml` edit:
+
+```yaml
+sources:
+  - name: shop_raw
+    tables:
+      - name: events
+        columns:
+          - name: payload
+            config:
+              meta:
+                dex:
+                  payload: true
+```
+
+`maintain snapshot` then pins the shape of its documents (paths, types and counts, never
+a value) and `maintain shape` reports what moved:
+[shape drift](../../maintain/references/axes.md#maintain-shape-objects-shape-drift-of-a-json-column).
+
+- Instead of `true`, a mapping sets the limits it is read with: `depth` (6), `max_paths`
+  (500) and `map_keys` (100), as `explore shape` takes them. Lower `map_keys` where an
+  object is keyed by names a person typed, so its keys are counted and not listed. The
+  baseline is a committed file, and listed keys are in it.
+- A source declared a raw log already names its payload, which is watched with no second
+  statement. State `payload` on the column as well only to set limits.
+- It authorizes no spend. On a billed connector every read still asks.
+- A plan refuses a key or a limit it does not take, and one stated on a source, a table,
+  a model, a seed or a snapshot (`invalid_declaration`).
 
 ## Read back by `explore --use-project`
 

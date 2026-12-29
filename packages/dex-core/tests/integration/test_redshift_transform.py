@@ -20,10 +20,12 @@ from .conftest import (
     RS_MAX_SECONDS,
     assert_generated_test_parity,
     assert_ok,
+    assert_raw_log_recipes,
     assert_unpivot_build,
     integration_budget,
     unpivot_fixture_edits,
 )
+from .test_json_shape_live import run_every_case
 from .test_redshift_connect import run_cli
 
 pytestmark = [pytest.mark.integration, pytest.mark.redshift]
@@ -311,3 +313,69 @@ def test_generated_tests_agree_with_maintain_verify_live(
     assert_generated_test_parity(
         run_cli, capsys, tmp_path, connector="redshift", budget=RS_MAX_SECONDS * 72
     )
+
+
+def test_the_raw_log_recipes_hold_their_rows_live(
+    tmp_path: Path, capsys, dev_env, rs_database
+):
+    """Each staging recipe of a declared raw log (#2113) on Redshift: the rows owed on
+    DuckDB, through three rounds of loads."""
+    seed_repo_password_path(tmp_path, schemas=["app"], budget=BUILD_BUDGET)
+    rc, envelope = run_cli(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "transform",
+            "init",
+            "analytics",
+            "--connector",
+            "redshift",
+        ],
+        capsys,
+    )
+    assert_ok(rc, envelope)
+    assert_raw_log_recipes(
+        run_cli,
+        capsys,
+        tmp_path,
+        connector="redshift",
+        schema="dbt_dev",
+        database=rs_database,
+        budget=RS_MAX_SECONDS * 12,
+    )
+
+
+def test_shape_answers_every_shared_case(
+    rs_host, rs_database, rs_dev_password, monkeypatch
+):
+    import redshift_connector
+
+    from exmergo_dex_core.config import RedshiftTarget
+
+    if not rs_host or not rs_database or not rs_dev_password:
+        pytest.skip(
+            "set DEX_TEST_REDSHIFT_HOST, DEX_TEST_REDSHIFT_DATABASE, and "
+            "DEX_TEST_REDSHIFT_DEV_PASSWORD (a user that writes dbt_dev)"
+        )
+    user = os.environ.get("DEX_TEST_REDSHIFT_DEV_USER") or "dbt_dev"
+    monkeypatch.setenv("REDSHIFT_HOST", rs_host)
+    monkeypatch.setenv("REDSHIFT_DATABASE", rs_database)
+    monkeypatch.setenv("REDSHIFT_USER", user)
+    monkeypatch.setenv("REDSHIFT_PASSWORD", rs_dev_password)
+    writer = redshift_connector.connect(
+        host=rs_host, database=rs_database, user=user, password=rs_dev_password
+    )
+    writer.autocommit = True
+    try:
+        run_every_case(
+            "redshift",
+            writer.cursor().execute,
+            "dbt_dev",
+            RedshiftTarget(schemas=["dbt_dev"]),
+            budget=RS_MAX_SECONDS * 5,
+            text_type="VARCHAR(4000)",
+            native="JSON_PARSE(c)",
+            readers=4,
+        )
+    finally:
+        writer.close()

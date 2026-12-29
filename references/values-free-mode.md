@@ -62,6 +62,7 @@ reviewed what it returns:
 - `maintain snapshot`, `maintain schema` and `maintain volume`: the drift
   baseline and the two free axes (names, types, nullability, counts and hashes;
   [Drift without values](#drift-without-values))
+- `maintain shape` (path names, types and counts, as `explore shape`)
 
 Everything else refuses before it opens a connection, with `reason: guard` and
 `data.code: command_not_values_free`. That includes `explore cluster` (a small
@@ -119,6 +120,11 @@ cached and copied into `explore map`.
 mode they are stamped, and any profile they scan on the way is cached without
 values. `MapResult.cache`, the cache handed back to a library caller, is a copy
 with every value withheld.
+
+Under `--use-project`, `profile` and `map` report a source declared a raw log
+(`raw_log`) as they do outside the mode, without the sentence saying why one could not
+be read. It names columns, never the literals the declaration compares them with, and
+gives the latest complete load as an age in seconds and a count.
 
 ## What `shape` returns
 
@@ -223,6 +229,10 @@ before values are withheld, so the confidences it reports are the same in either
 mode; only a later run that reuses a withheld entry infers without its ranges.
 
 ## Drift without values
+
+`maintain shape` runs in the mode with the payload it has outside it: paths, JSON type
+names and counts, as [`explore shape`](#what-shape-returns) returns. The pinned shape and
+the reading kept in the drift report hold nothing else.
 
 `maintain snapshot`, `maintain schema` and `maintain volume` run in the mode on
 the CLI and as `DexEngine.snapshot`, `DexEngine.schema_drift` and
@@ -348,3 +358,7 @@ The reduced `DexEngine.verify_codes` API returns a constrained warehouse
 identifier in `relation` for measured claims. Free text is withheld
 (`invalid_identifier`). Unchecked and inapplicable claims carry null.
 See [checking production](host-integration.md#check-production-from-a-host-application).
+
+`verify_codes` also judges a declared raw log in the mode, with the claims
+`raw_log_claims` lists: see
+[checking raw log freshness](host-integration.md#check-raw-log-freshness-on-every-run).

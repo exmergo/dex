@@ -286,6 +286,20 @@ The query firewall accepts Trino's own unnest idioms, `CROSS JOIN UNNEST(...)`
 over an array or map column and over `CAST(json_parse(c) AS ARRAY(JSON))` or
 `MAP(VARCHAR, JSON)`, with the outputs inheriting the source column's PII flags.
 
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads a `varchar` or a `json` column
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
+
+- Text is parsed with `json_parse`, which keeps the last of a key an object repeats.
+- The quote comes from the row count and the bytes in the free plan, whichever says
+  more. A catalog that keeps neither gives a flat 60 seconds.
+- The walk builds arrays in memory on the workers, so one with a few hundred megabytes
+  of heap per core can run short. The counting holds one entry per distinct path, and one
+  per distinct key of a map: it grows with those and not with the rows.
+- `trino.max_full_profile_bytes` reads a row sample, as for a profile, and eases both.
+  It takes effect only where the free plan gives the bytes of the scan.
+
 ## dbt builds
 
 The dbt adapter is `dbt-trino`, which ships with the `[trino]` extra. Its

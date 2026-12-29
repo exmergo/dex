@@ -245,8 +245,8 @@ free and connectionless, and its payload validates against the JSON schema
 `explore shape` (`engine.shape(relation, column=...)`) reads a text or JSON column
 that holds JSON documents and returns its structure: every path, its types and how
 many rows hold it, with no value. An object used as a map is reported without its
-keys. It runs on DuckDB and BigQuery, and its payload validates against the JSON
-schema `exmergo_dex_core.explore.json_shape.schema()` returns.
+keys. It runs on every connector, and its payload validates against the JSON schema
+`exmergo_dex_core.explore.json_shape.schema()` returns.
 
 Use `explore query` for ad-hoc SELECTs. Results are capped and returned as
 `columns`, `types`, and `cells`, with `shape: "columnar"`. An unprofiled table is
@@ -494,7 +494,7 @@ uv run --no-project --script skills/explore/scripts/run.py --warm
 Add `--connector snowflake` to warm a named connector before config exists.
 Agents without skills can follow
 [AGENTS.md](https://github.com/exmergo/dex/blob/main/AGENTS.md) and call `dex` or
-`python -m exmergo_dex_core` directly.
+`python -P -m exmergo_dex_core` directly.
 
 Every command emits one sanitized JSON object to stdout; diagnostics go to
 stderr. Read these fields before deciding the next step:

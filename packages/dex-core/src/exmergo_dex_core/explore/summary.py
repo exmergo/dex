@@ -24,6 +24,7 @@ it is everywhere.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -169,6 +170,8 @@ class MapObject(BaseModel):
     ``declaration`` is the project's declaration of the model on this relation
     (#498), present only under ``--use-project`` and only where one resolved;
     the payload leaves the key out otherwise rather than reporting it null.
+    ``raw_log`` is there on the same terms, where a source declares the relation
+    an append-only log (#2112).
     """
 
     identifier: str
@@ -180,6 +183,7 @@ class MapObject(BaseModel):
     candidate_key: list[str] | None = None
     semantic_models: list[str] = Field(default_factory=list)
     declaration: DatasetDeclaration | None = None
+    raw_log: dict[str, Any] | None = None
     columns: list[MapColumn] = Field(default_factory=list)
     elided_column_count: int = 0
     pii_column_count: int = 0
@@ -270,6 +274,7 @@ def summarize_map(
                 candidate_key=_best_key(dataset),
                 semantic_models=list(dataset.semantic_models),
                 declaration=capped_declaration(dataset.declaration, max_columns),
+                raw_log=dataset.raw_log,
                 columns=[
                     MapColumn(
                         name=column.name,

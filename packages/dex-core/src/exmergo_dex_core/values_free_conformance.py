@@ -58,6 +58,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -68,6 +69,8 @@ from .demo.warehouse import DemoTable, generate_fixture_warehouse
 from .engine import DexEngine
 from .errors import ShapeRefusedError, WarehouseQueryError
 from .maintain.withheld import SAFE_KEYS, TYPE_KEYS
+from .payload_columns import DeclaredPayload
+from .project_definitions import ProjectDefinitions
 from .results import Result, to_envelope
 from .storage import MemoryStore
 from .value_mask import VALUE_WITHHELD
@@ -329,6 +332,43 @@ _STATEMENT = (
 #: table read, but a population filter's values and its free-text rule are column
 #: values all the same, so in the mode ``population.rule`` and each filter's
 #: ``includes``/``excludes`` are always null and named in ``withheld_fields``.
+#: A source declared as an append-only raw log (#2112): names, codes and counts,
+#: and never a literal its conditions compare a column with.
+_RAW_LOG = (
+    "",
+    ".source",
+    ".status",
+    ".reason_code",
+    ".key",
+    ".key[]",
+    ".order",
+    ".order[]",
+    ".order[].column",
+    ".order[].payload_path",
+    ".order[].type",
+    ".deletes",
+    ".payload",
+    ".operation",
+    ".load",
+    ".loads",
+    ".loads.relation",
+    ".loads.id",
+    ".loads.started_at",
+    ".loads.match_columns",
+    ".loads.match_columns[]",
+    ".loads.complete_columns",
+    ".loads.complete_columns[]",
+    ".loads.full_columns",
+    ".loads.full_columns[]",
+    ".loads.every_load_is_full",
+    ".loads.window",
+    ".max_lag",
+    ".latest_complete_load",
+    ".latest_complete_load.status",
+    ".latest_complete_load.reason_code",
+    ".latest_complete_load.complete_loads",
+    ".latest_complete_load.age_seconds",
+)
 _DECLARATION = (
     "",
     ".model",
@@ -433,6 +473,7 @@ _COVERAGE_RESOURCE = (
     "[].tests[].claim",
     # The digest of the macros a generic test resolves to (#2145).
     "[].tests[].macro_digest",
+    "[].tests[].test_id",
     "[].downstream_tests",
     "[].downstream_tests.count",
     "[].downstream_tests.on",
@@ -808,6 +849,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].semantic_models",
         "[].semantic_models[]",
         *(f"[].declaration{p}" for p in _DECLARATION),
+        *(f"[].raw_log{p}" for p in _RAW_LOG),
         "[].suppressed_fields",
         "[].suppressed_fields[]",
         "[].withheld_fields",
@@ -904,6 +946,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].semantic_models",
         "[].semantic_models[]",
         *(f"[].declaration{p}" for p in _DECLARATION),
+        *(f"[].raw_log{p}" for p in _RAW_LOG),
         "[].columns",
         "[].columns[]",
         "[].columns[].name",
@@ -1202,6 +1245,54 @@ def _drift_fields(axis: str) -> frozenset[str]:
 
 KNOWN_FIELDS["schema_drift"] = _drift_fields("schema")
 KNOWN_FIELDS["volume_drift"] = _drift_fields("volume")
+#: What becomes of each watched JSON column (#2111): names, counts, limits and codes.
+_SHAPE_COVERAGE = _under(
+    "shape_coverage",
+    "",
+    "[]",
+    *(
+        f"[].{key}"
+        for key in (
+            "relation",
+            "column",
+            "declared_on",
+            "declared_by",
+            "status",
+            "reason_code",
+            "reason",
+            "pinned_at",
+            "path_count",
+            "paths_unchecked",
+            "became_maps",
+            "became_maps[]",
+            "limits_changed",
+            "limits_changed[]",
+            *(
+                f"rows{k}"
+                for k in ("", ".read", ".valid", ".null", ".empty", ".invalid")
+            ),
+            *(f"limits{k}" for k in ("", ".depth", ".max_paths", ".map_keys")),
+            *(f"scan{k}" for k in ("", ".mode", ".sample_percent", ".reads")),
+        )
+    ),
+)
+_SHAPE_DATA = tuple(
+    f"[].data.{key}"
+    for key in (
+        "paths_below[]",
+        *(
+            f"types_{side}.{name}"
+            for side in ("before", "after")
+            for name in ("object", "array", "string", "number", "boolean", "null")
+        ),
+    )
+)
+KNOWN_FIELDS["shape_drift"] = (
+    _drift_fields("shape")
+    | _SHAPE_COVERAGE
+    | _under("findings", *_SHAPE_DATA)
+    | _under("axes.shape.findings", *_SHAPE_DATA)
+)
 #: ``maintain snapshot`` returns counts and names; the baseline itself is in the
 #: store, which the suite searches beside this payload.
 KNOWN_FIELDS["snapshot"] = (
@@ -1300,6 +1391,7 @@ KNOWN_FIELDS["snapshot"] = (
         ".unread",
     )
     | frozenset({"snapshot_path"})
+    | _SHAPE_COVERAGE
 )
 
 
@@ -2184,6 +2276,78 @@ class ValuesFreeContract:
         self.assert_no_sentinel([e.metadata() for e in entries])
         self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
 
+    @pytest.mark.parametrize("mode", list(ResultMode))
+    def test_a_declared_raw_log_carries_no_value(
+        self, warehouse: Path, tmp_path: Path, mode: ResultMode
+    ) -> None:
+        """A source declared as a raw log (#2112), its conditions comparing columns
+        with sentinels and its loads starting at sentinel times. ``profile`` and
+        ``map`` report it, and ``verify_codes`` judges it in the mode, with none of
+        them anywhere; the latest load is found, so the rows were read."""
+
+        from .verify_claims import Cadence, raw_log_claims
+
+        project = tmp_path / "project"
+        (project / "models").mkdir(parents=True)
+        (project / "target").mkdir()
+        (project / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+        declared = {
+            "key": "id",
+            "operation": {"column": "tier", "delete": "ZQ7X_SILVER"},
+            "order": ["last_seen"],
+            "load": "referrer",
+            "loads": {
+                "relation": f"source('main', '{SENTINEL_TABLE}')",
+                "id": "id",
+                "match": {"tier": ["ZQ7X_GOLD", "ZQ7X_SILVER"]},
+                "started_at": "last_seen",
+                "complete": {"tier": "ZQ7X_GOLD"},
+                "full": True,
+            },
+            "deletes": "absent_from_full",
+            "freshness": {"max_lag": "1h"},
+        }
+        table = {"name": SENTINEL_TABLE, "meta": {"dex": {"raw_log": declared}}}
+        # JSON is YAML, and the suite needs no writer for it.
+        (project / "models" / "_sources.yml").write_text(
+            json.dumps({"sources": [{"name": "main", "tables": [table]}]})
+        )
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, mode.value)
+        engine.repo_root = str(project)
+
+        profiled = to_envelope(engine.profile(SENTINEL_TABLE, use_project=True)).data
+        mapped = to_envelope(engine.map(use_project=True)).data
+
+        [block] = [d["raw_log"] for d in profiled["datasets"]]
+        assert block["latest_complete_load"]["status"] == "found", block
+        shown = next(o["raw_log"] for o in mapped["objects"] if "raw_log" in o)
+        # Each command read the clock for itself.
+        for found in (block, shown):
+            assert found["latest_complete_load"].pop("age_seconds") > 0
+        assert block == shown
+        self.assert_no_sentinel(block)
+        if mode is not ResultMode.VALUES_FREE:
+            return
+        self.assert_no_sentinel(profiled, mapped, *store.saved_caches)
+        manifest = {
+            "metadata": {"project_name": "shop"},
+            "nodes": {},
+            "sources": {
+                f"source.shop.main.{SENTINEL_TABLE}": {
+                    **table,
+                    "source_name": "main",
+                    "package_name": "shop",
+                    "relation_name": f'"sentinel"."main"."{SENTINEL_TABLE}"',
+                }
+            },
+        }
+        (project / "target" / "manifest.json").write_text(json.dumps(manifest))
+        claims = raw_log_claims(manifest)
+        entries = engine.verify_codes(claims, cadence=Cadence.SCHEDULED)
+        assert [e.status.value for e in entries] == ["passed", "failed"], entries
+        self.assert_no_sentinel([e.metadata() for e in entries], *store.ledger_rows)
+
     def _rebuild(self, warehouse: Path, *, drifted: bool) -> None:
         """The fixture written again with an enum table beside it, as it is
         first or ``drifted`` on both free axes: a column gone, one retyped, an
@@ -2214,19 +2378,23 @@ class ValuesFreeContract:
         warehouse.unlink()
         generate_fixture_warehouse(warehouse, (people, orders, members))
 
-    def _with_documents(self, warehouse: Path) -> None:
+    def _with_documents(self, warehouse: Path, *, changed: bool = False) -> None:
         """The fixture written again with a table of JSON documents beside it. Keys
         that are values are maps by each of the two rules, and every leaf is a
-        sentinel; ``visits`` and the other field names are not."""
+        sentinel; ``visits`` and the other field names are not. ``changed`` moves
+        every map key, turns ``visits`` into text and adds ``zone``."""
+
+        shift = 500 if changed else 0
 
         documents = [
             json.dumps(
                 {
-                    "visits": 9_404_401 + i,
+                    "visits": f"zq7x{i}" if changed else 9_404_401 + i,
                     "seen_at": f"1911-03-17T13:37:{i:02d}",
                     "by_email": {f"zq7x.person{i}@sentinel.test": {"note": "zq7x"}},
                     "by_phone": {f"+1-415-555-{7000 + i}": 27182.5},
-                    "by_slug": {f"zq7x-page-{i}": {"tags": ["ZQ7X_GOLD"]}},
+                    "by_slug": {f"zq7x-page-{i + shift}": {"tags": ["ZQ7X_GOLD"]}},
+                    **({"zone": "zq7x"} if changed else {}),
                 }
             )
             for i in range(_ROWS)
@@ -2264,6 +2432,53 @@ class ValuesFreeContract:
         assert payload["counts"]["invalid"] == 1
         assert _unknown_paths("shape", payload) == []
         self.assert_no_sentinel(result, *store.saved_caches, store.ledger_rows)
+
+    def test_the_drift_of_a_json_columns_shape_carries_no_value(
+        self, warehouse, monkeypatch
+    ) -> None:
+        """A watched JSON column pinned in the mode and compared after its map keys,
+        a type and a field changed (#2111): neither the results nor the baseline and
+        drift report stored carry a sentinel, and the drift is found."""
+
+        definitions = ProjectDefinitions(
+            present=True,
+            payload_columns=[
+                DeclaredPayload(
+                    declared_on=SENTINEL_JSON_TABLE,
+                    kind="model",
+                    column="document",
+                    limits={"map_keys": 6},
+                )
+            ],
+        )
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        monkeypatch.setattr(
+            engine,
+            "project_format",
+            lambda: SimpleNamespace(name="stub", definitions=lambda: definitions),
+        )
+        self._with_documents(warehouse)
+        pinned = engine.snapshot()
+        engine.close()
+        self._with_documents(warehouse, changed=True)
+        drift = engine.shape_drift()
+        [accepted] = [f for f in drift.findings if f.data["path"] == "$.zone"]
+        partial = engine.snapshot(findings=[accepted.finding_id])
+        engine.close()
+
+        assert {(f.code, f.data["path"]) for f in drift.findings} == {
+            ("payload_path_added", "$.zone"),
+            ("payload_path_retyped", "$.visits"),
+        }
+        self.assert_no_sentinel(pinned, drift, partial)
+        self.assert_no_sentinel(*store.saved_baselines, *store.saved_reports)
+        for command, result in (
+            ("snapshot", pinned),
+            ("shape_drift", drift),
+            ("snapshot", partial),
+        ):
+            assert _unknown_paths(command, to_envelope(result).data) == []
 
     def test_a_shape_refusal_carries_no_value(self, engine) -> None:
         for relation, column in ((SENTINEL_TABLE, "visits"), (SENTINEL_TABLE, "gone")):

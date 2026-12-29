@@ -495,13 +495,44 @@ def plan(
             # against. `_make_plan` below raises this same error with its own
             # message once it needs a project directory to store the plan.
             scaffold_project_dir = None
-        generated, scaffold_notes = _keep_one_entry(
-            scaffold_project_dir,
-            scaffold_mod.scaffold_edits(scaffold, engine.store, scaffold_project_dir),
+        scaffolded = scaffold_mod.scaffold(
+            scaffold, engine.store, scaffold_project_dir, authored=edits
         )
+        generated, scaffold_notes = _keep_one_entry(
+            scaffold_project_dir, scaffolded.edits
+        )
+        kept = {edit.path for edit in generated}
+        for path, instead in scaffolded.beside_entry.items():
+            if path in kept:
+                continue
+            generated.extend(instead)
+            if not any(edit.kind is EditKind.TEST_SQL for edit in instead):
+                scaffold_notes.append(
+                    f"no test of the payload was written for {Path(path).stem}: its "
+                    "YAML entry is in another file and the project has no test path. "
+                    "Add `dex_payload_parsed` to its parsed column, where it has one"
+                )
+        scaffold_notes = scaffold_notes + scaffolded.notes
+        staging_recipes = scaffolded.recipes or None
+        # What a recipe's model means follows from its log's declaration. One the
+        # caller declares keeps the caller's words.
+        stated = {
+            str(
+                entry.get("model")
+                if isinstance(entry, dict)
+                else getattr(entry, "model", "")
+            )
+            for entry in declarations or []
+        }
+        derived_declarations = [
+            entry for entry in scaffolded.declarations if entry["model"] not in stated
+        ]
+        if derived_declarations:
+            declarations = [*(declarations or []), *derived_declarations]
         edits = generated + edits
     else:
         scaffold_notes = []
+        staging_recipes = None
 
     # The orchestration project's files ride the same plan, but no dbt step
     # reads them, the toggle and the declarations included: a schedule is YAML
@@ -558,6 +589,7 @@ def plan(
                 intent=intent,
                 notes=["every edit matches the tree, so no plan was stored"],
                 warnings=unchanged_notes + scaffold_notes + declaration_notes,
+                staging_recipes=staging_recipes,
             ),
             schedule,
         )
@@ -660,6 +692,7 @@ def plan(
         from . import declarations as declarations_mod
 
         declarations_mod.refuse_package_documented_entries(view, edits)
+        _refuse_unseparated_raw_logs(view, edits)
         # Native model versions (#859): what dbt would build wrong or drop
         # silently is refused here, before the parse, since dbt only warns
         # about a version with no file. What survives is confirmed against the
@@ -747,6 +780,7 @@ def plan(
     )
     result.warnings.extend(unchanged_notes)
     result.warnings.extend(scaffold_notes)
+    result.staging_recipes = staging_recipes
     result.warnings.extend(declaration_notes)
     result.warnings.extend(parse_notes)
     result.warnings.extend(version_notes)
@@ -1235,6 +1269,44 @@ def _keep_one_entry(
                 "entry with a `declarations` payload or a `schema_yml` edit"
             )
     return kept, notes
+
+
+def _refuse_unseparated_raw_logs(view: Any, edits: list[PlanEdit]) -> None:
+    """Refuse a plan that leaves two raw logs sharing a loads relation with no
+    say on whose load is whose (#2112). Judged over the project as the plan
+    leaves it, and only where the plan writes a file that declares one, so a
+    plan elsewhere is not refused for a conflict it did not make."""
+
+    import yaml
+
+    from ..dbt_project import yaml_source_relations
+    from ..raw_log import check_separation, document_raw_logs
+    from . import declarations as declarations_mod
+
+    documents: dict[str, dict[str, Any]] = {}
+    for path, content in sorted(
+        declarations_mod.post_change_files(view, edits).items()
+    ):
+        if path.endswith((".yml", ".yaml")):
+            with contextlib.suppress(yaml.YAMLError):
+                parsed = yaml.safe_load(content)
+                if isinstance(parsed, dict):
+                    documents[path] = parsed
+    written = {edit.path for edit in edits if edit.kind is EditKind.SCHEMA_YML}
+    if not any(
+        True
+        for path in written & documents.keys()
+        for _log in document_raw_logs(documents[path], path)
+    ):
+        return
+    relations = yaml_source_relations(documents.values())
+    logs: dict[str, Any] = {}
+    for path, parsed in documents.items():
+        for log, _source, _table in document_raw_logs(parsed, path):
+            if log.raw_log is not None and log.raw_log.loads is not None:
+                log.loads_relation = relations.get(log.raw_log.loads.name)
+            logs.setdefault(log.label, log)
+    check_separation(logs.values())
 
 
 def _refuse_repo_rooted_paths(

@@ -52,6 +52,16 @@ def _parity(connector: str) -> str:
     )
 
 
+def _raw_log(connector: str) -> str:
+    """The staging recipes' live case (#2113): six builds, of ``dex_parity_*``
+    relations, so it can run beside the transform suite."""
+
+    return (
+        f"{_I}test_{connector}_transform.py::"
+        "test_the_raw_log_recipes_hold_their_rows_live"
+    )
+
+
 def _cases(file: str, test: str, *params: str) -> tuple[str, ...]:
     """Exact ids of the parameterized cases ``params`` of ``file::test``."""
 
@@ -218,6 +228,7 @@ JOBS: dict[str, dict[str, tuple[str, ...]]] = {
     # the tests that only read ---------------------------------------------------
     "bigquery": {
         "parity": (_parity("bigquery"),),
+        "raw-log": (_raw_log("bigquery"),),
         # The transform suite lists the scratch dataset, so the explore and
         # SLayer fixtures that write tables into it run beside it, not against it.
         "transform": (
@@ -228,6 +239,10 @@ JOBS: dict[str, dict[str, tuple[str, ...]]] = {
             f"{_I}test_bigquery_explore.py::"
             "test_key_value_shapes_ignore_short_codes_and_still_catch_mixed_ids",
             f"{_I}test_bigquery_explore.py::test_shape_answers_every_shared_case",
+            f"{_I}test_bigquery_explore.py::"
+            "test_the_drift_of_a_payload_against_its_pinned_shape",
+            f"{_I}test_bigquery_explore.py::"
+            "test_a_declared_raw_log_is_judged_by_its_own_loads",
             f"{_I}test_slayer_query.py::test_bigquery_answers_a_governed_slayer_query",
         ),
         # Explore over public data, connect, and the refactor comparison's
@@ -247,7 +262,11 @@ JOBS: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "databricks": {
         "parity": (_parity("databricks"),),
-        "transform": (f"{_I}test_databricks_transform.py",),
+        "raw-log": (_raw_log("databricks"),),
+        "transform": (
+            f"{_I}test_databricks_transform.py",
+            f"{_I}test_json_shape_live.py",
+        ),
         CATCH_ALL: (),
     },
     "redshift": {
