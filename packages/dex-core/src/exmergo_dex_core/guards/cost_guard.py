@@ -305,6 +305,7 @@ def ledger_row(
     job_id: str | None = None,
     statement_sha256: str | None = None,
     warehouse_claim: dict | None = None,
+    operation_ids: list[str] | None = None,
 ) -> dict:
     """One row of the spend ledger, in the one shape every row has.
 
@@ -332,6 +333,10 @@ def ledger_row(
     a zero-amount settlement row. The next command that finds the warehouse in
     the same cycle reads it back to charge only what it adds (issue #664).
 
+    ``operation_ids`` is what one row that settles many statements carries in
+    place of ``job_id``: the warehouse's identifier of each statement of a dbt
+    run whose adapter reported one (issue #585).
+
     Raises on a kind outside :data:`LEDGER_ENTRY_KINDS`. Every call site passes a
     literal, so this can only fire on a writer being added, which is the moment
     the vocabulary needs defending.
@@ -353,6 +358,7 @@ def ledger_row(
         "job_id": job_id,
         "statement_sha256": statement_sha256,
         "warehouse_claim": warehouse_claim,
+        "operation_ids": operation_ids,
     }
 
 
