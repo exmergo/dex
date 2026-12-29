@@ -1324,6 +1324,84 @@ def model_label(manifest: Mapping[str, Any], unique_id: str) -> str:
     return f"{name}.v{version}" if version is not None else str(name)
 
 
+def full_refresh_disabled(manifest: Mapping[str, Any], unique_id: str) -> bool:
+    """Whether the model's effective dbt config sets ``full_refresh: false``,
+    which makes dbt ignore ``--full-refresh`` (#1913)."""
+
+    node = (manifest.get("nodes") or {}).get(unique_id)
+    if not isinstance(node, Mapping):
+        return False
+    config = node.get("config")
+    return isinstance(config, Mapping) and config.get("full_refresh") is False
+
+
+def _read_invocation(invocation: Any) -> tuple[list[str], bool]:
+    """Collect dbt's JSON log messages from ``invocation`` without writing them
+    to the step's stdout (#1913).
+
+    ``DbtCliInvocation.stream_raw_events()`` echoes every parsed event and
+    every unparsed line to ``sys.stdout`` before yielding, which carries the
+    macro's log lines and dbt's errors into Dagster's compute log. Reading
+    ``invocation.process.stdout`` directly keeps the pipe silent without
+    mutating process-global ``sys.stdout``, then ``invocation.is_successful()``
+    waits for the process and cleans up any temporary project copy. Stand-in
+    invocations with no subprocess pipe fall back to ``stream_raw_events()``.
+    """
+
+    process = getattr(invocation, "process", None)
+    stdout = getattr(process, "stdout", None)
+    if stdout is None:
+        messages = [
+            msg
+            for event in invocation.stream_raw_events()
+            if isinstance(
+                msg := (
+                    (getattr(event, "raw_event", None) or {}).get("info") or {}
+                ).get("msg"),
+                str,
+            )
+        ]
+        return messages, bool(invocation.is_successful())
+
+    messages = []
+    had_error = False
+    try:
+        with stdout:
+            for raw_line in stdout:
+                line = (
+                    raw_line.decode("utf-8", errors="replace")
+                    if isinstance(raw_line, (bytes, bytearray))
+                    else str(raw_line)
+                ).strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, Mapping):
+                    continue
+                info = event.get("info")
+                if not isinstance(info, Mapping):
+                    continue
+                if info.get("level") == "error":
+                    had_error = True
+                msg = info.get("msg")
+                if isinstance(msg, str):
+                    messages.append(msg)
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        invocation.is_successful()
+        raise
+    return messages, bool(invocation.is_successful()) and not had_error
+
+
 #: The flags of a build's arguments the relation read passes too, so it reads
 #: where the build writes (#1740): the vars a `generate_schema_name` may read,
 #: and the profile, target and profiles folder dbt connects with.
@@ -1403,12 +1481,15 @@ def check_first_build(
       environment (:func:`job_environment`, #1921), so it reads where the
       build writes and a var or an `env_var()` a project's profile or
       `generate_schema_name` reads resolves as the build's does, at info log
-      level whatever the environment sets; a failure inside it refuses the
-      run;
+      level whatever the environment sets, without echoing dbt's output to
+      stdout (#1913); a failure inside it refuses the run;
     - a model whose relation does not exist refuses a run without
       `full_refresh`, naming the flag and the whole range: dbt's first run of
       an incremental model loads its whole history, while Dagster would record
-      only the partitions selected.
+      only the partitions selected;
+    - with `full_refresh`, any selected already-built model whose manifest
+      config sets `full_refresh: false` is logged as a warning, since dbt
+      ignores `--full-refresh` for it and runs it incrementally instead (#1913).
     """
 
     definition = getattr(context.assets_def, "partitions_def", None)
@@ -1453,11 +1534,7 @@ def check_first_build(
             ],
             raise_on_error=False,
         )
-        messages = [
-            ((getattr(event, "raw_event", None) or {}).get("info") or {}).get("msg")
-            for event in invocation.stream_raw_events()
-        ]
-        successful = invocation.is_successful()
+        messages, successful = _read_invocation(invocation)
     if not successful:
         raise PartitionedRunRefusedError(
             f"dbt failed inside `dbt run-operation {RELATIONS_MACRO}`, so whether "
@@ -1484,6 +1561,20 @@ def check_first_build(
             f"{len(missing)} partitioned model(s) never built: full_refresh over "
             "the whole range builds them"
         )
+    if full_refresh:
+        not_refreshed = sorted(
+            model_label(manifest, m)
+            for m in models
+            if exists[m] and full_refresh_disabled(manifest, m)
+        )
+        if not_refreshed:
+            names = ", ".join(not_refreshed)
+            verb = "is" if len(not_refreshed) == 1 else "are"
+            context.log.warning(
+                f"{names} {verb} configured full_refresh: false and already "
+                "built: dbt ignores --full-refresh and will run incrementally "
+                "over the range rather than rebuilding from scratch"
+            )
 
 
 def partitioned_dbt_assets(
