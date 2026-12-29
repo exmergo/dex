@@ -89,8 +89,8 @@ pending fragments into a new section below. See
   `reason_code`: a text column needs Postgres 16 (`engine_version_unsupported`), and
   Redshift walks at most 8 levels (`depth_unsupported`). Each connector's reference page
   says where its parser reads a document differently. ([#2167](https://github.com/exmergo/dex/pull/2167))
-- **The staging scaffold writes the right model for a declared raw log.** `transform plan
-  --scaffold <table>` on a source declared `raw_log` follows its delete rule: the newest
+- **The staging scaffold writes the right model for a declared raw log.**
+  `transform plan --scaffold <table>` on a source declared `raw_log` follows its delete rule: the newest
   version of each key, the latest complete full load, the newest version of each key still
   present, or the latest complete load of each window. The key and the order come from the
   declaration. A deleted key stays, flagged, where an older version could land late; a
