@@ -1321,6 +1321,24 @@ attributes:
     enable_code_references: false
 ```
 
+**Source tests as checks** (#1756). A dbt test on a source is a check on that
+source's asset, so a failing `not_null` on an observed source sits on the
+observed source's page and a passing one passes there, rather than running
+unattached. On by default; dagster-dbt's own setting turns them off, and a
+`translation_settings` naming only another setting keeps them on:
+
+```yaml
+attributes:
+  # ...
+  translation_settings:
+    enable_source_tests_as_checks: false
+```
+
+A held-out source test (a monitor, or `dex_scheduled` without
+`dex_every_run`) is held out and run by its job like any other held-out
+check, and never blocks; any other source test blocks exactly when its
+severity reads as `error`.
+
 **The graph file.** At load the component writes `dex_schedule.graph.json`
 beside the schedule file: each asset's key, its dependency keys (a `ref()` of a
 versioned model is the latest version's key), its entry's text as the schedule
@@ -2317,9 +2335,11 @@ the scheduled-checks split (the held-out tests left out of each
 materialization, and each `jobs:` entry's job and schedule), the owners from
 `meta.owner` and the groups from folders, code references to each model's
 file in the repository (on unless `translation_settings` sets
-`enable_code_references: false`, the one translation setting it carries), each
-`partitions` entry's model as its own partitioned assets with a single-run
-backfill and the window passed as `min_date` and `max_date` (#1738), with the
+`enable_code_references: false`), source tests as checks on their source's
+asset (on unless `translation_settings` sets
+`enable_source_tests_as_checks: false`; the two translation settings it
+carries), each `partitions` entry's model as its own partitioned assets
+with a single-run backfill and the window passed as `min_date` and `max_date` (#1738), with the
 first full refresh's `full_refresh` run config and the never-built check before
 dbt builds (#1740), the op named after the dbt project, the refusal
 of a dev target Dex builds into, read from `.dex/config.yml` where the module
@@ -2358,8 +2378,9 @@ code the template rule refuses, a component file holding another document,
 `several_documents`), anything it cannot write as the same Python
 (`unsupported_attribute` for `translation`, `cli_args`, `op`,
 `include_metadata`, any `translation_settings` key but
-`enable_code_references`, and the rest; `unsupported_project`
-for a remote project), no component or more than one (`no_component`,
+`enable_code_references` and `enable_source_tests_as_checks`, and the rest;
+`unsupported_project` for a remote project), no component or more than
+one (`no_component`,
 `several_components`, which `--component <folder>` settles,
 `component_not_found`; only the component chosen has to load, so another
 component's flaw never blocks naming this one), a module already at the path

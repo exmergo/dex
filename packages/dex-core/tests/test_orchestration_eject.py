@@ -298,6 +298,23 @@ def test_code_references_on_or_off_are_carried_to_the_translator(tmp_path, enabl
     assert ("code_references=False)" in module) is not enabled
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_source_tests_as_checks_on_or_off_are_carried_to_the_translator(
+    tmp_path, enabled
+):
+    root = _repo(
+        tmp_path,
+        {
+            "project": "../dbt",
+            "schedule": "dex_schedule.yml",
+            "target": "prod",
+            "translation_settings": {"enable_source_tests_as_checks": enabled},
+        },
+    )
+    module = _module(DexEngine.from_repo(root).orchestration("eject"))
+    assert ("source_tests_as_checks=False)" in module) is not enabled
+
+
 def test_any_other_translation_setting_is_refused(tmp_path):
     root = _repo(
         tmp_path,

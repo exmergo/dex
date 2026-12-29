@@ -545,6 +545,7 @@ class _Rendering:
     selection: list[tuple[str, str]]
     group_by_folder: bool
     code_references: bool
+    source_tests_as_checks: bool
     reads: list[str]  # environment variables the module reads
     notes: list[str]
 
@@ -695,20 +696,25 @@ def _render_attributes(
             "unsupported_attribute",
         )
     code_references = True
+    source_tests_as_checks = True
     settings = attributes.get("translation_settings")
     if settings is not None:
         if (
             not isinstance(settings, Mapping)
-            or set(settings) - {"enable_code_references"}
+            or set(settings)
+            - {"enable_code_references", "enable_source_tests_as_checks"}
             or not isinstance(settings.get("enable_code_references", True), bool)
+            or not isinstance(settings.get("enable_source_tests_as_checks", True), bool)
         ):
             raise EjectError(
                 "attribute `translation_settings` sets more than "
-                "`enable_code_references: true|false`, which the eject cannot "
-                "write as the same Python",
+                "`enable_code_references: true|false` and "
+                "`enable_source_tests_as_checks: true|false`, which the eject "
+                "cannot write as the same Python",
                 "unsupported_attribute",
             )
         code_references = settings.get("enable_code_references", True)
+        source_tests_as_checks = settings.get("enable_source_tests_as_checks", True)
     if attributes.get("store") is not None:
         notes.append(
             "`store` is not carried: the module makes no Dex call, so it opens no "
@@ -723,6 +729,7 @@ def _render_attributes(
         selection=selection,
         group_by_folder=group_by_folder,
         code_references=code_references,
+        source_tests_as_checks=source_tests_as_checks,
         reads=sorted(set(reads)),
         notes=notes,
     )
@@ -793,8 +800,10 @@ A deployment needs the manifest: run `dagster-dbt project prepare-and-package`
 """
 
 '''
-    grouping = (", group_by_folder=True" if rendering.group_by_folder else "") + (
-        "" if rendering.code_references else ", code_references=False"
+    grouping = (
+        (", group_by_folder=True" if rendering.group_by_folder else "")
+        + ("" if rendering.code_references else ", code_references=False")
+        + ("" if rendering.source_tests_as_checks else ", source_tests_as_checks=False")
     )
     if source_keys:
         # `orchestration.source_keys` as it stood at eject (#1747): the module

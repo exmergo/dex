@@ -80,7 +80,8 @@ from .harness import (
 pytestmark = requires_orchestration
 
 PARENT = "stg_order_items"
-#: The tests held out of the materialization, by name.
+#: The tests held out of the materialization, by name. The source test is a
+#: check on its source's asset by default (#1756), so it is held out too.
 HELD_OUT = {
     SCHEDULED_FAILS,
     SCHEDULED_PASSES,
@@ -89,6 +90,7 @@ HELD_OUT = {
     TAG_ONLY,
     MONITOR_AT_ERROR,
     MARKER_ONLY,
+    SOURCE_SCHEDULED,
 }
 #: The held-out tests the job's select reaches: a monitor by its tag.
 IN_JOB = HELD_OUT - {MARKER_ONLY}
@@ -102,7 +104,7 @@ IN_MATERIALIZATION = {
     TEMPLATED,
 }
 #: Tagged dex_scheduled, and not a check: stay where dbt runs them.
-NOT_CHECKS = {UNIT_SCHEDULED, SINGULAR_SCHEDULED, SOURCE_SCHEDULED}
+NOT_CHECKS = {UNIT_SCHEDULED, SINGULAR_SCHEDULED}
 #: Dagster's names for the derived entry's job and schedule: the entry's
 #: name, the fixture's dbt project, and the digest of the two
 #: (:func:`exmergo_dex_core.dagster.ejected.job_name`).
@@ -370,24 +372,36 @@ def test_the_settings_reach_the_schedule_through_the_plans_job(
     )
 
 
-@pytest.mark.parametrize("select", ["+stg_orders", "tag:nothing_here"])
-def test_a_job_that_reaches_no_held_out_check_is_not_built(
-    cadenced, built, tmp_path, select
-):
+def test_a_job_that_reaches_no_held_out_check_is_not_built(cadenced, built, tmp_path):
     from exmergo_dex_core.dagster.ejected import job_name
 
     fixture = _copy(built("cadenced"), tmp_path)
-    _with_jobs(fixture, _job("odd", select))
+    _with_jobs(fixture, _job("odd", "tag:nothing_here"))
     definitions = load_definitions(fixture, refresh=False)
     assert not list(definitions.schedules or [])
     names = {j.name for j in definitions.jobs or []}
     assert not names & {"odd", job_name("odd", PROJECT_NAME)}
     (record,) = _split(fixture)["jobs"]
     assert record["built"] is False and record["reason"] == "reaches_no_check"
-    if select.startswith("+"):
-        # The graph operator reaches a model and its tests: left out, counted.
-        assert record["left_out"]["model"] == 1
-        assert record["left_out"]["test_run_by_materialization"] >= 2
+
+
+def test_a_job_reaching_upstream_reaches_the_held_out_source_check(
+    cadenced, built, tmp_path
+):
+    """``+stg_orders`` reaches the model, its tests and its source: the model
+    and the tests the materialization runs are left out and counted, and the
+    held-out source test, a check on its source by default (#1756), is the
+    one check the job is built for."""
+
+    fixture = _copy(built("cadenced"), tmp_path)
+    _with_jobs(fixture, _job("odd", "+stg_orders"))
+    definitions = load_definitions(fixture, refresh=False)
+    assert list(definitions.schedules or [])
+    (record,) = _split(fixture)["jobs"]
+    assert record["built"] is True
+    assert _names(record["tests"]) == {SOURCE_SCHEDULED}
+    assert record["left_out"]["model"] == 1
+    assert record["left_out"]["test_run_by_materialization"] >= 2
 
 
 def test_a_hand_job_runs_what_its_select_reaches_and_the_rest_is_said(
