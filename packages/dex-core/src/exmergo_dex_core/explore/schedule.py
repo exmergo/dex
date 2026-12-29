@@ -52,10 +52,11 @@ def object_schedules(
     try:
         found = surface.read(path)
         entries = load_schedule(found.content).entries if found is not None else ()
-    except (DexError, OSError, RecursionError) as error:
+    except (DexError, OSError) as error:
         return {}, [f"{path} could not be read, so no object carries schedule: {error}"]
 
-    if entries and not (defs.model_relations or defs.source_relations):
+    related = defs.manifest_loaded or defs.model_relations or defs.source_relations
+    if entries and not related:
         # A name alone says neither the schema nor whether a source and a model
         # of one name are the same table, so nothing is matched by it.
         return {}, [
@@ -65,13 +66,28 @@ def object_schedules(
         ]
 
     known = list(identifiers)
-    schedules: dict[str, dict[str, Any]] = {}
+    by_object: dict[str, list[ScheduleEntry]] = {}
     # Models first: a source declared over a model's own table is not what builds it.
     for entry in sorted(entries, key=lambda e: e.kind != "model"):
         identifier = resolve(_relation(entry, defs), known)
-        if identifier is not None:
-            schedules.setdefault(identifier.lower(), _block(entry))
-    return schedules, []
+        if identifier is None:
+            continue
+        found_entries = by_object.setdefault(identifier.lower(), [])
+        if not found_entries or found_entries[0].kind == entry.kind:
+            found_entries.append(entry)
+
+    schedules: dict[str, dict[str, Any]] = {}
+    warnings: list[str] = []
+    for key, same in by_object.items():
+        if len(same) == 1:
+            schedules[key] = _block(same[0])
+            continue
+        # A versioned model's bare name beside the label of the version it means.
+        named = " and ".join(entry.label for entry in same)
+        warnings.append(
+            f"{path}: {named} are the same relation, so it carries no schedule"
+        )
+    return schedules, warnings
 
 
 def _relation(entry: ScheduleEntry, defs: ProjectDefinitions) -> str | None:

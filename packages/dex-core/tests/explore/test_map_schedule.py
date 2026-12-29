@@ -185,8 +185,10 @@ def test_the_block_is_enough_without_a_vendor(repo, capsys):
     [
         "version: 1\nentries:\n  - model: fct_orders\n    trigger: sometimes\n",
         "version: 1\nentries: " + "[" * 2000,
+        'version: 1\nentries: !!int ""\n',
+        "version: 1\nentries: !!timestamp nope\n",
     ],
-    ids=["refused", "nested too deeply"],
+    ids=["refused", "nested too deeply", "no integer", "no timestamp"],
 )
 def test_a_malformed_file_is_a_warning_that_names_it(repo, capsys, content):
     (repo / "orchestration" / "dex_schedule.yml").write_text(content, "utf-8")
@@ -216,6 +218,27 @@ def test_without_a_manifest_nothing_is_guessed(repo, capsys):
     assert _schedules(payload) == {}
     [warning] = [w for w in payload["warnings"] if "dex_schedule.yml" in w]
     assert "compiled manifest" in warning
+
+
+def test_a_manifest_that_builds_no_relation_is_not_called_missing(repo, capsys):
+    manifest = _manifest()
+    for node in [*manifest["nodes"].values(), *manifest["sources"].values()]:
+        node["relation_name"] = None
+    (repo / "target" / "manifest.json").write_text(json.dumps(manifest), "utf-8")
+    payload = _map(repo, capsys, "--use-project")
+    assert _schedules(payload) == {}
+    assert not [w for w in payload.get("warnings", []) if "dex_schedule.yml" in w]
+
+
+def test_two_entries_for_one_model_are_a_warning_and_no_schedule(repo, capsys):
+    path = repo / "orchestration" / "dex_schedule.yml"
+    path.write_text(
+        _SCHEDULE + "  - model: dim_customers.v2\n    trigger: none\n", encoding="utf-8"
+    )
+    payload = _map(repo, capsys, "--use-project")
+    assert set(_schedules(payload)) == {"fct_orders", "payments"}
+    [warning] = [w for w in payload["warnings"] if "dex_schedule.yml" in w]
+    assert "dim_customers" in warning and "dim_customers.v2" in warning
 
 
 def test_a_table_of_the_same_name_in_another_schema_carries_none(repo, capsys):
