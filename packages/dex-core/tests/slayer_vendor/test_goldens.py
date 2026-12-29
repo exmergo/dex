@@ -404,6 +404,14 @@ def test_no_snowflake_grain_leaves_a_week_to_week_start(grain):
     assert not re.search(r"DATE_TRUNC\(\s*'WEEK'", sql, flags=re.I), sql
 
 
+def test_motherduck_is_refused_by_name_until_a_golden_runs_there():
+    """MotherDuck speaks DuckDB's dialect, but nothing has run SLayer's SQL on it
+    yet. When a golden does, move it into ``SLAYER_TYPES`` and drop this test."""
+
+    with pytest.raises(SemanticBackendError, match=r"issues/1821"):
+        render.slayer_type("motherduck")
+
+
 def test_a_statement_with_no_week_is_left_byte_for_byte():
     """The month golden is SLayer's own output: the pin regenerates nothing it
     does not have to."""

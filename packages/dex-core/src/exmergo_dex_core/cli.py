@@ -67,6 +67,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "diagram",
         "lineage",
         "query",
+        "shape",
         "cluster",
         "semantic",
     ],
@@ -110,7 +111,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
     "semantic": ["define", "update", "plan", *SEMANTIC_DOCUMENT_AUTHORING],
     # maintain: keep the dbt project correct as the world drifts. `snapshot`
     # captures the known-good baseline; `check` sweeps every axis against it;
-    # `schema`/`volume`/`grain`/`semantic` are the per-axis deep detectors;
+    # `schema`/`volume`/`grain`/`shape`/`semantic` are the per-axis deep detectors;
     # `reconcile` proposes the fixing diffs. Detection is read-only; only
     # reconcile emits diffs.
     "maintain": [
@@ -119,6 +120,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "schema",
         "volume",
         "grain",
+        "shape",
         "semantic",
         "reconcile",
         # verify: is the project correct right now, no baseline required
@@ -368,6 +370,13 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "returns values only from profiled columns cleared of PII. Billed on "
         "metered connectors.",
     ),
+    ("explore", "shape"): (
+        "structure of a JSON column: paths, types, presence",
+        "Read one text or JSON column that holds JSON and report every path, its "
+        "types and how many rows hold it. No value is returned, and an object used "
+        "as a map is reported without its keys. DuckDB and BigQuery; billed on "
+        "BigQuery, so it quotes the cost first.",
+    ),
     ("explore", "cluster"): (
         "k-means over a sampled scan of numeric columns",
         "Cluster one object's numeric columns from a bounded sample and return "
@@ -564,8 +573,9 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("maintain", "snapshot"): (
         "capture the known-good baseline in .dex/snapshot.json",
         "Pin the current map and fingerprint the project layers as the "
-        "baseline drift is measured against. --project-only opens no "
-        "connection.",
+        "baseline drift is measured against. --finding and --relation advance "
+        "only what they name and carry the rest forward. --project-only opens "
+        "no connection.",
     ),
     ("maintain", "check"): (
         "sweep every drift axis against the snapshot",
@@ -587,6 +597,13 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "Re-measure key uniqueness, grain and join fanout, plus declared "
         "grains. Scans the data, so it is billed on metered connectors.",
     ),
+    ("maintain", "shape"): (
+        "detect paths added, dropped or retyped in a JSON column",
+        "Compare the shape of each JSON column the project declares as a payload "
+        "(meta.dex.payload, or a raw log's payload) with the one the snapshot pinned: "
+        "paths, types and presence, never a value. Scans the column, so it is billed "
+        "on metered connectors.",
+    ),
     ("maintain", "semantic"): (
         "detect semantic definition drift and dangling references",
         "Report changed, added and removed semantic definitions and references "
@@ -601,8 +618,9 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("maintain", "verify"): (
         "check the project is correct now, with no baseline",
         "Check build status, column contracts, row population, grain and join "
-        "contracts against the built relations. Mostly free metadata; view row "
-        "counts and join probes are offered with an estimate.",
+        "contracts against the built relations, and metrics against their declared "
+        "limits. Mostly free metadata; view row counts, join probes and metric "
+        "queries are offered with an estimate.",
     ),
     ("maintain", "coverage"): (
         "inventory the tests the dbt project declares",
@@ -889,6 +907,23 @@ def _build_parser() -> argparse.ArgumentParser:
                             "refingerprint only the project layers; opens no connection"
                         ),
                     )
+                    for flag, dest, metavar, what in (
+                        (
+                            "--finding",
+                            "findings",
+                            "ID",
+                            "the part this finding_id is on",
+                        ),
+                        ("--relation", "relations", "NAME", "this warehouse relation"),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            dest=dest,
+                            action="append",
+                            default=None,
+                            metavar=metavar,
+                            help=f"advance only {what}; repeatable, comma-separated",
+                        )
                 if group == "explore" and name == "inventory":
                     sp.add_argument(
                         "--rank",
@@ -956,6 +991,43 @@ def _build_parser() -> argparse.ArgumentParser:
                     # A model `transform build` just wrote lives in the dev
                     # namespace, outside the source scope (#1133); this reads it
                     # for one command, as `explore profile --target dev` does.
+                    sp.add_argument(
+                        "--target",
+                        default=None,
+                        help=(
+                            "also read this dbt dev target's namespace; "
+                            "prod-looking targets are refused"
+                        ),
+                    )
+                if group == "explore" and name == "shape":
+                    sp.add_argument("relation", help="table or view to read")
+                    sp.add_argument(
+                        "--column",
+                        required=True,
+                        metavar="COLUMN",
+                        help="the text or JSON column that holds the documents",
+                    )
+                    sp.add_argument(
+                        "--depth",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="levels to walk below the root (default 6, at most 12)",
+                    )
+                    sp.add_argument(
+                        "--max-paths",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="paths to list (default 500, at most 5000)",
+                    )
+                    sp.add_argument(
+                        "--map-keys",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="distinct keys that make an object a map (default 100)",
+                    )
                     sp.add_argument(
                         "--target",
                         default=None,
@@ -1159,6 +1231,19 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=None,
                         metavar="FILE",
                         help="the same for an exported plan document (edits only)",
+                    )
+                    sp.add_argument(
+                        "--compare",
+                        nargs=2,
+                        default=None,
+                        metavar="SELECTOR",
+                        help="mark what both selectors read and what only one reads",
+                    )
+                    sp.add_argument(
+                        "--feeds",
+                        action="store_true",
+                        default=False,
+                        help="with --compare: compare what each feeds instead",
                     )
                     sp.add_argument(
                         "--full",
@@ -1890,6 +1975,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     "schema",
                     "volume",
                     "grain",
+                    "shape",
                     "semantic",
                     "verify",
                     "coverage",
@@ -1918,6 +2004,18 @@ def _build_parser() -> argparse.ArgumentParser:
                             "dbt dev target to verify against; "
                             "prod-looking targets are refused"
                         ),
+                    )
+                    sp.add_argument(
+                        "--local",
+                        action="store_true",
+                        default=False,
+                        help="have Dex compute metrics with a declared limit",
+                    )
+                    sp.add_argument(
+                        "--api",
+                        action="store_true",
+                        default=False,
+                        help="have the vendor compute limited metrics; no cost ceiling",
                     )
                 if group == "maintain" and name == "coverage":
                     sp.add_argument(
@@ -1966,19 +2064,45 @@ def _build_parser() -> argparse.ArgumentParser:
                             "schema",
                             "volume",
                             "grain",
+                            "shape",
                             "semantic",
                             "orchestration",
                         ],
                         default=None,
                         help="reconcile only this drift class (default: all)",
                     )
+                    for flag, dest, metavar, what in (
+                        ("--finding", "findings", "ID", "this finding_id"),
+                        (
+                            "--relation",
+                            "relations",
+                            "NAME",
+                            "findings on this relation",
+                        ),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            dest=dest,
+                            action="append",
+                            default=None,
+                            metavar=metavar,
+                            help=f"reconcile only {what}; repeatable, comma-separated",
+                        )
+                    sp.add_argument(
+                        "--rename",
+                        dest="renames",
+                        action="append",
+                        default=None,
+                        metavar="RELATION.OLD=NEW",
+                        help="confirm a possible_rename; repeatable, comma-separated",
+                    )
     return parser
 
 
 def _serve_from_mirror(args: argparse.Namespace, engine: DexEngine) -> None:
     """Under ``connector: motherduck``, switch the engine onto the local mirror
-    for the commands that never run on MotherDuck (#822): dbt, and any read of
-    the dev target. Applied once, before dispatch."""
+    for the ``explore`` and ``maintain`` reads ``motherduck.read_from: mirror``
+    sends there. Applied once, before dispatch."""
 
     from . import connect
 
@@ -1990,8 +2114,8 @@ def _serve_from_mirror(args: argparse.Namespace, engine: DexEngine) -> None:
         engine.config,
         group,
         subcommand,
-        # Any dbt target names the dev side: a prod-looking one is refused by
-        # name further in, and nothing dbt builds is ever on MotherDuck.
+        # A read of the dev target, and a refresh that runs dbt, go to
+        # MotherDuck, where dbt builds (#1816); the mirror holds neither.
         target_dev=getattr(args, "target", None) is not None
         or bool(getattr(args, "mutate", False)),
     ):
@@ -2124,6 +2248,7 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             "map": explore_cmds.cmd_map,
             "diagram": explore_cmds.cmd_diagram,
             "query": explore_cmds.cmd_query,
+            "shape": explore_cmds.cmd_shape,
             "cluster": explore_cmds.cmd_cluster,
         }
         return handlers[args.subcommand](args, engine)
@@ -2152,6 +2277,7 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             "schema": maintain_cmds.cmd_schema,
             "volume": maintain_cmds.cmd_volume,
             "grain": maintain_cmds.cmd_grain,
+            "shape": maintain_cmds.cmd_shape,
             "semantic": maintain_cmds.cmd_semantic,
             "reconcile": maintain_cmds.cmd_reconcile,
             "verify": maintain_cmds.cmd_verify,

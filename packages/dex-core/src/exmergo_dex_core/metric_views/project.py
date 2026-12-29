@@ -31,10 +31,17 @@ read, by a source that :func:`.dependency.ensure_available` let construct.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..errors import ConfigurationError, ProjectError, RepoRootRequiredError
+from ..semantic_companions import (
+    companion_of,
+    load_companions,
+    pruned,
+    without_companions,
+)
 from .dependency import MetricViewDependencyError, ensure_available
 
 if TYPE_CHECKING:
@@ -45,6 +52,7 @@ if TYPE_CHECKING:
     from ..maintain.snapshot import SemanticLayerSnapshot
     from ..project_definitions import ProjectDefinitions
     from ..semantic_catalog import SemanticCatalogView
+    from ..semantic_companions import Companions
     from ..semantic_source import SemanticSourceContext
     from ..transform.plans import PlanEdit
     from .catalog import Resolution
@@ -208,8 +216,20 @@ class MetricViewSemanticLayer:
                 "the configured Metric View files could not be read as a semantic "
                 f"layer:\n  {listed}"
             )
-        return catalog_mod.semantic_catalog(
-            loaded, self._resolution(), notes=self._notes(loaded)
+        return self.companions().annotate(
+            catalog_mod.semantic_catalog(
+                loaded, self._resolution(), notes=self._notes(loaded)
+            )
+        )
+
+    def companions(self) -> Companions:
+        """What Dex adds to these views' metrics, from the companion files beside
+        them: the format has no metadata key for it."""
+
+        from .catalog import metric_tokens
+
+        return load_companions(
+            self.repo_root, metric_tokens(self._load(), self._resolution())
         )
 
     # --- the snapshot channel --------------------------------------------------
@@ -230,6 +250,10 @@ class MetricViewSemanticLayer:
                 notes=[f"Metric View files could not be read: {exc}"]
             )
         snapshot = snapshot_mod.semantic_layer(loaded, resolved)
+        companions = self.companions()
+        for metric in snapshot.metrics:
+            metric.annotate(companions.metrics.get(metric.name.lower()))
+        snapshot.notes.extend(companions.problems)
         if note := self.no_files_note():
             snapshot.notes.append(note)
         return snapshot
@@ -283,6 +307,7 @@ class MetricViewSemanticLayer:
         contents = {
             name: source.content
             for name, source in self.semantic_edit_view().files.items()
+            if name in self.files
         }
         strict: dict[str, list[str]] = {}
         for diagnostic in self._load().diagnostics:
@@ -293,7 +318,48 @@ class MetricViewSemanticLayer:
         from .schema import view_digest
 
         digests = {view.file: view_digest(view) for view in self._load().views}
-        return proposals_and_edits(own, contents, strict, digests)
+        proposals, edits, warnings = proposals_and_edits(own, contents, strict, digests)
+        companion_edits, unpruned = self._pruned_companions(contents, edits)
+        return proposals, [*edits, *companion_edits], [*warnings, *unpruned]
+
+    def _pruned_companions(
+        self, contents: dict[str, str], edits: list[PlanEdit]
+    ) -> tuple[list[PlanEdit], list[str]]:
+        """The companion edits that go with ``edits``: a metric cut from its view
+        takes the annotations Dex keeps for it along."""
+
+        from ..transform.plans import EditKind, PlanEdit
+        from .catalog import metric_tokens, resolution
+        from .loader import validate_view_contents
+
+        if not edits:
+            return [], []
+        left = dict(contents)
+        left.update({e.path: e.new_content or "" for e in edits})
+        loaded = validate_view_contents(left)
+        after = metric_tokens(loaded, resolution(loaded, self.connector))
+        before = metric_tokens(self._load(), self._resolution())
+        found: list[PlanEdit] = []
+        warnings: list[str] = []
+        files = self.semantic_edit_view().files
+        for edit in edits:
+            path = companion_of(edit.path)
+            if path not in files:
+                continue
+            gone = set(before.get(edit.path, [])) - set(after.get(edit.path, []))
+            text = pruned(files[path].content, gone)
+            if text is None:
+                warnings.append(
+                    f"{path} annotates a metric this plan removes, and dex could not "
+                    f"cut it out: {', '.join(sorted(gone))}. Remove it by hand"
+                )
+            elif text != files[path].content:
+                found.append(
+                    PlanEdit(
+                        path=path, kind=EditKind.SEMANTIC_DOCUMENT, new_content=text
+                    )
+                )
+        return found, warnings
 
     # --- native semantic-document authoring (#1258) ----------------------------
 
@@ -311,9 +377,9 @@ class MetricViewSemanticLayer:
         the surface.
         """
 
-        from .authoring import editing_surface
+        from .authoring import companion_surface, editing_surface
 
-        return editing_surface(self)
+        return [*editing_surface(self), *companion_surface(self)]
 
     def write_semantic_edits(
         self, edits: Any, *, confirmed: bool = False
@@ -345,7 +411,7 @@ class MetricViewSemanticLayer:
 
         from .derivation import declaration_models as _models
 
-        return _models(documents)
+        return _models({p: documents[p] for p in without_companions(documents)})
 
     def derive_semantic(self, request: Any) -> Any:
         """Declared marts as Metric View files; see :mod:`.derivation`.
@@ -357,7 +423,10 @@ class MetricViewSemanticLayer:
         ensure_available()
         from .derivation import derive
 
-        return derive(self, request)
+        documents = {
+            p: request.documents[p] for p in without_companions(request.documents)
+        }
+        return derive(self, replace(request, documents=documents))
 
     def _notes(self, loaded: LoadResult) -> list[str]:
         """The reader's notes, and why nothing was read where nothing is

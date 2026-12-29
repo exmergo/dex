@@ -755,7 +755,7 @@ LINKED_PARTS = (
 
 
 @pytest.mark.parametrize(
-    "override",
+    ("override", "status"),
     [
         pytest.param(
             {
@@ -764,6 +764,7 @@ LINKED_PARTS = (
                     "    return dbt.source('inbox', 'conversation_part_history')\n"
                 )
             },
+            "unchecked",
             id="python-model",
         ),
         pytest.param(
@@ -774,27 +775,32 @@ LINKED_PARTS = (
                     "    latest_version: 1\n    versions:\n      - v: 1\n"
                 ),
             },
+            "contradicted",
             id="versioned-model",
         ),
     ],
 )
 def test_a_project_override_dex_cannot_read_still_shadows_the_package(
-    tmp_path, override
+    tmp_path, override, status
 ):
     """A Python or versioned project model of the package model's name shadows
-    it too: the package file's lineage to the parent is not the project's, so
-    the check cannot hold on it and reads ``unchecked``."""
+    it too: the package file's lineage to the parent is not the project's. dex
+    cannot read the Python model, so the check reads ``unchecked``; it reads the
+    version the ``ref()`` resolves to (#1712), which reads only a source, so the
+    parent is outside the lineage and the check reads ``contradicted``."""
 
     root = _project(tmp_path / "p", parts=LINKED_PARTS, extra=override)
 
     index = ReferenceIndex(load_project(root))
     assert index.package_node_kind("stg_inbox__conversation_parts") is None
-    assert "stg_inbox__conversations" not in index.ancestors_of(
-        "stg_inbox__conversation_parts"
+    assert (
+        "stg_inbox__conversations"
+        not in index.above("stg_inbox__conversation_parts").nodes
     )
     [found] = _parent_rows(root, FROM_PARTS)
-    assert found["status"] == "unchecked"
-    assert "stg_inbox__conversation_parts" in found["reason"]
+    assert found["status"] == status
+    if status == "unchecked":
+        assert "stg_inbox__conversation_parts" in found["reason"]
 
 
 def test_a_shadowed_package_models_lineage_is_not_the_overrides(tmp_path):
@@ -813,8 +819,9 @@ def test_a_shadowed_package_models_lineage_is_not_the_overrides(tmp_path):
     )
 
     index = ReferenceIndex(load_project(root))
-    assert "stg_inbox__conversations" not in index.ancestors_of(
-        "stg_inbox__conversation_parts"
+    assert (
+        "stg_inbox__conversations"
+        not in index.above("stg_inbox__conversation_parts").nodes
     )
     [found] = _parent_rows(root, FROM_PARTS)
     assert found["status"] == "contradicted"

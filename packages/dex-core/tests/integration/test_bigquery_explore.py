@@ -1,7 +1,8 @@
 """Live explore against public BigQuery data: free inventory, the confirm
 handshake with a real dry-run estimate, the over-ceiling refusal (free), a
 firewalled query, temporal continuity over a DATETIME column, and key value
-shapes. Reads bigquery-public-data plus three tiny tables this suite writes
+shapes, and the shape of a JSON column. Reads bigquery-public-data plus four tiny
+tables this suite writes
 into the scratch dataset; bills to the test project; every scan is capped by
 the suite's byte ceiling."""
 
@@ -11,6 +12,8 @@ import json
 from pathlib import Path
 
 import pytest
+from explore.json_shape_conformance import CASES as SHAPE_CASES
+from explore.json_shape_conformance import assert_case as assert_shape_case
 
 from exmergo_dex_core.cache import ColumnProfile, Dataset, DexCache
 from exmergo_dex_core.storage import FilesystemStore
@@ -469,3 +472,347 @@ def test_scope_cannot_widen_the_committed_allowlist_live(
     assert rc == 1
     assert "never widens" in envelope["errors"][0]
     assert not (tmp_path / ".dex" / "spend.jsonl").exists()
+
+
+def test_verify_codes_identifies_public_table(tmp_path: Path, bq_project: str):
+    """Use a pinned artifact and a public dataset outside the writable project."""
+    import yaml
+
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.verify_claims import Cadence, verify_claims
+
+    from .conftest import integration_budget
+
+    dataset = "bigquery-public-data.thelook_ecommerce"
+    name = "distribution_centers"
+    seed_repo(tmp_path, bq_project, [dataset])
+    config = tmp_path / ".dex" / "config.yml"
+    settings = yaml.safe_load(config.read_text())
+    settings["budget"] = integration_budget(MAX_BYTES)
+    config.write_text(yaml.safe_dump(settings))
+    (tmp_path / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+    artifacts = tmp_path / "invocation"
+    artifacts.mkdir()
+    manifest = {
+        "metadata": {"project_name": "shop"},
+        "nodes": {
+            f"model.shop.{name}": {
+                "name": name,
+                "resource_type": "model",
+                "package_name": "shop",
+                "relation_name": f"`{dataset}.{name}`",
+                "config": {"materialized": "table", "meta": {"dex": {"grain": ["id"]}}},
+            }
+        },
+    }
+    (artifacts / "manifest.json").write_text(json.dumps(manifest))
+    claims = verify_claims(manifest)
+    for cadence in Cadence:
+        engine = DexEngine.from_repo(
+            tmp_path, result_mode="values_free", confirmed=True
+        )
+        entries = engine.verify_codes(claims, cadence=cadence, artifacts=artifacts)
+        assert entries
+        for entry in entries:
+            assert entry.status == "passed", entry.reason
+            assert entry.relation == f"{dataset}.{name}"
+
+
+# --- the shape of a JSON column --------------------------------------------------
+
+SHAPE_TABLE = "dex_explore_json_shape"
+
+
+@pytest.fixture
+def bq_shape_table(bq_project: str, bq_scratch_dataset: str):
+    """Every shared shape case in one scratch table, as text and as native JSON.
+
+    One table rather than one per case, since a case is one statement and each would
+    otherwise wait on its own DDL. Written from query parameters, so nothing is
+    scanned, and dropped here; the scratch dataset's table TTL is the backstop.
+    """
+
+    from google.cloud import bigquery
+
+    identifier = f"{bq_project}.{bq_scratch_dataset}.{SHAPE_TABLE}"
+    rows = [(case.name, text) for case in SHAPE_CASES for text in case.rows]
+    config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ArrayQueryParameter("names", "STRING", [n for n, _ in rows]),
+            bigquery.ArrayQueryParameter("texts", "STRING", [t or "" for _, t in rows]),
+            bigquery.ArrayQueryParameter("nulls", "BOOL", [t is None for _, t in rows]),
+        ]
+    )
+    client = bigquery.Client(project=bq_project)
+    names = {case.name: case.name.replace("-", "_") for case in SHAPE_CASES}
+    try:
+        client.query(
+            f"CREATE OR REPLACE TABLE `{identifier}` AS "  # noqa: S608
+            "SELECT name, IF(@nulls[OFFSET(i)], NULL, @texts[OFFSET(i)]) AS payload "
+            "FROM UNNEST(@names) AS name WITH OFFSET AS i",
+            job_config=config,
+        ).result()
+        views = [
+            client.query(
+                f"CREATE OR REPLACE VIEW `{identifier}_{suffix}` AS "  # noqa: S608
+                "SELECT payload, SAFE.PARSE_JSON(payload, wide_number_mode => 'round') "
+                f"AS document FROM `{identifier}` WHERE name = '{name}'"
+            )
+            for name, suffix in names.items()
+        ]
+        for view in views:
+            view.result()
+        yield {name: f"{identifier}_{suffix}" for name, suffix in names.items()}
+    finally:
+        for suffix in names.values():
+            client.delete_table(f"{identifier}_{suffix}", not_found_ok=True)
+        client.delete_table(identifier, not_found_ok=True)
+        client.close()
+
+
+def test_shape_answers_every_shared_case(
+    bq_project: str, bq_scratch_dataset: str, bq_shape_table: dict[str, str]
+):
+    """The unit suite cannot see this: its fake never runs SQL, so the BigQuery walk,
+    its key quoting and its number handling are only proven here."""
+
+    from exmergo_dex_core.config import BigQueryTarget, DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.results import to_envelope
+    from exmergo_dex_core.storage import MemoryStore
+
+    engine = DexEngine(
+        connector="bigquery",
+        config=DexConfig(
+            connector="bigquery",
+            bigquery=BigQueryTarget(
+                project=bq_project, datasets=[f"{bq_project}.{bq_scratch_dataset}"]
+            ),
+        ),
+        store=MemoryStore(),
+        confirmed=True,
+        budget=float(MAX_BYTES),
+        result_mode="values_free",
+    )
+
+    def shape(case, column: str) -> dict:
+        relation = bq_shape_table[case.name]
+        return to_envelope(engine.shape(relation, column=column, **case.options)).data
+
+    for case in SHAPE_CASES:
+        data = shape(case, "payload")
+        assert_shape_case(case, data)
+        assert data["result_mode"] == "values_free"
+    # A native JSON column takes the other half of the statement: nothing to parse.
+    native = next(c for c in SHAPE_CASES if c.name == "map-inside-a-map")
+    assert_shape_case(native, shape(native, "document"))
+
+
+def test_a_declared_raw_log_is_judged_by_its_own_loads(
+    tmp_path: Path, bq_project: str, bq_scratch_dataset: str
+):
+    """The unit suite's fake never runs SQL, so the loads statement, its literals and
+    its clock are only proven here, with what the call billed read back."""
+
+    from google.cloud import bigquery
+
+    from exmergo_dex_core.config import BigQueryTarget, Budget, DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.storage import FilesystemStore
+    from exmergo_dex_core.verify_claims import Cadence, raw_log_claims
+
+    prefix = "dex_it_raw_log"
+    dataset = f"{bq_project}.{bq_scratch_dataset}"
+
+    def source(table: str, declared: dict | None = None) -> dict:
+        relation = f"`{bq_project}`.`{bq_scratch_dataset}`.`{prefix}_{table}`"
+        return {
+            "source_name": "raw",
+            "name": table,
+            "package_name": "shop",
+            "resource_type": "source",
+            "relation_name": relation,
+            "meta": {"dex": {"raw_log": declared}} if declared else {},
+        }
+
+    def declared(stream: str) -> dict:
+        return {
+            "key": "record_key",
+            "order": ["seen_at"],
+            "load": "run_id",
+            "loads": {
+                "relation": "source('raw', 'runs')",
+                "id": "run_id",
+                "match": {"stream": [stream, "it's \\ odd"]},
+                "started_at": "started_at",
+                "complete": {"event": "committed", "complete": True},
+            },
+            "deletes": "none",
+            "freshness": {"max_lag": "26h"},
+        }
+
+    manifest = {
+        "metadata": {"project_name": "shop"},
+        "nodes": {},
+        "sources": {
+            "source.shop.raw.orders": source("orders", declared("orders")),
+            "source.shop.raw.items": source("items", declared("items")),
+            "source.shop.raw.runs": source("runs"),
+        },
+    }
+    (tmp_path / "target").mkdir()
+    (tmp_path / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+    (tmp_path / "target" / "manifest.json").write_text(json.dumps(manifest))
+    client = bigquery.Client(project=bq_project)
+    try:
+        for name, body in {
+            "orders": "SELECT 'k' AS record_key, CURRENT_TIMESTAMP() AS seen_at, "
+            "'r' AS run_id FROM UNNEST([1, 2])",
+            "items": "SELECT CAST(NULL AS STRING) AS record_key, "
+            "CURRENT_TIMESTAMP() AS seen_at, 'r' AS run_id",
+            "runs": "SELECT * FROM UNNEST(ARRAY<STRUCT<run_id STRING, stream STRING, "
+            "event STRING, started_at TIMESTAMP, complete BOOL>>["
+            "('r1', 'orders', 'committed', TIMESTAMP_SUB(CURRENT_TIMESTAMP(), "
+            "INTERVAL 25 HOUR), TRUE), "
+            "('r2', 'items', 'committed', TIMESTAMP_SUB(CURRENT_TIMESTAMP(), "
+            "INTERVAL 27 HOUR), TRUE), "
+            "('r3', 'items', 'failed', CURRENT_TIMESTAMP(), NULL)])",
+        }.items():
+            client.query(
+                f"CREATE OR REPLACE TABLE `{dataset}.{prefix}_{name}` AS {body}"
+            ).result()
+        engine = DexEngine(
+            connector="bigquery",
+            repo_root=str(tmp_path),
+            config=DexConfig(
+                connector="bigquery",
+                bigquery=BigQueryTarget(project=bq_project, datasets=[dataset]),
+                budget=Budget(ceiling=MAX_BYTES, session_ceiling_declined=True),
+            ),
+            store=FilesystemStore(tmp_path),
+            confirmed=True,
+            result_mode="values_free",
+        )
+        entries = {
+            (entry.model, entry.kind.value): entry
+            for entry in engine.verify_codes(
+                raw_log_claims(manifest), cadence=Cadence.SCHEDULED
+            )
+        }
+        spend = engine.settled_spend()
+    finally:
+        for name in ("orders", "items", "runs"):
+            client.delete_table(f"{dataset}.{prefix}_{name}", not_found_ok=True)
+        client.close()
+
+    assert {
+        key: (entry.status.value, entry.reason) for key, entry in entries.items()
+    } == {
+        ("raw.orders", "raw_log"): ("passed", None),
+        ("raw.orders", "load_freshness"): ("passed", None),
+        ("raw.items", "raw_log"): ("failed", None),
+        ("raw.items", "load_freshness"): ("failed", None),
+    }
+    [stale] = entries["raw.items", "load_freshness"].findings
+    assert (stale.code, stale.reason) == ("raw_log_load_stale", "older_than_limit")
+    assert spend is not None and spend["bytes_billed"] > 0
+
+
+# --- the drift of a JSON column's shape (#2111) ----------------------------------
+
+DRIFT_TABLE = "dex_maintain_json_shape"
+
+
+@pytest.fixture
+def bq_payload_log(bq_project: str, bq_scratch_dataset: str):
+    """A function that appends documents to a scratch log. Written from query
+    parameters, so nothing is scanned."""
+
+    from google.cloud import bigquery
+
+    identifier = f"{bq_project}.{bq_scratch_dataset}.{DRIFT_TABLE}"
+    client = bigquery.Client(project=bq_project)
+
+    def land(documents: list[dict], *, first: bool = False) -> None:
+        texts = [json.dumps(d) for d in documents]
+        config = bigquery.QueryJobConfig(
+            query_parameters=[bigquery.ArrayQueryParameter("texts", "STRING", texts)]
+        )
+        verb = "CREATE OR REPLACE TABLE" if first else "INSERT INTO"
+        tail = "AS" if first else "(id, payload)"
+        client.query(
+            f"{verb} `{identifier}` {tail} "  # noqa: S608
+            "SELECT i AS id, payload FROM UNNEST(@texts) AS payload WITH OFFSET AS i",
+            job_config=config,
+        ).result()
+
+    try:
+        yield land
+    finally:
+        client.delete_table(identifier, not_found_ok=True)
+        client.close()
+
+
+def test_the_drift_of_a_payload_against_its_pinned_shape(
+    tmp_path: Path, bq_project: str, bq_scratch_dataset: str, bq_payload_log
+):
+    """The unit suite's fake never runs SQL, so a map kept from the baseline and the
+    counts the added rows are judged by are only proven here."""
+
+    from exmergo_dex_core.config import BigQueryTarget, DexConfig
+    from exmergo_dex_core.engine import DexEngine
+
+    (tmp_path / "models").mkdir()
+    (tmp_path / "dbt_project.yml").write_text(
+        "name: shop\nversion: '1'\nprofile: shop\nmodel-paths: [models]\n"
+    )
+    (tmp_path / "models" / "s.yml").write_text(
+        "version: 2\nsources:\n  - name: raw\n"
+        f"    schema: {bq_scratch_dataset}\n    tables:\n      - name: {DRIFT_TABLE}\n"
+        "        meta: {dex: {raw_log: {key: id, payload: payload, order: [id], "
+        "deletes: none}}}\n        columns:\n          - name: payload\n"
+        "            meta: {dex: {payload: {map_keys: 6}}}\n"
+    )
+
+    def document(i: int, **fields) -> dict:
+        tags = {f"tag-{chr(97 + i % 26)}": 1}
+        return {"id": i, "amount": i, "plan": "pro", "tags": tags, **fields}
+
+    bq_payload_log([document(i) for i in range(30)], first=True)
+    engine = DexEngine(
+        connector="bigquery",
+        repo_root=str(tmp_path),
+        config=DexConfig(
+            connector="bigquery",
+            bigquery=BigQueryTarget(
+                project=bq_project, datasets=[f"{bq_project}.{bq_scratch_dataset}"]
+            ),
+        ),
+        store=FilesystemStore(tmp_path),
+        confirmed=True,
+        budget=float(4 * MAX_BYTES),
+        result_mode="values_free",
+    )
+    [record] = engine.snapshot().shape_coverage or []
+    assert record["status"] == "pinned" and record["scan"]["reads"] == 2
+    [shape] = engine.store.load_snapshot().warehouse.shapes
+    assert shape.maps == ["$.tags"]
+
+    late = [document(i, amount=str(i), geo={"lat": 1.5}) for i in range(100, 120)]
+    for entry in late:
+        del entry["plan"]
+    bq_payload_log(late)
+    result = engine.shape_drift()
+    found = {f.data["path"]: (f.code, f.data["basis"]) for f in result.findings}
+    assert found == {
+        "$.amount": ("payload_path_retyped", "column"),
+        "$.geo": ("payload_path_added", "column"),
+        "$.plan": ("payload_path_dropped", "added_rows"),
+    }
+    [record] = result.shape_coverage or []
+    assert record["scan"]["reads"] == 1
+
+    [plan] = [f for f in result.findings if f.data["path"] == "$.plan"]
+    engine.snapshot(findings=[plan.finding_id])
+    left = {f.data["path"] for f in engine.shape_drift().findings}
+    assert left == {"$.amount", "$.geo"}

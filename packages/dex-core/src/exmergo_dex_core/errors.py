@@ -45,6 +45,10 @@ class DexError(Exception):
     caught here.
     """
 
+    #: What the message says in values-free mode, set by a refusal whose own
+    #: message quotes words dex did not write (a storage backend's parse error).
+    values_free_message: str | None = None
+
 
 class ConfigurationError(DexError, ValueError):
     """The engine was built without something it needs, or with a contradiction.
@@ -65,6 +69,20 @@ class RequestError(DexError, ValueError):
     numeric. A host seeing this can usually surface the message to whoever made
     the request, because the message names what to pass instead.
     """
+
+
+class ShapeRefusedError(RequestError):
+    """`explore shape` cannot read the column it was asked for.
+
+    ``reason_code`` says why: ``unsupported_on_connector``, ``column_not_found``,
+    ``column_not_text_or_json``, ``partition_filter_required``,
+    ``engine_version_unsupported`` or ``depth_unsupported``. A CLI envelope carries it
+    as ``data.reason_code``.
+    """
+
+    def __init__(self, message: str, *, reason_code: str) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 class UndeclaredPopulationChangeError(RequestError):

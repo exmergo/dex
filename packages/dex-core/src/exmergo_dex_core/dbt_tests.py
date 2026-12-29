@@ -10,6 +10,7 @@ connection.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Sequence
 from typing import Any, NamedTuple
 
@@ -237,13 +238,19 @@ def test_enabled(test: dict[str, Any]) -> bool:
     return (test.get("config") or {}).get("enabled") is not False
 
 
+#: The source a test is declared on, in the ``model`` argument dbt writes:
+#: ``{{ get_where_subquery(source('shop', 'orders')) }}``.
+_SOURCE_CALL = re.compile(r"""\bsource\(\s*(['"])(.+?)\1\s*,\s*(['"])(.+?)\3\s*\)""")
+
+
 def generic_test_targets(test: dict[str, Any]) -> list[str]:
     """The resources a generic test is attached to.
 
     ``attached_node`` names it on a model, a seed or a snapshot. A test on a
     source carries none: it is the source's when the source is its only
     dependency, or the only source among several (a ``relationships`` test on a
-    source column also reads the model it points at).
+    source column also reads the model it points at). Where it reads several
+    sources, its ``model`` argument names the one it is declared on.
     """
 
     attached = test.get("attached_node")
@@ -255,6 +262,12 @@ def generic_test_targets(test: dict[str, Any]) -> list[str]:
     # A source column's `relationships` test reads the source and the model
     # it points at; it is the source's test.
     sources = [uid for uid in reads if str(uid).startswith("source.")]
+    if len(sources) > 1:
+        kwargs = (test.get("test_metadata") or {}).get("kwargs") or {}
+        declared = _SOURCE_CALL.search(str(kwargs.get("model") or ""))
+        name = f"{declared[2]}.{declared[4]}" if declared else None
+        # `source.<package>.<source>.<table>`
+        sources = [uid for uid in sources if uid.split(".", 2)[-1] == name]
     return sources if len(sources) == 1 else []
 
 
@@ -340,6 +353,116 @@ def test_digest(test: dict[str, Any]) -> str:
             "raw_code": None if metadata else str(test.get("raw_code") or "").strip(),
             "config": {key: config.get(key) for key in _TEST_CONFIG_KEYS},
         }
+    )
+
+
+#: The check a coverage test id is derived under, so that it never equals the
+#: id of a verify claim (#2138).
+_TEST_ID_CHECK = "coverage_test"
+
+
+def resource_label(unique_id: str, node: dict[str, Any]) -> str:
+    """How ``maintain coverage`` labels a resource: a source as
+    ``<source_name>.<name>``, since two source groups can each hold a table of
+    one name, and any other node by :func:`.dbt_project.manifest_node_label`."""
+
+    from .dbt_project import manifest_node_label
+
+    if node.get("resource_type") == "source":
+        return f"{node.get('source_name')}.{node.get('name')}"
+    return manifest_node_label(unique_id, node)
+
+
+def _resource_label(manifest: dict, resource_id: str) -> str:
+    node = (manifest.get("nodes") or {}).get(resource_id)
+    if node is None:
+        node = (manifest.get("sources") or {}).get(resource_id) or {}
+    return resource_label(resource_id, node)
+
+
+def _test_owners(manifest: dict, test: dict[str, Any]) -> list[str]:
+    """The resources ``maintain coverage`` lists a test on: a generic test (a
+    monitor included) on the resources it is attached to, a singular test on
+    each resource it reads, and a unit test on each model it covers."""
+
+    if test.get("resource_type") == "test":
+        if data_test_kind(test) == "generic":
+            return generic_test_targets(test)
+        return sorted(set(test_reads(test)))
+    return [
+        uid
+        for uid, node in (manifest.get("nodes") or {}).items()
+        if node.get("resource_type") == "model" and covers(test, node)
+    ]
+
+
+def test_id(
+    manifest: dict, test: dict[str, Any], resource_id: str | None = None
+) -> str:
+    """Which test a ``maintain coverage`` entry is, on one resource (#2138).
+
+    Derived as a verify claim's id is (:func:`.transform.claims.claim_id`),
+    under a check name of its own, from the resource's label, the test as the
+    YAML names it, its column and :func:`test_digest`. It carries no argument
+    value and no node name, so it is allowed in values-free mode. It holds
+    across runs, checkouts and a moved YAML file, and changes with what the
+    test asserts: an argument, the column, or a configuration key that changes
+    which rows fail.
+
+    ``resource_id`` names the resource for a test listed on more than one (a
+    singular test is listed on each resource it reads, a unit test on each
+    model it covers). Without it, the one resource coverage lists the test on
+    is used, and a test listed on several, or on none, is refused.
+    """
+
+    from .transform.claims import claim_id
+
+    if resource_id is None:
+        owners = _test_owners(manifest, test)
+        if len(owners) != 1:
+            raise ValueError(
+                f"test {test.get('unique_id')!r} is not on exactly one resource; "
+                "pass resource_id"
+            )
+        resource_id = owners[0]
+    column = None
+    if test.get("resource_type") == "test" and data_test_kind(test) == "generic":
+        name = generic_test_name(test)
+        column = test.get("column_name")
+    else:
+        name = str(test.get("name") or "")
+    return claim_id(
+        _resource_label(manifest, resource_id),
+        _TEST_ID_CHECK,
+        [str(column)] if column else [],
+        {"test": name, "definition": test_digest(test)},
+    )
+
+
+def freshness_test_id(manifest: dict, source_id: str) -> str:
+    """A source's freshness check, identified as :func:`test_id` identifies a
+    test (#2138): its definition is the freshness policy the source declares
+    and the ``loaded_at_field`` or ``loaded_at_query`` it is measured by."""
+
+    from .transform.claims import claim_id
+
+    source = (manifest.get("sources") or {}).get(source_id) or {}
+    config = source.get("config") or {}
+    definition = _digest(
+        {
+            "freshness": source.get("freshness"),
+            "config_freshness": config.get("freshness"),
+            "loaded_at_field": source.get("loaded_at_field"),
+            "config_loaded_at_field": config.get("loaded_at_field"),
+            "loaded_at_query": source.get("loaded_at_query"),
+            "config_loaded_at_query": config.get("loaded_at_query"),
+        }
+    )
+    return claim_id(
+        _resource_label(manifest, source_id),
+        _TEST_ID_CHECK,
+        [],
+        {"test": "freshness", "definition": definition},
     )
 
 

@@ -268,6 +268,21 @@ def test_group_by_folder_is_carried_to_the_translator(tmp_path, grouping):
     assert "owners_and_groups" in result.data()["eject"]["carried"]
 
 
+@pytest.mark.parametrize("mapped", [True, False])
+def test_source_keys_are_written_into_the_translator(tmp_path, mapped):
+    root = _repo(tmp_path)
+    if mapped:
+        config_path = root / ".dex" / "config.yml"
+        config = yaml.safe_load(config_path.read_text())
+        config["orchestration"]["source_keys"] = {"shop.orders": "fivetran/shop/orders"}
+        config_path.write_text(yaml.safe_dump(config))
+    result = DexEngine.from_repo(root).orchestration("eject")
+    module = _module(result)
+    written = 'source_keys={"shop.orders": ["fivetran", "shop", "orders"]}'
+    assert (written in module) is mapped
+    assert ("source_keys" in result.data()["eject"]["carried"]) is mapped
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_code_references_on_or_off_are_carried_to_the_translator(tmp_path, enabled):
     root = _repo(

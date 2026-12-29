@@ -127,8 +127,12 @@ NOT_CARRIED: tuple[dict[str, str], ...] = (
         "reason": "the dex_observe_<project> sensor and its observable source "
         "assets need a values-free engine built by the component; a model on "
         "cron that reads an observed source still waits for that source to be "
-        "observed, so observe it with your own code or set its schedule entry "
-        "to trigger: none",
+        "observed changing after the model's last build, so define it as an "
+        "observable source asset under the same key (Dagster reads no observation "
+        "on a key nothing defines) and run a sensor or job that observes it, "
+        "reporting a new data version when rows land; a source nothing observes "
+        "that way leaves its consumer waiting, so set its schedule entry to "
+        "trigger: none instead",
     },
     {
         "feature": "verify_checks",
@@ -748,6 +752,7 @@ def _parent(name: str, depth: int) -> str:
 def render_module(
     rendering: _Rendering,
     *,
+    source_keys: Mapping[str, Sequence[str]] | None = None,
     component: str,
     depth_to_project: int,
     depth_to_repository: int,
@@ -791,6 +796,14 @@ A deployment needs the manifest: run `dagster-dbt project prepare-and-package`
     grouping = (", group_by_folder=True" if rendering.group_by_folder else "") + (
         "" if rendering.code_references else ", code_references=False"
     )
+    if source_keys:
+        # `orchestration.source_keys` as it stood at eject (#1747): the module
+        # reads no `.dex/config.yml`, so the mapping is written into it.
+        mapping = ", ".join(
+            f"{json.dumps(name)}: {json.dumps(list(parts))}"
+            for name, parts in sorted(source_keys.items())
+        )
+        grouping += f", source_keys={{{mapping}}}"
     wiring = f"""
 
 # this component, written by the eject
@@ -834,17 +847,16 @@ def defs() -> dg.Definitions:
     from exmergo_dex_core.orchestration_schedule import read_schedule
 
     schedule = read_schedule(SCHEDULE_PATH)
-    translator = ScheduleTranslator(schedule{grouping})
+    manifest = json.loads(DBT_PROJECT.manifest_path.read_text(encoding="utf-8"))
+    selected = selected_ids(SELECTION, DBT_PROJECT, manifest)
+    translator = ScheduleTranslator(schedule, selected=selected{grouping})
     commit = commit_of(REPOSITORY)
     #: Where each held-out test runs, read once the assets are built (#1725).
     held: list[Placement] = []
 
-    manifest = json.loads(DBT_PROJECT.manifest_path.read_text(encoding="utf-8"))
     # Each model a `partitions` entry names is its own dbt assets, partitioned
     # and backfilled in a single run (#1738); the rest are built as before.
-    groups = partition_groups(
-        schedule, manifest, selected_ids(SELECTION, DBT_PROJECT, manifest)
-    )
+    groups = partition_groups(schedule, manifest, selected)
     refuse_partitions_with_selector(SELECTION.get("selector"), groups)
     base = dict(SELECTION)
     if groups:
@@ -877,6 +889,8 @@ def defs() -> dg.Definitions:
                 name=DBT_PROJECT.name,
                 exclude=SELECTION.get("exclude"),
                 run=run_partitioned,
+                dbt=lambda: DbtCliResource(project_dir=DBT_PROJECT),
+                build_args=lambda context: with_window(["build"], window_vars(context)),
             )
             for group in groups
         ),
@@ -959,6 +973,7 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
     schedule = str(chosen.attributes.get("schedule"))
     module = render_module(
         rendering,
+        source_keys=config.orchestration.source_keys,
         component=chosen.folder,
         depth_to_project=depth_to_project,
         depth_to_repository=depth_to_repository,
@@ -975,6 +990,7 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
         "dev_target_refusal",
         "commit_stamp",
         "job_environment",
+        *(["source_keys"] if config.orchestration.source_keys else []),
     ]
     edits = [
         PlanEdit(path=chosen.defs, op=EditOp.DELETE, kind=EditKind.ORCHESTRATION_EJECT),

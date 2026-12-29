@@ -42,7 +42,7 @@ says so.
 command's free half is a complete answer in its own right, the envelope is `ok`
 and the price of the optional half sits in `data.offer`, carrying the same
 estimate, breakdown and hint a refusal would. `maintain check` and
-`maintain semantic` are the two. `cost.estimate` stays unset on an offer, so a
+`maintain semantic` are two, and `maintain snapshot` with a watched JSON column a third. `cost.estimate` stays unset on an offer, so a
 populated `cost.estimate` on an `ok` still means settled preflight for work that
 ran, and `needs_confirmation` stays reserved for work the caller asked for and
 has not authorized.
@@ -81,7 +81,7 @@ engine was built for: `--confirm` with no `--budget` falls back to
 | `suggested_session_ceiling` (the one-time ask) | Always the person's to answer; with no person present it is a stop |
 | The project recorded `--no-session-ceiling` | With no person present, confirms no billed work and reports the estimate |
 | An over-ceiling refusal | Never retries with a raised budget without asking |
-| `data.offer` from `maintain check` or `maintain semantic` | Takes it unattended only when it fits the committed limits and the task needs it |
+| `data.offer` from `maintain check`, `maintain semantic` or `maintain snapshot` | Takes it unattended only when it fits the committed limits and the task needs it |
 
 That is a rule the skills carry, and an agent follows it rather than the engine
 enforcing it: the engine cannot tell an agent from a person, so every route that
@@ -105,7 +105,7 @@ bills nothing; `null` means no connector was resolved.
 | Postgres | `db_load` | database-seconds | [`postgres.md`](postgres.md) |
 | ClickHouse | `db_load`, or `compute_time` on Cloud | database-seconds | [`clickhouse.md`](clickhouse.md) |
 | Trino | `db_load` (self-hosted; Galaxy is refused) | cluster-seconds | [`trino.md`](trino.md) |
-| MotherDuck | `compute_time` | compute-seconds (per statement on `pulse`; the statements plus one cooldown per command otherwise). dbt builds run free on the local mirror | [`motherduck.md`](motherduck.md) |
+| MotherDuck | `compute_time` | compute-seconds (per statement on `pulse`; the statements plus one cooldown per command otherwise). dbt dev builds run on MotherDuck, priced from a free compile and held to the budget on the clock | [`motherduck.md`](motherduck.md) |
 | DuckDB | `free_local` | nothing to confirm | [`duckdb.md`](duckdb.md) |
 | dbt Cloud Semantic Layer | `hosted` | no ceiling possible | see below |
 
@@ -152,6 +152,49 @@ objects need it stays free: it is object listing and column metadata, the same
 reads the inventory uses. `explore cluster` prices its profile first and gates
 its sample mid-command, so a budget too small for the sample returns
 `needs_confirmation` with the profile already saved rather than discarding it.
+
+## Pricing the shape of a JSON column
+
+`explore shape` prices one read of the column and confirms it up front. An object with
+more keys than `--map-keys`, those that read as identifiers not counted, is only known to be a map once that read is done,
+and the shape of its values takes one more read of the same size per nested level of
+such maps. Those reads run inside the confirmed budget. One that does not fit returns
+`needs_confirmation` (`data.phase: map_values`) with the budget the whole command needs,
+and with no paths, because what was read is not yet the column's shape. Nothing is
+cached, so the re-run reads from the start. Maps whose keys read as identifiers need no
+further read.
+
+On BigQuery the quote is the bytes of the column, exact from the dry run. On a
+connector priced in time it is a heuristic of its own, because parsing and walking a
+document takes far longer than scanning it: the table's rows, or its stored bytes over
+1 KiB where that is more, over a rate per connector set at about half of what a small
+warehouse did. A relation with no size in the catalog, such as a view, is quoted 60
+seconds. Databricks is the exception: there the quote is a floor of 3 seconds plus 2 for
+the `DESCRIBE DETAIL` that learns the size, and the read is priced again once it has.
+
+With a daily ceiling set, the quote is also what caps each statement on the server, so a
+read that outgrows it stops and says so. MotherDuck has no server-side cap: Dex stops the
+statement itself, and allows it up to four times its quote where the ceiling has room.
+
+`maintain shape` prices one such read per watched column. A map the baseline already
+knows needs no second read. Where one is needed and does not fit, that column is
+`unchecked` with `budget_exhausted` and the others are still compared. `maintain check`
+puts the reads in its one offer. An unconfirmed `maintain snapshot` never waits on them:
+it writes everything else, carries the pinned shapes forward and says so. The priced scan
+is under `data.offer`, except where it does not fit the ceiling: then there is no offer,
+and the column's `reason_code` is `over_ceiling`. A snapshot confirmed with a budget
+below its estimate is refused, and nothing is written. Where the estimate fits and a map
+then needs more, the snapshot is written and that column is left as it was, with
+`budget_exhausted`.
+
+## Pricing a raw log's loads
+
+A source declared a raw log can name the relation that records its loads. Reading it is
+one small aggregate, shared by every log that names the same relation. `explore profile`
+and `explore map` with `--use-project` fold it into the ask they already make. Where
+every profile is cached and they would ask nothing, they answer for free, mark the load
+`not_confirmed` and offer the read under `data.offer`. `maintain verify` prices it with
+its other counts; `maintain verify <source>.<table>` prices that log alone.
 
 ## The spend ledger
 
@@ -374,6 +417,13 @@ reports `cost.paradigm: hosted` with no estimate and no ceiling, and states on
 every result that the cost guard is unavailable and spend is governed by the dbt
 Cloud environment. Do not present a hosted result as cost-guarded, and do not
 read the absence of an estimate as "it was free".
+
+`maintain verify` computes every metric that declares a limit, and nobody asked for
+those queries one by one. It therefore sends none that only the vendor can run: the
+limit is reported `unchecked` (`cost_not_boundable`) with the query to run.
+`maintain verify --api` sends them, for that run alone, and says on the result that
+no ceiling applied. As on `explore semantic`, that choice is the person's, and Dex
+asks for no `--confirm` it could not back.
 
 The local backend (`--local`) executes through dex's own connector and keeps the
 full handshake. Which axis decides this is in

@@ -22,6 +22,7 @@ import pytest
 
 from .fixture import INCREMENTAL_MODEL, requires_orchestration
 from .harness import load_definitions, materialize, query
+from .partition_runs import run, whole_range
 
 pytestmark = requires_orchestration
 
@@ -94,8 +95,10 @@ def _replayed(
     definitions = load_definitions(fixture)
     assert materialize(definitions, ["stg_shipments"]).success
     day = _a_whole_day(fixture)
-    # The model's first run builds it (no table yet, so the full program).
-    assert _run_day(definitions, day).success
+    # The model was never built, so its first run is its first full refresh:
+    # the whole range with the run config's flag (#1740), the full program.
+    start, end = whole_range(definitions, INCREMENTAL_MODEL)
+    assert run(definitions, INCREMENTAL_MODEL, start, end, full_refresh=True).success
     loaded = _in_day(fixture, MODEL, day)
     _land_late(fixture, day)
     first = _run_day(definitions, day)

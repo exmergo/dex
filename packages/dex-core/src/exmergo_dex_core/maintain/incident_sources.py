@@ -70,6 +70,7 @@ from .results import IncidentsResult
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
+    from ..envelope import Cost
 
 COMMAND = "maintain incidents"
 
@@ -281,6 +282,7 @@ def read(
             "missing", SUPERSEDED, f"the caller's own source ({names}) was read alone"
         )
         priced = None
+        quote = None
         opened = None
         held_at = None
         scheduled = None
@@ -289,6 +291,7 @@ def read(
             engine, project_dir, manifest, claims, window_size, steps, command
         )
         priced = elementary.extra.pop("_price", None)
+        quote = elementary.extra.pop("_quote", None)
         opened = elementary.extra.pop("_adapter", None)
         warnings.extend(elementary.extra.pop("_warnings", []))
         jobs = elementary.extra.pop("_dagster_runs", {})
@@ -371,7 +374,26 @@ def read(
             "build overwrites the file, so this source reports an open incident "
             "and never a close"
         )
-    left = _left_by_failed_parent(project_dir, manifest, selected, observations)
+    recorded: dict[str, datetime] = {}
+    left = _left_by_failed_parent(
+        project_dir, manifest, selected, observations, recorded
+    )
+    pending = dagster.extra.pop("_unevaluated", ())
+    if pending and scheduled is not None:
+        from .dagster_skips import explain_skips
+
+        explain_skips(
+            project_dir,
+            Path(engine.repo_root or ".") / engine.config.orchestration.path,
+            manifest,
+            scheduled[1],
+            pending,
+            selected,
+            observations,
+            left,
+            notes,
+            recorded,
+        )
     notes.extend(
         f"{finding.detail}, so the test was not observed: no incident opens or "
         "closes for it, and its absence here is not a pass"
@@ -409,6 +431,8 @@ def read(
     # part of it ran still reports what that part billed. Only then: an engine
     # held across commands keeps the last one's settled gate, which a call that
     # read files alone must not report as its own.
+    if quote is not None:
+        result.cost = quote
     if opened is not None:
         command_args.stamp_spend(result, opened)
         if priced is not None and result.price is not None:
@@ -447,6 +471,7 @@ def _left_by_failed_parent(
     manifest: Mapping[str, Any],
     selected: set[str] | None,
     observations: Sequence[Observation],
+    recorded: dict[str, datetime],
 ) -> dict[str, Any]:
     """Each current test, of those selected, that its latest build skipped
     because a parent failed, by ``unique_id``: the ``node_skipped`` finding
@@ -457,9 +482,18 @@ def _left_by_failed_parent(
     observation, so it keeps the note."""
 
     from ..dbt_project import manifest_node_label
-    from .verify import build_status_findings
+    from .observations import DBT_OUTCOMES
+    from .verify import build_status_findings, node_results
 
-    findings, _ = build_status_findings(project_dir)
+    results = node_results(project_dir, manifest=dict(manifest))
+    for uid, (row, run) in results.nodes.items():
+        if run.source != "dex_record":
+            continue
+        outcome = DBT_OUTCOMES.get(str(row.get("status")))
+        at = parse_time(run.generated_at)
+        if outcome in {"good", "bad"} and at is not None:
+            recorded[uid] = at
+    findings, _ = build_status_findings(project_dir, results=results)
     # Matched on the label verify names a node by (dbt's name); two
     # tests sharing one would need node_skipped to carry the unique_id.
     skipped = {
@@ -937,7 +971,8 @@ def _read_elementary(
         _reraise_cost(exc)
         return _Source("refused", "catalog_unavailable", str(exc), base)
     try:
-        priced = _price(engine, adapter, plan, command)
+        priced, quote = _price(engine, adapter, plan, command)
+        base["_quote"] = quote
         # From here a refusal may follow spend, so it keeps what was priced.
         base["_price"] = priced
         read = reader.read_elementary(
@@ -1051,7 +1086,7 @@ def _command_advice(message: str) -> str:
 
 def _price(
     engine: DexEngine, adapter: Any, plan: Any, command: str = COMMAND
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Cost | None]:
     """Price every statement the read sends, and any profile the firewall needs
     first, as one handshake on the read's one adapter: on a billed connector an
     unconfirmed call raises the ask here, before any statement runs. A part
@@ -1092,7 +1127,7 @@ def _price(
             "firewall reads PII flags from the cache: this estimate covers "
             "profiling them first"
         )
-    command_args.billed_handshake(
+    quote = command_args.billed_handshake(
         command,
         adapter,
         total,
@@ -1100,10 +1135,10 @@ def _price(
         notes=notes,
     )
     return {
-        "estimate": total,
+        "estimate": quote.estimate if quote is not None else total,
         "per_statement": per_statement,
         "profile_estimate": profile_estimate if to_profile else None,
-    }
+    }, quote
 
 
 # --- dbt's run results ---------------------------------------------------------
@@ -1432,6 +1467,7 @@ def _dagster(
         extra={
             "_warnings": warned,
             "_scheduled": (schedule_status, read.runs, schedule, graph),
+            "_unevaluated": built.unevaluated,
             "_elementary": built.elementary if built.matched else None,
             "runs": read.run_count.to_json(),
             "cut": read.cut.to_json(),

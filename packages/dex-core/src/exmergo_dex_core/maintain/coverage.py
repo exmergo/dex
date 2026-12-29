@@ -67,7 +67,15 @@ DOWNSTREAM_CAP = 10
 
 #: A test's status in the latest run results (#1285); ``not_run`` where the
 #: run did not include it.
-RUN_STATUSES = ("pass", "fail", "warn", "error", "skipped", "not_run")
+RUN_STATUSES = (
+    "pass",
+    "fail",
+    "warn",
+    "error",
+    "skipped",
+    "not_run",
+    "before_deadline",
+)
 
 #: What a recorded mutation score is called against the project (#1284).
 STRENGTH_STATUSES = ("fresh", "stale", "missing", "untestable")
@@ -132,11 +140,8 @@ class Inventory:
 
 
 def _label(unique_id: str, node: dict[str, Any]) -> str:
-    from ..dbt_project import manifest_node_label
-
-    if node.get("resource_type") == "source":
-        return f"{node.get('source_name')}.{node.get('name')}"
-    return manifest_node_label(unique_id, node)
+    # One rule with the label a coverage test id is derived from (#2138).
+    return dbt_tests.resource_label(unique_id, node)
 
 
 def _ratio(numerator: int, denominator: int, of: str) -> dict[str, Any]:
@@ -371,6 +376,8 @@ def inventory(
                     record["claim"] = claim
             else:
                 record["name"] = test.get("name")
+            # Which test this is, across runs and checkouts (#2138).
+            record["test_id"] = dbt_tests.test_id(manifest, test, owner)
             resource.tests.append(record)
 
     for unique_id, unit in units.items():
@@ -404,6 +411,7 @@ def inventory(
                 record["is_incremental"] = takes_branch
                 if takes_branch:
                     resource.incremental_branch_tests.append(str(unit.get("name")))
+            record["test_id"] = dbt_tests.test_id(manifest, unit, owner)
             resource.tests.append(record)
 
     for unique_id in selected:
@@ -413,7 +421,13 @@ def inventory(
         policy = dbt_tests.freshness_policy(resource.node)
         if policy is not None:
             totals["freshness"] += 1
-            resource.tests.append({"kind": "freshness", "severity": policy})
+            resource.tests.append(
+                {
+                    "kind": "freshness",
+                    "severity": policy,
+                    "test_id": dbt_tests.freshness_test_id(manifest, unique_id),
+                }
+            )
 
     # Downstream: data tests on the resources that read this one, and tests
     # that read it without being attached to it (a relationships test points
@@ -486,7 +500,7 @@ def inventory(
     if statuses is not None:
         by_status = dict.fromkeys(RUN_STATUSES, 0)
         for status in summary_statuses.values():
-            by_status[status] += 1
+            by_status[status] = by_status.get(status, 0) + 1
         summary["tests"]["by_last_run"] = by_status
     if records is not None:
         summary["models"]["strength"] = _strength_summary(
@@ -649,7 +663,7 @@ def _record(
         counted = [t["last_run"] for t in resource.tests if "last_run" in t]
         record["last_run"] = dict.fromkeys(RUN_STATUSES, 0)
         for status in counted:
-            record["last_run"][status] += 1
+            record["last_run"][status] = record["last_run"].get(status, 0) + 1
     record["downstream_tests"] = {
         "count": len(resource.downstream),
         "on": sorted(resource.downstream_via),

@@ -14,8 +14,8 @@ from the repository alone (no warehouse, no run history):
   hand edit left) is the same finding.
 - ``root_untriggered`` (high): a model with no model above it that no trigger
   reaches, with a declared freshness on it or below it. An ``on_cron``
-  consumer waits for every dependency to update after its tick, so it waits
-  for a root nothing runs.
+  consumer waits for every model it reads to be built, so it waits for a root
+  nothing runs.
 - ``schedule_entry_dangling`` (medium): an entry naming a model or source the
   project no longer defines.
 - ``orchestration_unloadable`` (high): the code location does not load
@@ -34,11 +34,12 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from .drift import DriftFinding
+from .drift_codes import DriftCode
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
 
-__all__ = ["AXIS", "CLASSES", "Contract", "check"]
+__all__ = ["AXIS", "CLASSES", "Contract", "ScheduleRead", "check", "read_schedule"]
 
 AXIS = "orchestration"
 
@@ -82,7 +83,26 @@ def check(engine: DexEngine, *, load: bool = True) -> Contract:
 # --- the schedule ------------------------------------------------------------------
 
 
-def _schedule(engine: DexEngine, out: Contract) -> None:
+@dataclass
+class ScheduleRead:
+    """The schedule file read with the project's graph and derivation, or why
+    it was not: ``reason_code`` and ``reason`` are set exactly when it was not."""
+
+    path: str | None = None
+    schedule: Any = None
+    graph: Any = None
+    derivation: Any = None
+    settings: Any = None
+    known_models: frozenset[str] = frozenset()
+    reason_code: str | None = None
+    reason: str | None = None
+
+
+def read_schedule(engine: DexEngine) -> ScheduleRead:
+    """``dex_schedule.yml`` with the graph and derivation it is judged against,
+    from the repository alone: no warehouse and no run history. Shared by
+    ``maintain verify`` and ``maintain coverage`` (#1755)."""
+
     from .. import orchestration_derivation as od
     from ..errors import DexError
     from ..orchestration_schedule import SCHEDULE_FILE, ScheduleFileError, load_schedule
@@ -90,33 +110,45 @@ def _schedule(engine: DexEngine, out: Contract) -> None:
     from ..transform.orchestration_edits import orchestration_surface
     from ..transform.orchestration_schedule_plan import _graph, _settings
 
-    if not _has_dbt_project(engine):
-        out.suppressed["orchestration"] = (
-            "no dbt project, so the schedule was not held to the project's graph"
+    if not engine.config.orchestration.enabled or engine.repo_root is None:
+        return ScheduleRead(
+            reason_code="orchestration_unconfigured", reason=NOT_CONFIGURED
         )
-        return
+    if not _has_dbt_project(engine):
+        return ScheduleRead(
+            reason_code="no_dbt_project",
+            reason=(
+                "no dbt project, so the schedule was not held to the project's graph"
+            ),
+        )
     surface = orchestration_surface(engine.config, engine.require_repo_root("verify"))
     if surface is None:
-        out.suppressed["orchestration"] = NOT_CONFIGURED
-        return
+        return ScheduleRead(
+            reason_code="orchestration_unconfigured", reason=NOT_CONFIGURED
+        )
     path = f"{str(surface.path).rstrip('/')}/{SCHEDULE_FILE}"
     try:
         found = surface.read(path)
     except (DexError, OSError) as error:
-        out.suppressed["orchestration"] = f"{path} could not be read: {error}"
-        return
-    if found is None:
-        out.suppressed["orchestration"] = (
-            f"{path} does not exist, so no schedule was checked"
+        return ScheduleRead(
+            path=path,
+            reason_code="schedule_unreadable",
+            reason=f"{path} could not be read: {error}",
         )
-        return
+    if found is None:
+        return ScheduleRead(
+            path=path,
+            reason_code="no_schedule_file",
+            reason=f"{path} does not exist, so no schedule was checked",
+        )
     try:
         schedule = load_schedule(found.content)
     except ScheduleFileError as error:
-        # A file that does not load does not run either: the load check below
-        # reports it as unloadable, where it is run.
-        out.suppressed["orchestration"] = f"{path} does not load: {error}"
-        return
+        return ScheduleRead(
+            path=path,
+            reason_code="schedule_does_not_load",
+            reason=f"{path} does not load: {error}",
+        )
     from ..dbt_project import load as load_project
 
     try:
@@ -128,16 +160,39 @@ def _schedule(engine: DexEngine, out: Contract) -> None:
             read.graph, settings, lambda _s: od.PartitionReading(status="unreadable")
         )
     except (DexError, ValueError) as error:
-        out.suppressed["orchestration"] = (
-            f"the project's graph could not be read for the schedule: {error}"
+        return ScheduleRead(
+            path=path,
+            reason_code="graph_unreadable",
+            reason=f"the project's graph could not be read for the schedule: {error}",
         )
+    return ScheduleRead(
+        path=path,
+        schedule=schedule,
+        graph=read.graph,
+        derivation=derivation,
+        settings=settings,
+        known_models=read.known_models,
+    )
+
+
+def _schedule(engine: DexEngine, out: Contract) -> None:
+    read = read_schedule(engine)
+    if read.reason is not None or read.path is None:
+        # A file that does not load does not run either: the load check
+        # reports it as unloadable, where it is run.
+        out.suppressed["orchestration"] = read.reason or NOT_CONFIGURED
         return
-    graph = read.graph
+    schedule, graph, derivation, path = (
+        read.schedule,
+        read.graph,
+        read.derivation,
+        read.path,
+    )
     out.findings.extend(_dangling(schedule, graph, read.known_models, path))
-    deadlines = _deadlines(schedule, graph, derivation, settings, path, out)
+    deadlines = _deadlines(schedule, graph, derivation, read.settings, path, out)
     judged = {f.identifier for f in deadlines}
     out.findings.extend(deadlines)
-    out.findings.extend(_entry_windows(schedule, settings.now, path, judged, out))
+    out.findings.extend(_entry_windows(schedule, read.settings.now, path, judged, out))
     out.findings.extend(_roots(schedule, graph, derivation, path))
 
 
@@ -154,9 +209,9 @@ def _dangling(
         elif entry.name in graph.sources:
             continue
         found.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis=AXIS,
-                code="schedule_entry_dangling",
+                code=DriftCode.SCHEDULE_ENTRY_DANGLING,
                 identifier=entry.name,
                 severity="medium",
                 detail=(
@@ -247,9 +302,9 @@ def _deadlines(
             )
             hh, mm = declaration.deadline or (0, 0)
             found.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis=AXIS,
-                    code="deadline_unreachable",
+                    code=DriftCode.DEADLINE_UNREACHABLE,
                     identifier=name,
                     column=declaration.column,
                     severity="high",
@@ -354,9 +409,9 @@ def _entry_windows(
             )
             continue
         found.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis=AXIS,
-                code="deadline_unreachable",
+                code=DriftCode.DEADLINE_UNREACHABLE,
                 identifier=entry.name,
                 severity="high",
                 detail=(
@@ -397,9 +452,9 @@ def _roots(schedule: Any, graph: Any, derivation: Any, path: str) -> list[DriftF
         if not consumers:
             continue
         found.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis=AXIS,
-                code="root_untriggered",
+                code=DriftCode.ROOT_UNTRIGGERED,
                 identifier=name,
                 severity="high",
                 detail=(
@@ -460,9 +515,9 @@ def _load(engine: DexEngine, out: Contract) -> None:
         )
     except CodeLocationLoadError as error:
         out.findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis=AXIS,
-                code="orchestration_unloadable",
+                code=DriftCode.ORCHESTRATION_UNLOADABLE,
                 identifier=path,
                 severity="high",
                 detail=f"the code location at {path} does not load: {error}",

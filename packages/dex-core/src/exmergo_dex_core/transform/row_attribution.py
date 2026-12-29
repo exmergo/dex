@@ -170,6 +170,10 @@ class UnattributableError(DexError):
     has no exception carved out of it for a class nobody is meant to catch.
     """
 
+    def __init__(self, message: str, *, reason_code: str = "unrenderable_sql") -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
 
 #: A relation resolver: the name a ``ref()`` or ``source()`` points at, in, an
 #: identifier the rendered SQL may use, out. Two exist. The naming resolver keeps
@@ -199,13 +203,15 @@ def cache_resolver(cache: DexCache | None, dialect: str) -> Resolver:
         if cache is None:
             raise UnattributableError(
                 f"there is no exploration cache, so '{name}' cannot be resolved to "
-                "a warehouse relation; run `explore map` first"
+                "a warehouse relation; run `explore map` first",
+                reason_code="unprofiled_input",
             )
         matches = match_identifier(name, known)
         if not matches:
             raise UnattributableError(
                 f"'{name}' is not in the exploration cache, so the rows it "
-                f"contributes cannot be counted; run `explore profile {name}` first"
+                f"contributes cannot be counted; run `explore profile {name}` first",
+                reason_code="unprofiled_input",
             )
         if len(matches) > 1:
             raise UnattributableError(

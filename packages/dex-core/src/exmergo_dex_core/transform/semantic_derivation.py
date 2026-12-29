@@ -36,7 +36,7 @@ from typing import Any
 
 import yaml
 
-from ..dbt_project import DbtProjectView, EditOp
+from ..dbt_project import REF_PATTERN, DbtProjectView, EditOp
 from ..semantic_declarations import (
     DEX_META_KEY,
     account,
@@ -99,8 +99,6 @@ _RESERVED_NAMES = frozenset(
 
 #: Layer prefixes stripped from a model name when it names an entity.
 _LAYER_PREFIX = re.compile(r"^(fct|fact|dim|mart|marts)_", re.IGNORECASE)
-
-_REF = re.compile(r"ref\(\s*(?:['\"][^'\"]+['\"]\s*,\s*)?['\"]([^'\"]+)['\"]")
 
 #: Where the throwaway time spine goes in the parse copy of a project that has
 #: none. Never written to the project itself.
@@ -189,7 +187,7 @@ def semantic_models_by_ref(
         for entry in parsed.get("semantic_models") or []:
             if not isinstance(entry, dict) or not isinstance(entry.get("model"), str):
                 continue
-            match = _REF.search(entry["model"])
+            match = REF_PATTERN.search(entry["model"])
             if match:
                 out.setdefault(match.group(1), []).append((path, entry))
     return out

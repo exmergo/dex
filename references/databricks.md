@@ -164,6 +164,21 @@ DESCRIBE DETAIL has learned a size. Exact distinct-count escalation spends
 only inside the confirmed budget and degrades to approximate verdicts with a
 note when the remainder cannot cover it.
 
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads a `STRING` or a `VARIANT` column
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
+
+- Text is parsed with `try_parse_json`, which stops at the end of the first value and
+  ignores the rest: alone, it reads `2024-01-02` as the number 2024. Dex also requires
+  the text to parse inside an array and inside an object, so such a row counts as
+  `invalid`, as it does everywhere else.
+- The catalog holds no size for most tables, so the quote is a floor plus one
+  `DESCRIBE DETAIL`. That statement runs inside the confirmed budget, and the read is
+  priced again from what it learns. Where it is refused or does not fit, the quote stays
+  at the floor, nothing is sampled, and a note says so.
+- `databricks.max_full_profile_bytes` applies as it does to a profile.
+
 ## Testing
 
 Offline: a stateful fake pair (`tests/fakes/databricks.py`): a Unity Catalog

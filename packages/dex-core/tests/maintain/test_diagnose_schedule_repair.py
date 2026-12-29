@@ -442,6 +442,40 @@ def test_a_schedule_reached_through_a_link_is_not_read(tmp_path: Path):
     assert "is not a file an orchestration_yml edit writes" in step["purpose"]
 
 
+def test_a_schedule_refused_between_its_two_reads_is_not_read(
+    tmp_path: Path, monkeypatch
+):
+    """The file is read through the surface twice: once to see it is there,
+    once for the bytes. A path the surface refuses only by the second read (a
+    link put in its place, the root renamed to another spelling) is reported
+    as the first read reports it, and no PlanError escapes the diagnosis."""
+
+    from exmergo_dex_core.maintain.diagnose_kinds import _schedule_of
+    from exmergo_dex_core.transform.orchestration_edits import OrchestrationSurface
+    from exmergo_dex_core.transform.plans import PlanError
+
+    _orchestrate(tmp_path, tmp_path / "warehouse.duckdb", ARRIVAL_SCHEDULE)
+    contained = OrchestrationSurface.contained
+    calls: list[str] = []
+
+    def refused_the_second_time(self, rel_path):
+        calls.append(rel_path)
+        if len(calls) > 1:
+            raise PlanError(f"'{rel_path}' changed between the reads")
+        return contained(self, rel_path)
+
+    monkeypatch.setattr(OrchestrationSurface, "contained", refused_the_second_time)
+    with DexEngine.from_repo(str(tmp_path)) as engine:
+        read = _schedule_of(engine)
+
+    assert calls == [SCHEDULE, SCHEDULE]
+    assert read is not None
+    assert read.file is None
+    assert read.text == ""
+    assert read.problem is not None
+    assert "is not a file an orchestration_yml edit writes" in read.problem
+
+
 def test_a_schedule_with_a_hand_written_comment_is_not_repeated(tmp_path: Path):
     root, warehouse = _arrive(tmp_path, "late")
     # A short credential in a free-form comment reads like any other note.

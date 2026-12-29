@@ -269,6 +269,7 @@ def test_without_the_dagster_extra_the_plan_is_refused_naming_it_and_no_parse(
     with pytest.raises(DagsterDependencyError) as raised:
         _plan(root, MART_EDIT)
     assert "[dagster]" in str(raised.value)
+    assert "exmergo-dex-core[duckdb,dagster]" in str(raised.value)
     assert "--no-parse" in str(raised.value)
     with DexEngine.from_repo(str(root)) as engine:
         assert engine.plans().plans == []
@@ -1676,6 +1677,278 @@ def test_an_edit_to_a_plain_file_changes_only_that_file(tmp_path):
         assert (copy.dbt_dir / "models" / "base.sql").read_text("utf-8") == (
             "select 1\n"
         )
+        assert (copy.dbt_dir / "models" / "other.sql").read_text("utf-8") == (
+            "select 2\n"
+        )
+        assert sorted(p.name for p in (copy.dbt_dir / "models").iterdir()) == [
+            "base.sql",
+            "other.sql",
+        ]
+
+
+# --- a file reached by several paths (#1839) ----------------------------------------
+#
+# Apply writes through a link, so every path naming the edited file reads the
+# new content; the copy holds no link, so the overlay writes each such path.
+
+
+def _linked_models(tmp_path: Path) -> Path:
+    """``base.sql`` and two links to it, ``alias.sql`` and ``other.sql``, and
+    ``lone.sql``, which nothing links to."""
+
+    root = tmp_path / "repo"
+    models = root / "dbt" / "models"
+    models.mkdir(parents=True)
+    (models / "base.sql").write_text("select 1\n", "utf-8")
+    (models / "lone.sql").write_text("select 1\n", "utf-8")
+    (root / ORCH).mkdir()
+    _link(models / "alias.sql", models / "base.sql")
+    _link(models / "other.sql", models / "base.sql")
+    return root
+
+
+def _model_edit(name: str, content: str | None) -> PlanEdit:
+    if content is None:
+        return PlanEdit(
+            path=f"models/{name}.sql", op=EditOp.DELETE, kind=EditKind.MODEL_SQL
+        )
+    return PlanEdit(
+        path=f"models/{name}.sql", new_content=content, kind=EditKind.MODEL_SQL
+    )
+
+
+def _read_models(copy) -> dict[str, str]:
+    return {
+        p.name: p.read_text("utf-8")
+        for p in sorted((copy.dbt_dir / "models").rglob("*.sql"))
+    }
+
+
+def test_an_edit_through_one_of_two_links_reaches_every_path_naming_the_file(
+    tmp_path,
+):
+    root = _linked_models(tmp_path)
+    edits = [_model_edit("alias", "select 2\n")]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        assert _read_models(copy) == {
+            "alias.sql": "select 2\n",
+            "base.sql": "select 2\n",
+            "lone.sql": "select 1\n",
+            "other.sql": "select 2\n",
+        }
+    assert (root / "dbt" / "models" / "base.sql").read_text("utf-8") == "select 1\n"
+
+
+def test_an_edit_to_a_files_target_reaches_every_link_to_it(tmp_path):
+    root = _linked_models(tmp_path)
+    edits = [_model_edit("base", "select 2\n")]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        assert _read_models(copy) == {
+            "alias.sql": "select 2\n",
+            "base.sql": "select 2\n",
+            "lone.sql": "select 1\n",
+            "other.sql": "select 2\n",
+        }
+
+
+def test_an_edit_to_a_file_nothing_links_to_changes_only_that_file(tmp_path):
+    root = _linked_models(tmp_path)
+    edits = [_model_edit("lone", "select 2\n")]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        assert _read_models(copy) == {
+            "alias.sql": "select 1\n",
+            "base.sql": "select 1\n",
+            "lone.sql": "select 2\n",
+            "other.sql": "select 1\n",
+        }
+
+
+def _linked_folder(tmp_path: Path) -> Path:
+    """``models/common`` holding ``x.sql``, ``models/shared`` a link to it,
+    and ``models/own`` holding ``y.sql``, which nothing links to."""
+
+    root = tmp_path / "repo"
+    models = root / "dbt" / "models"
+    (models / "common").mkdir(parents=True)
+    (models / "common" / "x.sql").write_text("select 1\n", "utf-8")
+    (models / "own").mkdir()
+    (models / "own" / "y.sql").write_text("select 1\n", "utf-8")
+    (root / ORCH).mkdir()
+    _link_folder(models / "shared", models / "common")
+    return root
+
+
+def test_an_edit_under_a_linked_folder_reaches_the_folders_every_copy(tmp_path):
+    root = _linked_folder(tmp_path)
+    edits = [
+        _model_edit("common/x", "select 2\n"),
+        _model_edit("common/new", "select 3\n"),
+    ]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        models = copy.dbt_dir / "models"
+        for folder in ("common", "shared"):
+            assert (models / folder / "x.sql").read_text("utf-8") == "select 2\n"
+            assert (models / folder / "new.sql").read_text("utf-8") == "select 3\n"
+        assert (models / "own" / "y.sql").read_text("utf-8") == "select 1\n"
+
+
+def test_an_edit_under_an_unlinked_folder_leaves_the_linked_folder_alone(tmp_path):
+    root = _linked_folder(tmp_path)
+    edits = [_model_edit("own/y", "select 2\n")]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        models = copy.dbt_dir / "models"
+        assert (models / "own" / "y.sql").read_text("utf-8") == "select 2\n"
+        for folder in ("common", "shared"):
+            assert (models / folder / "x.sql").read_text("utf-8") == "select 1\n"
+            assert sorted(p.name for p in (models / folder).iterdir()) == ["x.sql"]
+
+
+def test_deleting_a_file_a_link_names_is_refused_naming_the_links(tmp_path):
+    """Apply would leave ``alias.sql`` and ``other.sql`` naming nothing, which
+    the copy, holding no link, cannot reproduce."""
+
+    root = _linked_models(tmp_path)
+    edits = [_model_edit("base", None)]
+    with (
+        pytest.raises(PlanError) as raised,
+        olc.post_plan_copy(root, root / "dbt", ORCH, edits, []),
+    ):
+        pass
+    message = str(raised.value)
+    assert "deleting 'dbt/models/base.sql'" in message
+    assert "dbt/models/alias.sql, dbt/models/other.sql" in message
+    assert (root / "dbt" / "models" / "base.sql").is_file()
+
+
+def test_deleting_a_file_with_every_link_to_it_is_accepted(tmp_path):
+    root = _linked_models(tmp_path)
+    edits = [
+        _model_edit("base", None),
+        _model_edit("alias", None),
+        _model_edit("other", None),
+    ]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        assert _read_models(copy) == {"lone.sql": "select 1\n"}
+
+
+def test_deleting_a_link_removes_only_the_link(tmp_path):
+    root = _linked_models(tmp_path)
+    edits = [_model_edit("alias", None)]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        assert _read_models(copy) == {
+            "base.sql": "select 1\n",
+            "lone.sql": "select 1\n",
+            "other.sql": "select 1\n",
+        }
+
+
+def test_deleting_a_file_under_a_linked_folder_removes_it_from_every_copy(tmp_path):
+    root = _linked_folder(tmp_path)
+    edits = [_model_edit("shared/x", None)]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        models = copy.dbt_dir / "models"
+        assert not (models / "common" / "x.sql").exists()
+        assert not (models / "shared" / "x.sql").exists()
+        assert (models / "own" / "y.sql").is_file()
+
+
+@pytest.mark.parametrize("delete_first", [True, False])
+def test_a_link_the_plan_deletes_is_not_rewritten_by_an_edit_to_its_target(
+    tmp_path, delete_first
+):
+    """Apply unlinks ``alias.sql`` and writes ``base.sql``, in either order:
+    the copy never holds ``alias.sql`` again, and ``other.sql`` still gets
+    the new SQL."""
+
+    root = _linked_models(tmp_path)
+    edits = [_model_edit("alias", None), _model_edit("base", "select 2\n")]
+    if not delete_first:
+        edits.reverse()
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        assert _read_models(copy) == {
+            "base.sql": "select 2\n",
+            "lone.sql": "select 1\n",
+            "other.sql": "select 2\n",
+        }
+
+
+def _link_under_linked_folder(tmp_path: Path) -> Path:
+    """``models/common/alias.sql`` links to ``models/common/base.sql``, and
+    ``models/shared`` links to ``models/common``: the copy holds the one link
+    at two paths."""
+
+    root = tmp_path / "repo"
+    common = root / "dbt" / "models" / "common"
+    common.mkdir(parents=True)
+    (common / "base.sql").write_text("select 1\n", "utf-8")
+    (root / ORCH).mkdir()
+    _link(common / "alias.sql", common / "base.sql")
+    _link_folder(root / "dbt" / "models" / "shared", common)
+    return root
+
+
+def test_a_file_deleted_then_rewritten_through_a_folder_link_is_back_everywhere(
+    tmp_path,
+):
+    """Apply's delete of ``common/x.sql`` and write of ``shared/x.sql`` leave
+    the one file holding the new SQL, at both paths."""
+
+    root = _linked_folder(tmp_path)
+    edits = [_model_edit("common/x", None), _model_edit("shared/x", "select 2\n")]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        models = copy.dbt_dir / "models"
+        for folder in ("common", "shared"):
+            assert (models / folder / "x.sql").read_text("utf-8") == "select 2\n"
+
+
+def test_a_file_rewritten_then_deleted_through_a_folder_link_is_gone_everywhere(
+    tmp_path,
+):
+    """The reverse order: apply writes ``shared/x.sql`` then deletes
+    ``common/x.sql``, the same file, so neither path holds it."""
+
+    root = _linked_folder(tmp_path)
+    edits = [_model_edit("shared/x", "select 2\n"), _model_edit("common/x", None)]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        models = copy.dbt_dir / "models"
+        for folder in ("common", "shared"):
+            assert not (models / folder / "x.sql").exists()
+
+
+def test_deleting_a_link_and_its_target_through_a_folder_link_is_accepted(tmp_path):
+    root = _link_under_linked_folder(tmp_path)
+    edits = [_model_edit("common/alias", None), _model_edit("common/base", None)]
+    with olc.post_plan_copy(root, root / "dbt", ORCH, edits, []) as copy:
+        assert _read_models(copy) == {}
+
+
+def test_deleting_the_target_alone_names_the_link_at_every_path(tmp_path):
+    root = _link_under_linked_folder(tmp_path)
+    edits = [_model_edit("common/base", None)]
+    with (
+        pytest.raises(PlanError) as raised,
+        olc.post_plan_copy(root, root / "dbt", ORCH, edits, []),
+    ):
+        pass
+    assert "dbt/models/common/alias.sql, dbt/models/shared/alias.sql" in str(
+        raised.value
+    )
+
+
+def test_a_plan_deleting_a_linked_model_is_refused_and_not_stored(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch, {**MODELS, "spare": "select 1 as id\n"})
+    _link(
+        root / "analytics" / "models" / "spare_alias.sql",
+        root / "analytics" / "models" / "spare.sql",
+    )
+    with pytest.raises(PlanError) as raised:
+        _plan(root, _model_edit("spare", None))
+    assert "analytics/models/spare_alias.sql" in str(raised.value)
+    assert load.calls == []
+    with DexEngine.from_repo(str(root)) as engine:
+        assert engine.plans().plans == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
@@ -1843,18 +2116,20 @@ def test_a_taskkill_that_returns_kills_and_reaps_too(monkeypatch):
 # --- round 2: only a manifest this load wrote ---------------------------------------
 
 
-@pytest.mark.parametrize("spelling", ["MOTHERDUCK_TOKEN", "motherduck_token"])
-def test_a_motherduck_token_never_reaches_the_load_in_either_spelling(
-    tmp_path, monkeypatch, spelling
+def test_the_motherduck_token_reaches_the_load_and_the_suites_never_does(
+    tmp_path, monkeypatch
 ):
-    monkeypatch.setenv(spelling, "not-a-real-token")
-    monkeypatch.setenv("DEX_TEST_KEPT_CREDENTIAL", "kept")
+    """The profile `transform init` renders for MotherDuck reads the token with
+    env_var and no default (#1816), so dbt's parse in the load needs it."""
+
+    monkeypatch.setenv("MOTHERDUCK_TOKEN", "not-a-real-token")
+    monkeypatch.setenv("DEX_TEST_MOTHERDUCK_TOKEN", "the-suites")
     seen = tmp_path / "seen.json"
     _stand_in(
         tmp_path,
         f"""
         import json, os
-        keys = [{spelling!r}, "DEX_TEST_KEPT_CREDENTIAL"]
+        keys = ["MOTHERDUCK_TOKEN", "DEX_TEST_MOTHERDUCK_TOKEN"]
         json.dump({{k: os.environ.get(k) for k in keys}}, open({str(seen)!r}, "w"))
         """,
         monkeypatch,
@@ -1863,9 +2138,8 @@ def test_a_motherduck_token_never_reaches_the_load_in_either_spelling(
     location.mkdir()
     assert olc.run_load(location, tmp_path / "s", timeout=60).returncode == 0
     env = json.loads(seen.read_text())
-    assert env[spelling] is None
-    # The control: a credential the dbt profile reads is kept.
-    assert env["DEX_TEST_KEPT_CREDENTIAL"] == "kept"
+    assert env["MOTHERDUCK_TOKEN"] == "not-a-real-token"  # noqa: S105
+    assert env["DEX_TEST_MOTHERDUCK_TOKEN"] is None
 
 
 STALE_MART_DISABLED = {
@@ -2252,3 +2526,120 @@ def test_a_component_in_defs_yaml_is_found_as_before(tmp_path):
         f"src/{ROOT_MODULE}/defs/analytics/defs.yaml"
     ]
     assert olc._holds_component(location, DEX_COMPONENT_TYPE)
+
+
+def _target_path_edit(root: Path, target_path: str) -> PlanEdit:
+    defs = root / DEFS
+    document = yaml.safe_load(defs.read_text("utf-8"))
+    document["attributes"]["project"] = {
+        "project_dir": "../../../../../analytics",
+        "target_path": target_path,
+    }
+    return PlanEdit(
+        path=DEFS,
+        new_content=yaml.safe_dump(document, sort_keys=False),
+        kind=EditKind.ORCHESTRATION_YML,
+    )
+
+
+def test_a_plan_moving_target_path_over_an_old_manifest_without_a_write_is_not_checked(
+    tmp_path, monkeypatch, load
+):
+    import os
+
+    root = _repo(tmp_path, monkeypatch)
+    _stale_manifest(root, "moved_target")
+    stale = root / "analytics" / "moved_target" / "manifest.json"
+    old_ns = stale.stat().st_mtime_ns - 5_000_000_000
+    os.utime(stale, ns=(old_ns, old_ns))
+    load.manifest = False
+    planned = _plan(root, MART_EDIT, _target_path_edit(root, "moved_target"))
+    assert planned.orchestration["graph_check"] == {
+        "status": "not_checked",
+        "reason_code": "manifest_not_written",
+    }
+
+
+def test_a_plan_moving_target_path_over_an_old_manifest_with_a_write_is_compared(
+    tmp_path, monkeypatch, load
+):
+    import os
+
+    root = _repo(tmp_path, monkeypatch)
+    _stale_manifest(root, "moved_target")
+    stale = root / "analytics" / "moved_target" / "manifest.json"
+    old_ns = stale.stat().st_mtime_ns - 5_000_000_000
+    os.utime(stale, ns=(old_ns, old_ns))
+    load.manifest_dir = "moved_target"
+    planned = _plan(root, MART_EDIT, _target_path_edit(root, "moved_target"))
+    assert planned.orchestration["graph_check"]["status"] == "agree"
+
+
+def test_component_files_uses_os_normcase(tmp_path, monkeypatch):
+    import os
+
+    location = tmp_path / "loc"
+    lower = location / "src" / "a" / "defs.yaml"
+    mixed = location / "src" / "b" / "Defs.yaml"
+    lower.parent.mkdir(parents=True)
+    mixed.parent.mkdir(parents=True)
+    lower.write_text("", encoding="utf-8")
+    mixed.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(os.path, "normcase", str.lower)
+    assert olc._component_files(location) == sorted([lower, mixed])
+
+    monkeypatch.setattr(os.path, "normcase", lambda p: p)
+    assert olc._component_files(location) == [lower]
+
+
+def test_copy_manifest_rejects_a_manifest_predating_the_load(tmp_path):
+    import os
+
+    dbt_dir = tmp_path / "analytics"
+    location = tmp_path / "orch"
+    target = dbt_dir / "target"
+    target.mkdir(parents=True)
+    location.mkdir(parents=True)
+    manifest_file = target / "manifest.json"
+    manifest_file.write_text(json.dumps(EMPTY_MANIFEST), encoding="utf-8")
+    old_ns = manifest_file.stat().st_mtime_ns
+    os.utime(manifest_file, ns=(old_ns - 5_000_000_000, old_ns - 5_000_000_000))
+    manifest, reason, _why = olc._copy_manifest(dbt_dir, location, not_before_ns=old_ns)
+    assert manifest is None
+    assert reason == "manifest_not_written"
+
+
+def test_component_discovery_skips_venv_and_local_defs_state(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    for skipped_dir in (".venv", olc.LOCAL_STATE_DIR):
+        decoy = root / ORCH / skipped_dir / "fake" / "defs.yaml"
+        decoy.parent.mkdir(parents=True, exist_ok=True)
+        decoy.write_text(
+            yaml.safe_dump(
+                {
+                    "type": DEX_COMPONENT_TYPE,
+                    "attributes": {
+                        "project": {
+                            "project_dir": "../../../../../analytics",
+                            "target_path": "models",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+    assert olc.manifest_folders(root / "analytics", root / ORCH) == ["target"]
+    with olc.post_plan_copy(root, root / "analytics", ORCH, [], []) as copy:
+        assert (copy.dbt_dir / "models").is_dir()
+
+
+def test_active_component_target_path_is_still_excluded_from_copy(
+    tmp_path, monkeypatch
+):
+    root = _repo(tmp_path, monkeypatch)
+    _component_target_path(root, "ctarget")
+    _stale_manifest(root, "ctarget")
+    assert olc.manifest_folders(root / "analytics", root / ORCH) == ["ctarget"]
+    with olc.post_plan_copy(root, root / "analytics", ORCH, [], []) as copy:
+        assert not (copy.dbt_dir / "ctarget").exists()

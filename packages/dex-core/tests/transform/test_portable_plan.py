@@ -33,6 +33,7 @@ from exmergo_dex_core.transform.portable import (
     PLAN_DOCUMENT_SCHEMA_VERSION,
     PortableEdit,
     PortablePlan,
+    apply_document,
     plan_digest,
     verify_plan_document,
 )
@@ -635,3 +636,70 @@ def test_export_and_apply_plan_file_carry_a_nested_project_to_a_second_checkout(
     assert (target / "wh" / "dbt" / NESTED_PATH).read_text(encoding="utf-8") == (
         NESTED_SQL
     )
+
+
+def _declaring(document, project_dir: str) -> dict:
+    """The same document naming another project directory, with its own digest."""
+
+    doc = json.loads(
+        json.dumps(document.data() if hasattr(document, "data") else document)
+    )
+    doc["project_dir"] = project_dir
+    doc["digest"] = plan_digest(PortablePlan.model_validate(doc))
+    return doc
+
+
+@pytest.fixture
+def beside(nested, tmp_path) -> tuple[Path, Path, dict]:
+    """The nested checkout, a second dbt project outside it, and the document."""
+
+    repo, document = nested
+    outside = _nested_repo(tmp_path / "other") / "wh" / "dbt"
+    return repo, outside, document
+
+
+@pytest.mark.parametrize("override", [False, True], ids=["document", "override"])
+@pytest.mark.parametrize("spelling", ["dotdot", "backslash", "absolute", "drive"])
+def test_a_project_directory_outside_the_repository_is_refused(
+    beside, spelling, override
+):
+    repo, outside, document = beside
+    declared = {
+        "dotdot": "../other/wh/dbt",
+        "backslash": "..\\other\\wh\\dbt",
+        "absolute": str(outside),
+        "drive": "C:/other/wh/dbt",
+    }[spelling]
+    doc = _declaring(document, "wh/dbt" if override else declared)
+
+    with pytest.raises(PlanDocumentError, match="not inside this repository"):
+        apply_document(
+            doc, repo, project_dir=declared if override else None, confirmed=True
+        )
+
+    assert not (outside / NESTED_PATH).exists()
+    assert not (repo / "wh" / "dbt" / NESTED_PATH).exists()
+
+
+def test_a_link_out_of_the_repository_is_refused_and_one_within_it_applies(beside):
+    repo, outside, document = beside
+    try:
+        (repo / "out").symlink_to(outside, target_is_directory=True)
+        (repo / "within").symlink_to(repo / "wh" / "dbt", target_is_directory=True)
+    except OSError:
+        pytest.skip("this platform does not let the test make a symlink")
+
+    with pytest.raises(PlanDocumentError, match="not inside this repository"):
+        apply_document(_declaring(document, "out"), repo)
+    assert not (outside / NESTED_PATH).exists()
+
+    _plan, result = apply_document(_declaring(document, "within"), repo)
+    assert result.written == [NESTED_PATH]
+
+
+def test_a_project_at_the_repository_root_applies(nested):
+    repo, document = nested
+
+    _plan, result = apply_document(_declaring(document, "."), repo / "wh" / "dbt")
+
+    assert result.written == [NESTED_PATH]

@@ -121,8 +121,14 @@ leaves the warehouse):
 | `grain` | `grain_broken`, with the duplicate count |
 | `population.filters` | `population_contradicted`, with the count of rows that should not be there |
 | `population.parent` | `parent_population_missing` and `parent_population_unexpected`, as distinct-key counts |
+| `range` with a minimum or maximum | `range_out_of_bounds`, with the violating row count |
 | `unit: fraction` or `percent` | `unit_out_of_range`, with the observed range |
+| a `limit` on a metric (`maintain verify` only) | `metric_out_of_bounds`, with the value, the limit and the period |
+| `date_format` on a text column | `date_format_mismatch`, with the count of values that are not dates written that way |
 | `additivity: additive` on a running total | `additivity_contradicted` |
+| `not_future` on a time column | `future_values`, with the count of rows later than the warehouse's clock |
+| a `payload` on a JSON column of a source table or a model, or a raw log's (`maintain shape`, against a snapshot) | `payload_path_added`, `payload_path_dropped`, `payload_path_retyped` and `payload_path_presence_fell` when the shape of its documents moves |
+| a `raw_log` on a source table (`maintain verify` only) | `raw_log_column_missing`, `raw_log_key_null`, and `raw_log_load_stale` when its latest complete load is older than declared |
 | `history` on a snapshot-derived model | the temporal contract findings, as entity counts |
 
 A change to an existing model is also read against its declaration before it

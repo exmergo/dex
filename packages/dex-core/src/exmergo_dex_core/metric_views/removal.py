@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from ..maintain.advisory_codes import AdvisoryCode
 from ..yaml_spans import block_end, indent_of, sequence_item_span
 from .loader import _Loader, read_yaml
 
@@ -119,7 +120,7 @@ def proposals_and_edits(
             proposals.extend(
                 _proposal(
                     f,
-                    "advisory",
+                    AdvisoryCode.REPORT_OUTDATED,
                     f"view '{f.data.get('semantic_model')}' ({path}) changed "
                     "since the drift report; re-run `maintain check`, then "
                     "reconcile again",
@@ -152,7 +153,7 @@ def proposals_and_edits(
             proposals.extend(
                 _proposal(
                     finding,
-                    "advisory",
+                    AdvisoryCode.SEMANTIC_EDIT_NOT_PLACED,
                     f"remove {describe(removal)} from view "
                     f"'{finding.data.get('semantic_model')}' ({path}) with {_ROUTE}",
                 )
@@ -165,7 +166,7 @@ def proposals_and_edits(
         proposals.extend(
             _proposal(
                 finding,
-                "mechanical",
+                None,
                 f"remove {describe(removal)} from view "
                 f"'{finding.data.get('semantic_model')}', everything that reads what "
                 "the warehouse no longer has; review the diff before applying it"
@@ -428,7 +429,7 @@ def _advisory(finding: DriftFinding, path: str) -> Proposal:
     if removal.get("whole_model"):
         return _proposal(
             finding,
-            "advisory",
+            AdvisoryCode.RELATION_GONE,
             f"view '{name}' ({path}) reads a source that is gone. Point its "
             f"`source` at wherever the table went, or retire the view; dex does "
             "neither, because a vanished table is as often a rename as a "
@@ -442,7 +443,7 @@ def _advisory(finding: DriftFinding, path: str) -> Proposal:
     )
     return _proposal(
         finding,
-        "advisory",
+        AdvisoryCode.SEMANTIC_REFERENCE_UNDECIDED,
         f"view '{name}' ({path}): " + "; ".join(reasons) + "." + then,
     )
 
@@ -487,17 +488,26 @@ def _held_sentence(held: Mapping[str, Any]) -> str:
 
 
 def _proposal(
-    finding: DriftFinding, kind: str, action: str, *, paths: list[str] | None = None
+    finding: DriftFinding,
+    code: AdvisoryCode | None,
+    action: str,
+    *,
+    paths: list[str] | None = None,
 ) -> Proposal:
+    """A proposal for one finding: advisory for the reason ``code`` gives, and
+    mechanical where there is none."""
+
     from ..maintain.reconcile import Proposal
 
-    return Proposal(
-        axis=finding.axis,
-        kind=kind,
-        finding_code=finding.code,
-        identifier=finding.identifier,
-        column=finding.column,
-        action=action,
-        paths=paths or [],
-        finding=finding,
-    )
+    fields = {
+        "axis": finding.axis,
+        "finding_code": finding.code,
+        "identifier": finding.identifier,
+        "column": finding.column,
+        "action": action,
+        "paths": paths or [],
+        "finding": finding,
+    }
+    if code is None:
+        return Proposal(kind="mechanical", **fields)
+    return Proposal.advisory(code=code, **fields)

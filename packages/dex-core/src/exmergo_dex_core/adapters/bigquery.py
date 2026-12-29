@@ -20,6 +20,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import ceil
 from typing import Any
 
 from ..config import BigQueryTarget
@@ -27,11 +28,13 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import (
     ConnectorError,
     PrerequisiteError,
+    ShapeRefusedError,
     StatementStage,
     WarehouseQueryError,
 )
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape
 from .base import (
     VALUE_DOMAIN_MIN_ROWS,
     ColumnAggregate,
@@ -47,6 +50,7 @@ from .base import (
     distinct_combination_sql,
     is_blob_type,
     is_integer_type,
+    is_json_type,
     is_string_type,
     json_safe,
     key_shape_aggregate_kwargs,
@@ -77,6 +81,7 @@ _BIGINT_TYPE = "INT64"
 # A remaining budget below it can never cover a statement, so we refuse with
 # the math instead of letting the server fail the job after the fact.
 _MIN_BILLED_BYTES = 10 * 1024 * 1024
+_MIB = 1024 * 1024
 
 # BigQuery's own refusal names the exact byte count it needed (issue #320):
 # "Query exceeded limit for bytes billed: <cap>. <required> or higher
@@ -318,6 +323,29 @@ class BigQueryAdapter:
                 objects.append(self._object_meta(table, object_type))
         objects.sort(key=lambda o: o.identifier)
         return objects
+
+    def list_identifiers(self) -> list[str]:
+        """The identifiers in scope, from the table listing alone (#2136).
+
+        Resolving a name needs only names, and ``tables.list`` returns them;
+        :meth:`list_objects` also calls ``tables.get`` once per table for the
+        metadata, one after another, so a command naming one table of a few
+        hundred waited on all of them. The project and dataset come from the
+        listing when it carries them, as ``tables.get`` would report them, so
+        the identifiers match :meth:`list_objects`. Kept off the ``Adapter``
+        protocol: ``_resolve_identifiers`` falls back to :meth:`list_objects`
+        for an adapter without it.
+        """
+
+        identifiers: list[str] = []
+        for qualified in self._dataset_ids():
+            project, _, dataset = qualified.partition(".")
+            identifiers.extend(
+                f"{getattr(item, 'project', project)}."
+                f"{getattr(item, 'dataset_id', dataset)}.{item.table_id}"
+                for item in self._client.list_tables(qualified)
+            )
+        return sorted(identifiers)
 
     def table_metadata(self, identifier: str) -> tuple[ObjectMeta, list[ColumnMeta]]:
         table = self._get_table(identifier)
@@ -713,6 +741,43 @@ class BigQueryAdapter:
                 self._read_aggregates(rows[0], plan, sampled=sample_percent is not None)
             )
         return results
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> json_shape.JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``: the whole column, or
+        the block sample ``max_full_profile_bytes`` asks of a profile."""
+
+        if self._unqueryable(identifier):
+            raise ShapeRefusedError(
+                f"'{identifier}' requires a partition filter, and the shape of a "
+                "column is read across every partition, so BigQuery would refuse the "
+                "read. Point the command at a view that filters the partitions",
+                reason_code="partition_filter_required",
+            )
+        percent = self._sampled_percent(identifier)
+        source = self._quote(identifier)
+        if percent is not None:
+            source += f" TABLESAMPLE SYSTEM ({percent} PERCENT)"
+        return json_shape.JsonShapeStatement(
+            json_shape.bigquery_statement(
+                source,
+                _quote_ident(column.name),
+                native=is_json_type(column.data_type),
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+            percent,
+        )
 
     def _unqueryable(self, identifier: str) -> bool:
         table = self._get_table(identifier)
@@ -1401,10 +1466,15 @@ class BigQueryAdapter:
     def query_estimate(self, sql: str) -> float:
         """The dry-run byte estimate for one firewall-approved query, floored to
         what BigQuery will actually bill (the per-referenced-table minimum), so
-        the estimate the agent budgets against is not decorative on small data."""
+        the estimate the agent budgets against is not decorative on small data.
+
+        Rounded up to a whole MiB, which is how BigQuery bills and what it holds
+        ``maximum_bytes_billed`` to: a budget equal to the raw dry run is one the
+        server refuses."""
 
         checked = assert_select_only(sql, dialect=self.dialect)
-        return max(self._typed_dry_run(checked), self._min_billed_floor(checked))
+        billed = float(ceil(self._typed_dry_run(checked) / _MIB) * _MIB)
+        return max(billed, self._min_billed_floor(checked))
 
     def describe_estimate(
         self, estimate: float, per_table: dict[str, float] | None = None
@@ -1667,23 +1737,105 @@ class BigQueryAdapter:
             if isinstance(
                 exc, (self._api_exceptions.BadRequest, self._api_exceptions.NotFound)
             ):
-                raise warehouse_refusal(
+                refusal = warehouse_refusal(
                     _api_error_message(exc), stage=StatementStage.RUN
-                ) from exc
+                )
+                self._book_stopped_job_keeping(refusal, job, dry_run_estimate, sql)
+                raise refusal from exc
+            # Book before asking BigQuery to cancel: `cancel_job` is a network
+            # call, and an interrupt arriving during it must not skip the
+            # ledger row the stopped job owes (issue #2060).
+            self._book_and_cancel(job, dry_run_estimate, sql, primary=exc)
             raise
         except TimeoutError as exc:
             # concurrent.futures.TimeoutError is the builtin on Python 3.11+.
-            self._cancel(job)
-            raise TimeoutError(
+            timeout = TimeoutError(
                 f"query exceeded {timeout_seconds:g}s and was cancelled; "
                 "narrow it (tighter filter, fewer columns) and retry"
-            ) from exc
+            )
+            self._book_and_cancel(job, dry_run_estimate, sql, primary=timeout)
+            raise timeout from exc
+        # An interrupt (KeyboardInterrupt is not an Exception), a dropped
+        # connection or any other way out of result() stops waiting while the
+        # job may still run and bill. Book what it cost and ask BigQuery to
+        # cancel it; falling through let settle() release the whole reservation
+        # and the ledger read the statement as free (issue #2060). Booked
+        # first for the same reason as the handler above.
+        except BaseException as exc:
+            self._book_and_cancel(job, dry_run_estimate, sql, primary=exc)
+            raise
         self.cost_gate.record_billed(
             float(getattr(job, "total_bytes_billed", 0) or 0),
             job_id=getattr(job, "job_id", None),
             statement=sql,
         )
         return job, iterator
+
+    def _book_stopped_job(self, job: Any, dry_run_estimate: float, sql: str) -> None:
+        """Book a job dex stopped waiting for, so the ledger never reads it free.
+
+        ``job.result()`` raising after the insert means the statement may have
+        run and billed. A job that finished on BigQuery's side reports
+        ``total_bytes_billed``; one cancelled or abandoned mid-flight may not,
+        and BigQuery says cancelled jobs can still incur costs. Recording zero
+        let ``settle`` release the whole reservation and made the day's total
+        read as if the statement were free (issue #2060). When the job reports
+        a positive figure, book it; otherwise book the dry-run estimate,
+        floored at BigQuery's per-table billing minimum so a zero dry run still
+        books positive spend, and keep the job id on the row so the bill can be
+        looked up later. That fallback is a provisional figure: a dry run can
+        report lower-bound or unknown accuracy and BigQuery rounds billed bytes
+        up, so it can differ from the eventual bill in either direction. Booking
+        it can count spend early or low but never books a stopped job as zero,
+        which is the safe direction for a spend guard.
+        """
+
+        billed = float(getattr(job, "total_bytes_billed", 0) or 0)
+        fallback = max(float(dry_run_estimate), self._min_billed_floor(sql))
+        self.cost_gate.record_billed(
+            billed if billed > 0 else fallback,
+            job_id=getattr(job, "job_id", None),
+            statement=sql,
+        )
+
+    def _book_stopped_job_keeping(
+        self, primary: BaseException, job: Any, dry_run_estimate: float, sql: str
+    ) -> None:
+        """Book a stopped job without replacing the failure that stopped it.
+
+        A ledger append can fail (a full disk, an unreachable store). That
+        failure is attached to ``primary`` as a note and stays visible, but
+        the timeout, interrupt, dropped connection or typed refusal the caller
+        is answering with remains the error it raises, and the hold is kept
+        rather than released (see ``CostGate.record_billed``).
+        """
+
+        try:
+            self._book_stopped_job(job, dry_run_estimate, sql)
+        except Exception as booking_error:
+            primary.add_note(f"booking the stopped job also failed: {booking_error!r}")
+
+    def _book_and_cancel(
+        self,
+        job: Any,
+        dry_run_estimate: float,
+        sql: str,
+        *,
+        primary: BaseException,
+    ) -> None:
+        """Book a stopped job, then ask BigQuery to cancel it.
+
+        Booking first keeps an interrupt during the ``cancel_job`` network call
+        from skipping the ledger row the stopped job owes (issue #2060);
+        cancelling from ``finally`` keeps a failed ledger append from leaving
+        the job running and accruing costs. A booking failure is recorded on
+        ``primary`` instead of masking it.
+        """
+
+        try:
+            self._book_stopped_job_keeping(primary, job, dry_run_estimate, sql)
+        finally:
+            self._cancel(job)
 
     def _widen_and_retry(
         self,
