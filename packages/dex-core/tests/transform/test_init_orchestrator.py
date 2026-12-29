@@ -1806,6 +1806,18 @@ def _raw_symlink(link: Path, text: str) -> None:
         pytest.skip("this host cannot create a symbolic link")
 
 
+def _same_target(read: str, made: str | Path) -> bool:
+    r"""Whether ``read``, a link's target as ``os.readlink`` gives it, is the
+    ``made`` one. Windows reads back an absolute target with a ``\\?\`` prefix
+    and with its separators as ``\``; elsewhere the text is exact."""
+
+    text = str(made)
+    if os.name == "nt":
+        read = read.removeprefix("\\\\?\\")
+        text = text.replace("/", "\\")
+    return read == text
+
+
 @pytest.mark.parametrize("kind", ["dangling", "live", "trailing_slash"])
 def test_an_init_interrupted_after_the_swap_puts_a_config_link_back(
     tmp_path, monkeypatch, kind
@@ -1826,7 +1838,7 @@ def test_an_init_interrupted_after_the_swap_puts_a_config_link_back(
     text = str(target) + ("/" if kind == "trailing_slash" else "")
     _raw_symlink(link, text)
     recorded = os.readlink(link)  # noqa: PTH115
-    assert recorded == text
+    assert _same_target(recorded, text)
     seen = _interrupted_after_the_swap(monkeypatch)
     with pytest.raises(KeyboardInterrupt) as raised:
         init_mod.init_project(
@@ -1901,7 +1913,7 @@ def test_a_link_restore_never_removes_a_link_it_did_not_make(tmp_path, monkeypat
         )
     assert "swapped" in seen
     assert taken.is_symlink()
-    assert os.readlink(taken) == str(unrelated)  # noqa: PTH115
+    assert _same_target(os.readlink(taken), unrelated)  # noqa: PTH115
     assert unrelated.read_text(encoding="utf-8") == "KEEP\n"
     notes = getattr(raised.value, "__notes__", [])
     assert any(".dex/config.yml could not be put back" in note for note in notes)
@@ -1927,7 +1939,7 @@ def test_a_restore_never_writes_through_a_link_at_a_restore_name(tmp_path, monke
     assert "swapped" in seen
     assert unrelated.read_text(encoding="utf-8") == "KEEP\n"
     assert planted.is_symlink()
-    assert os.readlink(planted) == str(unrelated)  # noqa: PTH115
+    assert _same_target(os.readlink(planted), unrelated)  # noqa: PTH115
     config = tmp_path / ".dex/config.yml"
     assert not config.is_symlink()
     assert config.read_text(encoding="utf-8") == _OURS
