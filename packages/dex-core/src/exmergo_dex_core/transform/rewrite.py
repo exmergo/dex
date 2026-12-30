@@ -988,7 +988,11 @@ def _nested_expr(
 ) -> None:
     name = _scalar_value(item_fields.get("name"))
     expr_node = item_fields.get("expr")
-    if expr_node is None:
+    # A null ``expr`` states no expression, as ``_simple_metric_measure``
+    # reads it, so the metric reads the column its name spells. Classifying
+    # the token instead would rewrite an unrelated ``expr: null`` when a
+    # column named ``null`` is renamed, and leave this metric behind.
+    if expr_node is None or _null_tagged(expr_node):
         if implicit and name and "name" in item_fields:
             found.append(
                 YamlName(
@@ -1208,6 +1212,11 @@ def _keep_member_name(
     if not node.value:
         return None
     first_key = node.value[0][0]
+    if id(first_key) in shared:
+        # The first key was merged in from anchored defaults, so splicing
+        # the name above it would state it in the defaults, for every
+        # reader of the anchor. Refuse, as a shared member is refused.
+        return None
     at = first_key.start_mark.index
     return at, at, f"name: {dumped}\n" + " " * first_key.start_mark.column
 
@@ -1241,7 +1250,7 @@ def _walk_column_semantic(
             continue
         if isinstance(node, yaml.ScalarNode):
             start, end = _span(node)
-            if id(node) in shared or node.tag == "tag:yaml.org,2002:null":
+            if id(node) in shared or _null_tagged(node):
                 # A null member (`dimension:` with no value, or `~`) states
                 # no type to keep, and splicing a typed mapping in its place
                 # would write a type YAML never read, or bytes that do not
@@ -1315,7 +1324,8 @@ def _walk_column_semantic(
             )
         expr_node = item_fields.get("expr")
         expr = _scalar_value(expr_node)
-        if expr_node is None or expr is None:
+        # A null ``expr`` states no expression, as an absent one does.
+        if expr_node is None or expr is None or _null_tagged(expr_node):
             continue
         if id(node) in shared or id(expr_node) in shared:
             found.append(
@@ -1556,13 +1566,20 @@ def _walk_semantic_model(
                         span=_span(item_fields["name"]),
                     )
                 )
-            column = physical_column(
-                {key: _scalar_value(value) for key, value in _mapping(item)}
-            )
+            written = {key: _scalar_value(value) for key, value in _mapping(item)}
+            # A null ``expr`` states no expression, so the member reads the
+            # column its name spells. It cannot take the implicit splice,
+            # which would leave a second ``expr`` key behind, so it is
+            # refused by line below, as a shared member is.
+            null_expr = _null_tagged(item_fields.get("expr"))
+            if null_expr:
+                written["expr"] = None
+            column = physical_column(written)
             expr_node = item_fields.get("expr") or item_fields.get("name")
             if column and expr_node is not None:
                 item_shared = (
-                    id(sequence) in shared
+                    null_expr
+                    or id(sequence) in shared
                     or id(item) in shared
                     or id(expr_node) in shared
                 )
@@ -1667,15 +1684,20 @@ def _shared_node_ids(root: Any) -> set[int]:
 
     ``yaml.compose`` hands back the same node object at an anchor and at
     every alias of it, so a node reached twice is written once and read in
-    several places. Editing its span edits every reader.
+    several places. Editing its span edits every reader. A shared node's
+    descendants are shared with it: constructing a mapping expands its
+    merge keys in place, so an ``expr`` merged in from anchored defaults
+    reaches each reader as the defaults' own node, written once there.
     """
 
     counts: dict[int, int] = {}
+    nodes: dict[int, Any] = {}
     expanded: set[int] = set()
     stack = [root]
     while stack:
         node = stack.pop()
         counts[id(node)] = counts.get(id(node), 0) + 1
+        nodes[id(node)] = node
         if id(node) in expanded:
             continue
         expanded.add(id(node))
@@ -1684,7 +1706,27 @@ def _shared_node_ids(root: Any) -> set[int]:
                 stack.extend((key, value))
         elif isinstance(node, yaml.SequenceNode):
             stack.extend(node.value)
-    return {node_id for node_id, count in counts.items() if count > 1}
+    shared = {node_id for node_id, count in counts.items() if count > 1}
+    stack = [nodes[node_id] for node_id in shared]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, yaml.MappingNode):
+            children = [child for pair in node.value for child in pair]
+        elif isinstance(node, yaml.SequenceNode):
+            children = list(node.value)
+        else:
+            continue
+        for child in children:
+            if id(child) not in shared:
+                shared.add(id(child))
+                stack.append(child)
+    return shared
+
+
+def _null_tagged(node: Any) -> bool:
+    """Whether a composed node is a YAML null: empty, ``~`` or ``null``."""
+
+    return getattr(node, "tag", None) == "tag:yaml.org,2002:null"
 
 
 def _mapping(node: Any, *, spans: bool = False) -> list[Any]:

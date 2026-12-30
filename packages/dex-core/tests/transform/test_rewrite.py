@@ -378,6 +378,99 @@ class TestYaml:
             ("amount", "semantic_member_shared", "customers"),
         ]
 
+    def test_a_null_nested_expr_reads_the_column_its_name_spells(self):
+        """``expr:``, ``expr: ~`` and ``expr: null`` state no expression, so
+        a simple metric reads the column its name spells, as it does with
+        no ``expr`` at all. Classifying the token instead would rewrite an
+        unrelated ``expr: null`` when a column named ``null`` is renamed.
+        """
+        for value in ("", " ~", " null"):
+            content = (
+                "version: 2\nmodels:\n  - name: orders\n"
+                "    columns:\n      - name: amount\n"
+                "    metrics:\n      - name: amount\n        type: simple\n"
+                f"        agg: sum\n        expr:{value}\n"
+            )
+
+            exprs = [
+                (name.name, name.form, name.owner)
+                for name in yaml_names(content)
+                if name.form.startswith("semantic_")
+            ]
+
+            assert exprs == [("amount", "semantic_expr_implicit", "orders")]
+
+        content = (
+            "version: 2\nmodels:\n  - name: orders\n"
+            "    columns:\n      - name: 'null'\n"
+            "    metrics:\n      - name: revenue\n        type: simple\n"
+            "        agg: sum\n        expr: null\n"
+        )
+
+        exprs = [
+            (name.name, name.form)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert exprs == [("revenue", "semantic_expr_implicit")]
+
+    def test_a_merged_nested_expr_is_refused_not_rewritten(self):
+        """An ``expr`` merged in from anchored defaults is written once, in
+        the defaults, and read by every metric that merges them, so neither
+        occurrence is rewritable on its own."""
+        content = (
+            "version: 2\nmodels:\n"
+            "  - name: orders\n"
+            "    columns:\n      - name: amount\n"
+            "    meta:\n      defaults: &d {expr: amount}\n"
+            "    metrics:\n      - name: revenue\n        type: simple\n"
+            "        agg: sum\n        <<: *d\n"
+            "  - name: customers\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n      - name: spend\n        type: simple\n"
+            "        agg: sum\n        <<: *d\n"
+        )
+
+        exprs = [
+            (name.name, name.form, name.owner)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert exprs == [
+            ("amount", "semantic_member_shared", "orders"),
+            ("amount", "semantic_member_shared", "customers"),
+        ]
+
+    def test_a_merged_dimension_defaults_keep_is_refused(self):
+        """A dimension whose mapping is merged in from anchored defaults has
+        no locally written first key, so stating its inherited name above
+        that key would state it in the defaults, for every reader."""
+        content = (
+            "version: 2\nmodels:\n"
+            "  - name: orders\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    meta:\n      defaults: &d\n        type: time\n"
+            "    columns:\n      - name: ordered_at\n"
+            "        dimension:\n          <<: *d\n"
+            "  - name: customers\n"
+            "    agg_time_dimension: signed_up_at\n"
+            "    columns:\n      - name: signed_up_at\n"
+            "        dimension:\n          <<: *d\n"
+        )
+
+        members = [
+            (name.name, name.form, name.owner, name.keep)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert members == [
+            ("ordered_at", "semantic_member_shared", "orders", None),
+            ("signed_up_at", "semantic_member_shared", "customers", None),
+        ]
+
     def test_a_block_scalar_nested_expr_spans_only_the_column(self):
         content = (
             "version: 2\n"
