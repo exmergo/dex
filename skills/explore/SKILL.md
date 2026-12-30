@@ -606,7 +606,7 @@ need is not described here.
 - On a metered connector, the scanning commands (`profile`, `map`,
   `relationships`, `query`, `cluster`, and a local `semantic values` or `query`)
   first return `needs_confirmation` with an estimate. Metadata (`connect test`,
-  `inventory`) is free.
+  `inventory`) is free. An inventory may offer a raw log's contract under `data.offer`.
 - When `.dex/config.yml` commits both `budget.ceiling` and
   `budget.session_ceiling` and the estimate fits `budget.ceiling`, re-issue the
   same command with `--confirm` alone and let `budget.ceiling` bind. Do not pick

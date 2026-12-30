@@ -497,7 +497,7 @@ meaning from its name.
 | `config unset <key> [<key>...]` | removes settings with the same in-place edit and the same handshake |
 | `procedure [--block] [--check <file>...]` | the agent procedure above, its digest, the block to paste, and a stale check on pasted copies |
 | `feedback [--command <subcommand>]` | what a bug report needs and prefilled issue links; nothing is sent |
-| `explore inventory [--rank] [--limit N] [--all] [--include-elementary]` | ranked object summary (counts, sizes; no rows) |
+| `explore inventory [--rank] [--limit N] [--all] [--include-elementary]` | ranked object summary (counts, sizes; no rows), and each table recognized as a raw log |
 | `explore profile <objects> [--columns all] [--target dev]` | column profiles, PII flags, ranked candidate keys, grain, key evidence, data-quality findings |
 | `explore relationships [--verify] [--use-project] [--use-hosted-semantic-layer] [--include-elementary]` | inferred and declared joins with confidences; `--verify` measures each with an overlap probe |
 | `explore map [--detail] [--verify] [--use-project] [--include-elementary]` | writes the `.dex/` map and returns it: top-ranked objects, their grain, keys, notable columns and join edges, budgeted |

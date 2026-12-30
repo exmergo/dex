@@ -332,7 +332,8 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("explore", "inventory"): (
         "list warehouse objects with counts and sizes, no rows",
         "Summarize the objects in scope from metadata. --rank orders them by "
-        "what matters and caps the list. Free metadata on every connector.",
+        "what matters and caps the list. Free metadata on every connector; a raw "
+        "log's contract is offered with its price where reading it bills.",
     ),
     ("explore", "profile"): (
         "profile columns: grain, keys, PII flags, data quality",

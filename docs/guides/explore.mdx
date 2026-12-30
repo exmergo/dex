@@ -39,6 +39,14 @@ them, and `dex explore diagram` draws none of them. They stay readable with
 `dex explore profile` and `dex explore query`, and `--include-elementary` on any
 of the four commands brings them back.
 
+Some raw tables are append-only logs, where every version of a record is a row. Dex
+recognizes one such layout by its column names and reports each table's record key,
+order, delete rule and latest complete load, before any project exists. On a warehouse
+that bills, the inventory stays free and offers that read with its price. The
+[command contract](/dex/reference/command-contract#recognized-raw-logs)
+has the fields. A declaration in the project always wins, and it is the way to describe
+a log of any other shape.
+
 Then profile the relations your question actually reads. On the demo:
 
 ```bash
