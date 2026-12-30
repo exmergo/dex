@@ -158,6 +158,13 @@ column named `window`, which DuckDB reserves and dbt must quote).
   read the newest version of each record, and never join to the log as it is. On a
   billed connector with everything cached, the load is `not_confirmed` and its price is
   under `data.offer`.
+- A raw log nothing declares can still carry `raw_log`, with `status: recognized`, here,
+  on `map` and on `inventory`, with no flag: Dex knows one layout by its column names
+  and reads the key, order, delete rule and latest complete load from the ledger beside
+  it. `contract: unknown` comes with a `reason_code`. `not_confirmed` means the read is
+  under `data.offer`; `ledger_not_found` often means the ledger is outside the source
+  allowlist. In a dbt project, `transform plan --scaffold <table>` writes the
+  declaration and the staging model from it.
 - `--target dev` also reads the dev namespace for this one command, as
   `maintain verify --target dev` does. Use it when a model's only build is the
   dev one and the source allowlist does not reach the namespace dbt writes into:

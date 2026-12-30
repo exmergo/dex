@@ -128,6 +128,12 @@ Under `--use-project`, `profile` and `map` report a source declared a raw log
 be read. It names columns, never the literals the declaration compares them with, and
 gives the latest complete load as an age in seconds and a count.
 
+A raw log [recognized by its column names](command-contract.md#recognized-raw-logs) is
+reported in the mode too. What comes from a closed list is kept: its delete rule, kind,
+payload format and order type. The stream's name, the paths of its record key and the
+path it is ordered by are text of the ledger's rows, so they are left out and named in
+`withheld_fields`, and a profile or a map in the mode caches the log without them.
+
 ## What `shape` returns
 
 The same payload as outside the mode, because no field of it can carry a value: no

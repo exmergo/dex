@@ -10,7 +10,9 @@ Validates the edits and returns them as diffs with a plan id; nothing is applied
 plus per-model YAML with key tests and PII meta) from the `.dex/` cache, instead
 of or on top of hand-authored edits. A table declared a raw log gets the model its
 delete rule calls for instead, reported under `data.staging_recipes`: see
-[the staging model it calls for](declarations.md#the-staging-model-it-calls-for).
+[the staging model it calls for](declarations.md#the-staging-model-it-calls-for). One
+that `explore` only recognizes by its column names is
+[declared in the same plan](declarations.md#a-log-nothing-declares-yet).
 
 An edit whose content is identical to the file already on disk is left out
 of the plan, its diffs, `data.paths`, the comparison offer and `transform

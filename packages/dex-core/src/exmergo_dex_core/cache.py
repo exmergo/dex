@@ -20,6 +20,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, model_serializer, model_validator
 
 from .project_definitions import DeclaredHistory
+from .recognized_log import RecognizedLog
 
 # Bump when the stored cache shape changes in a way old readers cannot handle.
 #
@@ -633,6 +634,10 @@ class DexCache(BaseModel):
     datasets: list[Dataset] = Field(default_factory=list)
     relationships: list[Relationship] = Field(default_factory=list)
     provenance: CacheProvenance = Field(default_factory=CacheProvenance)
+    #: The raw logs recognized by their column names (#2114), with the contract the
+    #: warehouse's own ledger gives each. A measurement, unlike a declaration, so it
+    #: is kept: the staging scaffold reads the cache and no warehouse.
+    recognized_logs: list[RecognizedLog] = Field(default_factory=list)
 
     def ranked_datasets(
         self,
