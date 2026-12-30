@@ -3977,6 +3977,7 @@ def _mutation_fingerprint(manifest: dict, node: dict) -> dict[str, Any]:
             node, appended=mutation_mod.EPHEMERAL_HEADER
         ),
         "tests_digest": dbt_tests.own_tests_digest(manifest, node),
+        "tests_macro_digest": dbt_tests.own_tests_macro_digest(manifest, node),
         "manifest": manifest,
     }
 
@@ -4039,11 +4040,15 @@ def _record_mutation_run(
     }
     routed = bool(getattr(downstream, "enabled", False))
     downstream_tests: dict[str, str] = {}
+    downstream_test_macros: dict[str, str | None] = {}
     if routed:
         for label in downstream.tests:
             uid = by_label.get(label)
             if uid is not None:
                 downstream_tests[uid] = dbt_tests.test_digest(nodes[uid])
+                downstream_test_macros[uid] = dbt_tests.test_macro_digest(
+                    manifest, nodes[uid]
+                )
     not_run = counts.get("not_run", 0) + branch_counts.get("not_run", 0)
     record = {
         "model_id": node.get("unique_id"),
@@ -4069,7 +4074,9 @@ def _record_mutation_run(
         "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "sql_digest": fingerprint["sql_digest"],
         "tests_digest": fingerprint["tests_digest"],
+        "tests_macro_digest": fingerprint["tests_macro_digest"],
         "downstream_tests": downstream_tests,
+        "downstream_test_macros": downstream_test_macros,
     }
     try:
         return saver(record), None
@@ -4116,6 +4123,8 @@ def _record_mutation_refusal(
             and not prior.get("refused")
             and prior.get("sql_digest") == fingerprint["sql_digest"]
             and prior.get("tests_digest") == fingerprint["tests_digest"]
+            and prior.get("tests_macro_digest", fingerprint["tests_macro_digest"])
+            == fingerprint["tests_macro_digest"]
         ):
             # The score stays, marked, so a refresh that finds it stale (a
             # downstream test changed) retries it after the untried models.
@@ -4139,6 +4148,7 @@ def _record_mutation_refusal(
         "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "sql_digest": fingerprint["sql_digest"],
         "tests_digest": fingerprint["tests_digest"],
+        "tests_macro_digest": fingerprint["tests_macro_digest"],
         "downstream_tests": {},
     }
     with contextlib.suppress(Exception):

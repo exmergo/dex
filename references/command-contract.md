@@ -1119,7 +1119,9 @@ dex maintain coverage [<names>] [--full] [--mutate [--max-models N] [--target <t
                                      history, asserts neither the model nor any column, and counts
                                      toward no assertion figure. A generic test is
                                      named by the test it applies and its column, never by its node
-                                     name, which can carry its arguments. data.summary leads: each
+                                     name, which can carry its arguments. Its macro_digest covers the
+                                     SQL of the macros it resolves to, null where the manifest does
+                                     not carry it (#2145). data.summary leads: each
                                      ratio is {numerator, denominator, of}, never one blended number.
                                      Selector as on maintain verify, plus source.table, snapshots and
                                      seeds. Capped (25 resources per section, untested first; 12 tests

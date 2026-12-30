@@ -480,6 +480,8 @@ _COVERAGE_RESOURCE = (
     "[].tests[].is_incremental",
     # The claim id a rendered test carries (#1498): a hash, never a value.
     "[].tests[].claim",
+    # The digest of the macros a generic test resolves to (#2145).
+    "[].tests[].macro_digest",
     "[].tests[].test_id",
     "[].downstream_tests",
     "[].downstream_tests.count",

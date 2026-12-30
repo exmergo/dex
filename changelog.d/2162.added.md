@@ -1,0 +1,1 @@
+- `maintain coverage` gives each generic test a `macro_digest`, which changes when a macro the test resolves to is rewritten or replaced, and a recorded mutation score is stale when it changed. `dbt_tests.test_macro_digest(manifest, test)` returns the same digest. A score recorded by an earlier version is judged without it until the next `transform test --mutate` (#2145).
