@@ -1299,9 +1299,7 @@ def test_skills_installed_in_the_claude_plugin_cache_are_detected(
 ):
     home = tmp_path / "home"
     for version in ("1.9.0", "1.10.0"):
-        _write_skills(
-            home / ".claude/plugins/cache/exmergo/dex" / version / "skills"
-        )
+        _write_skills(home / ".claude/plugins/cache/exmergo/dex" / version / "skills")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     for variable in (
         "CLAUDE_PLUGIN_ROOT",
@@ -1341,9 +1339,7 @@ def test_a_prerelease_plugin_release_does_not_beat_its_release(tmp_path, monkeyp
     assert all("beta" not in Path(path).parts for path in locations)
 
 
-def test_the_skill_directory_of_the_running_wrapper_is_detected(
-    tmp_path, monkeypatch
-):
+def test_the_skill_directory_of_the_running_wrapper_is_detected(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))

@@ -110,9 +110,7 @@ def _highest_plugin_skills(cache: Path) -> Path | None:
     except OSError:
         return None
     releases = [
-        child
-        for child in children
-        if child.is_dir() and (child / "skills").is_dir()
+        child for child in children if child.is_dir() and (child / "skills").is_dir()
     ]
     if not releases:
         return None
