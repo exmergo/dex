@@ -1344,7 +1344,8 @@ def _seed_headers(
                 continue
             with file.open(encoding="utf-8-sig", newline="") as handle:
                 header = next(csv.reader(handle, delimiter=delimiter or ","), [])
-        except (OSError, ValueError, TypeError, csv.Error):
+        # RuntimeError: a link that leads back to itself, before Python 3.13.
+        except (OSError, RuntimeError, ValueError, TypeError, csv.Error):
             continue
         names = [name.strip() for name in header]
         if names and all(names):

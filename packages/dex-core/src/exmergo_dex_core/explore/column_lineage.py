@@ -485,6 +485,11 @@ class _Arranged(_Relation):
         out = _merged(self.inner.rows())
         for item in self.order.expressions:
             bare = item.this if isinstance(item, exp.Ordered) else item
+            if _is_all(bare):
+                every = self.inner.everything()
+                out.rows |= every.values
+                out.row_failed |= every.failed
+                continue
             try:
                 out.rows |= self._item(bare)
             except UntracedError as why:
@@ -1194,6 +1199,8 @@ class _Select(_Relation):
                     bare = item.this if isinstance(item, exp.Ordered) else item
                     if isinstance(bare, exp.Literal) and not bare.is_string:
                         yield self._ordinal(bare)
+                    elif name == "order" and _is_all(bare):
+                        yield self.everything()
             yield self.expression(node, where)
 
     def _ordinal(self, literal: exp.Literal) -> Found:
@@ -1279,6 +1286,12 @@ def _output_name(projection: exp.Expression) -> exp.Identifier | None:
     else:
         return None
     return name if isinstance(name, exp.Identifier) else None
+
+
+def _is_all(item: exp.Expression) -> bool:
+    """``ORDER BY ALL``: every output, in order."""
+
+    return isinstance(item, exp.Var) and item.name.upper() == "ALL"
 
 
 def _is_keyword(column: exp.Column) -> bool:
@@ -1785,8 +1798,11 @@ class Tracer:
             return frozenset(found)
 
         out.ask = ask
-        if isinstance(root, _Select):
-            outputs, open_, unnamed, out.ordered = root._expanded()
+        listed = root
+        while isinstance(listed, _Arranged):
+            listed = listed.inner  # ordering a query names no output
+        if isinstance(listed, _Select):
+            outputs, open_, unnamed, out.ordered = listed._expanded()
             out.outputs = {o.key: o.spelling for o in outputs if o.key}
             out.unnamed = unnamed | {star.code for star in open_}
         else:

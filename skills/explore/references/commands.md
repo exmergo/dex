@@ -365,7 +365,7 @@ compiled into the manifest, and each `ref` and `source` edge carries:
 | Field | The parent's columns that |
 |---|---|
 | `columns` | feed an output's value, one `{from, to}` each |
-| `row_columns` | decide the rows: filters, joins, grouping, ordering, unnested arrays |
+| `row_columns` | decide the rows: filters, joins, grouping, ordering, whole-row comparison (`DISTINCT`, `UNION`), unnested arrays |
 | `other_columns` | the SQL names with no use found, such as one a CTE selects and nothing reads |
 
 Dropping a column can break a model that has it in any of the three. All three are

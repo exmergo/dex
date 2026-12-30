@@ -413,6 +413,21 @@ def test_an_order_by_on_a_union_reads_its_outputs(order):
         assert _names(model.values["ccy"]) == {"rates.ccy"}
 
 
+@pytest.mark.parametrize("dialect", ["duckdb", "databricks"])
+def test_order_by_all_reads_every_output(dialect):
+    one = "select ccy, rate from db.raw.rates"
+    for inner in (one, f"{one} union all {one}"):
+        sql = f"with s as ({inner} order by all limit 1) select ccy from s"  # noqa: S608
+        assert _names(_read(sql, dialect).rows) == {"rates.ccy", "rates.rate"}
+
+
+def test_an_ordered_query_in_parentheses_keeps_the_outputs_it_names():
+    model = _read("(select id as x, * from db.raw.orders) order by x")
+    assert _names(model.values["x"]) == {"orders.id"}
+    assert _names(model.rows) == {"orders.id"}
+    assert model.problems() == [(None, "value", "star_columns_unknown")]
+
+
 def test_the_right_side_of_except_is_never_a_value():
     model = _read(
         "select (select id from db.raw.orders except select amount from "
@@ -1004,6 +1019,8 @@ def test_a_seed_outside_the_project_is_never_opened(tmp_path):
     (project / "seeds/link.csv").symlink_to(tmp_path / "secret.csv")
     manifest = _manifest()
     seed = manifest["nodes"]["seed.shop.fx"]
-    for path in ("../secret.csv", str(tmp_path / "secret.csv"), "seeds/link.csv"):
+    (project / "seeds/loop.csv").symlink_to(project / "seeds/loop.csv")
+    outside = ("../secret.csv", str(tmp_path / "secret.csv"), "seeds/link.csv")
+    for path in (*outside, "seeds/loop.csv"):
         seed["original_file_path"] = path
         assert lineage_mod._seed_headers(manifest, project) == {}
