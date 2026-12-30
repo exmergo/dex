@@ -337,6 +337,47 @@ class TestYaml:
         assert members[1].version == "orders.v2"
         assert members[1].keep is None
 
+    def test_a_shared_nested_expr_is_refused_not_rewritten(self):
+        """An anchored ``expr`` aliased into another model is written once
+        and read in both places, so neither occurrence is rewritable on
+        its own: editing the anchor would rename the other model's
+        metric too."""
+
+        content = (
+            "version: 2\nmodels:\n"
+            "  - name: orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: &column |-\n          amount\n"
+            "    derived_semantics:\n"
+            "      dimensions:\n"
+            "        - name: band\n          type: categorical\n"
+            "          expr: &band amount\n"
+            "  - name: customers\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: spend\n        type: simple\n        agg: sum\n"
+            "        expr: *column\n"
+            "    derived_semantics:\n"
+            "      dimensions:\n"
+            "        - name: band\n          type: categorical\n"
+            "          expr: *band\n"
+        )
+
+        exprs = [
+            (name.name, name.form, name.owner)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert exprs == [
+            ("amount", "semantic_member_shared", "orders"),
+            ("amount", "semantic_member_shared", "orders"),
+            ("amount", "semantic_member_shared", "customers"),
+            ("amount", "semantic_member_shared", "customers"),
+        ]
+
     def test_a_block_scalar_nested_expr_spans_only_the_column(self):
         content = (
             "version: 2\n"

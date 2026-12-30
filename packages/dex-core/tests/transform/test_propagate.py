@@ -749,6 +749,32 @@ class TestNestedSemanticRename:
         with pytest.raises(PropagationRefusedError, match="shared through a YAML"):
             _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
 
+    def test_a_shared_nested_expr_refuses_rather_than_renaming_every_reader(
+        self, project: Path
+    ):
+        """The metric ``expr`` is anchored on orders and aliased into
+        customers, so renaming only orders.amount would rewrite the
+        customers metric through the anchor."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: &column |-\n          amount\n"
+            "  - name: stg_customers\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: spend\n        type: simple\n        agg: sum\n"
+            "        expr: *column\n"
+        )
+        self._semantic(project, text)
+
+        with pytest.raises(PropagationRefusedError, match="shared through a YAML"):
+            _propagate(project, "column", "stg_orders.amount", "total")
+
 
 class TestSameNameInAnotherInput:
     """A rename is made by name, so every use has to be the renamed column."""

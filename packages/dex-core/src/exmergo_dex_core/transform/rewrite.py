@@ -709,8 +709,8 @@ class YamlName:
     than rewrite: ``semantic_expr_computed`` (``name`` is the whole expression),
     ``semantic_expr_implicit`` (a simple metric with no ``expr``, reading the
     column its own name spells), and ``semantic_member_shared`` (a column
-    member reused through a YAML anchor, whose inherited name cannot be
-    stated for one occurrence alone).
+    member, or a semantic ``expr``, reused through a YAML anchor, which
+    cannot be edited for one occurrence alone).
     """
 
     name: str
@@ -774,7 +774,7 @@ def yaml_names(
                 _walk_source_entry(entry, found, content, shared)
         elif key == "semantic_models":
             for entry in _sequence(node):
-                _walk_semantic_model(entry, found, versioned or {})
+                _walk_semantic_model(entry, found, versioned or {}, shared)
         elif key == "metrics":
             for entry in _sequence(node):
                 _walk_metric(entry, found)
@@ -859,7 +859,7 @@ def _walk_node_entry(
             for item in _sequence(fields.get("versions"))
             if (label := _version_label(owner, item)) is not None
         ]
-        _walk_nested_semantic(fields, found, owner, content, labels or None)
+        _walk_nested_semantic(fields, found, owner, content, shared, labels or None)
         return
     if "name" in fields:
         found.append(
@@ -887,7 +887,7 @@ def _walk_node_entry(
             )
     _walk_columns(fields, found, owner, content=content, shared=shared)
     _walk_declaration(fields, found, owner)
-    _walk_nested_semantic(fields, found, owner, content)
+    _walk_nested_semantic(fields, found, owner, content, shared)
     for key in ("tests", "data_tests"):
         for test in _sequence(fields.get(key)):
             _walk_test(test, found, owner)
@@ -898,6 +898,7 @@ def _walk_nested_semantic(
     found: list[YamlName],
     owner: str | None,
     content: str,
+    shared: set[int],
     versions: list[str] | None = None,
 ) -> None:
     """The columns a model's nested semantic definitions read (#2101).
@@ -924,13 +925,33 @@ def _walk_nested_semantic(
                 ).lower()
                 if metric_type == "simple":
                     _nested_expr(
-                        item_fields, found, owner, versions, content, implicit=True
+                        item_fields,
+                        found,
+                        owner,
+                        versions,
+                        content,
+                        shared,
+                        item_shared=id(node) in shared or id(item) in shared,
+                        implicit=True,
                     )
         elif key == "derived_semantics":
             derived = dict(_mapping(node))
             for role in ("dimensions", "entities"):
-                for item in _sequence(derived.get(role)):
-                    _nested_expr(dict(_mapping(item)), found, owner, versions, content)
+                sequence = derived.get(role)
+                for item in _sequence(sequence):
+                    _nested_expr(
+                        dict(_mapping(item)),
+                        found,
+                        owner,
+                        versions,
+                        content,
+                        shared,
+                        item_shared=(
+                            id(node) in shared
+                            or id(sequence) in shared
+                            or id(item) in shared
+                        ),
+                    )
 
 
 def _expr_span(expr_node: Any, column: str | None, content: str) -> tuple[int, int]:
@@ -960,7 +981,9 @@ def _nested_expr(
     owner: str | None,
     versions: list[str] | None,
     content: str,
+    shared: set[int],
     *,
+    item_shared: bool = False,
     implicit: bool = False,
 ) -> None:
     name = _scalar_value(item_fields.get("name"))
@@ -982,6 +1005,21 @@ def _nested_expr(
     if expr is None:
         return
     column = physical_column({"name": name, "expr": expr})
+    if item_shared or id(expr_node) in shared:
+        # The expr is written once and read wherever its anchor is reused,
+        # so renaming the column here would rename it for every other
+        # reader too. Refuse it by line, as a shared member is refused.
+        found.append(
+            YamlName(
+                name=expr,
+                form="semantic_member_shared",
+                kind="column",
+                span=_expr_span(expr_node, column, content),
+                owner=owner,
+                versions=versions,
+            )
+        )
+        return
     found.append(
         YamlName(
             name=column if column is not None else expr,
@@ -1474,7 +1512,10 @@ def _walk_test(
 
 
 def _walk_semantic_model(
-    entry: Any, found: list[YamlName], versioned: Mapping[str, mv.VersionedModel]
+    entry: Any,
+    found: list[YamlName],
+    versioned: Mapping[str, mv.VersionedModel],
+    shared: set[int],
 ) -> None:
     fields = dict(_mapping(entry))
     model_node = fields.get("model")
@@ -1503,7 +1544,8 @@ def _walk_semantic_model(
         ("dimensions", "dimension"),
         ("measures", "measure"),
     ):
-        for item in _sequence(fields.get(role)):
+        sequence = fields.get(role)
+        for item in _sequence(sequence):
             item_fields = dict(_mapping(item))
             if "name" in item_fields:
                 found.append(
@@ -1519,16 +1561,23 @@ def _walk_semantic_model(
             )
             expr_node = item_fields.get("expr") or item_fields.get("name")
             if column and expr_node is not None:
+                item_shared = (
+                    id(sequence) in shared
+                    or id(item) in shared
+                    or id(expr_node) in shared
+                )
                 found.append(
                     YamlName(
                         name=column,
-                        form="semantic_expr",
+                        form="semantic_member_shared"
+                        if item_shared
+                        else "semantic_expr",
                         kind="column",
                         span=_span(expr_node),
                         owner=owner,
                         versions=versions,
                         implicit=None
-                        if item_fields.get("expr")
+                        if item_fields.get("expr") or item_shared
                         else _after_name(item, expr_node),
                     )
                 )

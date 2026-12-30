@@ -898,10 +898,10 @@ class _Builder:
             ):
                 return
             note = (
-                " (a column entity or dimension there is shared through a YAML"
+                " (a semantic definition there is shared through a YAML"
                 " anchor, or written in a form dex cannot state a name in, so"
-                " keeping its inherited name would rename it wherever it is"
-                " reused; give that member an explicit name, or unshare it,"
+                " editing it would rename it wherever it is reused; give that"
+                " member an explicit name where it has one, or unshare it,"
                 " then re-run)"
             )
         elif not re.search(rf"\b{re.escape(self.column)}\b", name.name, re.IGNORECASE):
