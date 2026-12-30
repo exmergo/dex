@@ -492,6 +492,12 @@ class LineageResult(Result):
     plan: dict[str, Any] | None = None
     #: What ``--compare`` found; ``None`` (and absent from the payload) without it.
     comparison: dict[str, Any] | None = None
+    #: Whether every column was traced; ``None`` (and, with the three below, absent
+    #: from the payload) without ``--columns`` or ``--column``.
+    completeness: str | None = None
+    indeterminate: list[dict[str, Any]] = Field(default_factory=list)
+    elided_column_edge_count: int = 0
+    elided_indeterminate_count: int = 0
     full: bool = False
 
     def data(self) -> dict[str, Any]:
@@ -520,6 +526,11 @@ class LineageResult(Result):
             payload["plan"] = dict(self.plan)
         if self.comparison is not None:
             payload["comparison"] = dict(self.comparison)
+        if self.completeness is not None:
+            payload["completeness"] = self.completeness
+            payload["indeterminate"] = [dict(entry) for entry in self.indeterminate]
+            payload["elided_column_edge_count"] = self.elided_column_edge_count
+            payload["elided_indeterminate_count"] = self.elided_indeterminate_count
         return payload
 
 

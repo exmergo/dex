@@ -47,7 +47,9 @@ reviewed what it returns:
   a population as its shape, never its rule or filter values, and a test by its
   name, column, severity and threshold setting names. Test arguments and
   threshold expressions stay out. Semantic model entities, dimensions
-  and measures expose only names and type or aggregation codes)
+  and measures expose only names and type or aggregation codes. `--columns` and
+  `--column` read compiled SQL and return column names and reason codes: no
+  literal, expression or parser message)
 - `explore query`, including several statements, `--sql-file` and `--across`
 - `explore shape` (path names, types and counts; [What `shape` returns](#what-shape-returns))
 - `explore semantic list` (it reads repository metadata, not the warehouse)
