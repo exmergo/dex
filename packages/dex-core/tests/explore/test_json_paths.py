@@ -574,6 +574,18 @@ def test_a_model_that_nests_its_own_document_two_ways_ends_and_says_so():
     assert codes({"m": sql}) == {("json_path_unsupported", None)}
 
 
+def test_a_parent_behind_the_models_other_columns_is_not_lost_at_the_bound():
+    others = [f"t.c{i + 1} as c{i}" for i in range(30)]
+    sql = (
+        "select coalesce(t.c0, t.doc->'left', t.doc->'right') as doc, "
+        f"{', '.join(others)}, o.payload as c30 "
+        "from db.raw.orders o left join db.dev.m t on o.id = t.id"
+    )
+    found = answer({"m": sql})["json_paths"]
+    unknown = {(e["column"], e["reason_code"]) for e in found["indeterminate"]}
+    assert ("doc", "json_path_unsupported") in unknown
+
+
 # --- Dex's own macros -------------------------------------------------------
 
 MACROS = (

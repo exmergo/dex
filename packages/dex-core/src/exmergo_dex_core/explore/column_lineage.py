@@ -1925,6 +1925,24 @@ class Tracer:
         root = model.root = model.query(tree, _Env(), None)
         out = ModelColumns()
 
+        def every_parent(key: str) -> Reads:
+            """The parents' columns an output comes from through the model's own, each
+            of those followed once whatever is read of it."""
+
+            found: set[Read] = set()
+            seen: set[str] = set()
+            pending = {key}
+            while pending:
+                at = pending.pop()
+                seen.add(at)
+                if at != key and not root.has(at):
+                    raise UntracedError("self_reference")
+                with _quiet():
+                    reads = columns_of(root.reads(at))
+                found |= {read for read in reads if read.node != SELF}
+                pending |= {r.column for r in reads if r.node == SELF} - seen
+            return frozenset(found)
+
         def ask(key: str) -> Reads:
             """What an output reads. A column of the model's own relation is one of
             its outputs from an earlier run, so it stands for what that reads."""
@@ -1943,7 +1961,7 @@ class Tracer:
                     # It reads itself by more paths each time round, so only what it
                     # reads of its parents directly is told.
                     lost = Step((), json_paths.UNSUPPORTED, True)
-                    return direct | moved(columns_of(found), lost)
+                    return direct | moved(every_parent(key), lost)
                 if at != start and not root.has(at.column):
                     raise UntracedError("self_reference")
                 onward = Step(*at[2:])
