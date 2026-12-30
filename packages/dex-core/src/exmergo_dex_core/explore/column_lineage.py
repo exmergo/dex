@@ -22,6 +22,11 @@ has are compared, and where the columns are not known and the readings differ,
 the name is ambiguous. The one thing taken for granted is that the SQL is valid,
 so a name with a single place to come from comes from there.
 
+Each read also says what became of the value, and for a column that holds a JSON
+document which path of it was read (:mod:`.json_paths`). A column whose path cannot be
+told is still a column read: the pair stands, and the path is what is said to be
+unknown.
+
 A parent's columns are known from its own compiled SQL, its seed header or its
 cached profile, never from its YAML, which can be partial or out of date.
 
@@ -45,6 +50,8 @@ from sqlglot.dialects.dialect import Dialect
 
 from ..errors import DexError
 from ..sql_shape import SET_OPERATIONS
+from . import json_paths
+from .json_paths import HELD, PASS, USE, Step, then
 
 #: Why a column, or a whole model, is not traced.
 REASON_CODES = (
@@ -66,6 +73,8 @@ REASON_CODES = (
     "unresolved_column",
     "unsupported_sql",
     "whole_row",
+    # the column is known, the path of it that is read is not
+    *sorted(json_paths.REASONS),
 )
 MODEL_REASONS = frozenset({"not_compiled", "not_sql", "dialect_unknown", "unparsed"})
 #: What an untraced entry would have fed.
@@ -108,14 +117,42 @@ _FLATTEN_COLUMNS = ("seq", "key", "path", "index", "value", "this")
 
 
 class Read(NamedTuple):
-    """One column of one manifest node, by the dialect's own matching key."""
+    """One column of one manifest node, by the dialect's own matching key, and what
+    of it was read: the fields of a :class:`~.json_paths.Step`."""
 
     node: str
     column: str
+    path: tuple[str, ...] = ()
+    state: str = HELD
+    json: bool = False
+    listed: bool = False
+    typed: bool = False
+
+    @property
+    def bare(self) -> Read:
+        """The column alone."""
+
+        return Read(self.node, self.column)
 
 
 Reads = frozenset[Read]
 NOTHING: Reads = frozenset()
+
+
+def columns_of(reads: Iterable[Read]) -> Reads:
+    """The columns read, whatever was read of each."""
+
+    return frozenset(read.bare for read in reads)
+
+
+def moved(reads: Iterable[Read], step: Step) -> Reads:
+    """What ``step`` makes of ``reads``."""
+
+    if step == PASS:
+        return frozenset(reads)
+    return frozenset(then(read, step) for read in reads)
+
+
 #: The node id standing for the model's own relation (``{{ this }}``).
 SELF = ""
 
@@ -160,6 +197,9 @@ class ModelColumns:
     rows: set[Read] = field(default_factory=set)
     row_failed: set[str] = field(default_factory=set)
     other: set[Read] = field(default_factory=set)
+    #: Paths of a JSON column the SQL reads with no use found, whether or not the
+    #: column has another.
+    other_paths: set[Read] = field(default_factory=set)
     other_failed: set[str] = field(default_factory=set)
     #: Set when the SQL could not be read at all.
     reason: str | None = None
@@ -202,10 +242,26 @@ class ModelColumns:
         found += [(None, "other", c) for c in sorted(self.other_failed - told)]
         return found
 
+    def path_problems(self) -> dict[tuple[str | None, str, str], set[Read]]:
+        """``(output key or None, what it feeds, reason code)`` of each path of a JSON
+        column that could not be told, with the columns it is in."""
+
+        found: dict[tuple[str | None, str, str], set[Read]] = {}
+        held = [("value", key, reads) for key, reads in self.values.items()]
+        for use, column, reads in (
+            *held,
+            ("rows", None, self.rows),
+            ("other", None, self.other_paths),
+        ):
+            for read in reads:
+                if read.json and read.state in json_paths.REASONS:
+                    found.setdefault((column, use, read.state), set()).add(read)
+        return found
+
     @property
     def status(self) -> str:
         if not self.problems():
-            return "traced"
+            return "partial" if self.path_problems() else "traced"
         return "partial" if self.values else "indeterminate"
 
 
@@ -311,11 +367,24 @@ class _Failed(_Relation):
         return Found(row_failed={self.code})
 
 
+_WALK_ELEMENTS = json_paths.Walk((PASS,))
+
+
 class _Function(_Relation):
     """``UNNEST``, ``FLATTEN``, a series: every output reads its arguments."""
 
-    def __init__(self, found: Found, names: list[str] | None, closed: bool) -> None:
+    def __init__(
+        self,
+        found: Found,
+        names: list[str] | None,
+        closed: bool,
+        walk: json_paths.Walk = _WALK_ELEMENTS,
+        apart: list[Found] | None = None,
+    ) -> None:
         self.found = found
+        self.walk = walk
+        #: One entry per output, where each reads an argument of its own.
+        self.apart = apart
         self.names = names
         #: Whether ``names`` are all the columns it has.
         self.closed = closed
@@ -331,12 +400,25 @@ class _Function(_Relation):
         return True if key in self.names else (False if self.closed else None)
 
     def reads(self, key: str) -> Reads:
-        return self.found.reads()
+        return self.member(key, key)
+
+    def member(self, key: str, spelled: str) -> Reads:
+        """One output, or a field of the element, by the SQL's own spelling."""
+
+        names = self.names or []
+        found = self.found
+        if self.apart is not None and key in names[: len(self.apart)]:
+            found = self.apart[names.index(key)]
+            taken: tuple[Step, ...] = (json_paths.ELEMENT,)
+        else:
+            taken = json_paths.walked(self.walk, names, key, spelled)
+        reads = found.reads()
+        return frozenset(then(read, step) for read in reads for step in taken)
 
     def rows(self) -> Found:
         # The array's length is the row count.
         return Found(
-            rows=self.found.values | self.found.rows,
+            rows=set(moved(self.found.values, json_paths.PLACES)) | self.found.rows,
             row_failed=self.found.failed | self.found.row_failed,
         )
 
@@ -440,7 +522,7 @@ class _SetOperation(_Relation):
         out = _merged(self.left.rows(), self.right.rows())
         if self.compares:
             for side in (self.left.everything(), self.right.everything()):
-                out.rows |= side.values
+                out.rows |= moved(side.values, USE)
                 out.row_failed |= side.failed
         return out
 
@@ -487,11 +569,11 @@ class _Arranged(_Relation):
             bare = item.this if isinstance(item, exp.Ordered) else item
             if _is_all(bare):
                 every = self.inner.everything()
-                out.rows |= every.values
+                out.rows |= moved(every.values, USE)
                 out.row_failed |= every.failed
                 continue
             try:
-                out.rows |= self._item(bare)
+                out.rows |= moved(self._item(bare), USE)
             except UntracedError as why:
                 out.row_failed.add(why.code)
         return out
@@ -694,20 +776,24 @@ class _Select(_Relation):
     def resolve(self, column: exp.Column, clause: str) -> Reads:
         """The parent columns one reference reads."""
 
-        parts = [
-            self.model.key(p) for p in column.parts if isinstance(p, exp.Identifier)
-        ]
+        named = [p for p in column.parts if isinstance(p, exp.Identifier)]
+        parts = [self.model.key(p) for p in named]
         if isinstance(column.this, exp.Star):
-            return self._whole_row(parts)
+            return moved(self._whole_row(parts), json_paths.BUILD)
         level: _Select | None = self
         while level is not None and len(parts) > 1:
             found = level._qualified(parts)
             if found is not None:
                 source, size = found
-                return source.relation.reads(parts[size])
+                if isinstance(source.relation, _Function):
+                    reads = source.relation.member(parts[size], named[size].name)
+                else:
+                    reads = source.relation.reads(parts[size])
+                return moved(reads, _fields(named[size + 1 :]))
             level = level.outer or level.beside
         # Not a qualifier: a field of a struct column, so the column is read.
-        return self.unqualified(parts[0], clause, column if len(parts) == 1 else None)
+        reads = self.unqualified(parts[0], clause, column if len(parts) == 1 else None)
+        return moved(reads, _fields(named[1:]))
 
     def _whole_row(self, qualifier: list[str]) -> Reads:
         sources = [s for s in self.sources if s.visible]
@@ -785,7 +871,7 @@ class _Select(_Relation):
             if bare is not None and isinstance(bare.parent, exp.Ordered):
                 return alias
             # `order by a + 1`: dialects differ on whether `a` is the output.
-            if self.unqualified(key, "star") != alias and any(
+            if columns_of(self.unqualified(key, "star")) != columns_of(alias) and any(
                 s.relation.has(key) is not False for s in self.sources
             ):
                 raise UntracedError("ambiguous_column")
@@ -810,7 +896,7 @@ class _Select(_Relation):
             if alias is not None:
                 return alias
             if row:
-                return self._whole_row([key])
+                return moved(self._whole_row([key]), json_paths.BUILD)
             if self.outer is not None:
                 return self.outer.unqualified(key, "outer", bare)
             if word:
@@ -834,7 +920,7 @@ class _Select(_Relation):
         rival = alias
         if rival is None and self.outer is not None and self.outer.may_hold(key):
             rival = self.outer.unqualified(key, "outer")
-        if rival is not None and rival != here:
+        if rival is not None and columns_of(rival) != columns_of(here):
             raise UntracedError("ambiguous_column")
         return here
 
@@ -852,18 +938,20 @@ class _Select(_Relation):
         if known is not None and not self._open:
             return known
         out = Found()
-        stack: list[Any] = [node]
+        stack: list[tuple[Any, Step]] = [(node, PASS)]
         while stack:
-            item = stack.pop()
+            item, step = stack.pop()
             if isinstance(item, exp.Query):
                 inner = self.model.query(item, self.env, self)
                 out = _merged(out, inner.rows())
                 if not isinstance(item.parent, exp.Exists):
-                    out = _merged(out, inner.everything())
+                    every = inner.everything()
+                    every.values = set(moved(every.values, step))
+                    out = _merged(out, every)
                 continue
             if isinstance(item, exp.Column):
                 try:
-                    out.values |= self.resolve(item, clause)
+                    out.values |= moved(self.resolve(item, clause), step)
                 except UntracedError as why:
                     out.failed.add(why.code)
                 continue
@@ -871,7 +959,7 @@ class _Select(_Relation):
                 # `count(*)` counts rows; any other `f(*)` reads the row.
                 if not isinstance(item.parent, exp.Count):
                     try:
-                        out.values |= self._whole_row([])
+                        out.values |= moved(self._whole_row([]), json_paths.BUILD)
                     except UntracedError as why:
                         out.failed.add(why.code)
                 continue
@@ -885,8 +973,15 @@ class _Select(_Relation):
             if isinstance(item, exp.Window):
                 named = item.args.get("alias")
                 if named is not None:
-                    stack += self._named_window(self.model.key(named), out)
-            stack.extend(item.iter_expressions())
+                    window = self._named_window(self.model.key(named), out)
+                    stack += [(part, USE) for part in window]
+            if isinstance(item, exp.Explode):
+                # A list unnested in a select list decides how many rows there are.
+                inside = [self.expression(e, clause) for e in item.iter_expressions()]
+                for part in inside:
+                    out.rows |= moved(part.values, json_paths.PLACES)
+                    out.row_failed |= part.failed
+            stack.extend(json_paths.steps(item, step, self.model.dialect))
         if not self._open:
             self._found[id(node)] = out
         return out
@@ -1157,7 +1252,7 @@ class _Select(_Relation):
         for key, using in self.using.items():
             for source in using.sources:
                 try:
-                    out.rows |= source.relation.reads(key)
+                    out.rows |= moved(source.relation.reads(key), USE)
                 except UntracedError as why:
                     out.row_failed.add(why.code)
         if self.natural:
@@ -1173,7 +1268,10 @@ class _Select(_Relation):
         if distinct is not None and not distinct.args.get("on"):
             clauses.append(self.everything())  # rows alike in every column are one
         parts += [
-            Found(rows=c.values | c.rows, row_failed=c.failed | c.row_failed)
+            Found(
+                rows=set(moved(c.values, USE)) | c.rows,
+                row_failed=c.failed | c.row_failed,
+            )
             for c in clauses
         ]
         for projection in self.node.expressions:
@@ -1270,6 +1368,12 @@ _NOT_ROWS = frozenset(
 )
 
 
+def _fields(names: Sequence[exp.Identifier]) -> Step:
+    """What follows a column's name: fields of a struct, or of a JSON document."""
+
+    return Step(tuple(json_paths.key_segment(name.name) for name in names))
+
+
 def _last(node: exp.Expression) -> exp.Expression:
     return node.this if isinstance(node, exp.Column) else node
 
@@ -1335,7 +1439,8 @@ _ROW_FUNCTIONS = _words(
     "range sequence numbers split_to_table string_split_to_table json_each "
     "json_tree json_each_text jsonb_each jsonb_each_text json_array_elements "
     "json_array_elements_text jsonb_array_elements jsonb_array_elements_text "
-    "json_object_keys jsonb_object_keys regexp_split_to_table"
+    "json_object_keys jsonb_object_keys variant_explode "
+    "variant_explode_outer regexp_split_to_table"
 )
 
 
@@ -1513,8 +1618,10 @@ class _Model:
                 held_by = None
             if held_by is not None:
                 inner = Found()
+                named = [p for p in node.parts if isinstance(p, exp.Identifier)]
                 try:
-                    inner.values |= held_by[0].relation.reads(keys[held_by[1]])
+                    reads = held_by[0].relation.reads(keys[held_by[1]])
+                    inner.values |= moved(reads, _fields(named[held_by[1] + 1 :]))
                 except UntracedError as why:
                     inner.failed.add(why.code)
                 return _Function(inner, None, closed=False)
@@ -1525,20 +1632,55 @@ class _Model:
         if not isinstance(call, _ROW_NODES) and name.lower() not in _ROW_FUNCTIONS:
             return _Failed("table_function")
         lists = isinstance(call, (exp.Unnest, exp.Values))
-        arguments = call.expressions if lists else [call]
-        found = _merged(*(select.expression(e, "on") for e in arguments))
+        walk = json_paths.walk(call, self.dialect)
+        if lists:
+            each = [select.expression(e, "on") for e in call.expressions]
+        else:
+            each = self._walked(call, walk, select)
+        found = _merged(*each)
         names = self._columns(node)
-        closed = self.dialect != "bigquery"
+        # An element of an array of structs lends its fields unqualified in BigQuery;
+        # one of a JSON array has none to lend.
+        closed = self.dialect != "bigquery" or (
+            bool(found.values)
+            and not found.failed
+            and all(read.json and read.state == HELD for read in found.values)
+        )
         if self.dialect == "snowflake" and isinstance(call, exp.Explode):
             names = [self.key(c) for c in _FLATTEN_COLUMNS]
         elif not names:
             alias = _alias(node)
             # `generate_series(1, 5) as n` names its one column too.
-            names, closed = ([self.key(alias)] if alias is not None else []), False
+            names = [self.key(alias)] if alias is not None else []
+            closed = closed and self.dialect == "bigquery"
         offset = node.args.get("offset")
         if isinstance(offset, exp.Expression):
             names = [*names, self.key(offset)]
-        return _Function(found, names or None, closed)
+        paired = isinstance(call, exp.Unnest) and 1 < len(each) <= len(names)
+        return _Function(found, names or None, closed, walk, each if paired else None)
+
+    def _walked(
+        self, call: exp.Expression, walk: json_paths.Walk, select: _Select
+    ) -> list[Found]:
+        """What a function in a FROM reads: the way to the list it walks, and its
+        other arguments."""
+
+        if walk.steps == (USE,):
+            whole = select.expression(call, "on")
+            return [whole]
+        given = call.expressions if isinstance(call, exp.Anonymous) else [call.this]
+        found = [select.expression(argument, "on") for argument in given]
+        if not isinstance(call, exp.Anonymous):
+            found += [select.expression(e, "on") for e in call.expressions]
+        if found:
+            reads = found[0].values
+            found[0] = Found(
+                {then(read, step) for read in reads for step in walk.steps},
+                found[0].rows,
+                found[0].failed,
+                found[0].row_failed,
+            )
+        return found
 
 
 def _alias(node: exp.Expression) -> exp.Identifier | None:
@@ -1606,8 +1748,11 @@ class Tracer:
         self._spelled: dict[str, str] = {}
         self._own_names: dict[str, dict[str, str]] = {}
         self._known: dict[str, _Known] = {}
+        self._reader: Dialect | None = None
         try:
-            self._dialect = Dialect.get_or_raise(self.dialect) if self.dialect else None
+            if self.dialect:
+                self._dialect = Dialect.get_or_raise(self.dialect)
+                self._reader = json_paths.as_written(type(self._dialect)())
         except ValueError:
             self._dialect = None
         for held, quoted in ((seeds or {}, False), (profiles or {}, True)):
@@ -1687,7 +1832,7 @@ class Tracer:
             if model is None:
                 continue
             asked = {*model.rows, *model.other}.union(*model.values.values())
-            for parent, key in sorted(asked):
+            for parent, key in sorted({(read.node, read.column) for read in asked}):
                 above = self.models.get(parent)
                 if above is None or above.complete or key in above.outputs:
                     continue
@@ -1725,12 +1870,13 @@ class Tracer:
         if self._dialect is None:
             return ModelColumns(reason="dialect_unknown")
         try:
-            trees = [t for t in sqlglot.parse(sql, read=self.dialect) if t is not None]
+            trees = [t for t in sqlglot.parse(sql, read=self._reader) if t is not None]
         except Exception:  # the parser's message quotes the SQL, so none is kept
             return ModelColumns(reason="unparsed")
         if len(trees) != 1 or not isinstance(trees[0], exp.Query):
             return ModelColumns(reason="unsupported_sql")
         try:
+            json_paths.mend_arrows(trees[0], self.dialect)
             return self._trace(uid, node, trees[0])
         except Exception:
             # One model's SQL never takes the project's lineage down with it.
@@ -1782,19 +1928,21 @@ class Tracer:
             its outputs from an earlier run, so it stands for what that reads."""
 
             found: set[Read] = set()
-            seen: set[str] = set()
-            pending = [key]
+            start = Read(SELF, key)
+            seen: set[Read] = set()
+            pending = [start]
             while pending:
                 at = pending.pop()
                 if at in seen:
                     continue
                 seen.add(at)
-                if at != key and not root.has(at):
+                if at != start and not root.has(at.column):
                     raise UntracedError("self_reference")
+                onward = Step(*at[2:])
                 with _quiet():
-                    reads = root.reads(at)
+                    reads = moved(root.reads(at.column), onward)
                 found |= {read for read in reads if read.node != SELF}
-                pending += [read.column for read in reads if read.node == SELF]
+                pending += [read for read in reads if read.node == SELF]
             return frozenset(found)
 
         out.ask = ask
@@ -1820,13 +1968,28 @@ class Tracer:
         rows = root.rows()
         out.rows = {read for read in rows.rows if read.node != SELF}
         out.row_failed = rows.row_failed
-        used = set(out.rows).union(*out.values.values()) if out.values else out.rows
+        used = set(out.rows).union(*out.values.values())
         for select in list(model.selects):
             named = _merged(select.named(), select.rows())
             out.other |= named.values | named.rows
             out.other_failed |= named.failed | named.row_failed
-        out.other = {r for r in out.other - used if r.node != SELF}
+        named_only = {r for r in out.other if r.node != SELF}
+        columns = columns_of(used)
+        out.other = {r for r in named_only if r.bare not in columns}
+        out.other_paths = {r for r in named_only if r.path and not _covered(r, used)}
         return out
+
+
+def _covered(read: Read, used: set[Read]) -> bool:
+    """Whether a use was found for the path, or for one below it: the path a CTE
+    parses down to, and the select after it reads on from."""
+
+    return any(
+        u.node == read.node
+        and u.column == read.column
+        and u.path[: len(read.path)] == read.path
+        for u in used
+    )
 
 
 __all__ = [
@@ -1837,4 +2000,5 @@ __all__ = [
     "Read",
     "Tracer",
     "UntracedError",
+    "columns_of",
 ]

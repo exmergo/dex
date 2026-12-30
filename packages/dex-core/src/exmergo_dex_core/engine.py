@@ -1507,6 +1507,7 @@ class DexEngine:
         feeds: bool = False,
         columns: bool = False,
         column: str | None = None,
+        json_paths: bool = False,
         full: bool = False,
         result_mode: ResultMode | str | None = None,
     ) -> LineageResult:
@@ -1532,9 +1533,10 @@ class DexEngine:
         parent, from the SQL dbt compiled into the manifest, and lists what it
         could not trace under ``indeterminate``. ``column`` follows one
         ``<model>.<column>`` instead of a selection, to where it comes from or, with
-        ``downstream``, to what reads it. Both need the dialect engine. Returns the
-        envelope the CLI prints; its payload validates against
-        :func:`~.explore.lineage.schema`.
+        ``downstream``, to what reads it. ``json_paths=True`` with a ``column`` that
+        holds JSON lists each path of it that is read, by which models and columns,
+        under ``json_paths``. All need the dialect engine. Returns the envelope the
+        CLI prints; its payload validates against :func:`~.explore.lineage.schema`.
         """
 
         from .explore import lineage as lineage_mod
@@ -1554,6 +1556,7 @@ class DexEngine:
             feeds=feeds,
             columns=columns,
             column=column,
+            json_paths=json_paths,
             full=full,
             result_mode=mode,
         )

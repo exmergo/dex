@@ -791,6 +791,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "feeds": "feeds",
             "columns": "columns",
             "column": "column",
+            "json_paths": "json_paths",
             "full": "full",
         },
     },

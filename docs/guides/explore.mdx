@@ -145,6 +145,18 @@ cannot trace a column it never guesses: `completeness` reads `incomplete` and
 `indeterminate` says which column and why. A model that selects `*` from a source
 needs `dex explore profile` on that source, which is how Dex learns its columns.
 
+When the column holds JSON, ask which parts of it are read:
+
+```bash
+dex explore lineage --column shop.orders.payload --json-paths
+```
+
+`json_paths.paths` lists each path once, such as `$.customer.id` or `$.items[].sku`,
+with every model and column that reads it, whichever way the SQL spells it. A payload
+parsed in one CTE, or handed on whole to another model, is followed. Read
+`json_paths.completeness` before you call a path unused: a path built at run time cannot
+be told, and is listed under `indeterminate`.
+
 On sources, seeds, snapshots and models, `columns` shows what the project
 declares. For example, `{"count": 2, "items": ["order_id", "amount"]}` means
 the manifest declares two columns in that order. The warehouse may have more.

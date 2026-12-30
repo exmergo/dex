@@ -1260,6 +1260,12 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="follow one column to its sources (or --downstream)",
                     )
                     sp.add_argument(
+                        "--json-paths",
+                        action="store_true",
+                        default=False,
+                        help="with --column on a JSON column: each path read, by what",
+                    )
+                    sp.add_argument(
                         "--full",
                         action="store_true",
                         default=argparse.SUPPRESS,

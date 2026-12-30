@@ -957,6 +957,10 @@ def _cli(root: Path, capsys, *argv: str) -> dict:
             ("--column", "shop.orders.id", "--downstream", "1"),
             {"column": "shop.orders.id", "downstream": 1},
         ),
+        (
+            ("--column", "shop.orders.id", "--json-paths"),
+            {"column": "shop.orders.id", "json_paths": True},
+        ),
     ],
 )
 def test_the_cli_and_the_engine_answer_alike(demo, capsys, argv, options):
