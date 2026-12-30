@@ -998,11 +998,17 @@ class _Builder:
         group: list[Any],
         scopes: list[tuple[Any, str]],
     ) -> None:
-        owners = sorted({item.owner for item in group if item.owner})
+        owners = sorted(
+            {item.version or item.owner for item in group if item.version or item.owner}
+        )
         if len(owners) <= 1:
             return
         outside = sorted(
-            {item.owner for item, sc in scopes if sc != "all" and item.owner}
+            {
+                item.version or item.owner
+                for item, sc in scopes
+                if sc != "all" and (item.version or item.owner)
+            }
         )
         if not outside:
             return
@@ -1042,14 +1048,20 @@ class _Builder:
                 if all(sc == "none" for _, sc in scopes):
                     continue
                 self._refuse_shared_column(path, group, scopes)
-                owners = {item.owner for item in group if item.owner}
+                owners = {
+                    item.version or item.owner
+                    for item in group
+                    if item.version or item.owner
+                }
                 if len(owners) <= 1 and scopes[0][1] == "partial":
                     self._partial(path, content, group[0])
                     continue
                 for item in group:
                     self._refuse_declared_twice(path, content, item)
-            self.sites[name.form] += 1
             span = self._replacement_span(name, content)
+            if span is not None and span in self._spans[path]:
+                continue
+            self.sites[name.form] += 1
             if span is not None:
                 self._spans[path].append(span)
         if self.kind == "var":
@@ -1086,7 +1098,11 @@ class _Builder:
                 if all(sc == "none" for _, sc in scopes):
                     continue
                 self._refuse_shared_column(path, group, scopes)
-                owners = {item.owner for item in group if item.owner}
+                owners = {
+                    item.version or item.owner
+                    for item in group
+                    if item.version or item.owner
+                }
                 if len(owners) <= 1 and block.versions is not None:
                     scope = scopes[0][1]
                     if scope == "partial":
