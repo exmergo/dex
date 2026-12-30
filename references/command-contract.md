@@ -273,6 +273,10 @@ dex explore lineage               -> the project graph from the dbt manifest on 
                                      that is empty; never an edge the manifest lacks
   [--column <model>.<column>]        one column's path: up to its sources, or with
                                      --downstream down to what reads it
+  [--json-paths]                     with --column on a JSON column: data.json_paths lists each
+                                     path of it that is read, with every model and column that
+                                     reads it, and whether that is all of them (completeness);
+                                     on every edge a pair read by path carries json_path
                                      data.warning_codes lists lineage warnings in order
                                      (code, leaves_out and count when stated). Shared CLI
                                      notices may precede them in warnings
@@ -963,7 +967,9 @@ dex maintain shape [<objects>]    -> shape drift of a JSON column: a path added,
                                      far fewer rows (payload_path_*), against the shape a snapshot pinned;
                                      for each column declared meta.dex.payload or a raw log's payload;
                                      data.shape_coverage says which were compared, not_pinned or
-                                     unchecked; never a value, and allowed in values-free mode
+                                     unchecked; data.readers on a finding names the models that
+                                     read its path, and one nothing reads is low; never a value,
+                                     and allowed in values-free mode
                                      (scans the column; gated by --confirm --budget on billed
                                      connectors)
 dex maintain semantic [<objects>] -> definition drift and dangling refs (free) + declaration drift
@@ -3721,6 +3727,38 @@ whole:
 - Two runs of `maintain snapshot` on one baseline are not serialized: a host that
   advances several findings runs them one after another.
 
+### What reads a JSON path
+
+`explore lineage --column <source>.<table>.<column> --json-paths`
+(`DexEngine.lineage(column=, json_paths=True)`) returns `data.json_paths`:
+
+| Field | Meaning |
+|---|---|
+| `paths` | Each path read, once, with its `readers`: `node`, `column`, `reads` and `presence_only` |
+| `whole_readers` | What uses the document as a whole (a hash, a length, `DISTINCT`, a cast to a struct), and so depends on every path |
+| `passed_on` | The outputs that hold the whole document under some name. Handing it on is no read, and what reads a path from one is listed under that path |
+| `completeness`, `reason_codes` | `incomplete` where something may read the column and could not be followed, or the manifest is older than the project's files (`manifest_stale`) |
+| `indeterminate` | What could not be followed: `node`, `column`, `reads`, `reason_code`, and in `json_path` the part of the path that is known |
+
+- **A reader** is where the path is taken out of the document. A model that later selects
+  the column it was put in reads that column, which `--column <model>.<column>` follows.
+- **`reads`** is `value`; `rows` for a filter, a join or a grouping, with a `null`
+  column; or `other` for an expression with no use found.
+- **`presence_only`** marks a null test, a length or a type: it depends on the path being
+  there and not on what is under it. A null or validity test of the whole document is
+  no read of any path.
+- **Paths** are spelled as `explore shape` spells them, whatever the dialect does. One
+  element of a list and all of them are both `[]`. A key that reads as an identifier is
+  `.*`, as `explore shape` withholds it.
+- **A dot or a bracket** is a path only where the value is shown to be JSON. A struct's
+  field is none.
+
+Beside the codes of column lineage, a path has four: `json_path_not_literal` (built at
+run time), `json_path_unsupported` (recursive descent, a filter, or a function that
+searches at any depth), `json_function_unsupported` (a JSON function Dex does not
+follow) and `json_text_rewritten` (read after the text was changed). The column is known
+in each, so its edge stands.
+
 ### The shape of a JSON column
 
 `maintain shape` (`DexEngine.shape_drift`) compares each JSON column the project declares
@@ -3762,6 +3800,22 @@ object, or an array for elements. `null` alone joining a path's types is no find
   and `payload_path_presence_fell` 50 expected and at most half found. These carry
   `exact: false`. A table not declared a raw log may have been rewritten instead, so
   there the shortfall also has to exceed what two samples would differ by.
+
+`data.readers` says which models read the path, from the SQL dbt compiled into the
+manifest and with no query:
+
+| Field | Meaning |
+|---|---|
+| `status` | `read`; `not_read`, said only where every model below the column was followed; or `not_determined` |
+| `complete` | Whether that is all of them. `read` with `false` means there may be more |
+| `reason_codes` | Why it is not complete: a code of [column lineage](#what-reads-a-json-path), `manifest_stale` (project files are newer than the manifest), `no_manifest`, `relation_not_in_project` or `lineage_unavailable` |
+| `count`, `model_count`, `items` | How many readers, in how many models, and up to 20 of them: `model`, `column` (`null` for a filter or a join), the `path` it reads, `reads` and `presence_only` |
+| `passed_on` | The outputs that hold the whole document. Handing it on is no read |
+
+A reader of a path below the finding's counts, and so does one of a path that holds it.
+A finding whose path is `not_read` is `low`, and any other keeps the rating of its code.
+The readers are no part of `finding_id`. `impacted_models` is what it is on every axis:
+the models below the relation, whatever they read of it.
 
 Keys of an object used as a map are never compared; the types of its values are. A map
 under the cap keyed by plain words reads as an object (see

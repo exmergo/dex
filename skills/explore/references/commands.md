@@ -290,7 +290,7 @@ write drops them), so a lone package table profiled by hand into it is drawn by
 `--full` until `explore map` writes the rest. `data.excluded` names them as on
 `map`, and a note says so. Pass `--include-elementary` to draw them.
 
-## `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>|--for-plan-file <f>] [--columns] [--column <model>.<column>] [--full]`
+## `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>|--for-plan-file <f>] [--columns] [--column <model>.<column> [--json-paths]] [--full]`
 
 Returns the project graph from the dbt manifest on disk: `data.nodes` (sources,
 models, seeds, snapshots, semantic models, metrics) and `data.edges`, each typed
@@ -378,6 +378,24 @@ compiled into the manifest, and each `ref` and `source` edge carries:
 Dropping a column can break a model that has it in any of the three. All three are
 `null` where the child's SQL could not be read.
 
+Where the parent's column holds JSON, a pair in `columns` also carries the `json_path`
+the child reads, spelled as `explore shape` spells it, with one pair per path.
+`json_origins` names the JSON column further up, with the whole path, where the parent's
+column was read from one itself.
+
+`--column <source>.<table>.<column> --json-paths` turns the question around, in
+`data.json_paths`:
+
+- `paths`: each path read, once, with its `readers` (`node`, `column`, `reads`). A `null`
+  column is a filter, a join or a grouping. `presence_only` means the model depends on
+  the path being there and on nothing under it.
+- `whole_readers`: what uses the document whole (a hash, `DISTINCT`, a cast to a
+  struct). These depend on every path: name them with any path you are asked about.
+- `passed_on`: the outputs holding the whole document. Nothing in dbt reads a path from
+  them unless it is listed, but a tool outside dbt can: say so when a mart is one.
+- `completeness` and `reason_codes`: say a path is unread only when this is `complete`.
+  Compare the paths with `explore shape` to find the ones nothing reads.
+
 Read `data.completeness` first. `incomplete` means `data.indeterminate` lists
 columns or models Dex could not trace, each with a `reason_code`. Report them
 beside the answer: such a model may read the column. Never answer "nothing reads
@@ -387,6 +405,8 @@ it" while one is listed. What settles the common ones:
 |---|---|
 | `not_compiled` | the manifest has no compiled SQL for the model, as after `dbt parse` or a `--select` build that left it out: ask for `dbt compile` (dbt connects for it) |
 | `star_columns_unknown`, `ambiguous_column`, `whole_row` | `explore profile` the source it reads, then run lineage again |
+| `json_path_not_literal`, `json_path_unsupported`, `json_function_unsupported`, `json_text_rewritten` | the column is read and Dex cannot tell which path: read the model's SQL and say what it reads |
+| `manifest_stale` (in `json_paths.reason_codes`) | project files are newer than the manifest: ask for `dbt compile` |
 | `recursive_cte`, `pivot`, `table_function`, others | read the model's SQL and say what you found |
 
 `completeness` says what was traced, not what was shown: with a non-zero

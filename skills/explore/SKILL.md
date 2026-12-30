@@ -514,7 +514,10 @@ fetches the engine's dependencies from PyPI or your configured index.
    you answer: an `indeterminate` model may read the column. Pass `--full` when an
    `elided_*` count is not zero. The walk stops at a model that only filters on
    the column, so add what is below each reader, metrics included, with
-   `--select <model> --downstream`. Use
+   `--select <model> --downstream`. For "what reads this field of the payload" or
+   "which fields does nothing read", add `--json-paths` to a `--column` that holds
+   JSON, and never call a path unread while `json_paths.completeness` is
+   `incomplete`. Use
    `diagram` for joins and `transform references` for code sites.
 8. `explore query "<SELECT ...>" ["<SELECT ...>" ...]` answers questions the
    fixed commands do not. Read `${CLAUDE_SKILL_DIR}/references/probe-playbook.md`

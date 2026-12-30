@@ -642,6 +642,8 @@ class Watched:
     #: The column's spelling in the catalog, once read.
     column: str = ""
     meta: Any = None
+    #: Every column of the relation, as the catalog spells them.
+    columns: tuple[str, ...] = ()
     limits: ShapeLimits = field(default_factory=ShapeLimits)
     known: tuple[str, ...] = ()
     estimate: float = 0.0
@@ -790,6 +792,7 @@ class ShapeReads:
             raise
         except Exception as exc:
             return refuse(COLUMNS_UNREADABLE, _refusal(exc))
+        watched.columns = tuple(c.name for c in columns)
         meta = next((c for c in columns if c.name == declared.column), None) or next(
             (c for c in columns if c.name.lower() == declared.column.lower()), None
         )

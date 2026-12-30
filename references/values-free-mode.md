@@ -48,8 +48,9 @@ reviewed what it returns:
   name, column, severity and threshold setting names. Test arguments and
   threshold expressions stay out. Semantic model entities, dimensions
   and measures expose only names and type or aggregation codes. `--columns` and
-  `--column` read compiled SQL and return column names and reason codes: no
-  literal, expression or parser message)
+  `--column` read compiled SQL and return column names, the paths read of a JSON
+  column and reason codes: no literal, expression or parser message, and a key that
+  reads as an identifier is `.*`)
 - `explore query`, including several statements, `--sql-file` and `--across`
 - `explore shape` (path names, types and counts; [What `shape` returns](#what-shape-returns))
 - `explore semantic list` (it reads repository metadata, not the warehouse)
@@ -239,7 +240,8 @@ mode; only a later run that reuses a withheld entry infers without its ranges.
 ## Drift without values
 
 `maintain shape` runs in the mode with the payload it has outside it: paths, JSON type
-names and counts, as [`explore shape`](#what-shape-returns) returns. The pinned shape and
+names and counts, as [`explore shape`](#what-shape-returns) returns, and the names of
+the models and columns that read each path. The pinned shape and
 the reading kept in the drift report hold nothing else.
 
 `maintain snapshot`, `maintain schema` and `maintain volume` run in the mode on
