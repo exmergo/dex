@@ -39,7 +39,7 @@ jobs:
                 ...repo, run_id: context.runId, attempt_number: process.env.GITHUB_RUN_ATTEMPT, per_page: 100,
               });
               const failedJobs = jobs.filter(job =>
-                ['failure', 'timed_out', 'startup_failure', 'action_required'].includes(job.conclusion)
+                ['failure', 'cancelled', 'timed_out', 'startup_failure', 'action_required'].includes(job.conclusion)
               );
               const details = failedJobs.map(job => `- [${job.name}](${job.html_url})`).join('\n');
               const body = `[Scheduled run failed](${runUrl}).${details ? '\n\n' + details : ''}`;

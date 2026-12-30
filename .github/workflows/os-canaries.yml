@@ -182,7 +182,7 @@ jobs:
           exit 1
 
   report-scheduled-result:
-    if: github.event_name == 'schedule' && !cancelled() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'success'))
+    if: github.event_name == 'schedule' && !cancelled() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'success') || contains(needs.*.result, 'cancelled'))
     needs:
       - test-groups
       - windows
@@ -193,4 +193,4 @@ jobs:
       issues: write
     uses: ./.github/workflows/report-scheduled-result.yml
     with:
-      failed: ${{ contains(needs.*.result, 'failure') }}
+      failed: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
