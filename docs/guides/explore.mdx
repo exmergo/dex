@@ -119,6 +119,23 @@ primary order and foreign customer, and its `measures` include `order_revenue`
 with aggregation `sum`. Use `--full` for more than 12 entries in any of these
 lists.
 
+To follow one column, name it:
+
+```bash
+dex explore lineage --column fct_orders.total
+dex explore lineage --column raw.orders.status --downstream
+```
+
+The first returns every column `total` is computed from, back to the sources. The
+second returns every model that reads `status`, and keeps apart the ones that
+compute something from it (`columns`) and the ones that only filter, join or group
+by it (`row_columns`). `--columns` adds the same to every edge of a graph.
+
+Dex reads this from the SQL dbt compiled, so run `dbt compile` first. Where it
+cannot trace a column it never guesses: `completeness` reads `incomplete` and
+`indeterminate` says which column and why. A model that selects `*` from a source
+needs `dex explore profile` on that source, which is how Dex learns its columns.
+
 On sources, seeds, snapshots and models, `columns` shows what the project
 declares. For example, `{"count": 2, "items": ["order_id", "amount"]}` means
 the manifest declares two columns in that order. The warehouse may have more.

@@ -6,6 +6,11 @@ edges each node's ``depends_on.nodes`` states. Dex never rebuilds the graph from
 SQL and never draws an edge the manifest does not hold. Reading it opens no
 connection and starts no dbt, so the command is free on every connector.
 
+``--columns`` and ``--column`` add columns to those edges, read from the SQL dbt
+compiled into the same manifest (:mod:`.lineage_columns`). They extend an edge the
+manifest holds and never draw one, and what cannot be traced is listed with a
+reason code. They need the dialect engine; the rest of the command does not.
+
 Each node carries what Dex knows about it, as identifiers, codes and counts:
 its declared grain and the shape of its declared population (never the rule's
 words or a filter's values), its PII flags (column, category, confidence), and
@@ -52,6 +57,7 @@ if TYPE_CHECKING:
     from ..cache import DexCache
     from ..engine import DexEngine
     from ..values_free import ResultMode
+    from .lineage_columns import ColumnView
     from .results import LineageResult
 
 #: The envelope's name and version. Version 2 grows only by addition: a new
@@ -76,6 +82,9 @@ TEST_CAP = 12
 COLUMN_CAP = 12
 PII_CAP = 12
 MEMBER_CAP = 12
+#: Names per list on one edge, and per node's ``no_input``, with ``--columns``.
+COLUMN_EDGE_CAP = 12
+INDETERMINATE_CAP = 200
 MEMBERS = (("entities", "type"), ("dimensions", "type"), ("measures", "agg"))
 
 #: dbt statuses that mean a node was built, and those that mean it was not run.
@@ -1234,6 +1243,8 @@ def lineage(
     for_plan_document: Any = None,
     compare: Sequence[str] | None = None,
     feeds: bool = False,
+    columns: bool = False,
+    column: str | None = None,
     full: bool = False,
     result_mode: ResultMode | None = None,
 ) -> LineageResult:
@@ -1253,8 +1264,13 @@ def lineage(
         raise select_mod.LineageSelectorError("--for-plan was given an empty plan id")
     # Read the request before the manifest, so a malformed one is refused
     # first and for free.
-    _request(select, upstream, downstream)
+    _request(select, upstream, downstream, column=column)
     _compare_request(compare, feeds, select, upstream, downstream)
+    _column_request(column, select, compare)
+    if columns or column is not None:
+        from ..guards.dialect import ensure_available
+
+        ensure_available()
 
     manifest, manifest_path, project_dir = _manifest(engine)
     plan: PlanInput | None = None
@@ -1281,12 +1297,55 @@ def lineage(
         cache=cache,
         compare=compare,
         feeds=feeds,
+        columns=columns,
+        column=column,
+        seed_columns=(
+            _seed_headers(manifest, project_dir)
+            if columns or column is not None
+            else None
+        ),
         newer_files=_newer_files(project_dir, manifest_path),
         full=full,
         result_mode=mode,
     )
     result.notes[:0] = notes
     return result
+
+
+def _seed_headers(
+    manifest: Mapping[str, Any], project_dir: Path
+) -> dict[str, list[str]]:
+    """Each of the project's seeds with the column names its CSV starts with.
+
+    Only the header is read. A seed whose file is not here (an installed
+    package's) or cannot be read is left out, and its columns stay unknown.
+    """
+
+    import csv
+
+    nodes = manifest.get("nodes")
+    meta = manifest.get("metadata")
+    project = meta.get("project_name") if isinstance(meta, Mapping) else None
+    found: dict[str, list[str]] = {}
+    for uid, node in nodes.items() if isinstance(nodes, Mapping) else ():
+        if not isinstance(node, Mapping) or node.get("resource_type") != "seed":
+            continue
+        path = node.get("original_file_path")
+        if not isinstance(path, str) or node.get("package_name") != project:
+            continue
+        config = node.get("config")
+        delimiter = config.get("delimiter") if isinstance(config, Mapping) else None
+        try:
+            with (project_dir / posix(path)).open(
+                encoding="utf-8-sig", newline=""
+            ) as handle:
+                header = next(csv.reader(handle, delimiter=delimiter or ","), [])
+        except (OSError, ValueError, TypeError, csv.Error):
+            continue
+        names = [name.strip() for name in header]
+        if names and all(names):
+            found[str(uid)] = names
+    return found
 
 
 def _same_project(
@@ -1315,9 +1374,9 @@ def cmd_lineage(args: Any, engine: DexEngine) -> Any:
     """The CLI shim: arguments in, one envelope out.
 
     Here rather than beside the other explore shims, whose module carries the
-    SQL machinery: lineage parses no SQL, so it runs on a base install, ahead
-    of the dialect gate. Through the engine, so a refusal in values-free mode
-    carries the mode's stable code.
+    SQL machinery: lineage parses no SQL unless columns are asked for, so it runs
+    on a base install, ahead of the dialect gate. Through the engine, so a refusal
+    in values-free mode carries the mode's stable code.
     """
 
     from .. import envelope as env
@@ -1346,6 +1405,8 @@ def cmd_lineage(args: Any, engine: DexEngine) -> Any:
             for_plan_document=document,
             compare=getattr(args, "compare", None),
             feeds=getattr(args, "feeds", False),
+            columns=getattr(args, "columns", False),
+            column=getattr(args, "column", None),
             full=getattr(args, "full", False),
         )
 
@@ -1361,16 +1422,35 @@ def _request(
     select: Sequence[str] | None,
     upstream: int | bool | str | None,
     downstream: int | bool | str | None,
+    *,
+    column: str | None = None,
 ) -> tuple[list[str], list[list[select_mod.Criterion]], int | None, int | None]:
     up = _depth_value(upstream)
     down = _depth_value(downstream)
     selectors = [str(s) for s in (select or []) if str(s).strip()]
     terms = select_mod.parse(selectors)
-    if (up is not None or down is not None) and not terms:
+    if (up is not None or down is not None) and not terms and column is None:
         raise select_mod.LineageSelectorError(
-            "--upstream and --downstream walk from a selection: pass --select"
+            "--upstream and --downstream walk from a selection: pass --select "
+            "(or --column)"
         )
+    if column is not None and up is None and down is None:
+        up = -1  # a column alone asks where it comes from
     return selectors, terms, up, down
+
+
+def _column_request(
+    column: str | None, select: Sequence[str] | None, compare: Sequence[str] | None
+) -> None:
+    if column is None:
+        return
+    if not str(column).strip():
+        raise select_mod.LineageSelectorError("--column was given an empty name")
+    if compare is not None or any(str(s).strip() for s in (select or [])):
+        raise select_mod.LineageSelectorError(
+            "--column follows one column by itself: pass it without --select or "
+            "--compare"
+        )
 
 
 def _compare_request(
@@ -1424,6 +1504,31 @@ def _declared_columns(
     return {"count": len(names), "items": items}, len(names) - len(items), unreadable
 
 
+def _adapter(manifest: Mapping[str, Any]) -> str | None:
+    meta = manifest.get("metadata")
+    adapter = meta.get("adapter_type") if isinstance(meta, Mapping) else None
+    return adapter if isinstance(adapter, str) else None
+
+
+def _profile_columns(
+    graph: LineageGraph, cache: DexCache | None
+) -> dict[str, list[str]]:
+    """Every column of each node the exploration cache holds one profile of."""
+
+    if cache is None:
+        return {}
+    held = {d.identifier: d for d in cache.datasets if d.columns}
+    found: dict[str, list[str]] = {}
+    for uid, node in graph.nodes.items():
+        relation = node.raw.get("relation_name")
+        if not held or not isinstance(relation, str) or not relation:
+            continue
+        matched = match_identifier(strip_relation_quoting(relation), list(held))
+        if len(matched) == 1:
+            found[uid] = [column.name for column in held[matched[0]].columns]
+    return found
+
+
 def _members(raw: Any, code: str, full: bool) -> tuple[list[dict[str, str]], int, int]:
     """Project names and codes, counting capped and malformed entries separately."""
     if not isinstance(raw, list):
@@ -1459,6 +1564,9 @@ def compose(
     cache: DexCache | None = None,
     compare: Sequence[str] | None = None,
     feeds: bool = False,
+    columns: bool = False,
+    column: str | None = None,
+    seed_columns: Mapping[str, Sequence[str]] | None = None,
     newer_files: int = 0,
     full: bool = False,
     result_mode: ResultMode | None = None,
@@ -1468,14 +1576,17 @@ def compose(
     Everything :func:`lineage` returns is computed here from what the caller
     read: the manifest, the plan, the cache. A host holding a manifest of its
     own can call it directly; the values-free conformance suite does.
+    ``seed_columns`` is each seed's CSV header by unique id, which a manifest does
+    not hold.
     """
 
     from ..values_free import ResultMode as Mode
     from .results import LineageResult
 
     mode = result_mode or Mode.FULL
-    selectors, terms, up, down = _request(select, upstream, downstream)
+    selectors, terms, up, down = _request(select, upstream, downstream, column=column)
     sides = _compare_request(compare, feeds, select, upstream, downstream)
+    _column_request(column, select, compare)
     graph = read_graph(manifest)
     notes: list[str] = []
     warnings: list[str] = []
@@ -1491,9 +1602,52 @@ def compose(
         warnings.append(message)
         warning_codes.append(entry)
 
+    view: ColumnView | None = None
+    tracer = None
+    followed: dict[str, str] | None = None
+    if columns or column is not None:
+        from ..guards.dialect import ensure_available
+
+        ensure_available()
+        from . import lineage_columns as columns_mod
+        from .column_lineage import Tracer
+
+        tracer = Tracer(
+            graph.nodes,
+            graph.parents,
+            adapter=_adapter(manifest),
+            seeds=seed_columns,
+            profiles=_profile_columns(graph, cache),
+        )
+
     marks: dict[str, str] = {}
     comparison: dict[str, Any] | None = None
-    if sides:
+    if column is not None and tracer is not None:
+        begin = columns_mod.start(tracer, graph, column)
+        view = columns_mod.path(tracer, graph, begin, upstream=up, downstream=down)
+        selected, unmatched = {begin.node}, []
+        included = set(view.nodes)
+        followed = {
+            "node": begin.node,
+            "name": tracer.spelled(begin.node, begin.column),
+        }
+        if tracer.known(begin.node) is None and not view.edges:
+            notes.append(
+                f"the columns of {graph.nodes[begin.node].label} are not known, so "
+                "Dex cannot tell whether it has the column asked for; "
+                "`dex explore profile` would say"
+            )
+        if down is not None and any(
+            graph.nodes[child].kind == "semantic_model"
+            for uid in included
+            for child in graph.children.get(uid, ())
+        ):
+            notes.append(
+                "a column is followed through dbt models only: semantic models and "
+                "metrics read some of these nodes, and --select <node> --downstream "
+                "lists them"
+            )
+    elif sides:
         selected, unmatched = set(), []
         reads: list[set[str]] = []
         for selector, side_terms in sides:
@@ -1546,6 +1700,9 @@ def compose(
     else:
         selected, unmatched = set(), []
         included = set(graph.nodes)
+
+    if tracer is not None and view is None:
+        view = columns_mod.whole(tracer, graph, included)
 
     overlay: PlanOverlay | None = None
     if plan is not None:
@@ -1633,6 +1790,8 @@ def compose(
             "tests": {"count": len(tests), "items": shown_tests},
             "metric": metric,
         }
+        if view is not None:
+            record["column_lineage"] = view.node(uid, None if full else COLUMN_EDGE_CAP)
         if comparison is not None:
             record["compare"] = marks[uid]
         if metric is not None:
@@ -1683,11 +1842,45 @@ def compose(
     edges = [
         {"from": parent, "to": child, "kind": kind}
         for parent, child, kind in graph.edges
-        if parent in kept_set and child in kept_set
+        if parent in kept_set
+        and child in kept_set
+        and (view is None or view.draws((parent, child)))
     ]
     edges.sort(key=lambda edge: (edge["from"], edge["to"]))
     edges_shown = edges if full else edges[:EDGE_CAP]
     elided_edges = len(edges) - len(edges_shown)
+
+    untraced: list[dict[str, Any]] = []
+    elided_column_edges = elided_untraced = 0
+    if view is not None and tracer is not None:
+        for edge in edges_shown:
+            if edge["kind"] not in columns_mod.COLUMN_EDGES:
+                continue
+            detail, cut = view.edge(
+                (edge["from"], edge["to"]), None if full else COLUMN_EDGE_CAP
+            )
+            edge.update(detail)
+            elided_column_edges += cut
+        untraced = view.indeterminate()
+        if untraced:
+            fix = columns_mod.remedy(graph, tracer, untraced)
+            warn(
+                "column_lineage_incomplete",
+                f"{len(untraced)} column(s) or model(s) could not be traced and are "
+                "listed under indeterminate with a reason_code"
+                + (f". {fix[0].upper()}{fix[1:]}" if fix else ""),
+                leaves_out=True,
+                count=len(untraced),
+            )
+        completeness = "incomplete" if untraced else "complete"
+        if not full:
+            elided_untraced = max(0, len(untraced) - INDETERMINATE_CAP)
+            untraced = untraced[:INDETERMINATE_CAP]
+        notes.append(
+            "columns are read from compiled SQL: `columns` pairs feed a value, "
+            "`row_columns` decide which rows there are or how they group, and "
+            "`other_columns` are named with no use found. Hooks and tests are not read"
+        )
 
     for count, what in (
         (elided_nodes, f"node(s) past the cap of {NODE_CAP}"),
@@ -1695,6 +1888,11 @@ def compose(
         (elided_columns, f"declared column(s) past the cap of {COLUMN_CAP} per node"),
         (elided_tests, f"test(s) past the cap of {TEST_CAP} per node"),
         (elided_pii, f"PII flag(s) past the cap of {PII_CAP} per node"),
+        (
+            elided_column_edges,
+            f"column name(s) or pair(s) past the cap of {COLUMN_EDGE_CAP} per list",
+        ),
+        (elided_untraced, f"indeterminate entries past the cap of {INDETERMINATE_CAP}"),
     ):
         if count:
             notes.append(f"{count} {what} were left out; --full lists them all")
@@ -1736,6 +1934,7 @@ def compose(
             "downstream": down,
             "unmatched": unmatched,
             "selected_count": len(selected),
+            **({"column": followed} if followed is not None else {}),
         },
         nodes=nodes_out,
         edges=edges_shown,
@@ -1752,6 +1951,10 @@ def compose(
         schedule=dict(SCHEDULE_NOT_READ),
         plan=overlay.summary() if overlay is not None else None,
         comparison=comparison,
+        completeness=completeness if view is not None else None,
+        indeterminate=untraced,
+        elided_column_edge_count=elided_column_edges,
+        elided_indeterminate_count=elided_untraced,
         full=full,
         notes=notes,
         warnings=warnings,

@@ -1505,6 +1505,8 @@ class DexEngine:
         for_plan_document: Any = None,
         compare: Sequence[str] | None = None,
         feeds: bool = False,
+        columns: bool = False,
+        column: str | None = None,
         full: bool = False,
         result_mode: ResultMode | str | None = None,
     ) -> LineageResult:
@@ -1525,7 +1527,12 @@ class DexEngine:
         the digest and invocation recorded beside dbt's results. Comparisons
         require the stored plan. ``compare`` takes two selectors instead of
         ``select`` and marks each node ``both``, ``first`` or ``second``, by
-        which of them reads it, or with ``feeds=True`` feeds it. Returns the
+        which of them reads it, or with ``feeds=True`` feeds it.
+        ``columns=True`` adds to each edge the columns the child reads from the
+        parent, from the SQL dbt compiled into the manifest, and lists what it
+        could not trace under ``indeterminate``. ``column`` follows one
+        ``<model>.<column>`` instead of a selection, to where it comes from or, with
+        ``downstream``, to what reads it. Both need the dialect engine. Returns the
         envelope the CLI prints; its payload validates against
         :func:`~.explore.lineage.schema`.
         """
@@ -1545,6 +1552,8 @@ class DexEngine:
             for_plan_document=for_plan_document,
             compare=compare,
             feeds=feeds,
+            columns=columns,
+            column=column,
             full=full,
             result_mode=mode,
         )

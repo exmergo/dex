@@ -361,7 +361,8 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "Read the dbt manifest's graph: sources, models, seeds, snapshots, "
         "semantic models and metrics, with typed edges, declarations, PII flags "
         "and attached tests. With --for-plan, mark each node edited, reached or "
-        "outside, with the comparison and build evidence for each. Free and "
+        "outside, with the comparison and build evidence for each. --columns "
+        "adds the columns each edge carries, read from compiled SQL. Free and "
         "connectionless: it reads the manifest and the .dex/ store only.",
     ),
     ("explore", "query"): (
@@ -1244,6 +1245,18 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="store_true",
                         default=False,
                         help="with --compare: compare what each feeds instead",
+                    )
+                    sp.add_argument(
+                        "--columns",
+                        action="store_true",
+                        default=False,
+                        help="add the columns each edge carries, from compiled SQL",
+                    )
+                    sp.add_argument(
+                        "--column",
+                        default=None,
+                        metavar="MODEL.COLUMN",
+                        help="follow one column to its sources (or --downstream)",
                     )
                     sp.add_argument(
                         "--full",
@@ -2232,7 +2245,8 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
 
             return cmd_semantic(args, engine)
         # `lineage` reads the manifest and parses no SQL, so it runs on a base
-        # install too, ahead of the dialect gate.
+        # install too, ahead of the dialect gate. Its `--columns` and `--column` do
+        # parse SQL, and ask for the dialect engine themselves.
         if args.subcommand == "lineage":
             from .explore.lineage import cmd_lineage
 

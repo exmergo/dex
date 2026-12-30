@@ -283,7 +283,7 @@ write drops them), so a lone package table profiled by hand into it is drawn by
 `--full` until `explore map` writes the rest. `data.excluded` names them as on
 `map`, and a note says so. Pass `--include-elementary` to draw them.
 
-## `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>|--for-plan-file <f>] [--full]`
+## `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>|--for-plan-file <f>] [--columns] [--column <model>.<column>] [--full]`
 
 Returns the project graph from the dbt manifest on disk: `data.nodes` (sources,
 models, seeds, snapshots, semantic models, metrics) and `data.edges`, each typed
@@ -355,6 +355,35 @@ each feeds instead. Where a selector matches several nodes, its side is the
 lineage of all of them; one that matches none is refused by name. It takes no
 `--select`, `--upstream` or `--downstream`. Without `--feeds`, sharing every node
 says the two read the same relations, never that they compute the same number.
+
+`--column <model>.<column>` follows one column: up to its sources, or with
+`--downstream` down to every model that reads it. Name a source as
+`<source>.<table>.<column>` and a version as `<name>.v<N>.<column>`. `--columns`
+adds the same detail to every edge drawn. Columns are read from the SQL dbt
+compiled into the manifest, and each `ref` and `source` edge carries:
+
+| Field | The parent's columns that |
+|---|---|
+| `columns` | feed an output's value, one `{from, to}` each |
+| `row_columns` | decide the rows: filters, joins, grouping, ordering, unnested arrays |
+| `other_columns` | the SQL names with no use found, such as one a CTE selects and nothing reads |
+
+Dropping a column can break a model that has it in any of the three. All three are
+`null` where the child's SQL could not be read.
+
+Read `data.completeness` first. `incomplete` means `data.indeterminate` lists
+columns or models Dex could not trace, each with a `reason_code`. Report them
+beside the answer: such a model may read the column. Never answer "nothing reads
+it" while one is listed. What settles the common ones:
+
+| `reason_code` | What to do |
+|---|---|
+| `not_compiled` | the manifest has no compiled SQL for the model, as after `dbt parse` or a `--select` build that left it out: ask for `dbt compile` (dbt connects for it) |
+| `star_columns_unknown`, `ambiguous_column`, `whole_row` | `explore profile` the source it reads, then run lineage again |
+| `recursive_cte`, `pivot`, `table_function`, others | read the model's SQL and say what you found |
+
+A column is followed through dbt models only. Which metrics read a model is
+`--select <model> --downstream`.
 
 `--for-plan <id>` marks each node `edited`, `reached` or `outside`. Each edited
 and reached node lists one `evidence` entry per check that applies to it:

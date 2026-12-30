@@ -1042,6 +1042,17 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         ".unmatched",
         ".unmatched[]",
         ".selected_count",
+        ".column",
+        ".column.node",
+        ".column.name",
+    )
+    # Column names and reason codes from compiled SQL (#1768): never a literal or an
+    # expression of it.
+    | frozenset(
+        {"completeness", "elided_column_edge_count", "elided_indeterminate_count"}
+    )
+    | _under(
+        "indeterminate", "[]", "[].node", "[].column", "[].reads", "[].reason_code"
     )
     | _under("warning_codes", "[]", "[].code", "[].count", "[].leaves_out")
     | _under("schedule", ".read", ".reason_code")
@@ -1074,6 +1085,13 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].columns.count",
         "[].columns.items",
         "[].columns.items[]",
+        "[].column_lineage",
+        "[].column_lineage.status",
+        "[].column_lineage.output_count",
+        "[].column_lineage.no_input",
+        "[].column_lineage.no_input.count",
+        "[].column_lineage.no_input.items",
+        "[].column_lineage.no_input.items[]",
         "[].tests",
         "[].entities",
         "[].entities[]",
@@ -1122,7 +1140,21 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].plan.evidence[].completed_at",
         "[].plan.evidence[].verified_for_plan",
     )
-    | _under("edges", "[]", "[].from", "[].to", "[].kind")
+    | _under(
+        "edges",
+        "[]",
+        "[].from",
+        "[].to",
+        "[].kind",
+        "[].columns",
+        "[].columns[]",
+        "[].columns[].from",
+        "[].columns[].to",
+        "[].row_columns",
+        "[].row_columns[]",
+        "[].other_columns",
+        "[].other_columns[]",
+    )
     | _under(
         "plan",
         ".plan_id",
@@ -1845,7 +1877,7 @@ class ValuesFreeContract:
         value = SENTINELS[0]
         model = "model.shop.orders"
         manifest = {
-            "metadata": {"project_name": "shop"},
+            "metadata": {"project_name": "shop", "adapter_type": "duckdb"},
             "nodes": {
                 model: {
                     "unique_id": model,
@@ -1855,6 +1887,13 @@ class ValuesFreeContract:
                     "original_file_path": "models/orders.sql",
                     "description": f"orders {value}",
                     "raw_code": f"select '{value}' as status",
+                    "relation_name": "w.main.orders",
+                    # Literals in a value, a filter and an expression with no name.
+                    "compiled_code": (
+                        f"select id, '{value}' as status, concat(name, '{value}') "  # noqa: S608
+                        f"as label, '{value}' from w.raw.orders "
+                        f"where tier = '{value}'"
+                    ),
                     "config": {
                         "materialized": "table",
                         "meta": {
@@ -1908,6 +1947,7 @@ class ValuesFreeContract:
                     "name": "orders",
                     "source_name": "raw",
                     "package_name": "shop",
+                    "relation_name": "w.raw.orders",
                     "description": value,
                     "depends_on": {"nodes": []},
                 }
@@ -2004,11 +2044,19 @@ class ValuesFreeContract:
             manifest,
             newer_files=2,
             plan=PlanInput("p1", [edit]),
+            columns=True,
             full=True,
             result_mode=ResultMode.VALUES_FREE,
         )
         envelope = to_envelope(result)
         self.assert_no_sentinel(envelope.model_dump(mode="json"))
+        read = next(e for e in envelope.data["edges"] if e["to"] == model)
+        assert read["columns"] == [
+            {"from": "id", "to": "id"},
+            {"from": "name", "to": "label"},
+        ]
+        assert read["row_columns"] == ["tier"]
+        assert envelope.data["indeterminate"][0]["reason_code"] == "unnamed_output"
         assert {
             "code": "manifest_stale",
             "count": 2,
