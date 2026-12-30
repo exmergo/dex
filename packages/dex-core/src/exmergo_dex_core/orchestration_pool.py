@@ -239,13 +239,22 @@ def _left_dbt_exited(
     step: _Step,
     expired: threading.Event | None,
 ) -> _Tell:
-    """Wait, the step's slot in hand, until fewer than ``limit`` of the pool's
-    dbt processes run on this host: every other holder may have one, so one
-    more is that of a step that is over. Then what records this step's own."""
+    """Wait, the step's slot in hand, until every dbt of the pool that runs on
+    this host is of a step with a slot, and fewer than ``limit`` run. Counting
+    alone would let two steps with a slot each start beside one a failed step
+    left, neither's own dbt recorded yet. Then what records this step's own."""
+
+    def others() -> set[tuple[str, str]]:
+        # The step's own dbt from before is one an earlier attempt left.
+        info = step.instance.event_log_storage.get_concurrency_info(pool.name)
+        slots = {(slot.run_id, slot.step_key) for slot in info.claimed_slots}
+        return slots - {(step.run_id, step.key)}
 
     recorded = RecordedDbt(step.instance.storage_directory(), pool.name)
     waited = False
-    while len(running := recorded.running()) >= limit:
+    while (running := recorded.running()) and (
+        len(running) >= limit or recorded.left(running, others())
+    ):
         _stop_if_expired(pool.name, expired)
         recorded.ask(running, step.run_id, step.key)
         if not waited:
@@ -365,6 +374,11 @@ def _claim(storage: Any, pool: str, limit: int, step: _Step) -> bool:
     claiming at the same moment were both told they had the one slot. Here the
     write itself asks that the slot is still free, and the database lets one of
     them have it. Slots past ``limit`` are left alone.
+
+    The step tries only as many free slots, in one order, as the holders leave
+    of the limit. After the limit is lowered a holder may have a deleted slot
+    with more slots free than that, and two steps claiming at once would each
+    take one: so they try the same one.
     """
 
     if not hasattr(storage, "index_connection"):
@@ -386,10 +400,10 @@ def _claim(storage: Any, pool: str, limit: int, step: _Step) -> bool:
     holders = [(run, key) for _, run, key, _ in slots if key is not None]
     if (step.run_id, step.key) in holders:
         return True
-    if len(holders) >= limit:
-        return False
     live = [(id_, key) for id_, _, key, deleted in slots if not deleted][:limit]
-    for id_ in (id_ for id_, key in live if key is None):
+    # The slots are fewer than ``limit`` where it was lowered since it was read.
+    room = max(0, len(live) - len(holders))
+    for id_ in [id_ for id_, key in live if key is None][:room]:
         with storage.index_connection() as connection:
             taken = connection.execute(
                 sqlalchemy.text(

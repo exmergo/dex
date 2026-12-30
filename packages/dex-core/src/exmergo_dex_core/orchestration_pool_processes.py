@@ -18,7 +18,7 @@ import contextlib
 import hashlib
 import importlib
 import json
-import logging
+import os
 import socket
 import subprocess
 import sys
@@ -29,9 +29,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-__all__ = ["RecordedDbt", "drain"]
+from .orchestration_templates import DexPoolError
 
-_LOG = logging.getLogger(__name__)
+__all__ = ["RecordedDbt", "drain", "stop"]
 
 #: How often the process that started a dbt looks whether it exited, or
 #: whether a step waits for it.
@@ -49,6 +49,27 @@ def drain(process: subprocess.Popen) -> None:
     with contextlib.suppress(OSError, ValueError):
         while process.stdout is not None and process.stdout.read(65536):
             pass
+
+
+def stop(process: subprocess.Popen) -> None:
+    """Stop a dbt process the run started, and its children where the
+    platform keeps them apart (a Windows launcher starts Python beneath it)."""
+
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
+                [str(system / "taskkill.exe"), "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+    with contextlib.suppress(OSError):
+        process.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        process.wait(timeout=30)
 
 
 def _host() -> str:
@@ -95,6 +116,7 @@ class RecordedDbt:
     """The dbt processes recorded for one pool of one instance."""
 
     def __init__(self, storage: str, pool: str) -> None:
+        self._pool = pool
         digest = hashlib.sha256(pool.encode("utf-8")).hexdigest()[:16]
         self._folder = Path(storage) / "dex_pools" / digest
 
@@ -106,27 +128,28 @@ class RecordedDbt:
         over: Callable[[], bool],
     ) -> None:
         """Record a dbt a step started, until it exits. ``over`` is whether the
-        step is: read only once another step waits for this dbt."""
+        step is: read only once another step waits for this dbt.
 
-        started = _started(process.pid)
-        if started is None:
-            return
+        A dbt that cannot be recorded is stopped and the step refused: should
+        the step fail with it running, nothing would tell the next one."""
+
         record = self._folder / f"{uuid.uuid4().hex}{_RECORD}"
         partial = record.with_suffix(".partial")
         try:
+            started = _started(process.pid)
+            if started is None:
+                return
             self._folder.mkdir(parents=True, exist_ok=True)
+            held = {"host": _host(), "pid": process.pid, "started": started}
             partial.write_text(
-                json.dumps({"host": _host(), "pid": process.pid, "started": started}),
-                encoding="utf-8",
+                json.dumps({**held, "step": [run_id, step_key]}), encoding="utf-8"
             )
             partial.replace(record)
-        except OSError as error:
-            _LOG.warning(
-                "a step's dbt could not be recorded (%s): should the step fail "
-                "while it runs, the pool's next step will not wait for it",
-                type(error).__name__,
-            )
-            return
+        except Exception as error:
+            stop(process)
+            raise DexPoolError(
+                "pool_dbt_not_recorded", detail=type(error).__name__, pool=self._pool
+            ) from error
         threading.Thread(
             target=self._watch,
             args=(record, (run_id, step_key), process, over),
@@ -166,6 +189,13 @@ class RecordedDbt:
             else:
                 _remove(record)
         return found
+
+    def left(self, records: list[Path], holders: set[tuple[str, str]]) -> bool:
+        """Whether one of these dbt is of a step (its run and key) that has no
+        slot any more."""
+
+        held = [_read(record) for record in records]
+        return any(it is not None and tuple(it["step"]) not in holders for it in held)
 
     def ask(self, records: list[Path], run_id: str, step_key: str) -> None:
         """Tell whoever started each dbt that a step waits for it to exit."""

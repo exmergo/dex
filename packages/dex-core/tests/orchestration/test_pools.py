@@ -460,11 +460,11 @@ def _after(seconds: float) -> threading.Event:
     return passed
 
 
-def _refused(context) -> bool:
+def _refused(context, pool: PoolPolicy = POOL) -> bool:
     from exmergo_dex_core.orchestration_templates import DexPoolError
 
     try:
-        with pool_held(context, POOL, expired=_after(1.2)):
+        with pool_held(context, pool, expired=_after(1.2)):
             return False
     except DexPoolError as refusal:
         assert refusal.code == "pool_wait_timed_out"
@@ -555,6 +555,40 @@ def test_a_slot_past_the_limit_is_never_taken(tmp_path):
         assert not _refused(_step_context(instance, second))
 
 
+@pytest.mark.parametrize("read", [2, 3], ids=["lowered", "lowered_while_waiting"])
+def test_a_lowered_limit_holds_while_a_deleted_slot_is_still_held(tmp_path, read):
+    """Lowered from three to two with every slot held, the pool keeps the third
+    holder in a deleted slot. The other two gone, two slots are free and one
+    step may start: two claiming at once, whichever limit they read, are not
+    both let in."""
+
+    from exmergo_dex_core.orchestration_pool import _claim, _Step
+
+    home = _by_run(tmp_path / "home")
+    with persistent_instance(home, pools={}) as instance:
+        storage = instance.event_log_storage
+        storage.set_concurrency_slots(POOL.name, 3)
+        for run in ("a", "b", "c"):
+            assert storage.claim_concurrency_slot(POOL.name, run, "dbt").is_claimed
+        storage.set_concurrency_slots(POOL.name, 2)
+        # Dagster deletes the last slot, and keeps the row until it is freed.
+        for run in ("a", "b"):
+            storage.free_concurrency_slot_for_step(run, "dbt")
+        info = storage.get_concurrency_info(POOL.name)
+        assert [slot.run_id for slot in info.claimed_slots] == ["c"]
+        steps = iter([_Step(run, "dbt", 0, instance) for run in ("d", "e")])
+
+        def claim() -> bool:
+            return _claim(storage, POOL.name, read, next(steps))
+
+        with _statements_meet("UPDATE concurrency_slots SET run_id"):
+            assert sorted(_concurrently(claim)) == [False, True]
+        # The pair: the deleted slot freed, the second has its place.
+        storage.free_concurrency_slot_for_step("c", "dbt")
+        assert _claim(storage, POOL.name, read, _Step("f", "dbt", 0, instance))
+        assert not _claim(storage, POOL.name, read, _Step("g", "dbt", 0, instance))
+
+
 def test_the_default_slots_another_step_made_first_are_taken(tmp_path, monkeypatch):
     """On Postgres the later of two steps making the default's slots at once is
     refused by the database, and the slots are there. The pair: refused with no
@@ -640,6 +674,49 @@ def test_the_dbt_a_failed_step_left_does_not_overlap_the_next_steps(
             slot(following)
             with pool_held(next_step, POOL, expired=_after(60)):
                 assert dbt.poll() is not None
+        suspended.__exit__(None, None, None)
+
+
+def test_steps_with_a_slot_each_all_wait_for_the_dbt_a_failed_step_left(tmp_path):
+    """Under a limit of two: each counting one dbt, both would start beside it,
+    and three would run. The pair: the dbt of a step that has its slot holds
+    the other up for nothing."""
+
+    pool = replace(POOL, limit=2, limit_from="config")
+    with persistent_instance(tmp_path / "home") as instance:
+        storage = instance.event_log_storage
+        storage.set_concurrency_slots(pool.name, 2)
+        runs = [_started_run(instance) for _ in range(3)]
+        failed, first, second = (_step_context(instance, run) for run in runs)
+
+        def slot(context) -> None:
+            claim = storage.claim_concurrency_slot(pool.name, context.run_id, "dbt")
+            assert claim.is_claimed
+
+        def dbt() -> subprocess.Popen:
+            return subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"]
+            )
+
+        slot(failed)
+        suspended = pool_held(failed, pool)
+        suspended.__enter__()
+        with dbt() as left, dbt() as running:
+            try:
+                dbt_started(failed, left)
+                storage.free_concurrency_slot_for_step(failed.run_id, "dbt")
+                slot(first)
+                slot(second)
+                assert _refused(first, pool)
+                assert _refused(second, pool)
+                left.kill()
+                with pool_held(first, pool, expired=_after(60)):
+                    dbt_started(first, running)
+                    assert not _refused(second, pool)
+                    assert running.poll() is None
+            finally:
+                left.kill()
+                running.kill()
         suspended.__exit__(None, None, None)
 
 

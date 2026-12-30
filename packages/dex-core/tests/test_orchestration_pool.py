@@ -6,11 +6,13 @@ under real Dagster and dbt is ``tests/orchestration/test_pools.py``.
 
 from __future__ import annotations
 
+import errno
 import json
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -202,6 +204,34 @@ def test_a_record_names_one_process_of_one_host(tmp_path):
                 assert other.exists() is kept
         finally:
             process.kill()
+
+
+@pytest.mark.parametrize("lost", ["folder", "disk"])
+def test_a_dbt_that_cannot_be_recorded_is_stopped_and_refused(
+    tmp_path, monkeypatch, lost
+):
+    """Left running, it would overlap the next step's should this one fail."""
+
+    if lost == "folder":
+        (tmp_path / "dex_pools").write_text("", encoding="utf-8")
+    else:
+
+        def full(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "no space")
+
+        monkeypatch.setattr(Path, "write_text", full)
+    recorded = RecordedDbt(str(tmp_path), "dex/duckdb")
+    with _sleeping() as process:
+        try:
+            with pytest.raises(DexPoolError) as refused:
+                recorded.add("run", "step", process, lambda: False)
+            # Stopped, and waited for.
+            assert process.returncode is not None
+        finally:
+            process.kill()
+    assert refused.value.code == "pool_dbt_not_recorded"
+    assert "dex/duckdb" in refused.value.message
+    assert recorded.running() == []
 
 
 # --- a wait ends at the build's timeout -----------------------------------------------

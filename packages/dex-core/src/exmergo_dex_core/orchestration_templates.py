@@ -138,10 +138,10 @@ def _rebuild_component_error(
 
 
 class DexPoolError(DexComponentError):
-    """A run of the Dex dbt component refused before dbt started, because the
-    orchestrator's instance does not hold the concurrency pool's limit the
-    connector or ``orchestration.pool.limit`` requires (#1753). The message
-    names the pool, the limit and the command that sets it."""
+    """A run of the Dex dbt component refused because its concurrency pool
+    cannot be held to the limit the connector or ``orchestration.pool.limit``
+    requires (#1753): before dbt starts, or with the dbt just started stopped
+    (``pool_dbt_not_recorded``). The message names the pool and what to do."""
 
     def __reduce__(self) -> Any:
         return (_rebuild_pool_error, (self.code, self.detail, self.params))
@@ -851,6 +851,12 @@ COMPONENT_REFUSALS: dict[str, _Refusal] = {
     "pool_wait_timed_out": _Refusal(
         "the build's timeout passed while it waited for the pool '$pool'; dbt "
         "was not started",
+        {"pool": "pool"},
+    ),
+    "pool_dbt_not_recorded": _Refusal(
+        "the dbt this step started in the pool '$pool' could not be recorded in "
+        "the Dagster instance's storage folder, so no other step could wait for "
+        "it; dbt was stopped. Check that the folder can be written and has space",
         {"pool": "pool"},
     ),
     "pool_name_refused": _Refusal(

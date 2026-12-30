@@ -1504,7 +1504,8 @@ the hold depends on the instance:
   holds a run started outside the queue (an `execute_in_process`, a `dagster
   asset materialize` against an instance with no queued run coordinator). The
   claim is one conditional write in the instance's database, so of two steps
-  claiming at the same moment, in any two processes, one has the slot.
+  claiming at the same moment, in any two processes, one has the slot. A limit
+  lowered while its slots are held counts the steps that still run.
 - **An instance whose storage keeps no pool limits** (an ephemeral instance,
   which lives in one process, as Dex's own dev build uses): the runs that could
   overlap are that process's own, and a process-wide hold of the pool's size
@@ -1516,11 +1517,16 @@ to the next step waiting. Under op granularity Dagster frees the slot itself.
 
 A failed step's dbt can run on after its slot is free. So with a slot in hand, a
 step still waits, before it starts dbt, until the dbt such a step left has
-exited (its relation check's as well as its build's). On an instance that lasts,
-each running dbt is recorded under `dex_pools/` in the instance's local storage
-folder, by its process id, which sets the limits of that wait: it sees a dbt on
-the same host (and in the same container) whose step used the same instance
-folder, not one left on another host. With no shared folder or process ids
+exited (its relation check's as well as its build's), under a limit of more than
+one too. On an instance that lasts, each running dbt is recorded under
+`dex_pools/` in the instance's local storage folder, by its process id, which
+sets the limits of that wait: it sees a dbt on the same host and in the same
+process id namespace (the same container) whose step used the same instance
+storage folder, not one left on another host or in another container. A step
+waits only where the pool's limit is required (by the connector or by
+`orchestration.pool.limit`). A dbt that cannot be recorded (the folder cannot be
+written, or the disk is full) is stopped, and its step fails with that reason.
+With no shared folder or process ids
 (a run launcher that gives each run a container of its own), only the slot holds
 runs apart, so stopping the failed run's container is what ends its dbt.
 
