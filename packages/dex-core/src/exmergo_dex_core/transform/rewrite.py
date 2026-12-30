@@ -704,7 +704,13 @@ class YamlName:
 
     ``form`` uses the same vocabulary ``references.Reference.form`` does, so a
     caller deciding which occurrences a given change touches reasons in one set
-    of terms across the report and the rewrite.
+    of terms across the report and the rewrite. Two forms are the rewrite's
+    alone, for a nested semantic ``expr`` a column rename must refuse rather
+    than rewrite: ``semantic_expr_computed`` (``name`` is the whole expression),
+    ``semantic_expr_implicit`` (a simple metric with no ``expr``, reading the
+    column its own name spells), and ``semantic_member_shared`` (a column
+    member, or a semantic ``expr``, reused through a YAML anchor, which
+    cannot be edited for one occurrence alone).
     """
 
     name: str
@@ -724,6 +730,10 @@ class YamlName:
     #: Where a semantic member names its column only by its own name, the offset
     #: an ``expr`` goes at and the text before its value.
     implicit: tuple[int, str] | None = None
+    #: Where a column's ``entity`` or ``dimension`` takes the column's name
+    #: because it writes no ``name:`` of its own, the splice that states that
+    #: name explicitly, so a column rename keeps the member's name (#2101).
+    keep: tuple[int, int, str] | None = None
 
 
 def yaml_names(
@@ -751,19 +761,20 @@ def yaml_names(
         return []
 
     found: list[YamlName] = []
+    shared = _shared_node_ids(root)
     for key, node in _mapping(root):
         if key == "unit_tests":
             for entry in _sequence(node):
                 _walk_unit_test(entry, found)
         elif key in ("models", "seeds", "snapshots"):
             for entry in _sequence(node):
-                _walk_node_entry(entry, found)
+                _walk_node_entry(entry, found, content, shared)
         elif key == "sources":
             for entry in _sequence(node):
-                _walk_source_entry(entry, found)
+                _walk_source_entry(entry, found, content, shared)
         elif key == "semantic_models":
             for entry in _sequence(node):
-                _walk_semantic_model(entry, found, versioned or {})
+                _walk_semantic_model(entry, found, versioned or {}, shared)
         elif key == "metrics":
             for entry in _sequence(node):
                 _walk_metric(entry, found)
@@ -827,7 +838,9 @@ def _walk_unit_test(entry: Any, found: list[YamlName]) -> None:
         )
 
 
-def _walk_node_entry(entry: Any, found: list[YamlName]) -> None:
+def _walk_node_entry(
+    entry: Any, found: list[YamlName], content: str, shared: set[int]
+) -> None:
     fields = dict(_mapping(entry))
     owner = _scalar_value(fields.get("name"))
     parsed = _construct(entry)
@@ -840,7 +853,13 @@ def _walk_node_entry(entry: Any, found: list[YamlName]) -> None:
                 span=_span(fields["name"]),
             )
         )
-        _walk_versioned_entry(parsed, fields, found, owner)
+        _walk_versioned_entry(parsed, fields, found, owner, content, shared)
+        labels = [
+            label
+            for item in _sequence(fields.get("versions"))
+            if (label := _version_label(owner, item)) is not None
+        ]
+        _walk_nested_semantic(fields, found, owner, content, shared, labels or None)
         return
     if "name" in fields:
         found.append(
@@ -866,11 +885,155 @@ def _walk_node_entry(entry: Any, found: list[YamlName]) -> None:
                     span=_relation_span(relation_node),
                 )
             )
-    _walk_columns(fields, found, owner)
+    _walk_columns(fields, found, owner, content=content, shared=shared)
     _walk_declaration(fields, found, owner)
+    _walk_nested_semantic(fields, found, owner, content, shared)
     for key in ("tests", "data_tests"):
         for test in _sequence(fields.get(key)):
             _walk_test(test, found, owner)
+
+
+def _walk_nested_semantic(
+    fields: dict[str, Any],
+    found: list[YamlName],
+    owner: str | None,
+    content: str,
+    shared: set[int],
+    versions: list[str] | None = None,
+) -> None:
+    """The columns a model's nested semantic definitions read (#2101).
+
+    In dbt's latest spec a simple metric and a ``derived_semantics`` dimension
+    or entity sit under the model entry, not in a top-level ``semantic_models``
+    list, and each reads its column through ``expr``. A bare ``expr`` is a
+    ``semantic_expr`` like a measure's, so a column rename rewrites it. A
+    computed one, and a simple metric with no ``expr`` at all (which reads the
+    column its name spells), are recorded under their own forms so the rename
+    can refuse them by line instead of leaving the old name behind. Only a
+    simple metric's ``expr`` names a column: a derived metric's names other
+    metrics, so it is not read here. The entities and dimensions declared on
+    the columns themselves are read with the columns, in
+    :func:`_walk_column_semantic`.
+    """
+
+    for key, node in fields.items():
+        if key == "metrics":
+            for item in _sequence(node):
+                item_fields = dict(_mapping(item))
+                metric_type = (
+                    _scalar_value(item_fields.get("type")) or "simple"
+                ).lower()
+                if metric_type == "simple":
+                    _nested_expr(
+                        item_fields,
+                        found,
+                        owner,
+                        versions,
+                        content,
+                        shared,
+                        item_shared=id(node) in shared or id(item) in shared,
+                        implicit=True,
+                    )
+        elif key == "derived_semantics":
+            derived = dict(_mapping(node))
+            for role in ("dimensions", "entities"):
+                sequence = derived.get(role)
+                for item in _sequence(sequence):
+                    _nested_expr(
+                        dict(_mapping(item)),
+                        found,
+                        owner,
+                        versions,
+                        content,
+                        shared,
+                        item_shared=(
+                            id(node) in shared
+                            or id(sequence) in shared
+                            or id(item) in shared
+                        ),
+                    )
+
+
+def _expr_span(expr_node: Any, column: str | None, content: str) -> tuple[int, int]:
+    """A bare ``expr``'s span, narrowed to the column inside a block scalar.
+
+    ``expr: |`` with the column on the next line spans the block header and
+    the trailing newline as well, so replacing the whole span would join the
+    new name to the key after the block and break the YAML. Narrowing to the
+    column itself keeps the block formatting exactly as written.
+    """
+
+    start, end = _span(expr_node)
+    if column is None or getattr(expr_node, "style", None) not in ("|", ">"):
+        return start, end
+    body = content.find("\n", start, end)
+    if body < 0:
+        return start, end
+    match = re.search(rf"\b{re.escape(column)}\b", content[body:end], re.IGNORECASE)
+    if match is None:
+        return start, end
+    return body + match.start(), body + match.end()
+
+
+def _nested_expr(
+    item_fields: dict[str, Any],
+    found: list[YamlName],
+    owner: str | None,
+    versions: list[str] | None,
+    content: str,
+    shared: set[int],
+    *,
+    item_shared: bool = False,
+    implicit: bool = False,
+) -> None:
+    name = _scalar_value(item_fields.get("name"))
+    expr_node = item_fields.get("expr")
+    # A null ``expr`` states no expression, as ``_simple_metric_measure``
+    # reads it, so the metric reads the column its name spells. Classifying
+    # the token instead would rewrite an unrelated ``expr: null`` when a
+    # column named ``null`` is renamed, and leave this metric behind.
+    if expr_node is None or _null_tagged(expr_node):
+        if implicit and name and "name" in item_fields:
+            found.append(
+                YamlName(
+                    name=name,
+                    form="semantic_expr_implicit",
+                    kind="column",
+                    span=_span(item_fields["name"]),
+                    owner=owner,
+                    versions=versions,
+                )
+            )
+        return
+    expr = _scalar_value(expr_node)
+    if expr is None:
+        return
+    column = physical_column({"name": name, "expr": expr})
+    if item_shared or id(expr_node) in shared:
+        # The expr is written once and read wherever its anchor is reused,
+        # so renaming the column here would rename it for every other
+        # reader too. Refuse it by line, as a shared member is refused.
+        found.append(
+            YamlName(
+                name=expr,
+                form="semantic_member_shared",
+                kind="column",
+                span=_expr_span(expr_node, column, content),
+                owner=owner,
+                versions=versions,
+            )
+        )
+        return
+    found.append(
+        YamlName(
+            name=column if column is not None else expr,
+            form="semantic_expr" if column is not None else "semantic_expr_computed",
+            kind="column",
+            span=_expr_span(expr_node, column, content),
+            owner=owner,
+            versions=versions,
+        )
+    )
 
 
 def _walk_declaration(
@@ -929,7 +1092,9 @@ def _walk_declaration(
             )
 
 
-def _walk_source_entry(entry: Any, found: list[YamlName]) -> None:
+def _walk_source_entry(
+    entry: Any, found: list[YamlName], content: str, shared: set[int]
+) -> None:
     fields = dict(_mapping(entry))
     source_name = _scalar_value(fields.get("name"))
     for table in _sequence(fields.get("tables")):
@@ -945,7 +1110,7 @@ def _walk_source_entry(entry: Any, found: list[YamlName]) -> None:
                 )
             )
         owner = f"{source_name}.{table_name}" if source_name and table_name else None
-        _walk_columns(table_fields, found, owner)
+        _walk_columns(table_fields, found, owner, content=content, shared=shared)
 
 
 def _walk_columns(
@@ -955,6 +1120,8 @@ def _walk_columns(
     versions: Any = None,
     version: str | None = None,
     test_versions: Any = None,
+    content: str = "",
+    shared: set[int] | None = None,
 ) -> None:
     for column in _sequence(fields.get("columns")):
         column_fields = dict(_mapping(column))
@@ -974,6 +1141,16 @@ def _walk_columns(
                 version=version,
             )
         )
+        _walk_column_semantic(
+            column_fields,
+            name,
+            found,
+            owner,
+            reached,
+            version,
+            content,
+            shared or set(),
+        )
         for key in ("tests", "data_tests"):
             for test in _sequence(column_fields.get(key)):
                 _walk_test(
@@ -985,8 +1162,207 @@ def _walk_columns(
                 )
 
 
+def _dumped_scalar(value: str) -> str:
+    """``value`` as YAML writes it, quoted where it would not read as a string."""
+
+    dumped = yaml.safe_dump(
+        [value], default_flow_style=True, allow_unicode=True, width=float("inf")
+    )
+    return dumped.strip()[1:-1]
+
+
+def _keep_member_name(
+    node: Any,
+    item_fields: dict[str, Any],
+    column: str,
+    content: str,
+    shared: set[int],
+) -> tuple[int, int, str] | None:
+    """The splice stating a column member's inherited name explicitly (#2101).
+
+    A mapping with an empty ``name:`` has that value filled in; a flow mapping
+    gains ``name:`` first; a block mapping gains it above its first key, at
+    that key's indentation. ``None`` where the written ``name:`` is not a
+    scalar dex can fill in.
+    """
+
+    dumped = _dumped_scalar(column)
+    if "name" in item_fields:
+        name_node = item_fields["name"]
+        if not isinstance(name_node, yaml.ScalarNode) or id(name_node) in shared:
+            return None
+        start, end = _span(name_node)
+        if name_node.style in ("|", ">"):
+            # An empty block scalar spans its header and the newline after
+            # it, and a comment may sit between them. Replace the header
+            # alone, so the newline before the next key survives.
+            header = re.match(r"[|>][+-]?[0-9]*|[|>][0-9]*[+-]?", content[start:end])
+            if header is None:
+                return None
+            return start, start + header.end(), dumped
+        return start, end, dumped if content[start:end] else f" {dumped}"
+    if node.flow_style:
+        # An anchor or tag sits before the brace, and the node's start mark
+        # points at that, not at the brace itself.
+        brace = content.find("{", node.start_mark.index, node.end_mark.index)
+        if brace < 0:
+            return None
+        at = brace + 1
+        return at, at, f"name: {dumped}, " if node.value else f"name: {dumped}"
+    if not node.value:
+        return None
+    first_key = node.value[0][0]
+    if id(first_key) in shared:
+        # The first key was merged in from anchored defaults, so splicing
+        # the name above it would state it in the defaults, for every
+        # reader of the anchor. Refuse, as a shared member is refused.
+        return None
+    at = first_key.start_mark.index
+    return at, at, f"name: {dumped}\n" + " " * first_key.start_mark.column
+
+
+def _walk_column_semantic(
+    column_fields: dict[str, Any],
+    column: str,
+    found: list[YamlName],
+    owner: str | None,
+    versions: list[str] | None,
+    version: str | None,
+    content: str,
+    shared: set[int],
+) -> None:
+    """The ``entity`` or ``dimension`` a column declares (#2101).
+
+    In dbt's latest spec the member sits on the column entry, written as its
+    type alone (``dimension: time``) or as a mapping. With no ``name:`` of its
+    own it takes the column's name, so renaming the column would rename the
+    member and strand whatever names it, such as ``agg_time_dimension`` or
+    ``primary_entity``: the occurrence carries the splice that states the old
+    name explicitly, and the member then reads the renamed column by default,
+    as a member named after its column does in the older spelling. An explicit
+    ``expr`` is read as a nested definition's is: a bare one renames with its
+    column, a computed one is recorded so the rename can refuse it by line.
+    """
+
+    for key in ("entity", "dimension"):
+        node = column_fields.get(key)
+        if node is None:
+            continue
+        if isinstance(node, yaml.ScalarNode):
+            start, end = _span(node)
+            if id(node) in shared or _null_tagged(node):
+                # A null member (`dimension:` with no value, or `~`) states
+                # no type to keep, and splicing a typed mapping in its place
+                # would write a type YAML never read, or bytes that do not
+                # parse. Refuse it by line, as a shared member is refused.
+                found.append(
+                    YamlName(
+                        name=column,
+                        form="semantic_member_shared",
+                        kind="column",
+                        span=(start, end),
+                        owner=owner,
+                        versions=versions,
+                        version=version,
+                    )
+                )
+                continue
+            if node.style in ("|", ">"):
+                # The span runs through the newline after the block's last
+                # line. Splice up to that newline, not over it, or the next
+                # key is pulled onto this line.
+                end -= len(content[start:end]) - len(content[start:end].rstrip("\n"))
+            found.append(
+                YamlName(
+                    name=column,
+                    form="semantic_expr",
+                    kind="column",
+                    span=(start, end),
+                    owner=owner,
+                    versions=versions,
+                    version=version,
+                    keep=(
+                        start,
+                        end,
+                        f"{{type: {_dumped_scalar(node.value.strip())}, "
+                        f"name: {_dumped_scalar(column)}}}",
+                    ),
+                )
+            )
+            continue
+        if not isinstance(node, yaml.MappingNode):
+            continue
+        item_fields = dict(_mapping(node))
+        name_node = item_fields.get("name")
+        # A `name:` YAML does not read as a string, such as `~`, states no
+        # name, as `_column_element` reads it: the member still takes the
+        # column's.
+        explicit = (
+            _scalar_value(name_node)
+            if getattr(name_node, "tag", None) == "tag:yaml.org,2002:str"
+            else None
+        )
+        if not explicit:
+            keep = (
+                None
+                if id(node) in shared
+                else _keep_member_name(node, item_fields, column, content, shared)
+            )
+            found.append(
+                YamlName(
+                    name=column,
+                    form="semantic_expr"
+                    if keep is not None
+                    else "semantic_member_shared",
+                    kind="column",
+                    span=_span(node),
+                    owner=owner,
+                    versions=versions,
+                    version=version,
+                    keep=keep,
+                )
+            )
+        expr_node = item_fields.get("expr")
+        expr = _scalar_value(expr_node)
+        # A null ``expr`` states no expression, as an absent one does.
+        if expr_node is None or expr is None or _null_tagged(expr_node):
+            continue
+        if id(node) in shared or id(expr_node) in shared:
+            found.append(
+                YamlName(
+                    name=expr,
+                    form="semantic_member_shared",
+                    kind="column",
+                    span=_span(expr_node),
+                    owner=owner,
+                    versions=versions,
+                    version=version,
+                )
+            )
+            continue
+        physical = physical_column({"name": explicit or column, "expr": expr})
+        found.append(
+            YamlName(
+                name=physical if physical is not None else expr,
+                form="semantic_expr"
+                if physical is not None
+                else "semantic_expr_computed",
+                kind="column",
+                span=_expr_span(expr_node, physical, content),
+                owner=owner,
+                versions=versions,
+                version=version,
+            )
+        )
+
+
 def _walk_versioned_entry(
-    parsed: dict[str, Any], fields: dict[str, Any], found: list[YamlName], owner: str
+    parsed: dict[str, Any],
+    fields: dict[str, Any],
+    found: list[YamlName],
+    owner: str,
+    content: str,
+    shared: set[int],
 ) -> None:
     """A versioned model's columns, each placed in the versions it applies to.
 
@@ -1004,11 +1380,13 @@ def _walk_versioned_entry(
         owner,
         lambda c: mv.column_entry_versions(parsed, c),
         test_versions=lambda c: mv.column_versions(parsed, c, tests=True),
+        content=content,
+        shared=shared,
     )
-    shared = mv.versions_inheriting_tests(parsed)
+    inheriting = mv.versions_inheriting_tests(parsed)
     for key in ("tests", "data_tests"):
         for test in _sequence(fields.get(key)):
-            _walk_test(test, found, owner, shared)
+            _walk_test(test, found, owner, inheriting)
     labels = [_version_label(owner, i) for i in _sequence(fields.get("versions"))]
     _walk_declaration(fields, found, owner, [label for label in labels if label])
     for item in _sequence(fields.get("versions")):
@@ -1036,7 +1414,15 @@ def _walk_versioned_entry(
                 for node in _sequence(listed)
                 if isinstance(node, yaml.ScalarNode)
             )
-        _walk_columns(item_fields, found, owner, lambda _c, lb=label: [lb], label)
+        _walk_columns(
+            item_fields,
+            found,
+            owner,
+            lambda _c, lb=label: [lb],
+            label,
+            content=content,
+            shared=shared,
+        )
         for key in ("tests", "data_tests"):
             for test in _sequence(item_fields.get(key)):
                 _walk_test(test, found, owner, [label], label)
@@ -1136,7 +1522,10 @@ def _walk_test(
 
 
 def _walk_semantic_model(
-    entry: Any, found: list[YamlName], versioned: Mapping[str, mv.VersionedModel]
+    entry: Any,
+    found: list[YamlName],
+    versioned: Mapping[str, mv.VersionedModel],
+    shared: set[int],
 ) -> None:
     fields = dict(_mapping(entry))
     model_node = fields.get("model")
@@ -1165,7 +1554,8 @@ def _walk_semantic_model(
         ("dimensions", "dimension"),
         ("measures", "measure"),
     ):
-        for item in _sequence(fields.get(role)):
+        sequence = fields.get(role)
+        for item in _sequence(sequence):
             item_fields = dict(_mapping(item))
             if "name" in item_fields:
                 found.append(
@@ -1176,21 +1566,35 @@ def _walk_semantic_model(
                         span=_span(item_fields["name"]),
                     )
                 )
-            column = physical_column(
-                {key: _scalar_value(value) for key, value in _mapping(item)}
-            )
+            written = {key: _scalar_value(value) for key, value in _mapping(item)}
+            # A null ``expr`` states no expression, so the member reads the
+            # column its name spells. It cannot take the implicit splice,
+            # which would leave a second ``expr`` key behind, so it is
+            # refused by line below, as a shared member is.
+            null_expr = _null_tagged(item_fields.get("expr"))
+            if null_expr:
+                written["expr"] = None
+            column = physical_column(written)
             expr_node = item_fields.get("expr") or item_fields.get("name")
             if column and expr_node is not None:
+                item_shared = (
+                    null_expr
+                    or id(sequence) in shared
+                    or id(item) in shared
+                    or id(expr_node) in shared
+                )
                 found.append(
                     YamlName(
                         name=column,
-                        form="semantic_expr",
+                        form="semantic_member_shared"
+                        if item_shared
+                        else "semantic_expr",
                         kind="column",
                         span=_span(expr_node),
                         owner=owner,
                         versions=versions,
                         implicit=None
-                        if item_fields.get("expr")
+                        if item_fields.get("expr") or item_shared
                         else _after_name(item, expr_node),
                     )
                 )
@@ -1273,6 +1677,56 @@ def _relation_span(node: Any) -> tuple[int, int]:
                 if span is not None:
                     return (shift + span[0], shift + span[1])
     return outer
+
+
+def _shared_node_ids(root: Any) -> set[int]:
+    """Ids of composed nodes an alias reuses somewhere in the document.
+
+    ``yaml.compose`` hands back the same node object at an anchor and at
+    every alias of it, so a node reached twice is written once and read in
+    several places. Editing its span edits every reader. A shared node's
+    descendants are shared with it: constructing a mapping expands its
+    merge keys in place, so an ``expr`` merged in from anchored defaults
+    reaches each reader as the defaults' own node, written once there.
+    """
+
+    counts: dict[int, int] = {}
+    nodes: dict[int, Any] = {}
+    expanded: set[int] = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        counts[id(node)] = counts.get(id(node), 0) + 1
+        nodes[id(node)] = node
+        if id(node) in expanded:
+            continue
+        expanded.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                stack.extend((key, value))
+        elif isinstance(node, yaml.SequenceNode):
+            stack.extend(node.value)
+    shared = {node_id for node_id, count in counts.items() if count > 1}
+    stack = [nodes[node_id] for node_id in shared]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, yaml.MappingNode):
+            children = [child for pair in node.value for child in pair]
+        elif isinstance(node, yaml.SequenceNode):
+            children = list(node.value)
+        else:
+            continue
+        for child in children:
+            if id(child) not in shared:
+                shared.add(id(child))
+                stack.append(child)
+    return shared
+
+
+def _null_tagged(node: Any) -> bool:
+    """Whether a composed node is a YAML null: empty, ``~`` or ``null``."""
+
+    return getattr(node, "tag", None) == "tag:yaml.org,2002:null"
 
 
 def _mapping(node: Any, *, spans: bool = False) -> list[Any]:
