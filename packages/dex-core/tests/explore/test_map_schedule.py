@@ -229,6 +229,35 @@ def test_without_a_manifest_nothing_is_guessed(repo, capsys):
     assert "compiled manifest" in warning
 
 
+def test_an_alias_in_the_semantic_manifest_is_not_a_model_name(repo, capsys):
+    # The model behind `by_hand` is another one, built under the alias `fct_orders`.
+    (repo / "target" / "manifest.json").unlink()
+    semantic = {
+        "semantic_models": [
+            {
+                "name": "orders",
+                "node_relation": {
+                    "alias": "fct_orders",
+                    "schema_name": "main",
+                    "database": "wh",
+                    "relation_name": '"wh"."main"."by_hand"',
+                },
+                "entities": [],
+                "measures": [],
+                "dimensions": [],
+            }
+        ],
+        "metrics": [],
+    }
+    (repo / "target" / "semantic_manifest.json").write_text(
+        json.dumps(semantic), "utf-8"
+    )
+    payload = _map(repo, capsys, "--use-project")
+    assert _schedules(payload) == {}
+    [warning] = [w for w in payload["warnings"] if "dex_schedule.yml" in w]
+    assert "compiled manifest" in warning
+
+
 def test_a_manifest_that_builds_no_relation_is_not_called_missing(repo, capsys):
     manifest = _manifest()
     for node in [*manifest["nodes"].values(), *manifest["sources"].values()]:

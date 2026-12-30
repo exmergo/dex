@@ -55,10 +55,11 @@ def object_schedules(
     except (DexError, OSError) as error:
         return {}, [f"{path} could not be read, so no object carries schedule: {error}"]
 
-    related = defs.manifest_loaded or defs.model_relations or defs.source_relations
-    if entries and not related:
+    if entries and not defs.manifest_loaded:
         # A name alone says neither the schema nor whether a source and a model
-        # of one name are the same table, so nothing is matched by it.
+        # of one name are the same table, so nothing is matched by it. The
+        # semantic manifest does not settle it either: it names a relation by its
+        # alias, which may be the name of another model.
         return {}, [
             f"{path} was read, but no object carries schedule: which relation each "
             "model builds comes from the project's compiled manifest, and there is "
