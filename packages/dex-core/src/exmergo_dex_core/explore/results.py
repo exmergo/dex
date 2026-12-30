@@ -45,6 +45,9 @@ class InventoryEntry(BaseModel):
     row_estimate: int | None = None
     column_count: int | None = None
     rank_score: float | None = None
+    #: What reads the table as an append-only raw log (#2114): its declaration, or
+    #: its column names. The payload leaves the key out on every other object.
+    raw_log: dict[str, Any] | None = None
 
 
 class InventoryResult(Result):
@@ -74,7 +77,12 @@ class InventoryResult(Result):
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "object_count": len(self.objects),
-            "objects": [o.model_dump(mode="json") for o in self.objects],
+            "objects": [
+                o.model_dump(
+                    mode="json", exclude={"raw_log"} if o.raw_log is None else None
+                )
+                for o in self.objects
+            ],
             "ranked": self.ranked,
             "elided_object_count": self.elided_object_count,
         }
@@ -492,6 +500,12 @@ class LineageResult(Result):
     plan: dict[str, Any] | None = None
     #: What ``--compare`` found; ``None`` (and absent from the payload) without it.
     comparison: dict[str, Any] | None = None
+    #: Whether every column was traced; ``None`` (and, with the three below, absent
+    #: from the payload) without ``--columns`` or ``--column``.
+    completeness: str | None = None
+    indeterminate: list[dict[str, Any]] = Field(default_factory=list)
+    elided_column_edge_count: int = 0
+    elided_indeterminate_count: int = 0
     full: bool = False
 
     def data(self) -> dict[str, Any]:
@@ -520,6 +534,11 @@ class LineageResult(Result):
             payload["plan"] = dict(self.plan)
         if self.comparison is not None:
             payload["comparison"] = dict(self.comparison)
+        if self.completeness is not None:
+            payload["completeness"] = self.completeness
+            payload["indeterminate"] = [dict(entry) for entry in self.indeterminate]
+            payload["elided_column_edge_count"] = self.elided_column_edge_count
+            payload["elided_indeterminate_count"] = self.elided_indeterminate_count
         return payload
 
 

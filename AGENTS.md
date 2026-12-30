@@ -497,12 +497,12 @@ meaning from its name.
 | `config unset <key> [<key>...]` | removes settings with the same in-place edit and the same handshake |
 | `procedure [--block] [--check <file>... [--against-latest]]` | the agent procedure above, its digest, the block to paste, and a stale check on pasted copies, optionally against the latest release |
 | `feedback [--command <subcommand>]` | what a bug report needs and prefilled issue links; nothing is sent |
-| `explore inventory [--rank] [--limit N] [--all] [--include-elementary]` | ranked object summary (counts, sizes; no rows) |
+| `explore inventory [--rank] [--limit N] [--all] [--include-elementary]` | ranked object summary (counts, sizes; no rows), and each table recognized as a raw log |
 | `explore profile <objects> [--columns all] [--target dev]` | column profiles, PII flags, ranked candidate keys, grain, key evidence, data-quality findings |
 | `explore relationships [--verify] [--use-project] [--use-hosted-semantic-layer] [--include-elementary]` | inferred and declared joins with confidences; `--verify` measures each with an overlap probe |
 | `explore map [--detail] [--verify] [--use-project] [--include-elementary]` | writes the `.dex/` map and returns it: top-ranked objects, their grain, keys, notable columns and join edges, budgeted |
 | `explore diagram [--full] [--include-elementary]` | the `.dex/` map as a Mermaid `erDiagram`; free, reads the cache only |
-| `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>\|--for-plan-file <f>] [--full]` | the project graph from the dbt manifest on disk, with a plan's edited and reached nodes and their evidence; free |
+| `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>\|--for-plan-file <f>] [--columns] [--column <model>.<column>] [--full]` | the project graph from the dbt manifest on disk, with a plan's edited and reached nodes and their evidence; `--columns` adds the columns each edge carries, `--column` follows one; free |
 | `explore query "<SELECT ...>" [more...] [--target dev]` | runs agent-authored SELECTs through the query firewall: columnar, capped, PII-gated results |
 | `explore shape <relation> --column <column> [--depth N] [--max-paths N] [--map-keys N] [--target dev]` | the structure of a text or JSON column that holds JSON: every path, its types and how many rows hold it, never a value or a map's key |
 | `explore cluster <object> [--features a,b] [-k N]` | k-means over a bounded sample of numeric columns: sizes, centroids, silhouette, never rows |

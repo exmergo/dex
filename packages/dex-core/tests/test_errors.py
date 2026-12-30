@@ -95,6 +95,9 @@ INTERNAL_REFUSALS = {
     # Caught before a caller sees it: `dex procedure --against-latest` reports a
     # lookup that failed as `unchecked`, with its `reason_code` (#1631).
     "LookupFailedError",
+    # Caught before a caller sees it: `explore lineage --columns` lists a column it
+    # cannot trace under `indeterminate`, with the code as its `reason_code` (#1768).
+    "UntracedError",
     # Caught before a caller sees them: `maintain verify` reports a metric limit it
     # cannot evaluate as `unchecked`, with `period_unsupported` or `time_required`
     # as its `reason_code` (#2055).

@@ -162,6 +162,13 @@ column named `window`, which DuckDB reserves and dbt must quote).
   read the newest version of each record, and never join to the log as it is. On a
   billed connector with everything cached, the load is `not_confirmed` and its price is
   under `data.offer`.
+- A raw log nothing declares can still carry `raw_log`, with `status: recognized`, here,
+  on `map` and on `inventory`, with no flag: Dex knows one layout by its column names
+  and reads the key, order, delete rule and latest complete load from the ledger beside
+  it. `contract: unknown` comes with a `reason_code`. `not_confirmed` means the read is
+  under `data.offer`; `ledger_not_found` often means the ledger is outside the source
+  allowlist. In a dbt project, `transform plan --scaffold <table>` writes the
+  declaration and the staging model from it.
 - `--target dev` also reads the dev namespace for this one command, as
   `maintain verify --target dev` does. Use it when a model's only build is the
   dev one and the source allowlist does not reach the namespace dbt writes into:
@@ -287,7 +294,7 @@ write drops them), so a lone package table profiled by hand into it is drawn by
 `--full` until `explore map` writes the rest. `data.excluded` names them as on
 `map`, and a note says so. Pass `--include-elementary` to draw them.
 
-## `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>|--for-plan-file <f>] [--full]`
+## `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>|--for-plan-file <f>] [--columns] [--column <model>.<column>] [--full]`
 
 Returns the project graph from the dbt manifest on disk: `data.nodes` (sources,
 models, seeds, snapshots, semantic models, metrics) and `data.edges`, each typed
@@ -359,6 +366,39 @@ each feeds instead. Where a selector matches several nodes, its side is the
 lineage of all of them; one that matches none is refused by name. It takes no
 `--select`, `--upstream` or `--downstream`. Without `--feeds`, sharing every node
 says the two read the same relations, never that they compute the same number.
+
+`--column <model>.<column>` follows one column: up to its sources, or with
+`--downstream` down to every model that reads it. Name a source as
+`<source>.<table>.<column>` and a version as `<name>.v<N>.<column>`. `--columns`
+adds the same detail to every edge drawn. Columns are read from the SQL dbt
+compiled into the manifest, and each `ref` and `source` edge carries:
+
+| Field | The parent's columns that |
+|---|---|
+| `columns` | feed an output's value, one `{from, to}` each |
+| `row_columns` | decide the rows: filters, joins, grouping, ordering, whole-row comparison (`DISTINCT`, `UNION`), unnested arrays |
+| `other_columns` | the SQL names with no use found, such as one a CTE selects and nothing reads |
+
+Dropping a column can break a model that has it in any of the three. All three are
+`null` where the child's SQL could not be read.
+
+Read `data.completeness` first. `incomplete` means `data.indeterminate` lists
+columns or models Dex could not trace, each with a `reason_code`. Report them
+beside the answer: such a model may read the column. Never answer "nothing reads
+it" while one is listed. What settles the common ones:
+
+| `reason_code` | What to do |
+|---|---|
+| `not_compiled` | the manifest has no compiled SQL for the model, as after `dbt parse` or a `--select` build that left it out: ask for `dbt compile` (dbt connects for it) |
+| `star_columns_unknown`, `ambiguous_column`, `whole_row` | `explore profile` the source it reads, then run lineage again |
+| `recursive_cte`, `pivot`, `table_function`, others | read the model's SQL and say what you found |
+
+`completeness` says what was traced, not what was shown: with a non-zero
+`elided_*` count, pass `--full` before calling a list of readers whole.
+
+A column is followed through dbt models only, and downstream it stops at a model
+that only filters or joins on it. For what a change can reach, take each reader and
+run `--select <model> --downstream`, which includes semantic models and metrics.
 
 `--for-plan <id>` marks each node `edited`, `reached` or `outside`. Each edited
 and reached node lists one `evidence` entry per check that applies to it:

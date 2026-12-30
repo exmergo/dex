@@ -303,8 +303,13 @@ def init_project(
         made = orchestration_mod.write(Path(repo_root), orchestration)
         try:
             init_mod.write_scaffold(repo_root, scaffold)
-        except BaseException:
-            orchestration_mod.rollback(*made)
+        except BaseException as exc:
+            # The orchestration project is taken back too, holding off a
+            # second interrupt until that finishes (#1823).
+            from .interrupts import note_second_interrupt
+
+            if orchestration_mod.rollback(*made):
+                note_second_interrupt(exc)
             raise
         result = scaffold.result
 
