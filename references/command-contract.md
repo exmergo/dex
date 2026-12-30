@@ -751,6 +751,8 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      no_watermark_test) (#1739). A test inherits vars it does not
                                      override from the root project's own block and global vars
                                      in dbt_project.yml, not from a dependency's block (#1909).
+                                     A model whose partitions the plan adds, changes or removes in
+                                     YAML alone is listed too (#1903).
                                      obligations.comparison (--for-plan only) holds each required
                                      rewrite to its recorded compare verdict: equivalent or
                                      as_expected satisfied, different or unexpected contradicted,
