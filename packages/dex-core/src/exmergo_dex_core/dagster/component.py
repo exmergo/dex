@@ -656,9 +656,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
 
         iterator = super()._get_dbt_event_iterator(context, dbt)
         invocation = getattr(iterator, "_dbt_cli_invocation", None)
-        dbt_started(
-            context, getattr(self, "_pool", None), getattr(invocation, "process", None)
-        )
+        dbt_started(context, getattr(invocation, "process", None))
         return iterator
 
     def get_cli_args(self, context: dg.AssetExecutionContext) -> list[str]:

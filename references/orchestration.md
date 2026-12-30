@@ -1502,7 +1502,9 @@ the hold depends on the instance:
   checks sit on two dbt ops) could start together. The step claims a slot of
   the pool itself and waits, in its own process, until it has one. That also
   holds a run started outside the queue (an `execute_in_process`, a `dagster
-  asset materialize` against an instance with no queued run coordinator).
+  asset materialize` against an instance with no queued run coordinator). The
+  claim is one conditional write in the instance's database, so of two steps
+  claiming at the same moment, in any two processes, one has the slot.
 - **An instance whose storage keeps no pool limits** (an ephemeral instance,
   which lives in one process, as Dex's own dev build uses): the runs that could
   overlap are that process's own, and a process-wide hold of the pool's size
@@ -1510,9 +1512,27 @@ the hold depends on the instance:
 
 In the last two a step that is over keeps no hold: one whose process was killed,
 or that Dagster failed before dbt's output was read to its end, gives its slot
-to the next step waiting, in one process once its dbt has exited. A `transform
-build` through Dagster waiting for the pool stops at its own timeout, reports
-the run timed out and starts no dbt.
+to the next step waiting. Under op granularity Dagster frees the slot itself.
+
+A failed step's dbt can run on after its slot is free. So with a slot in hand, a
+step still waits, before it starts dbt, until the dbt such a step left has
+exited (its relation check's as well as its build's). On an instance that lasts,
+each running dbt is recorded under `dex_pools/` in the instance's local storage
+folder, by its process id, which sets the limits of that wait: it sees a dbt on
+the same host (and in the same container) whose step used the same instance
+folder, not one left on another host. With no shared folder or process ids
+(a run launcher that gives each run a container of its own), only the slot holds
+runs apart, so stopping the failed run's container is what ends its dbt.
+
+One case is Dagster's own. Under op granularity two runs that claim the last
+slot at the same moment can both be told they have it, though the instance
+records one. The component reads that record as the step starts, refuses the run
+it does not name (`this run holds no slot of the pool`) and starts no dbt for
+it: run it again. A claim lost only after that reading is not refused; on one
+host the recorded dbt still holds the other run back once it has started.
+
+A `transform build` through Dagster waiting for the pool stops at its own
+timeout, reports the run timed out and starts no dbt.
 
 With no limit required (a warehouse connector with no
 `orchestration.pool.limit`) the assets still join the pool, so an operator can

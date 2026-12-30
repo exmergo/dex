@@ -725,8 +725,9 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "orchestration-demo-chain-clean": (f"{_O}test_demo_chain_clean.py",),  # 141s
     "orchestration-demo-chain-breaks": (f"{_O}test_demo_chain_breaks.py",),  # 205s
     # The concurrency pool under Dagster (#1753): the pool derived at load, the
-    # guard, a partitioned run and Dex's own build here; the runs launched at
-    # the same moment, and the two steps of one run, in -b.
+    # guard, the slot and the dbt a failed step left, a partitioned run and
+    # Dex's own build here; the runs launched at the same moment, and the two
+    # steps of one run, in -b.
     "orchestration-pools": (_POOLS,),
     "orchestration-pools-b": _cut(
         _POOLS,

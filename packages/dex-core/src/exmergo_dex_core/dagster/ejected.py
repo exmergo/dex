@@ -871,7 +871,7 @@ def run_dbt(
     args = ["build", *materialization_args(context, where), *refresh_args(context)]
     with pool_held(context, pool), job_environment(context.run_id):
         invocation = dbt.cli(with_window(args, window_vars(context)), context=context)
-        dbt_started(context, pool, invocation.process)
+        dbt_started(context, invocation.process)
         yield from invocation.stream()
 
 
@@ -1459,6 +1459,8 @@ def check_first_build(
             ],
             raise_on_error=False,
         )
+        # Told to the step's hold (#1753), as the build's own dbt is.
+        dbt_started(context, getattr(invocation, "process", None))
         messages = [
             ((getattr(event, "raw_event", None) or {}).get("info") or {}).get("msg")
             for event in invocation.stream_raw_events()

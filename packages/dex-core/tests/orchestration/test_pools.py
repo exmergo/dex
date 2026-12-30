@@ -13,10 +13,11 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ import yaml
 
 from exmergo_dex_core.config import DexConfig
 from exmergo_dex_core.demo.project import PROJECT_NAME
+from exmergo_dex_core.orchestration_pool import PoolPolicy, dbt_started, pool_held
 
 from .fixture import (
     GRAPH,
@@ -378,18 +380,23 @@ def test_two_steps_of_one_run_never_overlap_under_run_granularity(
         for name in ("first", "second")
     ]
     assert _apart(intervals), intervals
+    # The two did contend: one found the pool taken.
+    assert len(list(folder.glob("*.waiting"))) == 1
 
 
 def test_a_step_killed_in_its_hold_does_not_keep_the_pool(tmp_path, monkeypatch):
     """Its process gone, nothing freed the slot it claimed: the other step of
-    the run, already waiting, reads that the step failed and takes it."""
+    the run, already waiting, reads that the step failed and takes it, once the
+    dbt the killed step left behind has ended."""
 
     success, folder = _two_steps(
         tmp_path, monkeypatch, DEX_TEST_POOL_DIES="first", DEX_TEST_POOL_WAITS="second"
     )
     assert not success
     assert not (folder / "first").exists()
-    assert (folder / "second").exists()
+    start, _ = map(float, (folder / "second").read_text(encoding="utf-8").split())
+    left_until = float((folder / "first.dbt").read_text(encoding="utf-8"))
+    assert start >= left_until
 
 
 def test_runs_no_queue_admitted_never_overlap_under_run_granularity(
@@ -413,6 +420,227 @@ def test_runs_no_queue_admitted_never_overlap_under_run_granularity(
     assert first.success and second.success
     assert len(intervals) == 2
     assert _apart(intervals), intervals
+
+
+# --- the slot itself, at the moments that lost it -----------------------------------
+
+POOL = PoolPolicy("dex/duckdb", 1, "connector", "connector")
+
+
+def _step_context(instance, run_id: str, key: str = "dbt", attempt: int = 0):
+    """What :func:`pool_held` asks of a step's context."""
+
+    return SimpleNamespace(
+        run_id=run_id,
+        retry_number=attempt,
+        instance=instance,
+        log=SimpleNamespace(info=lambda message: None),
+        get_step_execution_context=lambda: SimpleNamespace(
+            step=SimpleNamespace(key=key)
+        ),
+    )
+
+
+def _started_run(instance) -> str:
+    """A run on the instance, going on."""
+
+    import dagster as dg
+
+    from .pool_steps import two_steps
+
+    run = instance.create_run_for_job(two_steps, status=dg.DagsterRunStatus.STARTED)
+    return run.run_id
+
+
+def _after(seconds: float) -> threading.Event:
+    passed = threading.Event()
+    timer = threading.Timer(seconds, passed.set)
+    timer.daemon = True
+    timer.start()
+    return passed
+
+
+def _refused(context) -> bool:
+    from exmergo_dex_core.orchestration_templates import DexPoolError
+
+    try:
+        with pool_held(context, POOL, expired=_after(1.2)):
+            return False
+    except DexPoolError as refusal:
+        assert refusal.code == "pool_wait_timed_out"
+        return True
+
+
+@contextmanager
+def _statements_meet(*starts: str) -> Iterator[None]:
+    """Two threads' statements beginning so reach the database together: each
+    waits, a moment at most, for the other's."""
+
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    barriers = {start: threading.Barrier(2) for start in starts}
+
+    def meet(connection, cursor, statement, *_rest) -> None:
+        for start, barrier in barriers.items():
+            if statement.startswith(start):
+                with suppress(threading.BrokenBarrierError):
+                    barrier.wait(2)
+
+    event.listen(Engine, "before_cursor_execute", meet)
+    try:
+        yield
+    finally:
+        event.remove(Engine, "before_cursor_execute", meet)
+
+
+@pytest.mark.parametrize("left", [False, True], ids=["free", "left_by_a_dead_step"])
+def test_two_steps_claiming_one_slot_at_once_do_not_both_get_it(tmp_path, left):
+    """Both read the slot free before either writes: Dagster's own claim told
+    both they had it, on the first run of a fresh instance as on any other. So
+    too where both free the slot a dead step left and then claim it."""
+
+    home = _by_run(tmp_path / "home")
+    inside: list[str] = []
+    overlapped: list[list[str]] = []
+    guard = threading.Lock()
+    with persistent_instance(home, pools={}) as instance:
+        runs = [_started_run(instance) for _ in range(2)]
+        if left:
+            storage = instance.event_log_storage
+            storage.initialize_concurrency_limit_to_default(POOL.name)
+            assert storage.claim_concurrency_slot(POOL.name, "gone", "dbt").is_claimed
+    waiting = iter(runs)
+
+    def step() -> None:
+        with guard:
+            run_id = next(waiting)
+        # An instance of its own, as another process has.
+        with (
+            persistent_instance(home, pools={}) as own,
+            pool_held(_step_context(own, run_id), POOL, expired=_after(60)),
+        ):
+            with guard:
+                inside.append(run_id)
+                overlapped.append(list(inside))
+            time.sleep(1)
+            with guard:
+                inside.remove(run_id)
+
+    with _statements_meet(
+        "INSERT INTO pending_steps", "UPDATE concurrency_slots SET run_id"
+    ):
+        _concurrently(step)
+    assert sorted(map(len, overlapped)) == [1, 1], overlapped
+
+
+def test_a_slot_past_the_limit_is_never_taken(tmp_path):
+    with persistent_instance(_by_run(tmp_path / "home"), pools={}) as instance:
+        import sqlalchemy
+
+        storage = instance.event_log_storage
+        storage.initialize_concurrency_limit_to_default(POOL.name)
+        with storage.index_connection() as connection:
+            connection.execute(
+                sqlalchemy.text(
+                    "INSERT INTO concurrency_slots (concurrency_key, deleted) "
+                    "VALUES (:pool, false)"
+                ),
+                {"pool": POOL.name},
+            )
+        assert storage.get_concurrency_info(POOL.name).slot_count == 2
+        first, second = (_started_run(instance) for _ in range(2))
+        with pool_held(_step_context(instance, first), POOL):
+            assert _refused(_step_context(instance, second))
+        assert not _refused(_step_context(instance, second))
+
+
+def test_the_default_slots_another_step_made_first_are_taken(tmp_path, monkeypatch):
+    """On Postgres the later of two steps making the default's slots at once is
+    refused by the database, and the slots are there. The pair: refused with no
+    slot made, it is raised."""
+
+    with persistent_instance(_by_run(tmp_path / "home"), pools={}) as instance:
+        storage = instance.event_log_storage
+        makes = storage.initialize_concurrency_limit_to_default
+
+        def refused(pool: str) -> bool:
+            raise RuntimeError("current transaction is aborted")
+
+        def late(pool: str) -> bool:
+            makes(pool)
+            return refused(pool)
+
+        context = _step_context(instance, _started_run(instance))
+        monkeypatch.setattr(storage, "initialize_concurrency_limit_to_default", refused)
+        with pytest.raises(RuntimeError, match="aborted"), pool_held(context, POOL):
+            pass
+        monkeypatch.setattr(storage, "initialize_concurrency_limit_to_default", late)
+        assert not _refused(context)
+
+
+def test_a_retry_keeps_the_slot_its_failed_attempt_left(tmp_path):
+    """The failed attempt's generator closes only later, and frees nothing."""
+
+    with persistent_instance(_by_run(tmp_path / "home"), pools={}) as instance:
+        run, other = (_started_run(instance) for _ in range(2))
+        failed = pool_held(_step_context(instance, run), POOL)
+        failed.__enter__()
+        with pool_held(_step_context(instance, run, attempt=1), POOL):
+            failed.__exit__(None, None, None)
+            assert _refused(_step_context(instance, other))
+        assert not _refused(_step_context(instance, other))
+
+
+# --- the dbt of a step that is over ---------------------------------------------------
+
+#: More output than a pipe holds, then a moment more: with nothing reading it,
+#: it never ends.
+_DBT = (
+    "import sys, time; sys.stdout.write('x' * 1_000_000); sys.stdout.flush(); "
+    "time.sleep(1.5)"
+)
+
+
+@pytest.mark.parametrize("granularity", ["op", "run"])
+def test_the_dbt_a_failed_step_left_does_not_overlap_the_next_steps(
+    tmp_path, granularity
+):
+    """Dagster frees a failed step's slot under op granularity itself, its dbt
+    running or not. The next step has the slot, and waits for that dbt."""
+
+    if granularity == "op":
+        kept = persistent_instance(tmp_path / "home")
+    else:
+        kept = persistent_instance(_by_run(tmp_path / "home"), pools={})
+    with kept as instance:
+        storage = instance.event_log_storage
+        failed, following = (_started_run(instance) for _ in range(2))
+
+        def slot(run_id: str) -> None:
+            if granularity == "op":
+                claim = storage.claim_concurrency_slot(POOL.name, run_id, "dbt")
+                assert claim.is_claimed
+
+        slot(failed)
+        context = _step_context(instance, failed)
+        suspended = pool_held(context, POOL)
+        suspended.__enter__()
+        with subprocess.Popen(  # noqa: S603
+            [sys.executable, "-c", _DBT], stdout=subprocess.PIPE
+        ) as dbt:
+            dbt_started(context, dbt)
+            instance.report_run_failed(instance.get_run_by_id(failed))
+            storage.free_concurrency_slot_for_step(failed, "dbt")
+            slot(following)
+            # The pair: while it runs, the wait ends at the build's timeout.
+            next_step = _step_context(instance, following)
+            assert _refused(next_step)
+            assert dbt.poll() is None
+            slot(following)
+            with pool_held(next_step, POOL, expired=_after(60)):
+                assert dbt.poll() is not None
+        suspended.__exit__(None, None, None)
 
 
 # --- Dex's own build ------------------------------------------------------------------

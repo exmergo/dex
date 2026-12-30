@@ -12,7 +12,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
+import threading
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -34,6 +38,7 @@ from exmergo_dex_core.dagster.ejected import (  # noqa: E402
     relations_macro_defined,
 )
 from exmergo_dex_core.errors import DexError  # noqa: E402
+from exmergo_dex_core.orchestration_pool import PoolPolicy, pool_held  # noqa: E402
 from exmergo_dex_core.orchestration_schedule import RELATIONS_MACRO  # noqa: E402
 
 MODEL = "model.shop.fct_events"
@@ -668,3 +673,46 @@ def test_a_model_absent_from_the_job_environments_schema_is_refused(
     # Restored after the refusal too: what the process held stands again.
     assert os.environ["ORCHESTRATOR"] == "local"
     assert os.environ["JOB_RUN_ID"] == "an-outer-run"
+
+
+# --- the read's dbt under the pool's hold (#1753) -----------------------------------
+
+
+def test_a_read_dbt_outlives_keeps_the_pool_until_that_dbt_exits() -> None:
+    """An interrupt reaches the read and dbt does not stop in the time it is
+    given: the run is over, and the pool's next step waits for that dbt."""
+
+    pool = PoolPolicy("test/relation-read", 1, "config", "connector")
+    expired = threading.Event()
+
+    def step(run_id: str) -> _Context:
+        context = _context(("2026-03-05", "2026-03-05"))
+        context.run_id = run_id
+        context.retry_number = 0  # type: ignore[attr-defined]
+        context.instance = SimpleNamespace(  # type: ignore[attr-defined]
+            event_log_storage=SimpleNamespace(supports_global_concurrency_limits=False)
+        )
+        context.get_step_execution_context = lambda: SimpleNamespace(  # type: ignore[attr-defined]
+            step=SimpleNamespace(key="dbt")
+        )
+        return context
+
+    with subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(3)"]
+    ) as process:
+
+        def events():
+            raise subprocess.TimeoutExpired("dbt", 25)
+
+        invocation = _StreamingInvocation(events)
+        invocation.process = process  # type: ignore[attr-defined]
+        dbt = SimpleNamespace(cli=lambda args, raise_on_error: invocation)
+        interrupted = step("interrupted")
+        with pytest.raises(subprocess.TimeoutExpired), pool_held(interrupted, pool):
+            _check(interrupted, dbt)
+        assert process.poll() is None
+        timer = threading.Timer(60, expired.set)
+        timer.daemon = True
+        timer.start()
+        with pool_held(step("next"), pool, expired=expired):
+            assert process.poll() is not None

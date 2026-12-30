@@ -6,6 +6,7 @@ under real Dagster and dbt is ``tests/orchestration/test_pools.py``.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ import pytest
 from exmergo_dex_core import orchestration_pool
 from exmergo_dex_core.config import OrchestrationPool
 from exmergo_dex_core.orchestration_pool import PoolPolicy, dbt_started, pool_held
+from exmergo_dex_core.orchestration_pool_processes import RecordedDbt
 from exmergo_dex_core.orchestration_templates import DexPoolError, decode_refusal
 
 
@@ -76,7 +78,7 @@ def _abandoned(context, pool: PoolPolicy, process=None):
 
     def step():
         with pool_held(context, pool):
-            dbt_started(context, pool, process)
+            dbt_started(context, process)
             yield
 
     generator = step()
@@ -152,6 +154,56 @@ def test_the_slot_of_a_failed_step_waits_for_its_dbt_to_exit(pool):
         left.close()
 
 
+# --- the dbt recorded for an instance that lasts --------------------------------------
+
+
+def _sleeping() -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+
+
+def _until_none_runs(recorded: RecordedDbt) -> bool:
+    deadline = time.monotonic() + 30
+    while recorded.running():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def test_a_recorded_dbt_is_read_as_running_until_it_exits(tmp_path):
+    recorded = RecordedDbt(str(tmp_path), "dex/duckdb")
+    with _sleeping() as process:
+        try:
+            recorded.add("run", "step", process, lambda: False)
+            assert len(recorded.running()) == 1
+            # Another pool's steps do not wait for it.
+            assert RecordedDbt(str(tmp_path), "dex/other").running() == []
+        finally:
+            process.kill()
+        assert _until_none_runs(recorded)
+    # Nothing is left behind.
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == []
+
+
+def test_a_record_names_one_process_of_one_host(tmp_path):
+    """One whose process id the system has given to another since is removed;
+    one of another host, whose processes cannot be read, holds nothing up."""
+
+    recorded = RecordedDbt(str(tmp_path), "dex/duckdb")
+    with _sleeping() as process:
+        try:
+            recorded.add("run", "step", process, lambda: False)
+            (record,) = recorded.running()
+            held = json.loads(record.read_text(encoding="utf-8"))
+            for changed, kept in (({"started": "then"}, False), ({"host": "b"}, True)):
+                other = record.with_name("other.json")
+                other.write_text(json.dumps({**held, **changed}), encoding="utf-8")
+                assert recorded.running() == [record]
+                assert other.exists() is kept
+        finally:
+            process.kill()
+
+
 # --- a wait ends at the build's timeout -----------------------------------------------
 
 
@@ -193,7 +245,7 @@ def test_a_step_inside_its_own_hold_does_not_wait_for_itself(pool):
 def test_no_limit_holds_nothing():
     pool = PoolPolicy("test/none", None, "connector", None)
     with pool_held(None, pool), pool_held(None, pool), pool_held(None, None):
-        dbt_started(None, pool, object())
+        dbt_started(None, object())
 
 
 def test_one_pool_name_with_two_limits_in_one_process_is_refused(pool):

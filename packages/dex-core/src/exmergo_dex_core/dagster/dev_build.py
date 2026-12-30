@@ -768,7 +768,7 @@ def execute_dev_build(
         )
     trace.invoked += 1
     trace.processes.append(invocation.process)
-    dbt_started(context, getattr(component, "_pool", None), invocation.process)
+    dbt_started(context, invocation.process)
     if trace.expired.is_set():
         # The cap passed while Dagster was starting dbt: it does not run.
         _kill(invocation.process)

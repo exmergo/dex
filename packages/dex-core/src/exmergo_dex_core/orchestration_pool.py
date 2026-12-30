@@ -15,7 +15,7 @@ last. What makes it depends on the instance:
   before it started. The hold is that claim, and is checked.
 - *Run granularity*: Dagster admits whole runs, and claims nothing for a step,
   so two steps of one admitted run may start together. The step claims a slot
-  itself, from the same table, and frees it.
+  itself, from the same table, and frees it (:func:`_claim`).
 - *An instance that keeps no pool limits* (an ephemeral one, which lives in one
   process): the runs that could overlap are this process's, and the process
   keeps the holds (:class:`_ProcessPool`).
@@ -24,22 +24,27 @@ last. What makes it depends on the instance:
 iterates, and a step that fails on what the generator yielded leaves it
 suspended, its ``finally`` unrun, for as long as anything references it. So a
 hold is not released by the generator alone: one waiting for a slot reads
-whether each holder's step is over, and takes the slot of one that is. In one
-process the holder's dbt must have exited too, since dbt runs on after Dagster
-fails the step.
+whether each holder's step is over, and takes the slot of one that is.
+
+**Nor does a dbt run beside the next step's.** dbt runs on after Dagster fails
+the step that started it, whose slot Dagster may free at once. So each dbt is
+told to the hold (:func:`dbt_started`), and a step with a slot still waits for
+the dbt of steps that are over: in one process by its handle, on an instance
+that lasts by a record in the instance's folder, which reaches this host's
+processes and no other's (:mod:`.orchestration_pool_processes`).
 """
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .orchestration_pool_processes import RecordedDbt, drain
 from .orchestration_templates import DexPoolError
 
 if TYPE_CHECKING:
@@ -131,10 +136,19 @@ class _Step:
         )
 
 
+#: What a hold does with each dbt its step starts.
+_Tell = Callable[[subprocess.Popen], None]
+
 #: The steps whose dbt runs under a hold in this process, so a hold taken
-#: around a step's preflight covers the build inside it.
-_HELD: set[_Step] = set()
+#: around a step's preflight covers the build inside it, and where each hold is
+#: told of the dbt started under it.
+_HELD: dict[_Step, _Tell] = {}
 _HELD_GUARD = threading.Lock()
+
+#: The latest attempt of each step (its run and key) that claimed a slot in
+#: this process. A retry keeps the slot its failed attempt left, so that
+#: attempt, its generator closed at last, does not free it.
+_CLAIMING: dict[tuple[str, str], int] = {}
 
 
 @contextmanager
@@ -165,14 +179,14 @@ def pool_held(
     if nested:
         yield
         return
-    with _limit_held(context, pool, pool.limit, step, expired):
+    with _limit_held(context, pool, pool.limit, step, expired) as tell:
         with _HELD_GUARD:
-            _HELD.add(step)
+            _HELD[step] = tell
         try:
             yield
         finally:
             with _HELD_GUARD:
-                _HELD.discard(step)
+                _HELD.pop(step, None)
 
 
 @contextmanager
@@ -182,11 +196,11 @@ def _limit_held(
     limit: int,
     step: _Step,
     expired: threading.Event | None,
-) -> Iterator[None]:
+) -> Iterator[_Tell]:
     storage = step.instance.event_log_storage
     if not storage.supports_global_concurrency_limits:
-        with _process_pool(pool.name, limit).held(context, step, expired):
-            yield
+        with _process_pool(pool.name, limit).held(context, step, expired) as tell:
+            yield tell
         return
     info = storage.get_concurrency_info(pool.name)
     if info.limit is None or info.limit > limit:
@@ -207,15 +221,48 @@ def _limit_held(
         step.instance.get_concurrency_config().pool_config, "pool_granularity", None
     )
     if getattr(granularity, "value", granularity) == "run":
-        with _slot_claimed(context, pool, step, expired):
-            yield
+        with _slot_claimed(context, pool, info, step, expired):
+            yield _left_dbt_exited(context, pool, limit, step, expired)
         return
     if not any(
         (slot.run_id, slot.step_key) == (step.run_id, step.key)
         for slot in info.claimed_slots
     ):
         raise DexPoolError("pool_slot_not_held", pool=pool.name)
-    yield
+    yield _left_dbt_exited(context, pool, limit, step, expired)
+
+
+def _left_dbt_exited(
+    context: Any,
+    pool: PoolPolicy,
+    limit: int,
+    step: _Step,
+    expired: threading.Event | None,
+) -> _Tell:
+    """Wait, the step's slot in hand, until fewer than ``limit`` of the pool's
+    dbt processes run on this host: every other holder may have one, so one
+    more is that of a step that is over. Then what records this step's own."""
+
+    recorded = RecordedDbt(step.instance.storage_directory(), pool.name)
+    waited = False
+    while len(running := recorded.running()) >= limit:
+        _stop_if_expired(pool.name, expired)
+        recorded.ask(running, step.run_id, step.key)
+        if not waited:
+            waited = True
+            _log_wait(context, pool.name)
+        (expired or threading.Event()).wait(_POLL_SECONDS)
+    _stop_if_expired(pool.name, expired)
+
+    def tell(process: subprocess.Popen) -> None:
+        recorded.add(
+            step.run_id,
+            step.key,
+            process,
+            lambda: _step_over(step.instance, step.run_id, step.key),
+        )
+
+    return tell
 
 
 def _stop_if_expired(pool: str, expired: threading.Event | None) -> None:
@@ -253,23 +300,28 @@ def _step_over(step_instance: Any, run_id: str, key: str) -> bool:
 
 @contextmanager
 def _slot_claimed(
-    context: Any, pool: PoolPolicy, step: _Step, expired: threading.Event | None
+    context: Any,
+    pool: PoolPolicy,
+    info: Any,
+    step: _Step,
+    expired: threading.Event | None,
 ) -> Iterator[None]:
-    """One of the pool's slots on the instance, claimed for the step as Dagster
-    claims one under op granularity: it holds apart the steps of one run, in
-    whatever process each runs, and those of a run no queue admitted."""
+    """One of the pool's slots on the instance, claimed for the step in the
+    table Dagster claims one from under op granularity: it holds apart the
+    steps of one run, in whatever process each runs, and those of a run no
+    queue admitted."""
 
     storage = step.instance.event_log_storage
-    if storage.get_concurrency_info(pool.name).using_default_limit:
-        # `pools: default_limit` alone: the slots exist only once a claim
-        # makes them, as Dagster's own does.
-        storage.initialize_concurrency_limit_to_default(pool.name)
+    if info.using_default_limit and info.slot_count < info.limit:
+        _make_default_slots(storage, pool.name)
+    mine = (step.run_id, step.key)
+    with _HELD_GUARD:
+        _CLAIMING[mine] = step.attempt
     waited = False
     try:
         while True:
             _stop_if_expired(pool.name, expired)
-            claim = storage.claim_concurrency_slot(pool.name, step.run_id, step.key)
-            if claim.is_claimed:
+            if _claim(storage, pool.name, info.limit, step):
                 break
             if not waited:
                 waited = True
@@ -282,23 +334,111 @@ def _slot_claimed(
         _stop_if_expired(pool.name, expired)
         yield
     finally:
-        storage.free_concurrency_slot_for_step(step.run_id, step.key)
+        with _HELD_GUARD:
+            latest = _CLAIMING.get(mine) == step.attempt
+            if latest:
+                del _CLAIMING[mine]
+        if latest:
+            _free(storage, pool.name, *mine)
+
+
+def _make_default_slots(storage: Any, pool: str) -> None:
+    """The slots of a pool held by `pools: default_limit` alone, which exist
+    only once a first claim makes them, as Dagster's own does."""
+
+    try:
+        storage.initialize_concurrency_limit_to_default(pool)
+    except Exception:
+        # Postgres refuses it once another step made them, and the later of
+        # two that make them at once waits for the first: they are there.
+        if not storage.get_concurrency_info(pool).slot_count:
+            raise
+
+
+def _claim(storage: Any, pool: str, limit: int, step: _Step) -> bool:
+    """Take a free slot, if there is one, or keep the one an attempt of the
+    same step before this one left.
+
+    Not through Dagster's ``claim_concurrency_slot``: it reads a free slot and
+    then writes the step into it whatever became of the slot in between, with
+    no lock on SQLite and one that ends with the read on Postgres, so two steps
+    claiming at the same moment were both told they had the one slot. Here the
+    write itself asks that the slot is still free, and the database lets one of
+    them have it. Slots past ``limit`` are left alone.
+    """
+
+    if not hasattr(storage, "index_connection"):
+        # No database of its own: a service answers the claim.
+        claim = storage.claim_concurrency_slot(pool, step.run_id, step.key)
+        return bool(claim.is_claimed)
+
+    import sqlalchemy
+
+    with storage.index_connection() as connection:
+        slots = connection.execute(
+            sqlalchemy.text(
+                "SELECT id, run_id, step_key, deleted FROM concurrency_slots "
+                "WHERE concurrency_key = :pool ORDER BY id"
+            ),
+            {"pool": pool},
+        ).fetchall()
+    # A slot deleted while a step held it is that step's until it ends.
+    holders = [(run, key) for _, run, key, _ in slots if key is not None]
+    if (step.run_id, step.key) in holders:
+        return True
+    if len(holders) >= limit:
+        return False
+    live = [(id_, key) for id_, _, key, deleted in slots if not deleted][:limit]
+    for id_ in (id_ for id_, key in live if key is None):
+        with storage.index_connection() as connection:
+            taken = connection.execute(
+                sqlalchemy.text(
+                    "UPDATE concurrency_slots SET run_id = :run, step_key = :step "
+                    "WHERE id = :id AND step_key IS NULL AND deleted = false"
+                ),
+                {"run": step.run_id, "step": step.key, "id": id_},
+            ).rowcount
+        if taken:
+            return True
+    return False
+
+
+def _free(storage: Any, pool: str, run_id: str, step_key: str) -> None:
+    """Let go of the step's slot, if it still has it: in one write, since
+    Dagster's own reads the slot and then frees it whoever took it since."""
+
+    if not hasattr(storage, "index_connection"):
+        storage.free_concurrency_slot_for_step(run_id, step_key)
+        return
+
+    import sqlalchemy
+
+    held = {"pool": pool, "run": run_id, "step": step_key}
+    mine = "WHERE concurrency_key = :pool AND run_id = :run AND step_key = :step"
+    with storage.index_connection() as connection:
+        for statement in (
+            f"DELETE FROM concurrency_slots {mine} AND deleted = true",  # noqa: S608
+            f"UPDATE concurrency_slots SET run_id = NULL, step_key = NULL {mine}",  # noqa: S608
+        ):
+            connection.execute(sqlalchemy.text(statement), held)
 
 
 def _free_finished(storage: Any, pool: str, step: _Step) -> bool:
-    """Free each slot and each place in the queue a step that is over still
-    has (its process was killed, or its generator never closed). Whether there
-    was one."""
+    """Free each slot, and each place in a service's queue, that a step that is
+    over still has (its process was killed, or its generator never closed).
+    Whether there was one."""
 
     info = storage.get_concurrency_info(pool)
-    others = {
-        (entry.run_id, entry.step_key)
-        for entry in (*info.claimed_slots, *info.pending_steps)
-    } - {(step.run_id, step.key)}
+    entries = [*info.claimed_slots]
+    if not hasattr(storage, "index_connection"):
+        entries += info.pending_steps
+    others = {(entry.run_id, entry.step_key) for entry in entries} - {
+        (step.run_id, step.key)
+    }
     freed = False
     for run_id, key in sorted(others):
         if _step_over(step.instance, run_id, key):
-            storage.free_concurrency_slot_for_step(run_id, key)
+            _free(storage, pool, run_id, key)
             freed = True
     return freed
 
@@ -334,14 +474,8 @@ class _Hold:
             # Nothing reads its output any more, and dbt stops on a full pipe.
             self._drained = True
             for process in running:
-                threading.Thread(target=_drain, args=(process,), daemon=True).start()
+                threading.Thread(target=drain, args=(process,), daemon=True).start()
         return not running
-
-
-def _drain(process: subprocess.Popen) -> None:
-    with contextlib.suppress(OSError, ValueError):
-        while process.stdout is not None and process.stdout.read(65536):
-            pass
 
 
 class _ProcessPool:
@@ -356,7 +490,7 @@ class _ProcessPool:
     @contextmanager
     def held(
         self, context: Any, step: _Step, expired: threading.Event | None
-    ) -> Iterator[None]:
+    ) -> Iterator[_Tell]:
         hold = _Hold(step)
         waited = False
         while not self._take(hold, expired):
@@ -364,7 +498,7 @@ class _ProcessPool:
                 waited = True
                 _log_wait(context, self.name)
         try:
-            yield
+            yield hold.processes.append
         finally:
             with self._changed:
                 hold.released = True
@@ -385,12 +519,6 @@ class _ProcessPool:
             self._changed.wait(_POLL_SECONDS)
             return False
 
-    def started(self, step: _Step, process: subprocess.Popen) -> None:
-        with self._changed:
-            for hold in self._holds:
-                if hold.step == step:
-                    hold.processes.append(process)
-
 
 _PROCESS_POOLS: dict[str, _ProcessPool] = {}
 _PROCESS_POOLS_GUARD = threading.Lock()
@@ -410,12 +538,15 @@ def _process_pool(name: str, limit: int) -> _ProcessPool:
     return held
 
 
-def dbt_started(context: Any, pool: PoolPolicy | None, process: Any) -> None:
-    """Tell the step's hold of the dbt it started, so the slot is not taken
-    while that dbt still runs, whatever became of the step."""
+def dbt_started(context: Any, process: Any) -> None:
+    """Tell the step's hold of a dbt it started, so no other step's dbt starts
+    while that one runs, whatever became of the step. Every dbt a step starts
+    is told: its build, and a partitioned run's relation check. Nothing where
+    the step runs under no hold."""
 
-    if pool is None or pool.limit is None or process is None:
+    if process is None or not _HELD:
         return
-    held = _PROCESS_POOLS.get(pool.name)
-    if held is not None:
-        held.started(_Step.of(context), process)
+    with _HELD_GUARD:
+        tell = _HELD.get(_Step.of(context))
+    if tell is not None:
+        tell(process)
