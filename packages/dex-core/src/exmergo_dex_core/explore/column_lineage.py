@@ -42,6 +42,7 @@ import sqlglot
 from sqlglot import expressions as exp
 from sqlglot.dialects.dialect import Dialect
 
+from ..errors import DexError
 from ..sql_shape import SET_OPERATIONS
 
 #: Why a column, or a whole model, is not traced.
@@ -118,8 +119,8 @@ NOTHING: Reads = frozenset()
 SELF = ""
 
 
-class UntracedError(Exception):
-    """Internal: why a name cannot be placed. Never leaves this module."""
+class UntracedError(DexError):
+    """Internal: why a name cannot be placed. Lineage lists it, never raises it."""
 
     def __init__(self, code: str) -> None:
         super().__init__(code)
