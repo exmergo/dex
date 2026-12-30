@@ -57,9 +57,7 @@ def object_schedules(
 
     if entries and not defs.manifest_loaded:
         # A name alone says neither the schema nor whether a source and a model
-        # of one name are the same table, so nothing is matched by it. The
-        # semantic manifest does not settle it either: it names a relation by its
-        # alias, which may be the name of another model.
+        # of one name are the same table, so nothing is matched by it.
         return {}, [
             f"{path} was read, but no object carries schedule: which relation each "
             "model builds comes from the project's compiled manifest, and there is "
@@ -101,6 +99,8 @@ def _relation(entry: ScheduleEntry, defs: ProjectDefinitions) -> str | None:
     if entry.kind == "source":
         return defs.source_relations.get(entry.name)
     label = defs.version_defaults.get(entry.name, entry.name)
+    if label in defs.relation_aliases:
+        return None
     return defs.model_relations.get(label)
 
 
