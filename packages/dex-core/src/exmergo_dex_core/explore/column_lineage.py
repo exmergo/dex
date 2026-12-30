@@ -153,6 +153,8 @@ def moved(reads: Iterable[Read], step: Step) -> Reads:
     return frozenset(then(read, step) for read in reads)
 
 
+#: The reads of its own relation a model is followed through.
+_OWN_READS = 256
 #: The node id standing for the model's own relation (``{{ this }}``).
 SELF = ""
 
@@ -1931,17 +1933,25 @@ class Tracer:
             start = Read(SELF, key)
             seen: set[Read] = set()
             pending = [start]
+            direct: Reads = NOTHING
             while pending:
                 at = pending.pop()
                 if at in seen:
                     continue
                 seen.add(at)
+                if len(seen) > _OWN_READS:
+                    # It reads itself by more paths each time round, so only what it
+                    # reads of its parents directly is told.
+                    lost = Step((), json_paths.UNSUPPORTED, True)
+                    return direct | moved(columns_of(found), lost)
                 if at != start and not root.has(at.column):
                     raise UntracedError("self_reference")
                 onward = Step(*at[2:])
                 with _quiet():
                     reads = moved(root.reads(at.column), onward)
                 found |= {read for read in reads if read.node != SELF}
+                if at == start:
+                    direct = frozenset(found)
                 pending += [read for read in reads if read.node == SELF]
             return frozenset(found)
 
@@ -1976,15 +1986,18 @@ class Tracer:
         named_only = {r for r in out.other if r.node != SELF}
         columns = columns_of(used)
         out.other = {r for r in named_only if r.bare not in columns}
-        out.other_paths = {r for r in named_only if r.path and not _covered(r, used)}
+        out.other_paths = {r for r in named_only if not _covered(r, used)}
         return out
 
 
 def _covered(read: Read, used: set[Read]) -> bool:
-    """Whether a use was found for the path, or for one below it: the path a CTE
-    parses down to, and the select after it reads on from."""
+    """Whether a use was found for the read, or it is none. A value only handed on, as a
+    CTE parses down to a path the select after it reads on from, is covered by a read
+    below it. One that was used, or whose path is unknown, stands for itself."""
 
-    return any(
+    if read.state != HELD or read.typed:
+        return any(u[:4] == read[:4] for u in used)
+    return not read.path or any(
         u.node == read.node
         and u.column == read.column
         and u.path[: len(read.path)] == read.path

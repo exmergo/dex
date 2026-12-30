@@ -1373,6 +1373,7 @@ _SHAPE_DATA = tuple(
                 "reason_codes",
                 "reason_codes[]",
                 "count",
+                "model_count",
                 "items",
                 "items[]",
                 *(

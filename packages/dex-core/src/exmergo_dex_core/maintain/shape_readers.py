@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
-from ..errors import DexError, PrerequisiteError
+from ..errors import PrerequisiteError
 from .drift_codes import DriftCode
 
 if TYPE_CHECKING:
@@ -80,11 +80,11 @@ def _open(engine: DexEngine) -> _Readers | str:
     try:
         ensure_available()
         manifest, path, project = lineage._manifest(engine)
+        return _Readers(engine, manifest, path, project)
     except PrerequisiteError:
         return NO_MANIFEST
-    except (DexError, OSError):
+    except Exception:  # a manifest can be malformed in any way, and fails no check
         return LINEAGE_UNAVAILABLE
-    return _Readers(engine, manifest, path, project)
 
 
 class _Readers:
@@ -203,15 +203,19 @@ def _record(
     codes: list[str],
     passed_on: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    # A relation declared as a source twice is followed from each.
+    readers = [r for at, r in enumerate(readers) if r not in readers[:at]]
+    passed = passed_on or []
+    passed = [p for at, p in enumerate(passed) if p not in passed[:at]]
     status = READ if readers else (NOT_DETERMINED if codes else NOT_READ)
-    listed = (passed_on or [])[:READERS_LISTED]
     return {
         "status": status,
         "complete": not codes,
         "reason_codes": codes,
         "count": len(readers),
+        "model_count": len({reader["model"] for reader in readers}),
         "items": readers[:READERS_LISTED],
-        "passed_on": listed,
+        "passed_on": passed[:READERS_LISTED],
     }
 
 
@@ -225,7 +229,7 @@ def _said(finding: DriftFinding, found: dict[str, Any]) -> str:
         why = _WHY.get(code, f"lineage could not follow a model below it ({code})")
         return f". What reads it is not determined: {why}"
     models = list(dict.fromkeys(item["model"] for item in found["items"]))
-    more = f" and {len(models) - 3} more" if len(models) > 3 else ""
+    more = f" and {left} more" if (left := found["model_count"] - 3) > 0 else ""
     return f". Read by {', '.join(models[:3])}{more}"
 
 
@@ -239,13 +243,14 @@ def advice(finding: DriftFinding) -> str | None:
         return "no model of the project reads this path, so nothing has to change"
     if found.get("status") != READ:
         return None
-    named = list(
-        dict.fromkeys(
-            f"{i['model']}.{i['column']}" if i.get("column") else str(i["model"])
-            for i in found.get("items", [])
-        )
-    )
-    more = f" and {len(named) - 5} more" if len(named) > 5 else ""
+    names = [
+        f"{i['model']}.{i['column']}" if i.get("column") else str(i["model"])
+        for i in found.get("items", [])
+    ]
+    named = list(dict.fromkeys(names))
+    # Counted off the total, since the items are capped.
+    left = found.get("count", 0) - sum(name in named[:5] for name in names)
+    more = f" and {left} more" if left > 0 else ""
     also = "" if found.get("complete") else ", and others may: lineage is incomplete"
     said = f"{', '.join(named[:5])}{more} read(s) this path{also}"
     if finding.code == DriftCode.PAYLOAD_PATH_ADDED:

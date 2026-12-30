@@ -252,6 +252,56 @@ def test_a_manifest_that_cannot_be_read_fails_no_check(project):
     assert (status, severity) == ("not_determined", "high")
 
 
+def test_a_manifest_malformed_inside_a_model_fails_no_check(project):
+    path = project.repo.root / "target" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["nodes"]["model.maintain_test.stg_events"]["depends_on"]["nodes"] = 1
+    path.write_text(json.dumps(manifest))
+    os.utime(path, (time.time() + 60, time.time() + 60))
+    assert _reasons(project) == ("not_determined", ["lineage_unavailable"], "high")
+
+
+def test_the_readers_past_the_cap_are_counted(project):
+    sql = "select payload->>'plan' as plan from {events}"
+    project.compile({f"m{i:02d}": sql for i in range(23)})
+    project.replace(_without("plan"))
+    finding = project.by_path()["$.plan"]
+    readers = finding["data"]["readers"]
+    assert (readers["count"], readers["model_count"], len(readers["items"])) == (
+        23,
+        23,
+        20,
+    )
+    assert "Read by m00, m01, m02 and 20 more" in finding["detail"]
+    _rc, payload = project.dex("maintain", "reconcile", "shape")
+    assert "m04.plan and 18 more read(s)" in json.dumps(payload["data"])
+
+
+def test_a_table_declared_twice_names_a_reader_once(project):
+    path = project.repo.root / "target" / "manifest.json"
+    both = (
+        "select coalesce(a.payload->>'plan', b.payload->>'plan') as plan from "
+        '"dev"."main"."one" a join "dev"."main"."two" b on a.id = b.id'
+    )
+    copy = "select id, payload from {events}"
+    project.compile({"one": copy, "two": copy, "both": (both, ["one", "two"])})
+    manifest = json.loads(path.read_text())
+    again = "source.maintain_test.other.events"
+    manifest["sources"][again] = {
+        **manifest["sources"][SOURCE],
+        "source_name": "other",
+        "unique_id": again,
+    }
+    two = "model.maintain_test.two"
+    manifest["nodes"][two]["depends_on"]["nodes"] = [again]
+    manifest["parent_map"][two] = [again]
+    path.write_text(json.dumps(manifest))
+    os.utime(path, (time.time() + 60, time.time() + 60))
+    project.replace(_without("plan"))
+    finding = project.by_path()["$.plan"]
+    assert _items(finding) == [("both", "plan", "$.plan", "value")]
+
+
 def test_a_star_over_the_watched_table_is_followed_by_its_catalog(project):
     project.compile(
         {

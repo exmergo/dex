@@ -441,6 +441,38 @@ def test_a_null_or_validity_test_reads_no_path(dialect, sql):
     assert found["completeness"] == "complete"
 
 
+def test_a_key_asked_for_by_name_is_a_read_of_it():
+    sql = "select id from db.raw.orders where jsonb_exists(payload::jsonb, {})"
+    assert readers({"m": sql.format("'a'")}, "postgres") == {"$.a": ["m (rows)?"]}
+    unknown = codes({"m": sql.format("field")}, "postgres")
+    assert unknown == {("json_path_not_literal", None)}
+
+
+@pytest.mark.parametrize(
+    "unused, code, path",
+    [
+        ("json_extract(payload, field)", "json_path_not_literal", None),
+        ("payload->'a'->field", "json_path_not_literal", "$.a"),
+    ],
+)
+def test_an_unknown_path_nothing_uses_is_still_said(unused, code, path):
+    sql = (
+        f"with p as (select payload->'a' as doc, {unused} as unused "
+        "from db.raw.orders) select doc->>'x' as x from p"
+    )
+    assert codes({"m": sql}) == {(code, path)}
+
+
+def test_a_use_of_a_whole_part_is_not_hidden_by_a_read_inside_it():
+    sql = (
+        "with p as (select payload->'a' as doc, md5(payload->'a') as unused, "
+        "md5(payload) as h from db.raw.orders) select doc->>'x' as x from p"
+    )
+    found = answer({"m": sql})["json_paths"]
+    assert [p["path"] for p in found["paths"]] == ["$.a", "$.a.x"]
+    assert [r["reads"] for r in found["whole_readers"]] == ["other"]
+
+
 def test_a_length_or_a_null_test_of_a_path_reads_that_it_is_there():
     models = {
         "m": "select json_array_length(payload->'items') as n from db.raw.orders "
@@ -465,6 +497,23 @@ def test_a_lambda_is_still_one():
     assert pairs(sql) == {("tags", "x", None)}
 
 
+def test_every_arrow_of_an_expression_inside_a_call_is_read():
+    sql = "select bool_or(payload -> 'a' = payload -> 'b') as x from db.raw.orders"
+    assert pairs(sql, "postgres") == {("payload", "x", "$.a"), ("payload", "x", "$.b")}
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "list_unique(payload -> '$.items[*]')",
+        "list_transform(payload -> '$.items[*]', x -> x)",
+    ],
+)
+def test_an_arrow_where_no_function_is_taken_is_an_extraction(call):
+    sql = f"select {call} as x from db.raw.orders"
+    assert pairs(sql) == {("payload", "x", "$.items[]")}
+
+
 # --- keys, and the model's own relation -------------------------------------
 
 
@@ -472,6 +521,8 @@ def test_a_lambda_is_still_one():
     "dialect, read, path",
     [
         ("duckdb", "payload->>'a.b'", '$."a.b"'),
+        ("duckdb", "payload->>'$.\"a[#-1]\"'", '$."a[#-1]"'),
+        ("duckdb", "payload->>'$.items[#-1].sku'", "$.items[].sku"),
         ("bigquery", "json_value(payload, '$.\"a.b\".c')", '$."a.b".c'),
         ("bigquery", "json_value(payload, '$.a[0].b')", "$.a[].b"),
         ("bigquery", "string(parse_json(payload).Customer.Id)", "$.Customer.Id"),
@@ -513,6 +564,14 @@ def test_a_model_that_nests_its_own_document_ends():
         "from db.raw.orders o left join db.dev.m t on o.id = t.id"
     )
     assert answer({"m": sql})["json_paths"]["path_count"] > 0
+
+
+def test_a_model_that_nests_its_own_document_two_ways_ends_and_says_so():
+    sql = (
+        "select coalesce(o.payload, t.doc->'left', t.doc->'right') as doc "
+        "from db.raw.orders o left join db.dev.m t on o.id = t.id"
+    )
+    assert codes({"m": sql}) == {("json_path_unsupported", None)}
 
 
 # --- Dex's own macros -------------------------------------------------------

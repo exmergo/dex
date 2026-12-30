@@ -160,13 +160,16 @@ def _segments(node: exp.Expression) -> Step:
 
 
 _MODE = re.compile(r"^\s*(lax|strict)\s+", re.IGNORECASE)
-_FROM_THE_END = re.compile(r"\[#-\d+\]")
+#: A place counted from the end, or a quoted key, which can hold the same text.
+_FROM_THE_END = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?P<at>\[#-\d+\])""")
 
 
 def _jsonpath(text: str, dialect: str) -> Step:
     """The step ``$.a.b``, or a bare ``a.b``, takes."""
 
-    text = _FROM_THE_END.sub("[0]", _MODE.sub("", text)).strip()
+    text = _FROM_THE_END.sub(
+        lambda found: "[0]" if found["at"] else found[0], _MODE.sub("", text)
+    ).strip()
     if text in ("", "$"):
         return Step(json=True)
     if dialect == "snowflake":
@@ -288,7 +291,7 @@ _COUNTS = _names(
 _LOOKS = _names(
     "jsontype json_type json_typeof jsonb_typeof typeof is_null_value isnullvalue "
     "is_object is_array is_varchar is_integer is_decimal is_boolean is_timestamp "
-    "json_exists jsonexists jsonhas jsonb_path_exists jsonbexists"
+    "json_exists jsonexists jsonhas jsonb_path_exists jsonbexists jsonb_exists"
 )
 #: Extractions whose arguments after the first are keys, one each.
 _BY_KEYS = _names(
@@ -319,10 +322,10 @@ _BUILDS = _names(
 )
 #: The same, where a value that is a document already is one still.
 _CONVERTS = _names("to_json to_jsonb to_json_string")
-#: Functions that take a function: an arrow among their arguments is a lambda.
-_TAKES_FUNCTION = re.compile(
-    r"^(list_|array_|apply|filter|reduce|transform|aggregate|exists|forall|any_match|"
-    r"all_match|none_match|map_|zip_with|arrayfilter|arraytransform|arraymap)"
+#: DuckDB's functions that take a function, after the list in the first argument.
+_TAKES_FUNCTION = _names(
+    "list_transform list_apply apply array_transform array_apply list_filter "
+    "array_filter filter list_reduce array_reduce reduce transform arrayfilter"
 )
 #: Where these stand on their own they mean a whole document of unknown shape.
 _JSON_NAME = re.compile(r"json|variant|^object_", re.IGNORECASE)
@@ -339,7 +342,7 @@ def _arguments(node: exp.Expression) -> list[Any]:
 
     if isinstance(node, (exp.Anonymous, exp.AnonymousAggFunc)):
         return list(node.expressions)
-    found = [node.args[k] for k in ("this", "expression") if node.args.get(k)]
+    found = [node.args[k] for k in ("this", "expression", "path") if node.args.get(k)]
     # An older sqlglot puts Redshift's third argument here.
     if isinstance(node.args.get("only_json_types"), exp.Expression):
         found.append(node.args["only_json_types"])
@@ -355,6 +358,8 @@ def _extraction(
     rest = arguments[1:]
     if name == "jsonvalue":
         return _path(node.args.get("path"), dialect)
+    if name in ("jsonbexists", "jsonb_exists"):
+        return [_keys(rest[:1])]
     if name in ("jsonbextract", "jsonbextractscalar"):
         given = rest[0] if rest else None
         if isinstance(given, exp.Literal) and given.is_string:
@@ -453,7 +458,9 @@ def _special(
         return
 
     found = _extraction(node, name, arguments, dialect)
-    if name in _COUNTS:
+    if found is None and arguments[1:] and (name in _COUNTS or name in _LOOKS):
+        yield first, [Step((), UNKNOWN_FUNCTION, True)]
+    elif name in _COUNTS:
         yield first, [then(step, COUNTED) for step in found or [Step(json=True)]]
     elif name in _LOOKS:
         yield first, [then(step, LOOK) for step in found or [PASS]]
@@ -644,11 +651,23 @@ def mend_arrows(tree: exp.Expression, dialect: str) -> None:
         parameters, call = node.expressions, node.parent
         if len(parameters) != 1 or not isinstance(parameters[0], exp.Identifier):
             continue
-        if call is not None and _TAKES_FUNCTION.match(_name(call)):
+        if (
+            dialect == "duckdb"  # Postgres has no lambda at all
+            and call is not None
+            and _name(call) in _TAKES_FUNCTION
+            and node is not _arguments(call)[0]
+        ):
             continue
         body = node.this
-        if any(c.name == parameters[0].name for c in body.find_all(exp.Column)):
-            continue
+        for name in list(body.find_all(exp.Identifier)):
+            # Every other mention of the column was taken for the parameter too.
+            held = name.parent
+            if name.name != parameters[0].name or isinstance(held, exp.Column):
+                continue
+            if isinstance(held, exp.Dot) and held.expression is name:
+                continue
+            if name is not body:
+                name.replace(exp.Column(this=name.copy()))
         leaf = body
         while not isinstance(leaf, (exp.Literal, exp.Column, exp.Paren)):
             if not isinstance(leaf.args.get("this"), exp.Expression):

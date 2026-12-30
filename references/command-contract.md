@@ -3791,7 +3791,7 @@ manifest and with no query:
 | `status` | `read`; `not_read`, said only where every model below the column was followed; or `not_determined` |
 | `complete` | Whether that is all of them. `read` with `false` means there may be more |
 | `reason_codes` | Why it is not complete: a code of [column lineage](#what-reads-a-json-path), `manifest_stale` (project files are newer than the manifest), `no_manifest`, `relation_not_in_project` or `lineage_unavailable` |
-| `count`, `items` | The readers, up to 20 listed: `model`, `column` (`null` for a filter or a join), the `path` it reads, `reads` and `presence_only` |
+| `count`, `model_count`, `items` | How many readers, in how many models, and up to 20 of them: `model`, `column` (`null` for a filter or a join), the `path` it reads, `reads` and `presence_only` |
 | `passed_on` | The outputs that hold the whole document. Handing it on is no read |
 
 A reader of a path below the finding's counts, and so does one of a path that holds it.
