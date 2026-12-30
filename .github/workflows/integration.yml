@@ -1141,3 +1141,29 @@ jobs:
       - name: Remove the Cloud API key files
         if: always()
         run: rm -rf "$DEX_SECRETS_DIR"
+
+  report-scheduled-result:
+    if: github.event_name == 'schedule' && !cancelled() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'success'))
+    needs:
+      - groups
+      - bigquery
+      - snowflake
+      - databricks
+      - redshift
+      - postgres
+      - elementary_postgres
+      - elementary_duckdb
+      - integration-groups
+      - cube
+      - cube_cloud
+      - motherduck
+      - clickhouse
+      - trino
+      - trino_iceberg
+      - clickhouse_cloud
+    permissions:
+      actions: read
+      issues: write
+    uses: ./.github/workflows/report-scheduled-result.yml
+    with:
+      failed: ${{ contains(needs.*.result, 'failure') }}

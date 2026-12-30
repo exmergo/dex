@@ -228,3 +228,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The newest Elementary release on the dbt package hub is in the matrix
         run: python3 scripts/check_elementary_release.py
+
+  report-scheduled-result:
+    if: github.event_name == 'schedule' && !cancelled() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'success'))
+    needs:
+      - sqlglot-canary
+      - duckdb-canary
+      - duckdb-1x
+      - python-next
+      - elementary-release
+    permissions:
+      actions: read
+      issues: write
+    uses: ./.github/workflows/report-scheduled-result.yml
+    with:
+      failed: ${{ contains(needs.*.result, 'failure') }}
