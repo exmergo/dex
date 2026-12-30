@@ -746,6 +746,32 @@ what it depends on, what the provider will enforce, and what a build established
 Deciding what to do with that is the host's job, and run identity, freshness
 windows, and who is allowed to approve what are the host's to supply.
 
+## Read two checkouts under one configuration
+
+To compare two revisions of one project, such as the base and the head of a
+proposed change, read both under one configuration: the same warehouse, source
+allowlist and budget. Otherwise the comparison measures the configuration and not
+the project.
+
+```python
+from exmergo_dex_core.config import load_config
+from exmergo_dex_core.engine import DexEngine
+
+config = load_config("/checkouts/base")
+for checkout in ("/checkouts/base", "/checkouts/head"):
+    with DexEngine.from_repo(checkout, config=config, config_root="/checkouts/base") as engine:
+        print(checkout, engine.query("select count(*) as n from main.orders").data()["cells"])
+```
+
+With `config=` given, `from_repo` reads nothing of the configuration from the
+checkout: not its `.dex/config.yml`, so a head whose file does not parse still
+opens. A relative path in the configuration (`duckdb.path`) resolves against
+`config_root=`, so both checkouts above open the base's file. Without
+`config_root=` it resolves against each checkout's own root. Everything else
+the engine reads from a checkout is the checkout's: its dbt project, its `.dex/`
+cache and its baselines. The CLI does the same with
+`--repo-root /checkouts/head --config-root /checkouts/base`.
+
 ## Keep a baseline outside the repository
 
 A host that stores baselines itself does not need to store a commit or a configuration

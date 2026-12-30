@@ -473,6 +473,7 @@ def open_adapter(
     confirmed: bool = False,
     command: str | None = None,
     connection: ConnectionSource | None = None,
+    config_root: str | Path | None = None,
 ):
     """Resolve the connection target and return an open, read-only adapter.
 
@@ -493,6 +494,8 @@ def open_adapter(
     not be able to inherit a stray config from its filesystem. ``repo_root``
     still locates the things that are files by nature (a DuckDB path, the
     credential files a connector discovers), which no config choice moves.
+    ``config_root`` is what a relative ``duckdb.path`` in the configuration
+    resolves against, ``repo_root`` when it is not given (#2143).
 
     Passing ``connection`` supplies the credential outright and **no discovery
     runs**: the ambient chain for that connector is skipped entirely. It is the
@@ -539,7 +542,8 @@ def open_adapter(
             # the cwd, so the same target resolves from any subdirectory (config
             # is now found by walking up). An absolute path is left untouched.
             target = Path(config.duckdb.path)
-            resolved = str(target if target.is_absolute() else Path(repo_root) / target)
+            base = repo_root if config_root is None else config_root
+            resolved = str(target if target.is_absolute() else Path(base) / target)
         else:
             resolved = None
         if not resolved:

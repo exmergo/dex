@@ -1171,6 +1171,9 @@ _CONNECTION_DESTS = {
     "project",
     "dataset",
     "repo_root",
+    # Where the configuration comes from (#2143): `config=` and `config_root=` on
+    # `DexEngine.from_repo`, an engine-construction concern like --repo-root.
+    "config_root",
     "confirm",
     "budget",
     "help",
