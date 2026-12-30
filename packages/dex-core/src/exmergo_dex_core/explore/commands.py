@@ -5373,6 +5373,9 @@ class _RawLogs:
                 held = logs.get(identifier)
                 if held is None or not stands(held, log):
                     logs[identifier] = log.withheld() if values_free else log
+                elif _same_contract(held, log):
+                    # Read again and unchanged: it is as recent as this read.
+                    held.read_at = max(held.read_at or "", log.read_at or "") or None
             base.recognized_logs = [logs[name] for name in sorted(logs)]
             return base
 

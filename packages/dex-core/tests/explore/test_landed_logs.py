@@ -632,6 +632,17 @@ def test_an_older_read_does_not_replace_a_newer_one(repo: Path, dex):
     assert _kept(repo)["deletes"] == "none"
 
 
+def test_a_contract_read_again_unchanged_is_as_recent_as_the_read(repo, dex):
+    dex("explore", "map")
+    path = repo / ".dex" / "cache.json"
+    cache = json.loads(path.read_text())
+    for log in cache["recognized_logs"]:
+        log["read_at"] = "2020-01-01T00:00:00+00:00"
+    path.write_text(json.dumps(cache))
+    dex("explore", "map")
+    assert _kept(repo)["read_at"] > "2026" and _kept(repo)["stream"] == "shop.deals"
+
+
 def test_two_columns_that_differ_by_case_are_two(repo: Path):
     from exmergo_dex_core.adapters.base import ColumnMeta, ObjectMeta
 
