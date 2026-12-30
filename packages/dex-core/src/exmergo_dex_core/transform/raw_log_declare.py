@@ -72,6 +72,7 @@ def declare_logs(
     """The edits that declare ``logs``, over the project as ``authored`` leaves it."""
 
     from ..dbt_project import definitions, yaml_source_relations
+    from ..explore.landed_logs import names
     from ..maintain.raw_logs import resolve
     from . import declarations as declarations_mod
     from .scaffold import (
@@ -104,11 +105,26 @@ def declare_logs(
         """The file, source and table that name ``identifier``, added to the shared
         sources file where the project has none."""
 
+        exact, near, elsewhere = [], [], []
         for path, parsed in documents().items():
-            for label, relation in yaml_source_relations([parsed]).items():
-                if resolve(rendered.get(label, relation), [identifier]) == identifier:
-                    source, _, table = label.partition(".")
-                    return path, source, table
+            for label, written in yaml_source_relations([parsed]).items():
+                relation = rendered.get(label, written)
+                if resolve(relation, [identifier]) != identifier:
+                    continue
+                source, _, table = label.partition(".")
+                if relation.lower() == identifier.lower():
+                    exact.append((path, source, table))
+                elif names(relation, identifier):
+                    near.append((path, source, table))
+                else:
+                    elsewhere.append((path, source, table))
+        # The relation itself, then one that names no database, then the same schema
+        # and table under another: a manifest parsed for another target spells that.
+        for found in (exact, near):
+            if found:
+                return found[0]
+        if len(elsewhere) == 1:
+            return elsewhere[0]
         name, database, schema = _source_location(identifier, connector)
         table = _table_name(identifier)
         files[_SOURCES_FILE] = _merge_sources(

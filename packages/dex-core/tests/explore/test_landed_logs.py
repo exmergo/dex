@@ -569,6 +569,92 @@ def test_a_budget_that_runs_out_keeps_the_ledgers_already_read(repo, dex, monkey
     assert blocks["raw_shop.deals"]["reason_code"] == "budget_exhausted"
 
 
+def test_finding_a_log_counts_no_rows(repo: Path, dex, monkeypatch):
+    from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
+
+    def counted(self, identifier):
+        raise AssertionError(f"{identifier} was counted")
+
+    monkeypatch.setattr(DuckDBAdapter, "table_metadata", counted)
+    assert len(_blocks(dex("explore", "inventory"))) == len(layout.CONTRACTS)
+
+
+def test_a_table_of_another_database_is_another_table(repo: Path, dex):
+    _add_stream(repo, hour=5, table="elsewhere.raw_shop.deals")
+    block = _blocks(dex("explore", "inventory"))["raw_shop.deals"]
+    assert block["reason_code"] == "stream_not_in_ledger"
+
+
+def test_a_ledger_cut_short_leaves_the_table_at_the_cut_unknown(
+    repo: Path, dex, monkeypatch
+):
+    monkeypatch.setattr(landed_logs, "MAX_STREAMS", 2)
+    blocks = _blocks(dex("explore", "inventory"))
+    shop = {n: b for n, b in blocks.items() if n.startswith("raw_shop")}
+    assert {n for n, b in shop.items() if b["contract"] == "known"} == {
+        "raw_shop.deals"
+    }
+    assert {b.get("reason_code") for b in shop.values()} == {None, "ledger_too_large"}
+
+
+def test_the_map_hands_back_what_it_learned(repo: Path, dex):
+    dex("explore", "map")
+    _add_stream(repo, hour=5, delete_rule="tombstone")
+    with DexEngine(repo_root=str(repo)) as engine:
+        full = {log.identifier: log for log in engine.map().cache.recognized_logs}
+        assert full["shop.raw_shop.deals"].deletes == "tombstone"
+        bare = engine.map(result_mode="values_free").cache.recognized_logs
+    assert len(bare) == len(full) and not any(log.stream for log in bare)
+
+
+def test_a_narrower_scope_takes_back_no_contract(repo: Path):
+    import types
+
+    from exmergo_dex_core.cache import DexCache
+    from exmergo_dex_core.explore.commands import _RawLogs
+    from exmergo_dex_core.project_definitions import ProjectDefinitions
+
+    logs = ["shop.raw_shop.deals"]
+    with DexEngine(repo_root=str(repo)) as engine:
+        engine.map()
+        held = engine.store.load_cache()
+
+        def keep(scopes: list[str] | None) -> dict:
+            seen = types.SimpleNamespace(
+                config=engine.config, repo_root=None, scopes=scopes
+            )
+            found = _RawLogs(
+                seen, engine._adapter("explore map"), ProjectDefinitions(), logs
+            )
+            now = layout_now()
+            kept = found.keep(engine.store, now, held, values_free=False)
+            return {log.identifier: log.known for log in kept}
+
+        assert isinstance(held, DexCache)
+        assert keep(["raw_shop"])["shop.raw_shop.deals"] is True
+        assert keep(None)["shop.raw_shop.deals"] is False
+
+
+def layout_now():
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC)
+
+
+def test_a_read_over_the_ceiling_never_costs_the_inventory(billed, monkeypatch):
+    from exmergo_dex_core import command_args
+    from exmergo_dex_core.guards.cost_guard import OverCeilingError
+
+    def refuse(*args, **kwargs):
+        raise OverCeilingError("20 MB is over the ceiling")
+
+    monkeypatch.setattr(command_args, "confirmation_request", refuse)
+    done = billed(lambda e: e.inventory())
+    assert len(done.objects) == 4 and done.pending_offer is None
+    assert _only(done)["reason_code"] == "budget_exhausted"
+    assert any("over the ceiling" in note for note in done.notes)
+
+
 def test_a_warehouse_with_no_log_is_listed_as_before(billed):
     billed.client.query_calls.clear()
     data = to_envelope(billed(lambda e: e.profile("runs"), confirm=True)).data

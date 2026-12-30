@@ -3545,9 +3545,10 @@ def map(
         blocked=verify_pending is not None or overlap_pending is not None,
         values_free=values_free,
     )
-    if raw_logs:
-        raw_logs.keep(store, now, cache, values_free=values_free)
+    known_logs = raw_logs.keep(store, now, cache, values_free=values_free)
+    if known_logs or raw_logs:
         displayed = displayed.model_copy(deep=True)
+        displayed.recognized_logs = known_logs
         displayed.datasets = raw_logs.apply(displayed.datasets, values_free=values_free)
         notes.extend(raw_logs.notes)
     view = summarize_map(displayed, detail=detail, excluded=left_out)
@@ -5256,17 +5257,26 @@ class _RawLogs:
                     "recognized by its column names, read from the ledger beside it "
                     "and never from the log"
                 )
-            offer = command_args.confirmation_request(
-                command,
-                self._adapter,
-                sum(priced.values()),
-                per_table=priced,
-                axes=axes,
-                notes=[
-                    "everything in this envelope is final; the estimate buys "
-                    + ", and ".join(bought)
-                ],
-            )
+            try:
+                offer = command_args.confirmation_request(
+                    command,
+                    self._adapter,
+                    sum(priced.values()),
+                    per_table=priced,
+                    axes=axes,
+                    notes=[
+                        "everything in this envelope is final; the estimate buys "
+                        + ", and ".join(bought)
+                    ],
+                )
+            except CostGuardError as exc:
+                # Nobody asked for this read, so what it would cost cannot refuse
+                # an answer that is already complete.
+                self.notes.append(f"the raw logs' contracts were not read: {exc}")
+                if loads is not None:
+                    loads.decline(BUDGET_EXHAUSTED)
+                decline(ContractReason.BUDGET_EXHAUSTED)
+                return None
             if offer is not None:
                 if loads is not None:
                     loads.decline()
@@ -5307,14 +5317,22 @@ class _RawLogs:
         cache: DexCache,
         *,
         values_free: bool,
-    ) -> None:
-        """Save what was learned of each recognized log. One not read this time does
+    ) -> list[RecognizedLog]:
+        """Save what was learned of each recognized log, and hand back every one the
+        cache then holds, as this run's mode may show it. One not read this time does
         not replace a contract an earlier run did read."""
 
-        from ..recognized_log import UNREAD
+        from ..recognized_log import UNREAD, ContractReason
+
+        def shown(logs: list[RecognizedLog]) -> list[RecognizedLog]:
+            return [log.withheld() if values_free else log for log in logs]
 
         if not self._landed:
-            return
+            return shown(cache.recognized_logs)
+        unseen = {
+            ContractReason.LEDGER_NOT_FOUND.value,
+            ContractReason.STREAM_NOT_IN_LEDGER.value,
+        }
         learned = {}
         for identifier, log in self._landed.answers.items():
             learned[identifier] = log.withheld() if values_free else log
@@ -5330,6 +5348,13 @@ class _RawLogs:
                 held = logs.get(identifier)
                 if held is not None and (
                     log.reason_code in UNREAD
+                    # `--scope` left the ledger out, which says nothing of it.
+                    or (
+                        held.known
+                        and log.reason_code in unseen
+                        and bool(self._engine.scopes)
+                        and held.ledger not in self._landed.namespaces
+                    )
                     # The same contract, kept in full by a run that could.
                     or (values_free and _same_contract(held.withheld(), log))
                 ):
@@ -5338,7 +5363,8 @@ class _RawLogs:
             base.recognized_logs = [logs[name] for name in sorted(logs)]
             return base
 
-        _save_over_latest(store, now, cache, fold)
+        saved, _locator = _save_over_latest(store, now, cache, fold)
+        return shown(saved.recognized_logs)
 
     def apply(self, datasets: list[Dataset], *, values_free: bool) -> list[Dataset]:
         from ..recognized_log import POSITIONS

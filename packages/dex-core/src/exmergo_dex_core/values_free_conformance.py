@@ -2434,11 +2434,12 @@ class ValuesFreeContract:
         generate_fixture_warehouse(warehouse, (*sentinel_tables(), *landed))
         engine = self.make_engine(warehouse, store, mode.value)
 
-        reported = {
-            "inventory": to_envelope(engine.inventory()).data,
-            "profile": to_envelope(engine.profile("landed")).data,
-            "map": to_envelope(engine.map()).data,
+        results = {
+            "inventory": engine.inventory(),
+            "profile": engine.profile("landed"),
+            "map": engine.map(),
         }
+        reported = {name: to_envelope(found).data for name, found in results.items()}
         for name, data in reported.items():
             entries = data.get("datasets") or data["objects"]
             [block] = [e["raw_log"] for e in entries if "raw_log" in e]
@@ -2451,8 +2452,15 @@ class ValuesFreeContract:
                 assert not _unknown_paths(name, data)
             else:
                 assert block["stream"] == "zq7x.zq7x_people"
+        # The cache a map hands back to a library caller, beside its payload.
+        assert results["map"].cache.recognized_logs
         if mode is ResultMode.VALUES_FREE:
-            self.assert_no_sentinel(*store.saved_caches)
+            self.assert_no_sentinel(*results.values(), *store.saved_caches)
+            return
+        # The contract a full run kept is not handed to a values-free one.
+        after = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value).map()
+        assert after.cache.recognized_logs
+        self.assert_no_sentinel(after)
 
     def _rebuild(self, warehouse: Path, *, drifted: bool) -> None:
         """The fixture written again with an enum table beside it, as it is

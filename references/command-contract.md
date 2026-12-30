@@ -3530,12 +3530,12 @@ Otherwise it has `contract: unknown`, the columns that play each part, and a
 | `reason_code` | Meaning |
 |---|---|
 | `ledger_not_found` | no ledger in the scope this command reads |
-| `stream_not_in_ledger` | no current stream names this table |
+| `stream_not_in_ledger` | no current stream names this table. One that spells another database names another table |
 | `ledger_ambiguous` | two ledgers, or two current rows of one, name it |
 | `ledger_too_large` | a ledger holds more than 1,000 streams, and this one's was not among those read |
 | `contract_unreadable` | the row holds a word or a name Dex does not accept. It is not quoted |
 | `contract_version_unsupported` | the row was written under a version Dex does not know |
-| `not_confirmed`, `budget_exhausted`, `probe_refused` | the ledger was not read: its price is under `data.offer`, the budget ran out, or the warehouse refused the statement |
+| `not_confirmed`, `budget_exhausted`, `probe_refused` | the ledger was not read: its price is under `data.offer`, the budget or a ceiling has no room for it, or the warehouse refused the statement |
 
 What was read is kept in the `.dex/` cache for `transform plan --scaffold`, except the
 age of a load. A relation one of the project's own models builds is never recognized,

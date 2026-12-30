@@ -68,30 +68,52 @@ def candidates(metas: Iterable[ObjectMeta]) -> list[str]:
     ]
 
 
-def _columns(adapter: Adapter, identifier: str) -> dict[str, tuple[str, str]] | None:
-    """A table's columns, or ``None`` for a view and for one that cannot be read: a
-    table that keeps its columns to itself is not recognized."""
+class _Catalog:
+    """A table's columns from metadata alone. ``table_metadata`` counts the rows on an
+    adapter that has the ``table_columns`` hook, which finding a log must not do."""
 
-    from ..guards.cost_guard import CostGuardError
+    def __init__(self, adapter: Adapter) -> None:
+        self._adapter = adapter
+        self._listed: Callable[[str], list[Any]] | None = getattr(
+            adapter, "table_columns", None
+        )
+        self._types: dict[str, str] | None = None
 
-    try:
-        meta, columns = adapter.table_metadata(identifier)
-    except CostGuardError:
-        raise
-    except Exception:
-        return None
-    if meta.object_type != "table":
-        return None
-    return {c.name.lower(): (c.name, c.data_type) for c in columns}
+    def columns(self, identifier: str) -> dict[str, tuple[str, str]] | None:
+        """``None`` for a view, and for a table whose columns cannot be read: one
+        that keeps them to itself is not recognized."""
+
+        from ..guards.cost_guard import CostGuardError
+
+        try:
+            if self._listed is None:
+                meta, columns = self._adapter.table_metadata(identifier)
+                kind = meta.object_type
+            else:
+                if self._types is None:
+                    self._types = {
+                        m.identifier: m.object_type
+                        for m in self._adapter.list_objects()
+                    }
+                kind = self._types.get(identifier, "")
+                columns = self._listed(identifier)
+        except CostGuardError:
+            raise
+        except Exception:
+            return None
+        if kind != "table":
+            return None
+        return {c.name.lower(): (c.name, c.data_type) for c in columns}
 
 
 def find_logs(adapter: Adapter, identifiers: Iterable[str]) -> list[str]:
     """The identifiers that are raw logs by their column names. Free metadata."""
 
+    catalog = _Catalog(adapter)
     return [
         identifier
         for identifier in identifiers
-        if (found := _columns(adapter, identifier)) is not None and is_log(found)
+        if (found := catalog.columns(identifier)) is not None and is_log(found)
     ]
 
 
@@ -104,11 +126,12 @@ def find_ledgers(adapter: Adapter, live: Iterable[str]) -> list[Ledger]:
         namespace, _, table = identifier.rpartition(".")
         if table.lower() in LEDGER_COLUMNS:
             named.setdefault(namespace, {})[table.lower()] = identifier
+    catalog = _Catalog(adapter)
     out: list[Ledger] = []
     for namespace, tables in sorted(named.items()):
         if len(tables) != len(LEDGER_COLUMNS):
             continue
-        read = {table: _columns(adapter, tables[table]) for table in LEDGER_COLUMNS}
+        read = {table: catalog.columns(tables[table]) for table in LEDGER_COLUMNS}
         if any(
             columns is None or not LEDGER_COLUMNS[table] <= columns.keys()
             for table, columns in read.items()
@@ -124,6 +147,16 @@ def find_ledgers(adapter: Adapter, live: Iterable[str]) -> list[Ledger]:
             )
         )
     return out
+
+
+def names(landing_table: str, identifier: str) -> bool:
+    """Whether a ledger's ``landing_table`` is ``identifier``: every part both spell
+    is the same, and at least the schema and the table. Another database's table of
+    the same schema and name is another table."""
+
+    said, held = landing_table.lower().split("."), identifier.lower().split(".")
+    shared = min(len(said), len(held))
+    return shared >= 2 and said[-shared:] == held[-shared:]
 
 
 def ledger_sql(ledger: Ledger, dialect: str) -> str:
@@ -162,7 +195,9 @@ def ledger_sql(ledger: Ledger, dialect: str) -> str:
         f"WHERE {run('event')} = {_literal(dialect, 'committed')} "
         f"AND {run('complete')} = {_literal(dialect, True)} "
         f"AND {started} IS NOT NULL GROUP BY {run('stream')}) AS dex_r "
-        "ON dex_s.dex_stream = dex_r.dex_run_stream WHERE dex_s.dex_rank = 1"
+        "ON dex_s.dex_stream = dex_r.dex_run_stream WHERE dex_s.dex_rank = 1 "
+        # So that a read cut short is cut at one table: every other is whole.
+        "ORDER BY dex_landing_table"
     )
     return assert_select_only(sql, dialect=dialect)
 
@@ -185,21 +220,31 @@ class LandedLogs:
         #: The latest complete load of each log whose contract was read.
         self.loads: dict[str, dict[str, Any]] = {}
         self.statements: list[Any] = []
+        #: The namespaces this command's scope reaches.
+        self.namespaces: set[str] = set()
         self.estimate = 0.0
         self._refused = False
         self._truncated = False
         self._rows: list[tuple[Ledger, dict[str, Any]]] = []
         if not self.logs:
             return
-        ledgers = find_ledgers(adapter, live())
+        from ..guards.cost_guard import CostGuardError
+
+        listed = list(live())
+        self.namespaces = {name.rpartition(".")[0] for name in listed}
+        ledgers = find_ledgers(adapter, listed)
         if not ledgers:
             self._unknown(ContractReason.LEDGER_NOT_FOUND)
             return
-        self.statements, self.estimate = _price(
-            adapter,
-            [_Statement(ledger_sql(one, adapter.dialect), one) for one in ledgers],
-            self._refuse,
-        )
+        try:
+            self.statements, self.estimate = _price(
+                adapter,
+                [_Statement(ledger_sql(one, adapter.dialect), one) for one in ledgers],
+                self._refuse,
+            )
+        except CostGuardError:
+            self._unknown(ContractReason.BUDGET_EXHAUSTED)
+            return
         if not self.statements:
             self._unknown(ContractReason.PROBE_REFUSED)
 
@@ -251,12 +296,17 @@ class LandedLogs:
             except Exception:
                 self._refused = True
                 continue
-            self._truncated |= bool(answer.truncated)
-            names = [str(name).lower().removeprefix("dex_") for name in answer.columns]
-            self._rows += [
-                (statement.about, dict(zip(names, cells, strict=True)))
-                for cells in answer.cells
+            spelled = [
+                str(name).lower().removeprefix("dex_") for name in answer.columns
             ]
+            rows = [dict(zip(spelled, cells, strict=True)) for cells in answer.cells]
+            if answer.truncated and rows:
+                # The last table's rows may go on past the cut, and one that
+                # contradicts the others would be missing.
+                self._truncated = True
+                cut = rows[-1].get("landing_table")
+                rows = [row for row in rows if row.get("landing_table") != cut]
+            self._rows += [(statement.about, row) for row in rows]
         self._answer(now)
         self._unknown(
             ContractReason.PROBE_REFUSED
@@ -270,14 +320,15 @@ class LandedLogs:
         """Each log the rows read so far name."""
 
         from ..maintain.freshness import temporal_kind
-        from ..maintain.raw_logs import resolve
 
         said: dict[str, list[tuple[Ledger, dict[str, Any]]]] = {}
         for ledger, row in self._rows:
             named = row.get("landing_table")
-            found = resolve(named, self.logs) if isinstance(named, str) else None
-            if found is not None and (ledger, row) not in said.setdefault(found, []):
-                said[found].append((ledger, row))
+            for found in self.logs if isinstance(named, str) else ():
+                if names(str(named), found) and (ledger, row) not in said.setdefault(
+                    found, []
+                ):
+                    said[found].append((ledger, row))
         for identifier, rows in said.items():
             if len(rows) > 1:
                 self.answers[identifier] = RecognizedLog(

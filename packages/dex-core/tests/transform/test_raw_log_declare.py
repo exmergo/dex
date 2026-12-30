@@ -141,6 +141,26 @@ def test_a_table_the_project_lists_is_extended_where_it_stands(repo: Path, dex):
     assert "source('loads', 'runs')" in text
 
 
+@pytest.mark.parametrize("first", ["other", "ours"])
+def test_the_source_of_the_same_database_is_the_one_extended(repo, dex, first):
+    def source(name: str, database: str) -> dict:
+        tables = [{"name": "deals"}]
+        return {
+            "name": name,
+            "database": database,
+            "schema": "raw_shop",
+            "tables": tables,
+        }
+
+    listed = [source("other", "elsewhere"), source("ours", "shop")]
+    listed.sort(key=lambda s: s["name"] != first)
+    (repo / "models" / "landing.yml").write_text(yaml.safe_dump({"sources": listed}))
+    planned = _plan(dex, "raw_shop.deals")
+    assert planned["status"] == "ok", planned
+    [recipe] = planned["data"]["staging_recipes"]
+    assert recipe["declared_on"] == "ours.deals"
+
+
 def test_a_shape_that_cannot_be_extended_is_refused_with_what_to_paste(repo, dex):
     (repo / "models" / "landing.yml").write_text(
         "sources:\n  - {name: raw_shop, tables: [{name: deals}]}\n"
