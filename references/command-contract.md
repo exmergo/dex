@@ -3486,7 +3486,10 @@ the command. A relative `duckdb.path` in it resolves against `<dir>`, so two
 checkouts read under one `--config-root` open the same file. `--repo-root` stays
 the project: the dbt project, the `.dex/` cache and baselines are its own. A
 `<dir>` without a `.dex/config.yml` is refused (`reason: configuration`) rather
-than falling back to the project's. The library's spelling is
+than falling back to the project's. The flag reads a configuration and writes
+none, so the commands that write the project's own `.dex/config.yml` refuse it:
+`dex init`, `dex demo`, `transform init <name>`, every `dex config` verb,
+and the `--session-ceiling` / `--no-session-ceiling` answers. The library's spelling is
 `DexEngine.from_repo(repo_root, config=..., config_root=...)`
 ([Read two checkouts under one configuration](host-integration.md#read-two-checkouts-under-one-configuration)).
 
