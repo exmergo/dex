@@ -41,7 +41,7 @@ from typing import Any
 
 import yaml
 
-from .config import is_env_name
+from .config import POOL_NAME, is_env_name
 from .envelope import secret_like
 from .errors import DexError
 
@@ -54,6 +54,7 @@ __all__ = [
     "MAX_NESTING_DEPTH",
     "REFUSED_FILE_KEYS",
     "DexComponentError",
+    "DexPoolError",
     "TemplateProblem",
     "attribute_problems",
     "component_file_problems",
@@ -134,6 +135,22 @@ def _rebuild_component_error(
     code: str, detail: str | None, params: Mapping[str, str]
 ) -> DexComponentError:
     return DexComponentError(code, detail=detail, **params)
+
+
+class DexPoolError(DexComponentError):
+    """A run of the Dex dbt component refused because its concurrency pool
+    cannot be held to the limit the connector or ``orchestration.pool.limit``
+    requires (#1753): before dbt starts, or with the dbt just started stopped
+    (``pool_dbt_not_recorded``). The message names the pool and what to do."""
+
+    def __reduce__(self) -> Any:
+        return (_rebuild_pool_error, (self.code, self.detail, self.params))
+
+
+def _rebuild_pool_error(
+    code: str, detail: str | None, params: Mapping[str, str]
+) -> DexPoolError:
+    return DexPoolError(code, detail=detail, **params)
 
 
 @dataclass(frozen=True)
@@ -587,7 +604,8 @@ def without_allowed_templates(attributes: Any, *, placeholder: str = "") -> Any:
 WITHHELD = "<withheld>"
 
 #: Each parameter kind, as the full match its value must be. None holds a
-#: space, a `]`, a backslash, a quote or a path separator.
+#: space, a `]`, a backslash or a quote, and none but a pool's name a path
+#: separator.
 _PARAMETER_KINDS: dict[str, re.Pattern[str]] = {
     # A dbt target, a model, a source (`src.table`), a version label.
     "name": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}"),
@@ -602,6 +620,14 @@ _PARAMETER_KINDS: dict[str, re.Pattern[str]] = {
     # dbt unique ids, comma-separated: `model.shop.orders.v1,model.shop.orders.v2`.
     "ids": re.compile(r"[A-Za-z0-9_.\-]{1,200}(?:,[A-Za-z0-9_.\-]{1,200}){0,9}"),
     "kind": re.compile(r"model|source"),
+    # A concurrency pool's name, the one kind that holds a `/`: `dex/duckdb`.
+    # The pattern `orchestration.pool.name` is held to, so a refusal prints
+    # every name the config takes.
+    "pool": POOL_NAME,
+    # A pool's limit.
+    "count": re.compile(r"[0-9]{1,9}"),
+    # Where a pool's limit comes from.
+    "basis": re.compile(r"connector|config"),
 }
 
 _ALLOWED_TEMPLATES = "{{ context.project_root }} and {{ env.DEX_* }} or {{ env.DBT_* }}"
@@ -808,6 +834,45 @@ COMPONENT_REFUSALS: dict[str, _Refusal] = {
         "freshness policy",
         {"kind": "kind", "name": "name", "line": "line"},
         withheld_detail=_DETAIL_WITHHELD,
+    ),
+    # The concurrency pool (#1753), refused when a run starts, before dbt.
+    "pool_limit_not_held": _Refusal(
+        "the Dagster instance does not hold the pool '$pool' to a limit of "
+        "$limit, which the $basis requires; dbt was not started. Set it with "
+        "`dagster instance concurrency set $pool $limit`",
+        {"pool": "pool", "limit": "count", "basis": "basis"},
+    ),
+    "pool_slot_not_held": _Refusal(
+        "this run holds no slot of the pool '$pool', so nothing keeps another "
+        "run's dbt from overlapping it; dbt was not started. Run it through a "
+        "Dagster instance that claims the pool's slots",
+        {"pool": "pool"},
+    ),
+    "pool_wait_timed_out": _Refusal(
+        "the build's timeout passed while it waited for the pool '$pool'; dbt "
+        "was not started",
+        {"pool": "pool"},
+    ),
+    "pool_dbt_not_recorded": _Refusal(
+        "the dbt this step started in the pool '$pool' could not be recorded in "
+        "the Dagster instance's storage folder, so no other step could wait for "
+        "it; dbt was stopped. Check that the folder can be written and has space",
+        {"pool": "pool"},
+    ),
+    "pool_name_refused": _Refusal(
+        "attribute `op.pool` names a pool no command can set the limit of; "
+        "write it as one word of at most 128 characters, letters, digits and "
+        "any of _ . : / -, beginning with a letter, a digit or _",
+        {},
+    ),
+    "build_timed_out": _Refusal(
+        "the build's timeout passed before dbt started; dbt was not started", {}
+    ),
+    "pool_limits_differ": _Refusal(
+        "the pool '$pool' is held to a limit of $held in this process and this "
+        "component requires $limit; dbt was not started. Give the two "
+        "components one limit, or pools of their own",
+        {"pool": "pool", "held": "count", "limit": "count"},
     ),
 }
 

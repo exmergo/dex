@@ -17,8 +17,11 @@ the freshness policies, the blocking checks, the owners and groups
 scheduled-checks split (#1725): the held-out tests excluded from a run that
 materializes, and each ``jobs:`` entry as a job of checks with its schedule.
 The schedule file stays Dex's, so the copy imports its reader, the error its
-refusals are, and the rule that says where a test runs and whether its check
-blocks (:mod:`exmergo_dex_core.check_cadence`), and nothing else from Dex.
+refusals are, the rule that says where a test runs and whether its check
+blocks (:mod:`exmergo_dex_core.check_cadence`), and the hold dbt runs under in
+its concurrency pool (:mod:`exmergo_dex_core.orchestration_pool`, #1753, which
+the component shares, so the two hold one another apart in one process), and
+nothing else from Dex.
 
 The component imports :class:`Ownership` and the scheduled-checks split from
 here, so the two apply one rule.
@@ -58,7 +61,7 @@ import os
 import re
 import subprocess
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatch
@@ -92,6 +95,7 @@ from exmergo_dex_core.check_cadence import (
     tag_reaches,
 )
 from exmergo_dex_core.errors import DexError
+from exmergo_dex_core.orchestration_pool import PoolPolicy, dbt_started, pool_held
 from exmergo_dex_core.orchestration_schedule import (
     RELATIONS_MACRO,
     SCHEDULE_FILE,
@@ -854,19 +858,21 @@ def run_dbt(
     dbt: DbtCliResource,
     commit: str | None,
     where: "Placement | None" = None,
+    pool: PoolPolicy | None = None,
 ) -> Iterator[Any]:
     """`dbt build` for the selected assets, as the Dex component runs it: the
     held-out tests excluded where the run materializes (#1725), a run of checks
     alone restricted to tests (#1887), a partitioned run's window passed as vars
     (#1738), and `--full-refresh` where its run config sets `full_refresh`
-    (#1740)."""
+    (#1740). dbt starts only once the limit of `pool` is known to hold
+    (#1753)."""
 
     stamp_commit(context, commit)
     args = ["build", *materialization_args(context, where), *refresh_args(context)]
-    with job_environment(context.run_id):
-        yield from dbt.cli(
-            with_window(args, window_vars(context)), context=context
-        ).stream()
+    with pool_held(context, pool), job_environment(context.run_id):
+        invocation = dbt.cli(with_window(args, window_vars(context)), context=context)
+        dbt_started(context, invocation.process)
+        yield from invocation.stream()
 
 
 # --- the scheduled-checks split (#1725) ------------------------------------------
@@ -1453,6 +1459,8 @@ def check_first_build(
             ],
             raise_on_error=False,
         )
+        # Told to the step's hold (#1753), as the build's own dbt is.
+        dbt_started(context, getattr(invocation, "process", None))
         messages = [
             ((getattr(event, "raw_event", None) or {}).get("info") or {}).get("msg")
             for event in invocation.stream_raw_events()
@@ -1499,6 +1507,7 @@ def partitioned_dbt_assets(
     build_args: Any = None,
     pool: str | None = None,
     op_tags: Mapping[str, Any] | None = None,
+    held: Callable[[Any], AbstractContextManager[None]] | None = None,
 ) -> dg.AssetsDefinition:
     """`group`'s models as their own dbt assets: partitioned by its
     definition, backfilled in a single run (one dbt invocation for the whole
@@ -1508,7 +1517,9 @@ def partitioned_dbt_assets(
     Each run takes :class:`PartitionedRunConfig` as its run config and passes
     :func:`check_first_build` first, which runs `dbt run-operation` through the
     resource `dbt()` returns, with the flags of :func:`read_args` among the
-    arguments `build_args(context)` gives the run's `dbt build` (#1740)."""
+    arguments `build_args(context)` gives the run's `dbt build` (#1740).
+    `held(context)` is the pool's hold (#1753), taken once around both: the
+    check starts dbt as the build does."""
 
     from dagster_dbt import dbt_assets
 
@@ -1531,15 +1542,18 @@ def partitioned_dbt_assets(
     def partitioned(
         context: dg.AssetExecutionContext, config: PartitionedRunConfig
     ) -> Iterator[Any]:
-        check_first_build(
-            context,
-            group,
-            full_refresh=config.full_refresh,
-            manifest=read,
-            dbt=dbt(),
-            build_flags=read_args(list(build_args(context))) if build_args else None,
-        )
-        yield from run(context)
+        with held(context) if held is not None else nullcontext():
+            check_first_build(
+                context,
+                group,
+                full_refresh=config.full_refresh,
+                manifest=read,
+                dbt=dbt(),
+                build_flags=(
+                    read_args(list(build_args(context))) if build_args else None
+                ),
+            )
+            yield from run(context)
 
     return partitioned
 

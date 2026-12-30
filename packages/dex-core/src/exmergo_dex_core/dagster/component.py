@@ -94,6 +94,7 @@ and counts leaves it.
 # No `from __future__ import annotations`: Dagster reads the dataclass fields'
 # annotations at runtime to build the attributes model.
 
+import contextlib
 import json
 import logging
 import math
@@ -119,8 +120,9 @@ from dagster_dbt.dbt_manifest import validate_manifest
 from dagster_dbt.dbt_project_manager import DbtProjectArgsManager
 
 from ..check_cadence import SCHEDULED_CHECKS_JOB, blocks
-from ..config import CONFIG_FILE, DEX_DIR, DexConfig, load_config
+from ..config import CONFIG_FILE, DEX_DIR, POOL_NAME, DexConfig, load_config
 from ..errors import DexError
+from ..orchestration_pool import dbt_started, pool_held, pool_policy
 from ..orchestration_schedule import (
     ScheduleEntry,
     ScheduleFile,
@@ -519,6 +521,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
             raise DexComponentError("schedule_unnamed")
         self._schedule_file = read_schedule(self.schedule)
         self._config = config
+        self._pool = pool_policy(self.op.pool if self.op is not None else None, config)
+        if self._pool.limit is not None and not POOL_NAME.fullmatch(self._pool.name):
+            # `op.pool` alone: the config's name is held to the same pattern.
+            raise DexComponentError("pool_name_refused")
         self._root = root
         self._mode = mode
         self._dev_build = build
@@ -607,7 +613,7 @@ class DexDbtProjectComponent(DbtProjectComponent):
         """
 
         self._stamp_commit(context)
-        with _job_environment(context.run_id):
+        with self._pool_held(context), _job_environment(context.run_id):
             build = getattr(self, "_dev_build", None)
             if build is not None:
                 # Dex's own build (#1726): dbt runs as `transform build` runs
@@ -617,6 +623,41 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 yield from execute_dev_build(self, context, dbt, build)
                 return
             yield from super().execute(context, dbt)
+
+    # --- the concurrency pool ---------------------------------------------------------
+
+    def _get_op_spec(self, project: DbtProject) -> Any:
+        """The stock op, in the pool derived from the connector (#1753)."""
+
+        spec = super()._get_op_spec(project)
+        pool = getattr(self, "_pool", None)
+        if pool is None or spec.pool == pool.name:
+            return spec
+        return spec.model_copy(update={"pool": pool.name})
+
+    def _pool_held(
+        self, context: dg.AssetExecutionContext
+    ) -> contextlib.AbstractContextManager[None]:
+        """dbt starts only once the pool's limit is known to hold (#1753), and
+        no wait for it outlasts a dev build's own timeout
+        (:func:`~exmergo_dex_core.orchestration_pool.pool_held`)."""
+
+        trace = getattr(getattr(self, "_dev_build", None), "trace", None)
+        return pool_held(
+            context,
+            getattr(self, "_pool", None),
+            expired=getattr(trace, "expired", None),
+        )
+
+    def _get_dbt_event_iterator(
+        self, context: dg.AssetExecutionContext, dbt: Any
+    ) -> Any:
+        """The stock iterator, its dbt told to the pool's hold."""
+
+        iterator = super()._get_dbt_event_iterator(context, dbt)
+        invocation = getattr(iterator, "_dbt_cli_invocation", None)
+        dbt_started(context, getattr(invocation, "process", None))
+        return iterator
 
     def get_cli_args(self, context: dg.AssetExecutionContext) -> list[str]:
         """The dbt arguments, with the held-out tests excluded from a run that
@@ -1130,6 +1171,9 @@ class DexDbtProjectComponent(DbtProjectComponent):
                 dbt=lambda: DbtCliResource(project),
                 build_args=build_args,
                 pool=op_spec.pool,
+                # The relation check starts dbt too, so one hold covers it and
+                # the build (#1753).
+                held=self._pool_held,
                 # The component's own op tags, never the base assets' dbt
                 # selection tags: the group selects its own models.
                 op_tags=(self.op.tags if self.op is not None else None),
@@ -1359,6 +1403,8 @@ class DexDbtProjectComponent(DbtProjectComponent):
             "assets": sorted(assets, key=lambda a: a["key"]),
             "sources": sorted(sources, key=lambda s: s["key"]),
             "jobs": [job.text for job in self._schedule_file.jobs],
+            # The concurrency pool the dbt assets join (#1753).
+            "pool": self._pool.as_graph(),
             # Where each held-out test runs, and what each job holds (#1725).
             "scheduled_checks": self._scheduled_checks_record(manifest),
             # Dex verify's checks on each model, keyed by claim (#1728).

@@ -595,6 +595,23 @@ def test_two_checkouts_of_one_repository_agree_on_the_digest(tmp_path):
     assert relative != of(one, str(two / "data" / "w.duckdb"))
 
 
+def test_the_orchestrators_pool_never_reaches_the_digest():
+    """Capping how many dbt runs go at once changes nothing a baseline read, so
+    it never reads as a baseline taken under another configuration. The pair:
+    a setting the schedule is derived from does."""
+
+    def of(**orchestration) -> str:
+        return digest(
+            {
+                "connector": "snowflake",
+                "orchestration": {"vendor": "dagster", **orchestration},
+            }
+        )
+
+    assert of(pool={"name": "dex/warehouse", "limit": 4}) == of()
+    assert of(deadline_lead="5h") != of()
+
+
 def test_a_password_in_a_host_never_reaches_the_digest():
     def of(host: str) -> str:
         return digest({"connector": "postgres", "postgres": {"host": host}})
@@ -669,7 +686,9 @@ def test_every_setting_is_covered_or_left_out_on_purpose():
         section = type(getattr(semantic(), vendor))
         assert fields(section) - {"url"} == set(covered), vendor
 
-    assert fields(config_mod.OrchestrationConfig) == {
+    # `pool` is how many dbt runs may go at once: no schedule is derived from it
+    # and no run history is read with it.
+    assert fields(config_mod.OrchestrationConfig) - {"pool"} == {
         *provenance.ORCHESTRATION_SETTINGS,
         "instance",
     }

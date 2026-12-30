@@ -55,6 +55,7 @@ _LOAD_CHECK = f"{_O}test_plan_load_check.py"
 _BY_TAG = f"{_O}test_exclude_by_tag.py"
 _FIRST_INPUTS = f"{_O}test_first_full_refresh_inputs.py"
 _JOB_REACH = f"{_O}test_job_reach.py"
+_POOLS = f"{_O}test_pools.py"
 
 
 def _tests(file: str, *names: str) -> tuple[str, ...]:
@@ -723,6 +724,19 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "orchestration-demo-chain": (f"{_O}test_demo_chain.py",),  # 220s
     "orchestration-demo-chain-clean": (f"{_O}test_demo_chain_clean.py",),  # 141s
     "orchestration-demo-chain-breaks": (f"{_O}test_demo_chain_breaks.py",),  # 205s
+    # The concurrency pool under Dagster (#1753): the pool derived at load, the
+    # guard, the slot and the dbt a failed step left, a partitioned run and
+    # Dex's own build here; the runs launched at the same moment, and the two
+    # steps of one run, in -b.
+    "orchestration-pools": (_POOLS,),
+    "orchestration-pools-b": _cut(
+        _POOLS,
+        "test_two_materializations_on_duckdb_never_overlap",
+        "test_an_ephemeral_instance_serializes_its_own_runs",
+        "test_two_steps_of_one_run_never_overlap_under_run_granularity",
+        "test_a_step_killed_in_its_hold_does_not_keep_the_pool",
+        "test_runs_no_queue_admitted_never_overlap_under_run_granularity",
+    ),
     # The rest of the fixture, out of its catch-all by file: source keys and
     # the cron inputs, then the variants and verify's checks.
     "orchestration-sources": (  # 163s

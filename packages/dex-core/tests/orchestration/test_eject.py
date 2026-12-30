@@ -333,6 +333,43 @@ def test_the_ejected_location_reads_relations_under_its_job_environment(
     assert "JOB_RUN_ID" not in os.environ
 
 
+def test_the_ejected_location_runs_dbt_under_the_components_pool(
+    pair, tmp_path, monkeypatch
+):
+    """The pool and its guard (#1753), on both dbt assets, the partitioned
+    model's relation check included: an instance that does not hold the limit
+    refuses each run before dbt starts. The pair: one that holds it builds."""
+
+    from .fixture import INCREMENTAL_MODEL
+    from .harness import persistent_instance
+    from .partition_runs import failure, record_invocations, run
+
+    component, _, ejected = pair("partitioned")
+
+    def pools(definitions) -> dict[str, str | None]:
+        return {
+            key.to_user_string(): a.op.pool
+            for a in definitions.assets
+            if not a.is_observable
+            for key in a.keys
+        }
+
+    assert set(pools(ejected).values()) == {"dex/duckdb"}
+    assert pools(ejected) == pools(component)
+    started = record_invocations(monkeypatch)
+    with persistent_instance(tmp_path / "none", pools={}) as instance:
+        whole = materialize(ejected, ["stg_shipments"], instance)
+        day = run(
+            ejected, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05", instance=instance
+        )
+        assert not whole.success and not day.success
+        assert "dagster instance concurrency set dex/duckdb 1" in failure(day)
+    assert started == []
+    with persistent_instance(tmp_path / "held") as instance:
+        assert materialize(ejected, ["stg_shipments"], instance).success
+    assert len(started) == 1
+
+
 def test_the_ejected_location_materializes(pair):
     _, _, ejected = pair("scheduled")
     run = materialize(ejected, ["stg_orders"])

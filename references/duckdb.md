@@ -138,6 +138,9 @@ that `dg dev`, as the next steps print it, loads and runs offline:
 - `target_path: target/dagster`, so the `dbt parse` a load runs leaves the build
   the demo seeded in `target/` as it was.
 - Telemetry off, in `dg`'s config and in `dagster.yaml`.
+- `concurrency: pools: default_limit: 1` in `dagster.yaml`: a DuckDB file takes
+  one writer, and the component runs no dbt on an instance that does not hold
+  its pool to one.
 
 More than twelve hours after the demo ran, `stg_shipments`' freshness test
 fails on every run, since nothing lands new shipments, and `dbt build` skips

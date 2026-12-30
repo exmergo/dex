@@ -58,7 +58,7 @@ REFERENCE = datetime(2026, 11, 24, 12, 0, 0, tzinfo=UTC)
 WAREHOUSE = Path("/demo/dex_demo.duckdb")
 # If an edit moves it, re-read the rendered project, then update the value.
 GOLDEN_ORCHESTRATION_DIGEST = (
-    "4e2176681d1cc37fa82fefb19abae4363b961e67d35660326f4352233acc4b75"
+    "5dba808c5c12b845031be9738d6cd35fdf0033c37649481179034416e46e343d"
 )
 
 SCHEDULE = f"{ORCHESTRATION_DIR}/dex_schedule.yml"

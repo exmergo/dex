@@ -106,6 +106,9 @@ orchestration:
   observation:
     enabled: true
     minimum_interval: 15m
+  pool:
+    name: dex/duckdb
+    limit: 1
   source_keys:
     shop.orders: fivetran/shop/orders
 ```
@@ -120,6 +123,7 @@ orchestration:
 | `scheduled_checks_cron` | `"0 3 * * *"` | When the `dex_scheduled_checks` job runs: the `dex_scheduled` tests and the monitors every materialization leaves out (see "Scheduled checks" below). The job's zone is `default_schedule.tz`. |
 | `instance` | `{url: null, token_env: null}` | The orchestrator's API, and the environment variable its token is read from. |
 | `observation` | `{enabled: true, minimum_interval: 15m}` | Whether observed sources are probed, and no more often than how often. A day divided by the interval is the probes a day a plan prices. |
+| `pool` | `{name: null, limit: null}` | The Dagster concurrency pool the dbt assets join (`dex/<connector>` where `name` is left out), and how many of its runs may run dbt at once. Left out, the limit is the connector's own (one on DuckDB) or none. See [Concurrency pools](#concurrency-pools). |
 | `source_keys` | `{}` | The asset key each dbt source takes in Dagster, keyed `source_name.table`, so a model reading a source depends on the asset an ingestion tool already defines (see "Source asset keys" below). A key is `a/b/c` or a list of parts. |
 
 What each refuses, and why:
@@ -157,6 +161,14 @@ What each refuses, and why:
   git's hooks folder on a case-insensitive filesystem). Where the folder
   exists, a symbolic link that leads out of the repository, to its root, or
   into `.dex/` or `.git/` is refused too.
+- **`pool.limit` is a whole number of at least 1, and no more than the
+  connector's writers.** On `connector: duckdb` a limit above 1 is refused,
+  since a DuckDB file takes one writer and a second dbt run writing at once
+  fails on the file's lock rather than queuing. `pool.name` is one word of at
+  most 128 characters: letters, digits and any of `_ . : / -`, beginning with a
+  letter, a digit or `_`. It is typed on the command line that sets its limit,
+  and a refusal prints that command with the name in it. An `op.pool` in
+  `defs.yaml` is held to the same where a limit is required.
 - **`instance.url` is a plain API base:** http or https, naming a host, with
   no user, password, query string or fragment, since this file is committed.
 - **`instance.token_env` is a name, not a token.** It names the environment
@@ -293,7 +305,7 @@ with the settings a load with no network needs:
 | `.../defs/analytics/defs.yaml` | the Dex component: `project` as a mapping (`project_dir` the dbt project, `profiles_dir` the orchestration folder, `target_path: target/dagster`, `install_deps: false`), `schedule`, and `target: prod` |
 | `demo_project/orchestration/profiles.yml` | the `prod` output dbt runs on under Dagster: the demo's DuckDB file, by the absolute path it had when the demo ran, in a `prod` schema |
 | `demo_project/orchestration/dex_schedule.yml` | the derivation `transform plan` writes for the same tree, written by the demo on its own clock with no plan stored: `fct_landed_shipments`' 07:00 `Europe/Rome` deadline, and `shop.shipments` observed |
-| `demo_project/dagster_home/dagster.yaml` | the instance's settings, telemetry off: the `DAGSTER_HOME` the printed `dg dev` sets |
+| `demo_project/dagster_home/dagster.yaml` | the instance's settings, telemetry off and each concurrency pool held to one step at a time, which the component requires on DuckDB: the `DAGSTER_HOME` the printed `dg dev` sets |
 
 Each setting answers one thing a plain scaffold would stop on offline: a
 deployment load refuses the dev target, so the component names `prod`;
@@ -1334,8 +1346,9 @@ code location) is logged as a warning and never stops the load. Once the project
 is ejected (`dex_ejected.yml` at its root) nothing writes it, so `maintain
 incidents` does not read the one left behind (`graph: ejected`, with a warning).
 
-**What it never does:** derive anything at load, call a Dex write verb, or read
-a value from the warehouse.
+**What it never does:** derive a schedule at load, call a Dex write verb, or
+read a value from the warehouse. The concurrency pool below is read from the
+connector and `.dex/config.yml`, never from the warehouse.
 
 **Templates.** The attributes may hold `{{ context.project_root }}`, and, in
 `target`, `project` or `schedule` only, `{{ env.NAME }}` where `NAME` is a
@@ -1445,6 +1458,99 @@ asset this location's schedule does not manage. A model that should wait for
 the ingestion to land reads the source as observed, whose key its condition
 does not ignore. `trigger: downstream` is not that: it follows demand from
 the models below, and a model with none below it never starts on it.
+
+## Concurrency pools
+
+Concurrent dbt runs queue on a warehouse or contend for its locks, and a DuckDB
+file takes one writer. The component puts its dbt assets in one Dagster
+[pool](https://docs.dagster.io/guides/operate/managing-concurrency), named
+from the connector:
+
+- **The name** is the component's own `op.pool` where `defs.yaml` sets one,
+  else `orchestration.pool.name`, else `dex/<connector>` (`dex/duckdb`,
+  `dex/snowflake`). Every Dex code location on one connector in an instance
+  shares the default pool, which is the safe choice on DuckDB; a name of the
+  project's own splits it.
+- **The limit** is the connector's writer limit where the warehouse sets one
+  (one on DuckDB, which `connect test` reports as
+  `data.concurrent_writers`), else `orchestration.pool.limit`, else
+  none. MotherDuck takes none: dbt builds on MotherDuck itself, never into the
+  local mirror's DuckDB file.
+
+Dagster keeps a pool's limit on the instance, not in the code location, so the
+operator sets it once per instance:
+
+```bash
+dagster instance concurrency set dex/duckdb 1
+```
+
+(with the project's own name where `op.pool` or `orchestration.pool.name` sets
+one), or `pools: default_limit` in `dagster.yaml`, which applies to every pool.
+`dex demo` writes the second into its own instance, so its `dg dev` runs with
+nothing to set.
+
+Where a limit is required, the component checks it before any dbt starts, a
+partitioned run's relation check included, and a run whose instance holds no
+limit for the pool, or a larger one, fails there, naming the pool, the limit
+and that command. One hold then covers all the dbt a step starts. What makes
+the hold depends on the instance:
+
+- **Op granularity**, Dagster's default: Dagster claims one of the pool's slots
+  before the step starts, and the component checks that the step holds it.
+- **`pools: granularity: run`:** Dagster's run queue admits whole runs and
+  claims nothing for a step, so two dbt steps of one admitted run (a job whose
+  checks sit on two dbt ops) could start together. The step claims a slot of
+  the pool itself and waits, in its own process, until it has one. That also
+  holds a run started outside the queue (an `execute_in_process`, a `dagster
+  asset materialize` against an instance with no queued run coordinator). The
+  claim is one conditional write in the instance's database, so of two steps
+  claiming at the same moment, in any two processes, one has the slot. A limit
+  lowered while its slots are held counts the steps that still run.
+- **An instance whose storage keeps no pool limits** (an ephemeral instance,
+  which lives in one process, as Dex's own dev build uses): the runs that could
+  overlap are that process's own, and a process-wide hold of the pool's size
+  keeps them apart.
+
+In the last two a step that is over keeps no hold: one whose process was killed,
+or that Dagster failed before dbt's output was read to its end, gives its slot
+to the next step waiting. Under op granularity Dagster frees the slot itself.
+
+A failed step's dbt can run on after its slot is free. So with a slot in hand, a
+step still waits, before it starts dbt, until the dbt such a step left has
+exited (its relation check's as well as its build's), under a limit of more than
+one too. On an instance that lasts, each running dbt is recorded under
+`dex_pools/` in the instance's local storage folder, by its process id, which
+sets the limits of that wait: it sees a dbt on the same host and in the same
+process id namespace (the same container) whose step used the same instance
+storage folder, not one left on another host or in another container. A step
+waits only where the pool's limit is required (by the connector or by
+`orchestration.pool.limit`). A dbt that cannot be recorded (the folder cannot be
+written, or the disk is full) is stopped, and its step fails with that reason.
+With no shared folder or process ids
+(a run launcher that gives each run a container of its own), only the slot holds
+runs apart, so stopping the failed run's container is what ends its dbt.
+
+One case is Dagster's own. Under op granularity two runs that claim the last
+slot at the same moment can both be told they have it, though the instance
+records one. The component reads that record as the step starts, refuses the run
+it does not name (`this run holds no slot of the pool`) and starts no dbt for
+it: run it again. A claim lost only after that reading is not refused; on one
+host the recorded dbt still holds the other run back once it has started.
+
+A `transform build` through Dagster waiting for the pool stops at its own
+timeout, reports the run timed out and starts no dbt.
+
+With no limit required (a warehouse connector with no
+`orchestration.pool.limit`) the assets still join the pool, so an operator can
+cap it from the CLI or the UI, and nothing is checked.
+
+A pool holds apart only the runs Dagster launches. It complements the store's
+spend lock and never replaces it: a person running the CLI against the same
+store, or a sensor (sensors run outside any pool), still goes through the
+store's lock, and on DuckDB still contends for the file. The graph file records
+the pool under `pool` (`name`, `limit`, and where each came from:
+`name_from` is `op`, `config` or `connector`, `limit_from` is `connector`,
+`config` or null).
 
 ## Scheduled checks
 
@@ -2324,10 +2430,14 @@ first full refresh's `full_refresh` run config and the never-built check before
 dbt builds (#1740), the op named after the dbt project, the refusal
 of a dev target Dex builds into, read from `.dex/config.yml` where the module
 loads as well as the ones the eject read (and of a load naming no target), the
-`dex/git-sha` commit stamp, and `ORCHESTRATOR=dagster` and `JOB_RUN_ID` for the
-dbt each step starts. The component's `project`, `schedule`, `target`,
-`dbt_executable`, `select`, `exclude`, `selector` and `group_by_folder` are
-written as the same
+`dex/git-sha` commit stamp, `ORCHESTRATOR=dagster` and `JOB_RUN_ID` for the
+dbt each step starts, and the [concurrency pool](#concurrency-pools) with its
+guard: the pool's name and limit are written as a literal, `POOL`, as `op.pool`,
+`orchestration.pool` and the connector gave them at the eject, and dbt runs under
+the same hold as the component's
+(`exmergo_dex_core.orchestration_pool.pool_held`). The component's `project`, `schedule`, `target`,
+`dbt_executable`, `select`, `exclude`, `selector`, `group_by_folder` and
+`op.pool` are written as the same
 Python, and `orchestration.source_keys` is written into the translator as a
 literal (`data.eject.carried` lists `source_keys`), so each mapped source keeps
 its key and a meta key that disagrees still refuses the load: `{{ context.project_root }}` as the Dagster project's root, a relative
@@ -2356,7 +2466,7 @@ only `project_dir` is resolved from the component's folder, and `target_path`,
 load on (`no_target`, `target_twice`, `dev_target`, `no_schedule`, a `template_*`
 code the template rule refuses, a component file holding another document,
 `several_documents`), anything it cannot write as the same Python
-(`unsupported_attribute` for `translation`, `cli_args`, `op`,
+(`unsupported_attribute` for `translation`, `cli_args`, any `op` key but `pool`,
 `include_metadata`, any `translation_settings` key but
 `enable_code_references`, and the rest; `unsupported_project`
 for a remote project), no component or more than one (`no_component`,

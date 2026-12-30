@@ -37,6 +37,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -715,13 +716,13 @@ def definitions(made: Demo, *, refresh: bool = True) -> Any:
 
 # --- step 4: the schedule on one instance ---------------------------------------------
 
-#: Dagster's telemetry off in the instance's own file.
-DAGSTER_YAML = "telemetry:\n  enabled: false\n"
 
+def instance_home(folder: Path, made: Demo) -> Path:
+    """An instance's home holding the ``dagster.yaml`` the demo wrote, which is
+    what `dg dev` runs with as the demo prints it."""
 
-def instance_home(folder: Path) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "dagster.yaml").write_text(DAGSTER_YAML, encoding="utf-8")
+    shutil.copyfile(made.home / "dagster.yaml", folder / "dagster.yaml")
     return folder
 
 
@@ -965,8 +966,10 @@ def chain(folder: Path, guard: Guard, *, double_load: bool) -> Story:
     story.build_runs = run_results_since(made, story.build_began)
     story.dev_after = relations(made)
     story.definitions = definitions(made)
-    home = story.home = instance_home(folder / "dagster_home")
-    with persistent_instance(home) as instance:
+    home = story.home = instance_home(folder / "dagster_home", made)
+    # The demo's own dagster.yaml holds the pool's limit (#1753): none is set
+    # here, so a demo whose instance refuses its dbt runs fails the chain.
+    with persistent_instance(home, pools={}) as instance:
         story.telemetry_enabled = instance.telemetry_enabled
         schedule = Schedule(story.definitions, instance)
         story.baseline = schedule.observe()

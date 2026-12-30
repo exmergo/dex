@@ -9,6 +9,7 @@ Dex's objects.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
@@ -130,10 +131,12 @@ def run(
     last: str,
     *,
     full_refresh: bool | None = None,
+    instance: Any = None,
 ) -> Any:
     """One run of model ``name`` over the partitions ``first`` to ``last``, as
     Dagster launches a backfill of a range in a single run, with the run config
-    ``full_refresh`` where it is given. A failing step does not raise."""
+    ``full_refresh`` where it is given, on ``instance`` or else an ephemeral
+    one. A failing step does not raise."""
 
     import dagster as dg
     from dagster._core.storage.tags import (
@@ -148,9 +151,13 @@ def run(
     if full_refresh is not None:
         op = assets_def(definitions, name).op.name
         config = {"ops": {op: {"config": {"full_refresh": full_refresh}}}}
-    with dg.DagsterInstance.ephemeral() as instance:
+    with (
+        contextlib.nullcontext(instance)
+        if instance is not None
+        else dg.DagsterInstance.ephemeral()
+    ) as on:
         return job.execute_in_process(
-            instance=instance,
+            instance=on,
             raise_on_error=False,
             run_config=config,
             tags={

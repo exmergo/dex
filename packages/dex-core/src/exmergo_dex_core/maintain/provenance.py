@@ -106,7 +106,8 @@ SEMANTIC_SETTINGS: dict[str, tuple[str, ...]] = {
 }
 
 #: The ``orchestration`` settings the schedule is derived from and its history read
-#: with. ``instance.token_env`` names a credential and is left out.
+#: with. Left out: ``instance.token_env``, which names a credential, and ``pool``,
+#: which says how many dbt runs may go at once and changes neither.
 ORCHESTRATION_SETTINGS: tuple[str, ...] = (
     "vendor",
     "path",

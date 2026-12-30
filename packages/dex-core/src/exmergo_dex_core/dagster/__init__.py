@@ -18,6 +18,8 @@ from ..dagster_dependency import ensure_available
 
 ensure_available()
 
+from ..orchestration_pool import PoolPolicy  # noqa: E402
+from ..orchestration_templates import DexPoolError  # noqa: E402
 from .component import (  # noqa: E402 - the extra is checked before Dagster is imported
     DEPLOYMENT,
     DEV_BUILD,
@@ -32,4 +34,6 @@ __all__ = [
     "GRAPH_FILE",
     "DexComponentError",
     "DexDbtProjectComponent",
+    "DexPoolError",
+    "PoolPolicy",
 ]

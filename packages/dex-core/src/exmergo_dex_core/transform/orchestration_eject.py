@@ -20,7 +20,8 @@ What the module carries is what the component applies to the assets: each
 entry's condition and freshness policy, every dbt test's check blocking on
 ``error`` severity (a held-out test's never), the refusal of Dex's dev
 target, the commit stamp and the
-run named to dbt. What it does not carry is named in the plan's ``data.eject``
+run named to dbt, and the concurrency pool dbt runs under, its limit checked
+before dbt starts (#1753). What it does not carry is named in the plan's ``data.eject``
 and in the marker: the diagnosis and observation sensors, the Dex verify asset
 checks, the graph file, the values-free engine
 and its pins, the template rule, and anything the component's file set that
@@ -44,6 +45,7 @@ import yaml
 from pydantic import Field
 
 from .. import envelope as env
+from ..config import POOL_NAME
 from ..edits import (
     ApplyResult,
     Conflict,
@@ -55,6 +57,7 @@ from ..edits import (
     content_hash,
 )
 from ..errors import DexError
+from ..orchestration_pool import PoolPolicy, pool_policy
 from ..orchestration_templates import (
     DEX_COMPONENT_TYPE,
     attribute_problems,
@@ -102,6 +105,7 @@ _ATTRIBUTES = (
     "selector",
     "group_by_folder",
     "translation_settings",
+    "op",
 )
 #: ``project``'s keys the eject passes to ``DbtProject``, as the component
 #: passes them: only ``project_dir`` is resolved from the component's folder.
@@ -545,6 +549,7 @@ class _Rendering:
     selection: list[tuple[str, str]]
     group_by_folder: bool
     code_references: bool
+    op_pool: str | None
     reads: list[str]  # environment variables the module reads
     notes: list[str]
 
@@ -709,6 +714,25 @@ def _render_attributes(
                 "unsupported_attribute",
             )
         code_references = settings.get("enable_code_references", True)
+    op = attributes.get("op")
+    op_pool = None
+    if op is not None:
+        if not isinstance(op, Mapping) or set(op) - {"pool"}:
+            raise EjectError(
+                "attribute `op` sets more than `pool`, which the eject cannot "
+                "write as the same Python; remove the rest from defs.yaml, eject, "
+                "then write the equivalent in the module",
+                "unsupported_attribute",
+            )
+        op_pool = op.get("pool")
+        if op_pool is not None and not (
+            isinstance(op_pool, str) and POOL_NAME.fullmatch(op_pool)
+        ):
+            raise EjectError(
+                "attribute `op.pool` is not a pool's name written as one word, "
+                "which the eject cannot write as the same Python",
+                "unsupported_attribute",
+            )
     if attributes.get("store") is not None:
         notes.append(
             "`store` is not carried: the module makes no Dex call, so it opens no "
@@ -723,6 +747,7 @@ def _render_attributes(
         selection=selection,
         group_by_folder=group_by_folder,
         code_references=code_references,
+        op_pool=op_pool,
         reads=sorted(set(reads)),
         notes=notes,
     )
@@ -753,6 +778,7 @@ def render_module(
     rendering: _Rendering,
     *,
     source_keys: Mapping[str, Sequence[str]] | None = None,
+    pool: PoolPolicy,
     component: str,
     depth_to_project: int,
     depth_to_repository: int,
@@ -826,6 +852,16 @@ def _required_env(name: str) -> str:
 
 
 SCHEDULE_PATH = HERE / {rendering.schedule}
+#: The concurrency pool the dbt assets join, as the connector, the component and
+#: `orchestration.pool` gave it when this was ejected (a limit of None checks
+#: nothing). The limit is held on the Dagster instance: where one is given and
+#: the instance does not hold it, a run is refused before dbt starts.
+POOL = PoolPolicy(
+    name={json.dumps(pool.name)},
+    limit={pool.limit!r},
+    name_from={json.dumps(pool.name_from)},
+    limit_from={json.dumps(pool.limit_from) if pool.limit_from else None},
+)
 #: The component's dbt selection attributes, as its defs.yaml wrote them.
 SELECTION: dict[str, Any] = {selection}
 DBT_PROJECT_DIR = HERE / {rendering.project_dir}
@@ -867,16 +903,17 @@ def defs() -> dg.Definitions:
         project=DBT_PROJECT,
         dagster_dbt_translator=translator,
         name=DBT_PROJECT.name,
+        pool=POOL.name,
         **base,
     )
     def dbt_project_assets(
         context: dg.AssetExecutionContext, dbt: DbtCliResource
     ) -> Iterator[Any]:
-        yield from run_dbt(context, dbt, commit, held[0] if held else None)
+        yield from run_dbt(context, dbt, commit, held[0] if held else None, POOL)
 
     def run_partitioned(context: dg.AssetExecutionContext) -> Iterator[Any]:
         dbt = DbtCliResource(project_dir=DBT_PROJECT)
-        yield from run_dbt(context, dbt, commit, held[0] if held else None)
+        yield from run_dbt(context, dbt, commit, held[0] if held else None, POOL)
 
     assets = [
         dbt_project_assets,
@@ -891,6 +928,8 @@ def defs() -> dg.Definitions:
                 run=run_partitioned,
                 dbt=lambda: DbtCliResource(project_dir=DBT_PROJECT),
                 build_args=lambda context: with_window(["build"], window_vars(context)),
+                pool=POOL.name,
+                held=lambda context: pool_held(context, POOL),
             )
             for group in groups
         ),
@@ -974,6 +1013,7 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
     module = render_module(
         rendering,
         source_keys=config.orchestration.source_keys,
+        pool=pool_policy(rendering.op_pool, config),
         component=chosen.folder,
         depth_to_project=depth_to_project,
         depth_to_repository=depth_to_repository,
@@ -990,6 +1030,7 @@ def eject(engine: DexEngine, *, component: str | None = None) -> EjectResult:
         "dev_target_refusal",
         "commit_stamp",
         "job_environment",
+        "concurrency_pool",
         *(["source_keys"] if config.orchestration.source_keys else []),
     ]
     edits = [

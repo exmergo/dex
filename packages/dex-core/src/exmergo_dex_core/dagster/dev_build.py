@@ -43,6 +43,9 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import DexError
+from ..orchestration_pool import dbt_started
+from ..orchestration_pool_processes import stop
+from ..orchestration_templates import DexComponentError
 from ..transform.orchestration_build import DevBuildLoadError
 from .component import (
     DEV_BUILD,
@@ -497,27 +500,6 @@ def _unique_ids(definitions: Any) -> tuple[dict[str, Any], dict[Any, str]]:
     return keys, tests
 
 
-def _kill(process: subprocess.Popen) -> None:
-    """Stop a dbt process the run started, and its children where the
-    platform keeps them apart (a Windows launcher starts Python beneath it)."""
-
-    if process.poll() is not None:
-        return
-    if os.name == "nt":
-        system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            subprocess.run(  # noqa: S603 - a fixed argv naming the child's pid
-                [str(system / "taskkill.exe"), "/F", "/T", "/PID", str(process.pid)],
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-    with contextlib.suppress(OSError):
-        process.kill()
-    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-        process.wait(timeout=30)
-
-
 def materialize(
     definitions: Any,
     unique_ids: Sequence[str],
@@ -559,7 +541,7 @@ def materialize(
                     trace.stop = on_expire()
         finally:
             for process in list(trace.processes):
-                _kill(process)
+                stop(process)
 
     watchdog = threading.Timer(timeout, _expire)
     watchdog.daemon = True
@@ -593,7 +575,7 @@ def materialize(
     finally:
         watchdog.cancel()
         for process in list(trace.processes):
-            _kill(process)
+            stop(process)
     if result is None:
         return DevBuildRun(
             run_id=None,
@@ -750,6 +732,10 @@ def execute_dev_build(
     for name in _JOB_VARIABLES:
         if name in os.environ:
             environ[name] = os.environ[name]
+    if trace.expired.is_set():
+        # The cap passed before this step reached dbt (a wait for the pool, an
+        # earlier step): it does not start.
+        raise DexComponentError("build_timed_out")
     with _environ_as(environ):
         invocation = dbt.cli(
             [
@@ -762,9 +748,10 @@ def execute_dev_build(
         )
     trace.invoked += 1
     trace.processes.append(invocation.process)
+    dbt_started(context, invocation.process)
     if trace.expired.is_set():
         # The cap passed while Dagster was starting dbt: it does not run.
-        _kill(invocation.process)
+        stop(invocation.process)
 
     def events() -> Iterator[Any]:
         for event in invocation.stream_raw_events():
