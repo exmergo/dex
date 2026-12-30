@@ -858,7 +858,8 @@ variable, fails that test the day it starts to.
 | `maintain shape` | `shape_drift` | As `check` | No | No | As `check` | As `check` |
 | `maintain semantic` | `semantic_drift` | As `check` | No | No | As `check` | As `check` |
 | `maintain snapshot` | `snapshot` | As `check` | No | No | As `check`, and the run records under the dbt target path (`dex_node_runs.json`) | As `check` |
-| `maintain reconcile` | `reconcile` | No | No | No | Nothing outside the store | None |
+| `maintain reconcile`, no finding pending | `reconcile` | No | No | No | Nothing outside the store | None |
+| `maintain reconcile`, a finding pending | `reconcile` | No | No | No | As `check`, to plan the edit, which it stores | `DBT_ENGINE_TARGET_PATH`, `DBT_TARGET_PATH` |
 | `maintain verify` | `verify` | `dbt parse` | Yes, on a throwaway copy of the project | Not in process; the dbt child does | The project, to copy it, including `profiles.yml` | `DBT_ENGINE_TARGET_PATH`, `DBT_TARGET_PATH`, `DBT_PROFILES_DIR`, and `PATH` (with `PATHEXT` on Windows) to find `dbt`; for the child, the whole environment |
 | (the Dagster asset checks) | `verify_codes` | No | No | No | `dbt_project.yml`, the artifact directory's `manifest.json` and run records | `DBT_ENGINE_TARGET_PATH`, `DBT_TARGET_PATH` |
 | `maintain coverage` | `coverage` | `dbt parse` | Yes, as `verify` | As `verify` | As `verify` | As `verify` |

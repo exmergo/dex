@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from exmergo_dex_core.engine import DexEngine
+from exmergo_dex_core.maintain.commit_history import git_env
 from exmergo_dex_core.verify_claims import Cadence, verify_claims
 
 from .test_verify_codes import _engine, _manifest, _project
@@ -58,6 +59,8 @@ TABLE = {
     "semantic_drift": Row("git", TARGET_PATH),
     "snapshot": Row("git", TARGET_PATH),
     "reconcile": Row(None),
+    # With a finding pending it loads the dbt project, as the detectors do.
+    "reconcile_pending": Row(None, TARGET_PATH),
     "verify": Row("dbt", DBT),
     "coverage": Row("dbt", DBT),
     "verify_codes": Row(None, TARGET_PATH),
@@ -189,15 +192,23 @@ def _commit(root: Path) -> None:
             ["git", "-C", str(root), *args],  # noqa: S607
             check=True,
             capture_output=True,
+            # Without GIT_DIR and friends, so -C alone picks the repository.
+            env=git_env(),
         )
 
 
-def _record(monkeypatch: pytest.MonkeyPatch, call) -> Recorder:
-    call()  # warm imports, which may read the environment once on their own
+def _record(monkeypatch: pytest.MonkeyPatch, run, new_engine) -> Recorder:
+    """Record ``run`` as the first call of a fresh engine. A first run on an engine
+    of its own warms the imports, which may read the environment once on their
+    own, without hiding what the measured engine does the first time, such as
+    opening its connection."""
+
+    run(new_engine())
+    engine = new_engine()
     recorder = Recorder()
     with monkeypatch.context() as patched:
         recorder.install(patched)
-        call()
+        run(engine)
     return recorder
 
 
@@ -238,7 +249,7 @@ _PROJECT_CALLS = {
 
 
 def test_the_table_names_every_call_the_issue_lists():
-    assert set(TABLE) == set(_PROJECT_CALLS) | {"verify_codes"}
+    assert set(TABLE) == set(_PROJECT_CALLS) | {"verify_codes", "reconcile_pending"}
 
 
 #: Every call as a directory, and as a repository where Git can change the answer.
@@ -263,11 +274,14 @@ def test_a_maintain_call_starts_and_reads_only_what_the_table_says(
         _commit(root)
     maintain_repo.snapshot()
     held = DexEngine.from_repo(root)
-    engine = DexEngine(config=held.config, store=held.store, repo_root=root)
-    if name == "reconcile":
-        engine.check()  # reconcile plans from a drift report
 
-    recorder = _record(monkeypatch, lambda: _PROJECT_CALLS[name](engine))
+    def new_engine() -> DexEngine:
+        return DexEngine(config=held.config, store=held.store, repo_root=root)
+
+    if name == "reconcile":
+        new_engine().check()  # reconcile plans from a drift report
+
+    recorder = _record(monkeypatch, _PROJECT_CALLS[name], new_engine)
 
     _assert_row(name, recorder, in_repository=in_repository)
     if TABLE[name].starts == "git" and in_repository:
@@ -284,10 +298,11 @@ def test_verify_codes_starts_nothing_and_reads_only_the_target_path(
     if in_repository:
         _commit(root)
     claims = verify_claims(manifest)
-    engine = _engine(root, warehouse)
 
     recorder = _record(
-        monkeypatch, lambda: engine.verify_codes(claims, cadence=cadence)
+        monkeypatch,
+        lambda engine: engine.verify_codes(claims, cadence=cadence),
+        lambda: _engine(root, warehouse),
     )
 
     _assert_row("verify_codes", recorder, in_repository=in_repository)
@@ -297,18 +312,46 @@ def test_the_recorder_sees_a_process_and_a_read_it_is_not_told_about(monkeypatch
     """A control: the instruments themselves would catch the change the table
     guards against."""
 
+    # Built before the recorder: without env=, POSIX resolves git through the live
+    # os.environ, which would read PATH inside the recorded call.
+    child_env = dict(os.environ)
     recorder = _record(
         monkeypatch,
-        lambda: (
+        lambda _engine: (
             subprocess.run(
                 ["git", "--version"],  # noqa: S607
                 capture_output=True,
                 check=False,
+                env=child_env,
             ),
             os.environ.get("DEX_PROBE"),
             dict(os.environ.items()),
         ),
+        lambda: None,
     )
     with pytest.raises(AssertionError):
         _assert_row("reconcile", recorder, in_repository=False)
     assert recorder.reads == {"DEX_PROBE"} and recorder.copies == 1
+
+
+@pytest.mark.parametrize("in_repository", [False, True], ids=["directory", "git"])
+def test_reconcile_with_a_pending_finding_reads_the_project_and_starts_nothing(
+    maintain_repo, monkeypatch, in_repository
+):
+    root = maintain_repo.root
+    if in_repository:
+        _commit(root)
+    maintain_repo.snapshot()
+    maintain_repo.sql("ALTER TABLE orders ADD COLUMN coupon VARCHAR")
+    held = DexEngine.from_repo(root)
+
+    def new_engine() -> DexEngine:
+        return DexEngine(config=held.config, store=held.store, repo_root=root)
+
+    drift = new_engine().check()
+    assert drift.data()["findings"], "the added column is a pending finding"
+
+    recorder = _record(monkeypatch, lambda engine: engine.reconcile(), new_engine)
+
+    _assert_row("reconcile_pending", recorder, in_repository=in_repository)
+    assert recorder.reads == TARGET_PATH, "the dbt project's target path is read"
