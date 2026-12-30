@@ -14,6 +14,87 @@ pending fragments into a new section below. See
 
 <!-- towncrier release notes start -->
 
+## [1.20.5] - 2026-12-30
+
+### Added
+
+- - `maintain coverage` gives each generic test a `macro_digest`, which changes when a macro the test resolves to is rewritten or replaced, and a recorded mutation score is stale when it changed. `dbt_tests.test_macro_digest(manifest, test)` returns the same digest. A score recorded by an earlier version is judged without it until the next `transform test --mutate` (#2145). ([#2162](https://github.com/exmergo/dex/pull/2162))
+- **`explore lineage` traces columns.** `--column fct_orders.total` follows one
+  column back to its sources, and with `--downstream` to every model that reads it.
+  `--columns` adds the same detail to every edge: which columns feed each output,
+  which only decide the rows (a filter, a join, a grouping), and which the SQL names
+  with no use found. It is read from the SQL dbt compiled into the manifest, so it is
+  free and opens no connection. An edge is never guessed: what Dex cannot trace is
+  listed under `indeterminate` with a reason, and `completeness` reads `incomplete`.
+  The Python API takes `columns` and `column`. ([#2189](https://github.com/exmergo/dex/pull/2189))
+- **`explore` recognizes a raw log by its column names, before any project declares
+  it.** `explore inventory`, `explore profile` and `explore map` report a table with
+  one seven-column layout as an append-only raw log, with its record key, order,
+  delete rule and latest complete load, read from the ledger beside it. `raw_log`
+  says `status: recognized` or `declared`, and a declaration always wins.
+  `transform plan --scaffold` writes the declaration and the staging model in one
+  plan. On a connector that bills, `explore inventory` stays free and may now carry
+  a priced `data.offer` for the ledger's read. The layout may change; the
+  declaration is the stable way to describe a log. ([#2191](https://github.com/exmergo/dex/pull/2191))
+- **A project opens under a configuration the caller supplies.** `DexEngine.from_repo(repo_root,
+  config=...)` reads nothing of the configuration from `repo_root`, so a checkout whose own
+  `.dex/config.yml` does not parse still opens, and `config_root=` names what a relative
+  `duckdb.path` resolves against. The CLI does the same with `--config-root DIR`, which reads
+  `DIR/.dex/config.yml` while `--repo-root` stays the project, and refuses a `DIR` without one.
+  A host can now read the base and the head of a change under one warehouse, allowlist and
+  budget. ([#2195](https://github.com/exmergo/dex/pull/2195))
+- **A shape drift finding names the models that read the path.** `data.readers` on a
+  `maintain shape` finding says `read`, with the models and columns, `not_read`, or
+  `not_determined`, with the reason. A path nothing reads is now rated `low`. `finding_id`
+  does not change. ([#2196](https://github.com/exmergo/dex/pull/2196))
+- **`explore lineage` names the JSON path a column is read from.** Where a model reads a
+  payload by path, the edge says which: `json_path: $.customer.id`, spelled one way for
+  every dialect and followed through a parse in a CTE, an unnested list and a payload
+  passed on whole. `--column <source>.<table>.<column> --json-paths` lists each path that
+  is read, with every model and column that reads it, and says whether that is all of them.
+  A path built at run time is listed as unknown, never guessed. The Python API takes
+  `json_paths`. ([#2196](https://github.com/exmergo/dex/pull/2196))
+
+### Fixed
+
+- **A `partitions` declaration written in YAML alone owes its replay test.** A plan that adds, changes or removes a model's `partitions` without writing its SQL (the model already reads both window vars) now gives that model an `incremental_replay` record in a `--for-plan` build, read as a partitioned model's is: `unchecked` (`no_window_test`) until a window test and a watermark test both pass. A model whose `partitions` were removed reads as an unpartitioned one. The plan records these models when it is made. A build from a plan document, or from a plan stored before this release, works them out from the plan's YAML edits, reading each file's earlier state from the file itself while the plan is unapplied, else from git `HEAD`, wherever it matches the preimage the plan recorded; where neither does, every model the plan's YAML names counts, and a deleted YAML file adds every model left with no YAML entry. A versioned model is compared version by version. A YAML edit that leaves `partitions` as they were adds no record. ([#1924](https://github.com/exmergo/dex/pull/1924))
+- **Ctrl-C twice during `transform init` leaves nothing half-made behind.**
+  Interrupting the write between creating a folder or file and recording it
+  could leave that folder or file in place, and a second Ctrl-C while the
+  rollback ran could stop it part way, leaving the rest of the scaffold
+  behind. Each folder and file is now recorded before it is created, so the
+  rollback knows everything the write made, and a second interrupt during the
+  rollback is held off until it finishes. The first interrupt is still the
+  one raised, with a note that the second arrived. Anything that existed
+  before the init, or that another process made in the meantime, is kept as
+  before. ([#1988](https://github.com/exmergo/dex/pull/1988))
+- **Renaming a column now renames a nested semantic `expr` that reads it.** In
+  dbt's latest semantic-layer spec, `transform rename column` left a simple
+  metric's or a `derived_semantics` dimension's or entity's bare `expr` on the
+  old column name and reported success, so the metric read a column the model no
+  longer had. The bare `expr` is now renamed with its column, as a measure's is
+  in the older spelling. A computed `expr` naming the column, and a simple
+  metric with no `expr` whose name is the column, are refused with each line
+  named instead of being left behind. An `entity` or `dimension` declared on a
+  column with no `name:` of its own took the column's name, so renaming the
+  column renamed the member and stranded `agg_time_dimension` and
+  `primary_entity`: it now keeps its old name explicitly and reads the renamed
+  column by default. A member or `expr` shared through a YAML anchor, or merged
+  in from anchored defaults, is refused with its line named, since editing the
+  anchor would rename it wherever the anchor is reused. A null `expr` states no
+  expression, so a simple metric carrying one reads the column its name spells
+  and is refused like a metric with no `expr` at all. ([#2104](https://github.com/exmergo/dex/pull/2104))
+- **`transform plan` accepts large schedules that use no YAML aliases.** The `MAX_EXPANDED_VALUES` limit (10,000 values) counted every value in an orchestration file even when the file contained no YAML alias, so `transform plan` refused the `dex_schedule.yml` it derived once a project passed 1,427 models. `load_documents` now applies that value limit only when a mapping or sequence is reused through an alias, while still refusing alias cycles, alias or merge-key expansions past the limit, and nesting deeper than `MAX_NESTING_DEPTH`. ([#2135](https://github.com/exmergo/dex/pull/2135))
+- **A semantic YAML file written in dbt's latest spec can be edited with `semantic plan --edits-file`.** `semantic update` and `--definitions-file` refuse to change a definition nested under a model and point at a whole-file edit, but that edit was refused too, with "semantic YAML must declare semantic_models or metrics". The file is now planned, and its nested definitions are classified as `defined`, `updated` or `unchanged` like the top-level ones, so `define` and `update` hold to the names it declares. The refusal to remove a nested definition now names `transform plan --edits-file`, which also takes a file left with no semantics.
+
+  MetricFlow's schemas describe the older spelling only, so the plan warns that they did not check what the file writes in the latest one. dex checks that each metric's inputs name metrics the project or the file declares, and that each entry sits where dbt accepts it. dbt's own parse validates the rest; as for any semantic plan, it is skipped with a warning where dbt is absent or the project has no time spine. A single definition authored in the latest spec is still refused, now with that reason. ([#2174](https://github.com/exmergo/dex/pull/2174))
+- **`semantic define` no longer adds an older-spelling block to a file written in dbt's latest YAML spec.** A new definition sent with `--definitions-file` was appended to such a file as a top-level `semantic_models` or `metrics` block, even with no path given, when the file was the only one that declared semantics. It is now refused, naming the two ways to add it: write it in the latest spec with `semantic plan --edits-file`, or give a path to another file. An older body for a metric the file already holds is refused too. A file that already holds both spellings is edited as before. ([#2174](https://github.com/exmergo/dex/pull/2174))
+- **Column lineage no longer loses a column read by an arrow inside a function.** On DuckDB
+  and Postgres, `coalesce(payload -> 'a', ...)` was taken for a lambda: `payload` was
+  missing and the answer still read complete. A list unnested in a DuckDB select list now
+  counts as deciding the rows. ([#2196](https://github.com/exmergo/dex/pull/2196))
+
+
 ## [1.20.4] - 2026-12-29
 
 ### Added
