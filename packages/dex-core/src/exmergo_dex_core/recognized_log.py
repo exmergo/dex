@@ -88,7 +88,7 @@ class ContractReason(str, Enum):
     #: Two ledgers, or two current rows of one, say something of this log.
     LEDGER_AMBIGUOUS = "ledger_ambiguous"
     STREAM_NOT_IN_LEDGER = "stream_not_in_ledger"
-    #: More streams than one read returns, and this log was not among them.
+    #: More streams than one read returns, so nothing of that ledger is relied on.
     LEDGER_TOO_LARGE = "ledger_too_large"
     CONTRACT_UNREADABLE = "contract_unreadable"
     CONTRACT_VERSION_UNSUPPORTED = "contract_version_unsupported"

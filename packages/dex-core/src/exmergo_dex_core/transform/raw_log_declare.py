@@ -14,7 +14,7 @@ what went in: anything but the one added key, and nothing is written.
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,7 +22,7 @@ import yaml
 
 from ..cache import Dataset, DexCache
 from ..dbt_project import DbtProjectView
-from ..raw_log import FIELD
+from ..raw_log import FIELD, _entries
 from ..recognized_log import UNREAD, RecognizedLog, is_log
 from ..yaml_items import dump_items, element_node
 from ..yaml_spans import after_node, uses_anchors_or_aliases
@@ -105,13 +105,19 @@ def declare_logs(
         """The file, source and table that name ``identifier``, added to the shared
         sources file where the project has none."""
 
-        exact, near, elsewhere = [], [], []
+        exact, near, elsewhere, unrendered = [], [], [], []
         for path, parsed in documents().items():
-            for label, written in yaml_source_relations([parsed]).items():
-                relation = rendered.get(label, written)
+            written = yaml_source_relations([parsed])
+            for source, table in _tables(parsed):
+                # A schema dbt has to render is known from the manifest alone.
+                label = f"{source}.{table}"
+                relation = rendered.get(label) or written.get(label)
+                if relation is None:
+                    if table.lower() == _table_name(identifier).lower():
+                        unrendered.append(label)
+                    continue
                 if resolve(relation, [identifier]) != identifier:
                     continue
-                source, _, table = label.partition(".")
                 if relation.lower() == identifier.lower():
                     exact.append((path, source, table))
                 elif names(relation, identifier):
@@ -125,6 +131,13 @@ def declare_logs(
                 return found[0]
         if len(elsewhere) == 1:
             return elsewhere[0]
+        if unrendered:
+            raise SourcesFileError(
+                f"{', '.join(unrendered)} may already be {identifier}: its schema is "
+                "only known once dbt renders it, and a second entry could declare "
+                "one table twice. Parse the project (`dbt parse`) once it has a "
+                "model, or write the schema as text, then scaffold again"
+            )
         name, database, schema = _source_location(identifier, connector)
         table = _table_name(identifier)
         files[_SOURCES_FILE] = _merge_sources(
@@ -162,6 +175,16 @@ def declare_logs(
             PlanEdit(path=path, kind=EditKind.SCHEMA_YML, new_content=files[path])
         )
     return out
+
+
+def _tables(parsed: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    """Every source and table one YAML document names."""
+
+    for source in _entries(parsed, "sources"):
+        for table in _entries(source, "tables"):
+            names = source.get("name"), table.get("name")
+            if isinstance(names[0], str) and isinstance(names[1], str):
+                yield names[0], names[1]
 
 
 def _fields(node: yaml.Node | None) -> dict[str, yaml.Node]:

@@ -585,16 +585,12 @@ def test_a_table_of_another_database_is_another_table(repo: Path, dex):
     assert block["reason_code"] == "stream_not_in_ledger"
 
 
-def test_a_ledger_cut_short_leaves_the_table_at_the_cut_unknown(
-    repo: Path, dex, monkeypatch
-):
+def test_nothing_is_relied_on_in_a_ledger_cut_short(repo: Path, dex, monkeypatch):
+    # `crm` has one stream and is read whole; `shop` has five.
     monkeypatch.setattr(landed_logs, "MAX_STREAMS", 2)
     blocks = _blocks(dex("explore", "inventory"))
-    shop = {n: b for n, b in blocks.items() if n.startswith("raw_shop")}
-    assert {n for n, b in shop.items() if b["contract"] == "known"} == {
-        "raw_shop.deals"
-    }
-    assert {b.get("reason_code") for b in shop.values()} == {None, "ledger_too_large"}
+    assert blocks.pop("raw_crm.notes")["contract"] == "known"
+    assert {b.get("reason_code") for b in blocks.values()} == {"ledger_too_large"}
 
 
 def test_the_map_hands_back_what_it_learned(repo: Path, dex):
@@ -605,6 +601,51 @@ def test_the_map_hands_back_what_it_learned(repo: Path, dex):
         assert full["shop.raw_shop.deals"].deletes == "tombstone"
         bare = engine.map(result_mode="values_free").cache.recognized_logs
     assert len(bare) == len(full) and not any(log.stream for log in bare)
+
+
+def _kept(repo: Path) -> dict:
+    cache = json.loads((repo / ".dex" / "cache.json").read_text())
+    [log] = [
+        x for x in cache["recognized_logs"] if x["identifier"] == "shop.raw_shop.deals"
+    ]
+    return log
+
+
+def test_a_values_free_run_that_sees_a_path_change_drops_the_old_one(repo, dex):
+    dex("explore", "map")
+    changed = '{"by":"cursor","path":"changed_at","type":"timestamp"}'
+    _add_stream(repo, hour=5, order_rule=changed)
+    dex("explore", "map", "--values-free")
+    assert _kept(repo)["order_path"] is None and _kept(repo)["values_withheld"]
+    dex("explore", "map")
+    assert _kept(repo)["order_path"] == "changed_at"
+
+
+def test_an_older_read_does_not_replace_a_newer_one(repo: Path, dex):
+    dex("explore", "map")
+    path = repo / ".dex" / "cache.json"
+    cache = json.loads(path.read_text())
+    for log in cache["recognized_logs"]:
+        log |= {"read_at": "2999-01-01T00:00:00+00:00", "deletes": "none"}
+    path.write_text(json.dumps(cache))
+    dex("explore", "map")
+    assert _kept(repo)["deletes"] == "none"
+
+
+def test_two_columns_that_differ_by_case_are_two(repo: Path):
+    from exmergo_dex_core.adapters.base import ColumnMeta, ObjectMeta
+
+    names = [*(name for name, _type in layout.LOG), "_DEX_KEY"]
+    columns = [ColumnMeta(n, "text", True, i) for i, n in enumerate(names)]
+
+    class Adapter:
+        def table_metadata(self, identifier):
+            meta = ObjectMeta(identifier, "table", "s", "t", None, None, len(names))
+            return meta, columns
+
+    assert landed_logs.find_logs(Adapter(), ["s.t"]) == []
+    columns.pop()
+    assert landed_logs.find_logs(Adapter(), ["s.t"]) == ["s.t"]
 
 
 def test_a_narrower_scope_takes_back_no_contract(repo: Path):
@@ -632,6 +673,10 @@ def test_a_narrower_scope_takes_back_no_contract(repo: Path):
 
         assert isinstance(held, DexCache)
         assert keep(["raw_shop"])["shop.raw_shop.deals"] is True
+        # In scope and gone is gone.
+        engine.store.save_cache(held, now=layout_now())
+        assert keep(["raw_shop", "shop_log"])["shop.raw_shop.deals"] is False
+        engine.store.save_cache(held, now=layout_now())
         assert keep(None)["shop.raw_shop.deals"] is False
 
 

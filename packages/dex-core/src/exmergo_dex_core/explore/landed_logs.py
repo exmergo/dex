@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from ..adapters.base import Adapter, ObjectMeta
 
 #: The most streams one ledger's read returns.
-MAX_STREAMS = 1000
+MAX_STREAMS = 10_000
 
 _STREAM_FIELDS = (
     "contract_version",
@@ -101,9 +101,10 @@ class _Catalog:
             raise
         except Exception:
             return None
-        if kind != "table":
-            return None
-        return {c.name.lower(): (c.name, c.data_type) for c in columns}
+        found = {c.name.lower(): (c.name, c.data_type) for c in columns}
+        # Two names that differ by case alone are two columns, and neither table of
+        # the layout has such a pair.
+        return found if kind == "table" and len(found) == len(columns) else None
 
 
 def find_logs(adapter: Adapter, identifiers: Iterable[str]) -> list[str]:
@@ -195,9 +196,7 @@ def ledger_sql(ledger: Ledger, dialect: str) -> str:
         f"WHERE {run('event')} = {_literal(dialect, 'committed')} "
         f"AND {run('complete')} = {_literal(dialect, True)} "
         f"AND {started} IS NOT NULL GROUP BY {run('stream')}) AS dex_r "
-        "ON dex_s.dex_stream = dex_r.dex_run_stream WHERE dex_s.dex_rank = 1 "
-        # So that a read cut short is cut at one table: every other is whole.
-        "ORDER BY dex_landing_table"
+        "ON dex_s.dex_stream = dex_r.dex_run_stream WHERE dex_s.dex_rank = 1"
     )
     return assert_select_only(sql, dialect=dialect)
 
@@ -220,8 +219,6 @@ class LandedLogs:
         #: The latest complete load of each log whose contract was read.
         self.loads: dict[str, dict[str, Any]] = {}
         self.statements: list[Any] = []
-        #: The namespaces this command's scope reaches.
-        self.namespaces: set[str] = set()
         self.estimate = 0.0
         self._refused = False
         self._truncated = False
@@ -230,9 +227,7 @@ class LandedLogs:
             return
         from ..guards.cost_guard import CostGuardError
 
-        listed = list(live())
-        self.namespaces = {name.rpartition(".")[0] for name in listed}
-        ledgers = find_ledgers(adapter, listed)
+        ledgers = find_ledgers(adapter, live())
         if not ledgers:
             self._unknown(ContractReason.LEDGER_NOT_FOUND)
             return
@@ -300,12 +295,11 @@ class LandedLogs:
                 str(name).lower().removeprefix("dex_") for name in answer.columns
             ]
             rows = [dict(zip(spelled, cells, strict=True)) for cells in answer.cells]
-            if answer.truncated and rows:
-                # The last table's rows may go on past the cut, and one that
-                # contradicts the others would be missing.
+            if answer.truncated:
+                # A row past the cut can contradict any row before it, so no
+                # contract of this ledger is known to be the only one.
                 self._truncated = True
-                cut = rows[-1].get("landing_table")
-                rows = [row for row in rows if row.get("landing_table") != cut]
+                continue
             self._rows += [(statement.about, row) for row in rows]
         self._answer(now)
         self._unknown(

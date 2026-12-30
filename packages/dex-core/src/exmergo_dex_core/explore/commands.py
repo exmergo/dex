@@ -5322,6 +5322,7 @@ class _RawLogs:
         cache then holds, as this run's mode may show it. One not read this time does
         not replace a contract an earlier run did read."""
 
+        from ..adapters.base import scope_within
         from ..recognized_log import UNREAD, ContractReason
 
         def shown(logs: list[RecognizedLog]) -> list[RecognizedLog]:
@@ -5333,9 +5334,33 @@ class _RawLogs:
             ContractReason.LEDGER_NOT_FOUND.value,
             ContractReason.STREAM_NOT_IN_LEDGER.value,
         }
-        learned = {}
-        for identifier, log in self._landed.answers.items():
-            learned[identifier] = log.withheld() if values_free else log
+        learned = self._landed.answers
+
+        def left_out(ledger: str | None) -> bool:
+            """Whether ``--scope`` narrowed this command past the ledger, so not
+            finding it says nothing of it."""
+
+            scopes = self._engine.scopes
+            if not scopes or ledger is None:
+                return False
+            return not (
+                scope_within(ledger, scopes)
+                or scope_within(ledger.rpartition(".")[2], scopes)
+            )
+
+        def stands(held: RecognizedLog, log: RecognizedLog) -> bool:
+            """Whether what is stored is kept over what this run learned."""
+
+            if log.reason_code in UNREAD:
+                return True
+            if held.known and log.reason_code in unseen and left_out(held.ledger):
+                return True
+            if held.known and log.known and (held.read_at or "") > (log.read_at or ""):
+                # Another command read the ledger after this one did.
+                return True
+            # Compared in full: a mode that withholds a path still has to see it
+            # change. The same contract stays as the run that could kept it.
+            return _same_contract(held, log)
 
         def fold(latest: DexCache | None) -> DexCache:
             same = (
@@ -5346,20 +5371,8 @@ class _RawLogs:
             logs = {log.identifier: log for log in base.recognized_logs}
             for identifier, log in learned.items():
                 held = logs.get(identifier)
-                if held is not None and (
-                    log.reason_code in UNREAD
-                    # `--scope` left the ledger out, which says nothing of it.
-                    or (
-                        held.known
-                        and log.reason_code in unseen
-                        and bool(self._engine.scopes)
-                        and held.ledger not in self._landed.namespaces
-                    )
-                    # The same contract, kept in full by a run that could.
-                    or (values_free and _same_contract(held.withheld(), log))
-                ):
-                    continue
-                logs[identifier] = log
+                if held is None or not stands(held, log):
+                    logs[identifier] = log.withheld() if values_free else log
             base.recognized_logs = [logs[name] for name in sorted(logs)]
             return base
 

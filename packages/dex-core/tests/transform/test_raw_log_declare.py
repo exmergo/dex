@@ -161,6 +161,48 @@ def test_the_source_of_the_same_database_is_the_one_extended(repo, dex, first):
     assert recipe["declared_on"] == "ours.deals"
 
 
+@pytest.mark.parametrize("parsed", [True, False])
+def test_a_source_whose_schema_dbt_renders_is_known_by_the_manifest(repo, dex, parsed):
+    (repo / "models" / "landing.yml").write_text(
+        "sources:\n  - name: landing\n    schema: \"{{ 'raw_shop' }}\"\n"
+        "    tables:\n      - name: deals\n"
+    )
+    (repo / "target").mkdir(exist_ok=True)
+    source = {
+        "resource_type": "source",
+        "source_name": "landing",
+        "name": "deals",
+        "package_name": "shop",
+        "relation_name": '"shop"."raw_shop"."deals"',
+        "original_file_path": "models/landing.yml",
+    }
+    node = {
+        "resource_type": "model",
+        "name": "m",
+        "package_name": "shop",
+        "relation_name": '"shop"."dbt_dev"."m"',
+        "original_file_path": "models/m.sql",
+    }
+    (repo / "models" / "m.sql").write_text("select 1 as id")
+    (repo / "target" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {"model.shop.m": node} if parsed else {},
+                "sources": {"source.shop.landing.deals": source},
+            }
+        )
+    )
+    planned = _plan(dex, "raw_shop.deals")
+    if not parsed:
+        # Written beside it, the project would declare the table twice.
+        assert planned["status"] == "error"
+        assert "landing.deals" in planned["errors"][0]
+        return
+    assert planned["status"] == "ok", planned
+    [recipe] = planned["data"]["staging_recipes"]
+    assert recipe["declaration_written"] == "models/landing.yml"
+
+
 def test_a_shape_that_cannot_be_extended_is_refused_with_what_to_paste(repo, dex):
     (repo / "models" / "landing.yml").write_text(
         "sources:\n  - {name: raw_shop, tables: [{name: deals}]}\n"

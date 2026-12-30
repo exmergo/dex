@@ -832,11 +832,21 @@ class LatestLoads:
                     self._not_read(log.label, reader[0])
                 else:
                     reading.append(reader)
-        self.statements, self.estimate = _price(
-            adapter,
-            _loads_statements(reading, adapter.dialect, age=True),
-            lambda statement, _detail: self._skip(statement, PROBE_REFUSED),
-        )
+        from ..guards.cost_guard import CostGuardError
+
+        statements = _loads_statements(reading, adapter.dialect, age=True)
+        self.statements: list[_Statement] = []
+        self.estimate = 0.0
+        try:
+            self.statements, self.estimate = _price(
+                adapter,
+                statements,
+                lambda statement, _detail: self._skip(statement, PROBE_REFUSED),
+            )
+        except CostGuardError:
+            # A detail of a report, never a reason to refuse the report.
+            for statement in statements:
+                self._skip(statement, BUDGET_EXHAUSTED)
 
     def _not_read(self, label: str, code: str) -> None:
         self.answers[label] = {"status": "unchecked", "reason_code": code}

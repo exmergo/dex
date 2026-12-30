@@ -346,3 +346,21 @@ def test_a_budget_the_profile_used_up_says_so(billed, monkeypatch):
         "status": "unchecked",
         "reason_code": "budget_exhausted",
     }
+
+
+def test_loads_no_ceiling_has_room_to_price_never_cost_the_answer(billed, monkeypatch):
+    from exmergo_dex_core.adapters.bigquery import BigQueryAdapter
+    from exmergo_dex_core.guards.cost_guard import OverCeilingError
+
+    billed(lambda e: e.profile("orders", use_project=True), confirm=True)
+
+    def refuse(self, sql):
+        raise OverCeilingError("the ceiling is spent")
+
+    monkeypatch.setattr(BigQueryAdapter, "query_estimate", refuse)
+    done = billed(lambda e: e.profile("orders", use_project=True))
+    assert done.pending_offer is None
+    assert done.datasets[0].raw_log["latest_complete_load"] == {
+        "status": "unchecked",
+        "reason_code": "budget_exhausted",
+    }
