@@ -163,9 +163,8 @@ def _capture_library_output(call: Callable[[], _ResultT]) -> tuple[_ResultT, lis
             ]
             root.handlers = [*previous_handlers, *added]
             if (
-                (previous_level == logging.NOTSET or previous_level > logging.WARNING)
-                and root.level == logging.WARNING
-            ):
+                previous_level == logging.NOTSET or previous_level > logging.WARNING
+            ) and root.level == logging.WARNING:
                 root.setLevel(previous_level)
 
         return result, _unique_messages(stream, records)

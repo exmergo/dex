@@ -3125,17 +3125,17 @@ def test_capture_library_output_attaches_messages_on_failure():
 
     from exmergo_dex_core.explore.semantic.commands import _capture_library_output
 
-    class Boom(RuntimeError):
+    class BoomError(RuntimeError):
         pass
 
     def call():
         logging.warning("boom-warning")
         sys.stdout.write("boom-stdout\n")
-        raise Boom("kaboom")
+        raise BoomError("kaboom")
 
     try:
         _capture_library_output(call)
-    except Boom as exc:
+    except BoomError as exc:
         assert "boom-warning" in exc.messages
         assert "boom-stdout" in exc.messages
         assert exc.messages == ["boom-stdout", "boom-warning"]
