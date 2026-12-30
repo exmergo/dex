@@ -184,6 +184,7 @@ def _rewrite_unambiguous_bare_subcommand(argv: list[str]) -> list[str]:
             "--project",
             "--dataset",
             "--repo-root",
+            "--config-root",
             "--cache-backend",
             "--project-format",
             "--budget",
@@ -230,6 +231,7 @@ _CONNECTION_OPTION_HELP: dict[str, str] = {
     "--project": "BigQuery project (the older spelling of --scope)",
     "--dataset": "BigQuery dataset, repeatable (the older spelling of --scope)",
     "--repo-root": "directory to resolve .dex/config.yml from, walking up (default: .)",
+    "--config-root": "read .dex/config.yml from DIR; its relative paths resolve there",
     "--confirm": "run a billed command after its cost was quoted",
     "--budget": "spend this command may use, in the connector's cost unit",
     "--session-ceiling": (
@@ -264,6 +266,10 @@ def _add_connection_options(parser: argparse.ArgumentParser, *, suppress: bool) 
     add("--project", metavar="PROJECT")
     add("--dataset", action="append", metavar="DATASET")
     add("--repo-root", default=".", metavar="DIR")
+    # The configuration from another tree, for a host comparing two checkouts
+    # under one warehouse, allowlist and budget (#2143). Nothing of the
+    # configuration is then read from --repo-root.
+    add("--config-root", metavar="DIR")
     add("--confirm", default=False, action="store_true")
     add("--budget", type=float, metavar="AMOUNT")
     # The two answers to the one-time cumulative-ceiling ask (issue #283). Both
@@ -2441,6 +2447,26 @@ def _asks_values_free(parser: argparse.ArgumentParser, raw: list[str]) -> bool:
     return False
 
 
+def _supplied_config(config_root: str | None) -> dict:
+    """The ``config=`` and ``config_root=`` that ``--config-root`` stands for, or
+    nothing. A directory without a configuration is an error, not a fallback to
+    the project's own: the caller asked for that tree's configuration."""
+
+    if config_root is None:
+        return {}
+    from .config import load_config
+    from .errors import ConfigurationError
+
+    if not config_root.strip():
+        raise ConfigurationError("--config-root needs a directory")
+    config = load_config(config_root)
+    if config is None:
+        raise ConfigurationError(
+            f"--config-root {config_root}: no .dex/config.yml in that directory"
+        )
+    return {"config": config, "config_root": config_root}
+
+
 def main(argv: list[str] | None = None) -> int:
     from .command_args import repo_root
     from .connect import paradigm_for
@@ -2471,6 +2497,7 @@ def main(argv: list[str] | None = None) -> int:
                     "--project",
                     "--dataset",
                     "--repo-root",
+                    "--config-root",
                     "--cache-backend",
                     "--project-format",
                     "--budget",
@@ -2583,8 +2610,32 @@ def main(argv: list[str] | None = None) -> int:
                     "dex init does not set spending limits; use the "
                     "cost-confirmation flow when running exploration or builds"
                 )
+            if getattr(args, "config_root", None) is not None and (
+                args.group in {"init", "demo"}
+                # Naming a sample scaffolds a dbt project and amends the
+                # project's config; the bare, orchestrator-only form does not.
+                or (
+                    args.group == "transform"
+                    and args.subcommand == "init"
+                    and bool((getattr(args, "argument", None) or "").strip())
+                )
+                or getattr(args, "session_ceiling", None) is not None
+                or getattr(args, "no_session_ceiling", False)
+            ):
+                from .errors import RequestError
+
+                # Each writes the project's own .dex/config.yml, which a supplied
+                # configuration is not.
+                raise RequestError(
+                    "--config-root reads a configuration from another tree and "
+                    "writes none; dex init, dex demo, transform init <name> and "
+                    "the session-ceiling answers write the project's own "
+                    ".dex/config.yml, so run them without it"
+                )
+            supplied = _supplied_config(getattr(args, "config_root", None))
             engine = DexEngine.from_repo(
                 repo_root(args),
+                **supplied,
                 cache_backend=getattr(args, "cache_backend", None),
                 project_format_name=getattr(args, "project_format", None),
                 connector=getattr(args, "connector", None),
