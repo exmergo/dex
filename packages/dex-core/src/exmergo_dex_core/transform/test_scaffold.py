@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import datetime
 import re
+from collections.abc import Mapping
 from typing import NamedTuple
 
 import sqlglot
@@ -59,7 +60,8 @@ class ModelInput(NamedTuple):
     literal: str
     #: What the exploration cache is searched for: the relation a ``source()``
     #: declares, where the cache holds it (its ``identifier`` can differ from
-    #: the table name the model writes), otherwise ``name``.
+    #: the table name the model writes), otherwise the declared identifier's
+    #: bare name, or ``name`` where the source declares none.
     lookup: str = ""
 
     @property
@@ -145,7 +147,9 @@ def unit_test_scaffold(
             "to scaffold a fixture from"
         )
     cache = _pinned_to_sources(cache, view, sql)
-    declared = _declared_source_relations(view)
+    declared = _declared_source_relations(
+        {path: file.content for path, file in view.files.items()}
+    )
     known = [d.identifier for d in cache.datasets] if cache is not None else []
     inputs = [
         i._replace(lookup=_cached_relation(declared.get(_source_key(i), ""), known))
@@ -1011,7 +1015,9 @@ def _pinned_to_sources(
 
     if cache is None:
         return None
-    declared = _declared_source_relations(view)
+    declared = _declared_source_relations(
+        {path: file.content for path, file in view.files.items()}
+    )
     known = {d.identifier.lower() for d in cache.datasets}
     pinned: dict[str, str] = {}
     for match in SOURCE_PATTERN.finditer(sql):
@@ -1030,10 +1036,20 @@ def _pinned_to_sources(
 
 
 def _cached_relation(relation: str, known: list[str]) -> str:
-    """``relation`` where the cache holds it, otherwise ``""``, so an input
-    whose declared relation was never cached keeps the bare-name lookup."""
+    """``relation`` where the cache holds it, otherwise its bare name.
 
-    return relation if relation and match_identifier(relation, known) else ""
+    The bare name is the declared ``identifier``'s last part, not the name
+    the model writes: where the declared relation was never cached, looking
+    up by the table name could type the fixture from an unrelated table
+    that shares that name, so an ``identifier`` that differs from the name
+    must be looked up by itself and refuse when it is absent. Where the
+    identifier is the name itself, the bare name is the name, as before."""
+
+    if not relation:
+        return ""
+    if match_identifier(relation, known):
+        return relation
+    return relation.rsplit(".", 1)[-1]
 
 
 def _source_key(model_input: ModelInput) -> tuple[str, str]:
@@ -1043,18 +1059,20 @@ def _source_key(model_input: ModelInput) -> tuple[str, str]:
     return (match.group(1), match.group(2)) if match else ("", model_input.name)
 
 
-def _declared_source_relations(view: DbtProjectView) -> dict[tuple[str, str], str]:
+def _declared_source_relations(
+    files: Mapping[str, str],
+) -> dict[tuple[str, str], str]:
     """``(source, table)`` -> the dotted relation it declares, for every source
     the project's YAML declares. dbt's own defaults apply: ``schema`` is the
     source's name when unset, and a table's ``identifier`` overrides its name.
     A file that does not parse declares nothing here."""
 
     relations: dict[tuple[str, str], str] = {}
-    for path, file in view.files.items():
-        if not path.endswith((".yml", ".yaml")) or "sources:" not in file.content:
+    for path, text in files.items():
+        if not path.endswith((".yml", ".yaml")) or "sources:" not in text:
             continue
         try:
-            doc = yaml.safe_load(file.content) or {}
+            doc = yaml.safe_load(text) or {}
         except yaml.YAMLError:
             continue
         for source in doc.get("sources") or [] if isinstance(doc, dict) else []:

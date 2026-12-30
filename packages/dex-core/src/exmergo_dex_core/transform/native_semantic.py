@@ -15,6 +15,7 @@ The edits payload reader lives here for the same reason and is imported back by
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 from typing import TYPE_CHECKING, Any
@@ -97,6 +98,7 @@ def semantic_native(
     validation = layer.validate_semantic_edits(
         edits, mode, cache=readable_cache(engine.store)
     )
+    _refuse_malformed_annotations(edits)
     repo_root = engine.require_repo_root("storing a native semantic plan")
     stored, diffs, plan_warnings = plans_mod.plan(
         intent,
@@ -122,6 +124,35 @@ def semantic_native(
         # envelope it had.
         unchanged=validation.unchanged or None,
     )
+
+
+def _refuse_malformed_annotations(edits: list[PlanEdit]) -> None:
+    """Refuse an edit whose metric metadata holds a limit Dex could not read
+    (#2055): stored, it would only ever verify as unreadable."""
+
+    import yaml
+
+    from ..metric_annotations import annotation_problems
+
+    problems: list[str] = []
+    for edit in edits:
+        # The layer validated the document already, with its own reader.
+        # Read as that reader does: JSON's `1e-06` is a number, YAML's is text.
+        text = edit.new_content or ""
+        with contextlib.suppress(yaml.YAMLError, ValueError):
+            document = (
+                json.loads(text)
+                if edit.path.endswith(".json")
+                else yaml.safe_load(text)
+            )
+            problems += [
+                f"{edit.path}: {problem}" for problem in annotation_problems(document)
+            ]
+    if problems:
+        raise ValueError(
+            "a metric's `dex` metadata is malformed, so no plan was stored: "
+            + "; ".join(problems)
+        )
 
 
 def _annotate(

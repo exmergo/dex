@@ -21,12 +21,15 @@ shipped version.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from ..cache import Dataset
+from ..cache import Dataset, DexCache
 from ..dbt_project import DbtProjectError, DbtProjectView
 from ..dbt_project import load as load_dbt_project
 from ..errors import ConfigurationError, DexError, PrerequisiteError
@@ -35,6 +38,10 @@ from ..storage import ExploreStore, readable_cache
 from ..yaml_spans import uses_anchors_or_aliases
 from .plans import EditKind, PlanEdit
 from .rewrite import _unsampled
+
+if TYPE_CHECKING:
+    from ..raw_log import DeclaredRawLog
+    from .raw_log_declare import Declared
 
 _SOURCES_FILE = "models/staging/_dex_sources.yml"
 
@@ -85,10 +92,17 @@ MACRO_ASSETS: dict[str, str] = {
         "(missing) or of model keys the parent lacks (unexpected), never a key; "
         "a declaration plan adds it where the project lacks it"
     ),
+    "dex_range": "counts rows outside declared numeric or date bounds (#2051)",
     "dex_unit_range": (
         "the generic test a column declared a fraction renders (#1455): fails "
         "with the count of rows whose value sits below 0 or above 1, never a "
         "value; a declaration plan adds it where the project lacks it"
+    ),
+    "dex_date_format": (
+        "the generic test a text column's declared date format renders (#2052): "
+        "fails with the count of non-NULL values that are not a date in that "
+        "format, an impossible date included, never a value; a declaration plan "
+        "adds it where the project lacks it"
     ),
     "dex_freshness": (
         "the generic test a time column's declared freshness renders (#1460): "
@@ -97,6 +111,12 @@ MACRO_ASSETS: dict[str, str] = {
         "counting rows within the limit and never computing the newest value; a "
         "declaration plan adds "
         "it where the project lacks it"
+    ),
+    "dex_not_future": (
+        "the generic test a time column declared not_future renders (#2053): "
+        "fails with the count of rows later than the warehouse's clock plus the "
+        "declared tolerance, a date read in the declared time zone, never a "
+        "value; a declaration plan adds it where the project lacks it"
     ),
     "dex_continuity": (
         "the generic test a time column's declared continuity renders (#1461): "
@@ -120,6 +140,32 @@ MACRO_ASSETS: dict[str, str] = {
         "with the count of entities whose column disagrees with what the "
         "snapshot's versions and the declared policy give, never a key; a "
         "declaration plan adds it where the project lacks it"
+    ),
+    "dex_log_versions": (
+        "the versions of each key of a declared raw log numbered from the newest, a "
+        "delete with no version of its own included; the other dex_log macros read "
+        "a log through it"
+    ),
+    "dex_log_newest": (
+        "the newest version of each key of a declared raw log whose keys are never "
+        "gone or are marked deleted; the staging scaffold adds it"
+    ),
+    "dex_log_latest_load": (
+        "the rows of the latest complete load of a declared raw log every load "
+        "rewrites in full; the staging scaffold adds it"
+    ),
+    "dex_log_still_present": (
+        "the newest version of each key of a declared raw log seen since its latest "
+        "complete full load started; the staging scaffold adds it"
+    ),
+    "dex_log_latest_slices": (
+        "the latest complete load of each window of a declared raw log, and the "
+        "delete that removes the rows earlier loads left; the staging scaffold adds it"
+    ),
+    "dex_payload": (
+        "a JSON text payload parsed without losing the row to a wide number, one path "
+        "of it as a typed value, and the test that no payload failed to parse; the "
+        "staging scaffold of a declared raw log adds it"
     ),
 }
 
@@ -164,7 +210,38 @@ class SourcesFileError(ScaffoldError, ConfigurationError):
 def scaffold_edits(
     tables: list[str], store: ExploreStore, project_dir: Path | None = None
 ) -> list[PlanEdit]:
+    """The edits :func:`scaffold` gives, for a caller that reads nothing else."""
+
+    return scaffold(tables, store, project_dir).edits
+
+
+@dataclass
+class Scaffolded:
+    """What a scaffold writes, and what it chose for each declared raw log."""
+
+    edits: list[PlanEdit]
+    recipes: list[dict[str, Any]] = field(default_factory=list)
+    declarations: list[dict[str, Any]] = field(default_factory=list)
+    #: By the YAML path a recipe writes, what stands in for it where the project
+    #: already has an entry for the model.
+    beside_entry: dict[str, list[PlanEdit]] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+
+def scaffold(
+    tables: list[str],
+    store: ExploreStore,
+    project_dir: Path | None = None,
+    *,
+    authored: Sequence[PlanEdit] = (),
+) -> Scaffolded:
     """Build the plan edits that scaffold staging models for the named tables.
+
+    A table whose source declares it an append-only raw log gets the model its
+    delete rule calls for (:mod:`.raw_log_recipes`) and the macros it calls, written
+    where the project defines none. ``authored`` are the plan's other edits, so a
+    declaration written in the same plan is read. A table recognized as one by its
+    column names is declared first, in this same plan (:mod:`.raw_log_declare`).
 
     ``project_dir``, when given, lets the shared sources file be merged with
     whatever it already declares (see `_sources_edit`) rather than reprinted
@@ -190,15 +267,130 @@ def scaffold_edits(
 
     connector = cache.provenance.connector
     view = _project_view(project_dir)
-    _refuse_model_collisions(datasets, view, connector)
-    existing = view.files.get(_SOURCES_FILE) if view is not None else None
-    sources_edit = _sources_edit(
-        datasets, existing.content if existing is not None else None, connector
+    from . import raw_log_recipes as recipes_mod
+
+    live = [d.identifier for d in cache.datasets]
+    logs, declared = _declared_among(datasets, view, authored, live)
+    written, landed_notes = _declare_recognized(
+        [d for d in datasets if d.identifier not in declared],
+        cache,
+        view,
+        authored,
+        connector,
     )
-    edits = [sources_edit] if sources_edit is not None else []
+    if written.edits:
+        # The declarations just written are read back as any other is, so the model
+        # follows from what the project will say and not from what was recognized.
+        logs, declared = _declared_among(
+            datasets, view, [*authored, *written.edits], live
+        )
+    _refuse_model_collisions(
+        datasets,
+        view,
+        connector,
+        {name: (log.source_name, log.table) for name, log in declared.items()},
+    )
+    # A declared log's source is where it is declared, so it is not added again.
+    plain = [d for d in datasets if d.identifier not in declared]
+    existing = view.files.get(_SOURCES_FILE) if view is not None else None
+    current = existing.content if existing is not None else None
+    for edit in written.edits:
+        if edit.path == _SOURCES_FILE:
+            current = edit.new_content
+    sources_edit = _sources_edit(plain, current, connector) if plain else None
+    sources = {edit.path: edit for edit in written.edits}
+    if sources_edit is not None:
+        sources[_SOURCES_FILE] = sources_edit
+    out = Scaffolded(list(sources.values()), notes=landed_notes)
+    before_recipes = [*authored, *out.edits]
+    macros: list[str] = []
     for dataset in datasets:
-        edits.extend(model_edits(dataset, connector))
-    return edits
+        log = declared.get(dataset.identifier)
+        if log is None or view is None:
+            out.edits.extend(model_edits(dataset, connector))
+            continue
+        recipe = recipes_mod.build(
+            dataset,
+            log,
+            logs=logs,
+            datasets=cache.datasets,
+            view=view,
+            edits=before_recipes,
+            store=store,
+            connector=connector,
+        )
+        out.edits.extend(recipe.edits)
+        if dataset.identifier in written.paths:
+            recipe.report["declaration_written"] = written.paths[dataset.identifier]
+        out.recipes.append(recipe.report)
+        out.declarations.append(recipe.declaration)
+        out.beside_entry[f"models/staging/{recipe.report['model']}.yml"] = (
+            recipe.beside_entry
+        )
+        out.notes.extend(recipe.notes)
+        macros.extend(m for m in recipe.macros if m not in macros)
+    if view is not None:
+        # Judged with the authored edits beside them, and those handed back as given.
+        given = [*authored, *out.edits]
+        for name in macros:
+            given = with_shipped_test(view, given, name)
+        out.edits = given[len(authored) :]
+        if given[: len(authored)] != list(authored):
+            raise ScaffoldError(
+                "this plan writes a macro file of dex's own beside a scaffold that "
+                "needs a definition the file lacks; plan the macro file first"
+            )
+    return out
+
+
+def _declared_among(
+    datasets: list[Dataset],
+    view: DbtProjectView | None,
+    edits: Sequence[PlanEdit],
+    live: list[str],
+) -> tuple[list[DeclaredRawLog], dict[str, DeclaredRawLog]]:
+    """Every raw log the project declares as ``edits`` leave it, and those among
+    ``datasets`` by identifier."""
+
+    from . import raw_log_recipes as recipes_mod
+
+    logs = recipes_mod.declared_logs(view, edits)
+    return logs, {
+        dataset.identifier: log
+        for dataset in datasets
+        if (log := recipes_mod.log_of(dataset, logs, live)) is not None
+    }
+
+
+def _declare_recognized(
+    datasets: list[Dataset],
+    cache: DexCache,
+    view: DbtProjectView | None,
+    authored: Sequence[PlanEdit],
+    connector: str | None,
+) -> tuple[Declared, list[str]]:
+    """The declarations of the raw logs among ``datasets`` that only their column
+    names say are one (#2114), and a note on each that cannot be declared."""
+
+    from .raw_log_declare import Declared, declare_logs, recognized
+
+    if view is None:
+        return Declared(), []
+    known, notes = [], []
+    for dataset in datasets:
+        log = recognized(dataset, cache)
+        if log is None:
+            continue
+        if log.known:
+            known.append(log)
+            continue
+        notes.append(
+            f"{dataset.identifier} is a raw log by its column names and its contract "
+            f"is unknown ({log.reason_code}), so stg_{_table_name(dataset.identifier)} "
+            "selects every version of every record. Declare the table a raw log in "
+            "its source and scaffold it again for one row per record"
+        )
+    return declare_logs(known, view, authored, connector), notes
 
 
 def macro_edit(name: str, macro_dir: str) -> PlanEdit:
@@ -448,7 +640,10 @@ def _project_view(project_dir: Path | None) -> DbtProjectView | None:
 
 
 def _refuse_model_collisions(
-    datasets: list[Dataset], view: DbtProjectView | None, connector: str | None
+    datasets: list[Dataset],
+    view: DbtProjectView | None,
+    connector: str | None,
+    sources: Mapping[str, tuple[str, str]] | None = None,
 ) -> None:
     """Refuse a scaffold that would turn one relation's model into another's.
 
@@ -456,7 +651,8 @@ def _refuse_model_collisions(
     different schemas or catalogs map to one file. Re-scaffolding the relation a
     model already reads is an update; replacing it with a different relation
     would silently repoint every model downstream, so it is refused with both
-    named.
+    named. ``sources`` gives the source and table a relation is declared under, where
+    that is not the one a scaffold would name.
     """
 
     by_table: dict[str, str] = {}
@@ -478,7 +674,10 @@ def _refuse_model_collisions(
         if current is None:
             continue
         reads = _SOURCE_CALL.findall(current.content)
-        wanted = (_source_location(dataset.identifier, connector)[0], table)
+        wanted = (sources or {}).get(
+            dataset.identifier,
+            (_source_location(dataset.identifier, connector)[0], table),
+        )
         if reads and wanted not in reads:
             named = ", ".join(f"source('{s}', '{t}')" for s, t in reads)
             raise ScaffoldError(

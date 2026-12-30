@@ -21,6 +21,8 @@ from .errors import DexError
 
 __all__ = [
     "DAGSTER_DISTRIBUTIONS",
+    "INSTALL_COMMAND",
+    "PIP_INSTALL_COMMAND",
     "DagsterDependencyError",
     "ensure_available",
     "missing_distributions",
@@ -41,7 +43,11 @@ DAGSTER_DISTRIBUTIONS: dict[str, str] = {
     "dagster-webserver": "dagster_webserver",
 }
 
-_INSTALL = 'pip install "exmergo-dex-core[dagster]"'
+#: The install that brings Dagster, as `dex demo` and the refusal below name it.
+#: The uv form first: the README installs Dex as a uv tool, whose environment a
+#: `pip install` does not reach (#1897). A uv tool install replaces the extras it had.
+INSTALL_COMMAND = 'uv tool install "exmergo-dex-core[duckdb,dagster]"'
+PIP_INSTALL_COMMAND = 'pip install "exmergo-dex-core[dagster]"'
 
 
 class DagsterDependencyError(DexError):
@@ -83,6 +89,9 @@ def ensure_available() -> None:
         found = f"this environment lacks {', '.join(missing)}"
     raise DagsterDependencyError(
         "orchestration.vendor: dagster runs dex inside Dagster, and "
-        f"{found}. Install the extra that carries it:\n"
-        f"  {_INSTALL}"
+        f"{found}. Where Dex is a uv tool, with "
+        "your warehouse's extra in place of duckdb and any other extras retained:\n"
+        f"  {INSTALL_COMMAND}\n"
+        "In any other environment:\n"
+        f"  {PIP_INSTALL_COMMAND}"
     )

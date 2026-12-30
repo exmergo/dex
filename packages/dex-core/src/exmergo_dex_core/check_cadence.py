@@ -96,6 +96,7 @@ __all__ = [
     "blocks",
     "dbt_tags",
     "exclude_by_tag",
+    "fires",
     "held_out",
     "held_out_cases",
     "impossible_day",
@@ -387,8 +388,8 @@ def blocks(node: Mapping[str, Any]) -> bool:
 
 def next_ticks(cron: str, tz: str, now: datetime, count: int = 3) -> list[str]:
     """The next ``count`` ticks of ``cron`` in ``tz`` after ``now``, as Dagster
-    places them, each an ISO time in the zone; fewer where the coming year holds
-    fewer, none for a cron that never fires."""
+    places them, in order and each instant once, each an ISO time in the zone;
+    fewer where the coming year holds fewer, none for a cron that never fires."""
 
     from .transform.orchestration_schedule_view import ticks
 
@@ -420,30 +421,51 @@ _MONTH_DAYS = {
 
 
 def impossible_day(cron: str) -> str | None:
-    """Why ``cron`` names no day that exists, or ``None``: a day of the month no
-    month it names has (``0 3 31 2 *``, ``0 3 31 4,6 *``), with the day of the
-    week a bare ``*`` (a restricted one fires on its weekdays). Dagster refuses
-    a schedule on the 30th or 31st of February when the code location loads; a
-    cron that names a day that exists but has no tick in the coming year (``0 3
-    29 2 *``) is built, and said to never fire."""
+    """Why ``cron`` names no day that exists, or ``None``, in the two ways the
+    reader refuses one. Dagster refuses a schedule whose month is February
+    alone and whose day of the month is the 30th or the 31st alone when the
+    code location loads, whatever the day of the week says (``0 3 31 2 MON``).
+    A cron naming a day no month it names has (``0 3 31 4 *``, ``0 3 30-31 2
+    *``), with the day of the week a bare ``*`` (a restricted one fires on its
+    weekdays), never fires, which Dagster itself accepts; the refusal says so
+    and does not claim Dagster refuses it. A cron that names a day that exists
+    but has no tick in the coming year (``0 3 29 2 *``) is built, and said to
+    never fire."""
 
     from .transform.orchestration_schedule_view import _CRON_FIELDS, _field
 
     fields = cron.split()
-    if len(fields) != 5 or fields[2] == "*" or fields[4] != "*":
+    if len(fields) != 5 or fields[2] == "*":
         return None
     days = _field(fields[2], *_CRON_FIELDS[2])
     months = _field(fields[3], *_CRON_FIELDS[3])
+    named = f"'{cron}' names no day that exists (day {fields[2]} of month {fields[3]})"
+    if months == {2} and days in ({30}, {31}):
+        return (
+            f"{named}, and Dagster refuses a schedule on it when the code "
+            "location loads"
+        )
+    if fields[4] != "*":
+        return None
     if any(day <= _MONTH_DAYS[month] for day in days for month in months):
         return None
-    return (
-        f"'{cron}' names no day that exists (day {fields[2]} of month "
-        f"{fields[3]}), so it never fires, and Dagster refuses a schedule on it"
-    )
+    return f"{named}, so it never fires"
+
+
+def fires(cron: str, tz: str, now: datetime) -> bool:
+    """Whether the coming year (366 days) holds a tick: read at its first tick,
+    so a cron that ticks every minute answers without counting a year's. It
+    answers as ``runs_per_day(cron, tz, now) > 0`` does."""
+
+    from .transform.orchestration_schedule_view import ticks
+
+    start = now.astimezone(UTC)
+    return next(ticks(cron, tz, start, start + _YEAR), None) is not None
 
 
 def runs_in_year(cron: str, tz: str, now: datetime) -> int:
-    """How many runs the coming year (366 days) holds."""
+    """How many runs the coming year (366 days) holds, an instant two skipped
+    times share counted once, as Dagster fires it."""
 
     from .transform.orchestration_schedule_view import ticks
 
@@ -454,7 +476,8 @@ def runs_in_year(cron: str, tz: str, now: datetime) -> int:
 def runs_per_day(cron: str, tz: str, now: datetime) -> int:
     """The most runs one local day of the coming year holds: a day the clocks
     go back on can hold a repeated tick, and a cron that never fires holds
-    none."""
+    none. It walks the whole year: where only whether the cron fires is
+    wanted, :func:`fires` answers at the first tick."""
 
     from .transform.orchestration_schedule_view import ticks
 

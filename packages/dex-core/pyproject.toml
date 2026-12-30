@@ -152,6 +152,8 @@ sql = ["sqlglot>=28.6,<31"]
 # through dbt-core's requests and each warehouse client, so the floor sits where
 # it arrives and protects an install that resolves its own versions, which the
 # lockfile cannot.
+#
+# Add [dagster] explicitly for orchestration, including the full demo.
 duckdb = [
   "duckdb>=1.5,<3",
   "dbt-duckdb>=1.11",
@@ -318,7 +320,7 @@ metric-views = ["exmergo-dex-core[sql]"]
 # both.
 semantic-views = ["exmergo-dex-core[sql]"]
 # The Dagster runtime (`orchestration.vendor: dagster`, #1716), importable as
-# `exmergo_dex_core.dagster`. Heavy, so never in a base install: Dagster brings
+# `exmergo_dex_core.dagster`. Kept separate from connectors because Dagster brings
 # gRPC and SQLAlchemy, dagster-graphql a GraphQL stack, dagster-dbt its own
 # dbt-core, and dagster-webserver (which serves an instance's GraphQL API, to
 # `dg dev` and to the run-history reader's fixture, #1731) starlette and
@@ -418,7 +420,7 @@ values-free-conformance = ["pytest>=8", "exmergo-dex-core[duckdb]"]
 # every extra. Excludes dev and storage-conformance, both contributor tooling rather
 # than a capability: nobody installing "everything dex can do" wants a test runner.
 # This is the heaviest install there is (eight dbt adapters, MetricFlow, and
-# scikit-learn); the light default and the [duckdb] on-ramp are unchanged.
+# scikit-learn); the light default is unchanged.
 all = [
   "exmergo-dex-core[bigquery,clickhouse,cluster,cube,dagster,databricks,duckdb,metric-views,motherduck,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
 ]
@@ -427,8 +429,10 @@ all = [
 # engine, the Ossie tests need the schema validator), so `uv sync --extra dev`
 # runs the whole suite without also picking a connector. towncrier is the version
 # scripts/prepare_release.sh runs, so the changelog tests exercise it offline;
-# tests/test_changelog.py fails if the two pins part.
-dev = ["ruff==0.17.6", "towncrier==26.9.0", "scikit-learn>=1.4", "exmergo-dex-core[ossie,sql,storage-conformance]"]
+# tests/test_changelog.py fails if the two pins part. mypy and types-PyYAML are
+# pinned for the Lint workflow, which runs them, with the pydantic this lock holds,
+# through scripts/uvx_locked.py.
+dev = ["ruff==0.17.8", "towncrier==26.9.0", "mypy==2.5.0", "types-PyYAML==6.0.12.20261217", "scikit-learn>=1.4", "exmergo-dex-core[ossie,sql,storage-conformance]"]
 
 [project.urls]
 Homepage = "https://www.exmergo.com/dex"
@@ -463,7 +467,7 @@ source = "vcs"
 [tool.hatch.version.raw-options]
 # This package lives in a subdirectory; the repository .git is two levels up.
 root = "../.."
-fallback_version = "1.19.5"
+fallback_version = "1.20.4"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

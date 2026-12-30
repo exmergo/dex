@@ -31,7 +31,13 @@ What it does:
 4. Checks the mode cannot leak across: a profile cached outside the mode is never
    served inside it with its values, and one cached inside it is never served
    outside it as complete.
-5. Fails on any result field it does not know (:data:`KNOWN_FIELDS`), so a field a
+5. Pins a drift baseline over a full cached profile and runs the schema and volume
+   axes against it, and against one pinned outside the mode, and asserts the drift
+   is found and no sentinel reaches the result, the baseline or the drift report.
+6. Runs ``shape`` over a JSON column that holds sentinels as map keys and as leaf
+   values, in both result modes, and asserts the maps are found and no sentinel
+   is anywhere in the output.
+7. Fails on any result field it does not know (:data:`KNOWN_FIELDS`), so a field a
    later release adds forces a decision here instead of leaking silently.
 
 The accepted-query check asserts that cells are numbers, not that they are free of
@@ -48,9 +54,11 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -59,7 +67,10 @@ from . import envelope as env
 from .config import SEMANTIC_SOURCE_FACTORIES, DexConfig
 from .demo.warehouse import DemoTable, generate_fixture_warehouse
 from .engine import DexEngine
-from .errors import WarehouseQueryError
+from .errors import ShapeRefusedError, WarehouseQueryError
+from .maintain.withheld import SAFE_KEYS, TYPE_KEYS
+from .payload_columns import DeclaredPayload
+from .project_definitions import ProjectDefinitions
 from .results import Result, to_envelope
 from .storage import MemoryStore
 from .value_mask import VALUE_WITHHELD
@@ -98,6 +109,14 @@ SENTINELS: tuple[str, ...] = (
     "88000",  # the numeric-looking VARCHAR legacy_code
     "415-555",  # phone
 )
+
+#: A table whose enum column spells sentinels out in its type, which is where an
+#: enum keeps its value domain. Created by the drift checks alone.
+SENTINEL_ENUM_TABLE = "memberships"
+
+#: A table of JSON text whose documents hold sentinels as map keys and as leaf
+#: values. Created by the shape checks alone.
+SENTINEL_JSON_TABLE = "raw_events"
 
 #: Statements the mode accepts: every output column an aggregate, one row back.
 ACCEPTED_QUERIES: tuple[str, ...] = (
@@ -313,6 +332,52 @@ _STATEMENT = (
 #: table read, but a population filter's values and its free-text rule are column
 #: values all the same, so in the mode ``population.rule`` and each filter's
 #: ``includes``/``excludes`` are always null and named in ``withheld_fields``.
+#: A source declared as an append-only raw log (#2112): names, codes and counts,
+#: and never a literal its conditions compare a column with.
+_RAW_LOG = (
+    "",
+    ".source",
+    ".status",
+    ".reason_code",
+    ".key",
+    ".key[]",
+    ".order",
+    ".order[]",
+    ".order[].column",
+    ".order[].payload_path",
+    ".order[].type",
+    ".deletes",
+    ".payload",
+    ".operation",
+    ".load",
+    ".loads",
+    ".loads.relation",
+    ".loads.id",
+    ".loads.started_at",
+    ".loads.match_columns",
+    ".loads.match_columns[]",
+    ".loads.complete_columns",
+    ".loads.complete_columns[]",
+    ".loads.full_columns",
+    ".loads.full_columns[]",
+    ".loads.every_load_is_full",
+    ".loads.window",
+    ".max_lag",
+    ".latest_complete_load",
+    ".latest_complete_load.status",
+    ".latest_complete_load.reason_code",
+    ".latest_complete_load.complete_loads",
+    ".latest_complete_load.age_seconds",
+    # One recognized by its column names (#2114): its ledger's codes and names, and
+    # which parts of its contract the mode withholds.
+    ".contract",
+    ".observed_at",
+    ".kind",
+    ".payload_format",
+    ".ledger",
+    ".withheld_fields",
+    ".withheld_fields[]",
+)
 _DECLARATION = (
     "",
     ".model",
@@ -363,6 +428,16 @@ _DECLARATION = (
 # Every result in the mode carries these.
 _COMMON = frozenset({"result_mode", "notes", "notes[]", "spend"})
 
+_RUN_STATUSES = (
+    "pass",
+    "fail",
+    "warn",
+    "error",
+    "skipped",
+    "not_run",
+    "before_deadline",
+)
+
 #: A ``maintain coverage`` resource record (#1280): names, counts and kinds read
 #: from the manifest. A generic test is named by the test it applies, never by
 #: its node name, which dbt builds from its arguments.
@@ -405,6 +480,7 @@ _COVERAGE_RESOURCE = (
     "[].tests[].is_incremental",
     # The claim id a rendered test carries (#1498): a hash, never a value.
     "[].tests[].claim",
+    "[].tests[].test_id",
     "[].downstream_tests",
     "[].downstream_tests.count",
     "[].downstream_tests.on",
@@ -412,10 +488,7 @@ _COVERAGE_RESOURCE = (
     # Last run status (#1285): a status per test and counts per resource.
     "[].tests[].last_run",
     "[].last_run",
-    *(
-        f"[].last_run.{status}"
-        for status in ("pass", "fail", "warn", "error", "skipped", "not_run")
-    ),
+    *(f"[].last_run.{status}" for status in _RUN_STATUSES),
     # Recorded mutation strength (#1284): scores, counts and timestamps.
     "[].strength",
     *(
@@ -459,7 +532,6 @@ _COVERAGE_RESOURCE = (
     ),
 )
 _RATIO = ("", ".numerator", ".denominator", ".of")
-_RUN_STATUSES = ("pass", "fail", "warn", "error", "skipped", "not_run")
 _FACT_KINDS = (
     "grain",
     "key",
@@ -474,6 +546,7 @@ _FACT_KINDS = (
     "history",
     "freshness",
     "continuity",
+    "not_future",
 )
 _CHECKERS = ("dbt_test", "dex_verify", "both", "none", "prose")
 
@@ -684,6 +757,61 @@ _EXCLUDED = (*_SKIPPED, ".reason")
 #: than a silent leak. ``column_notes`` is deliberately absent: it annotates bare
 #: projected columns, and the mode admits none.
 KNOWN_FIELDS: dict[str, frozenset[str]] = {
+    # Path names, types and counts (#2109). A map's keys are withheld in both modes.
+    "shape": _COMMON
+    | frozenset(
+        {
+            "schema",
+            "schema_version",
+            "object",
+            "column",
+            "column_type",
+            "pii",
+            "pii.category",
+            "pii.confidence",
+            "limits",
+            "limits.depth",
+            "limits.max_paths",
+            "limits.map_keys",
+            "content",
+            "counts",
+            "counts.read",
+            "counts.valid",
+            "counts.null",
+            "counts.empty",
+            "counts.invalid",
+            "scan",
+            "scan.mode",
+            "scan.sample_percent",
+            "scan.reads",
+            "elided",
+            "elided.cut_at_depth",
+            "elided.beyond_max_paths",
+            "withheld_fields",
+            "withheld_fields[]",
+            "paths",
+            "paths[]",
+            "paths[].path",
+            "paths[].depth",
+            "paths[].kind",
+            "paths[].present",
+            "paths[].truncated",
+            "paths[].pii",
+            "paths[].pii.category",
+            "paths[].pii.confidence",
+            "paths[].map",
+            "paths[].map.distinct_keys",
+            "paths[].map.rule",
+            "paths[].types",
+            "paths[].types[]",
+            "paths[].types[].type",
+            "paths[].types[].count",
+            "paths[].types[].formats",
+            "paths[].types[].formats[]",
+            "paths[].types[].formats[].format",
+            "paths[].types[].formats[].count",
+        }
+    ),
     "coverage": _coverage_fields(),
     "profile": _COMMON
     | frozenset(
@@ -728,6 +856,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].semantic_models",
         "[].semantic_models[]",
         *(f"[].declaration{p}" for p in _DECLARATION),
+        *(f"[].raw_log{p}" for p in _RAW_LOG),
         "[].suppressed_fields",
         "[].suppressed_fields[]",
         "[].withheld_fields",
@@ -824,6 +953,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].semantic_models",
         "[].semantic_models[]",
         *(f"[].declaration{p}" for p in _DECLARATION),
+        *(f"[].raw_log{p}" for p in _RAW_LOG),
         "[].columns",
         "[].columns[]",
         "[].columns[].name",
@@ -866,6 +996,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].row_estimate",
         "[].column_count",
         "[].rank_score",
+        *(f"[].raw_log{p}" for p in _RAW_LOG),
     ),
     "diagram": _COMMON
     | frozenset(
@@ -895,7 +1026,11 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
             "edge_count",
             "elided_node_count",
             "elided_edge_count",
+            "elided_column_count",
             "elided_test_count",
+            "elided_entity_count",
+            "elided_dimension_count",
+            "elided_measure_count",
             "elided_pii_count",
             "full",
         }
@@ -917,7 +1052,19 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         ".unmatched",
         ".unmatched[]",
         ".selected_count",
+        ".column",
+        ".column.node",
+        ".column.name",
     )
+    # Column names and reason codes from compiled SQL (#1768): never a literal or an
+    # expression of it.
+    | frozenset(
+        {"completeness", "elided_column_edge_count", "elided_indeterminate_count"}
+    )
+    | _under(
+        "indeterminate", "[]", "[].node", "[].column", "[].reads", "[].reason_code"
+    )
+    | _under("warning_codes", "[]", "[].code", "[].count", "[].leaves_out")
     | _under("schedule", ".read", ".reason_code")
     | _under(
         "nodes",
@@ -944,13 +1091,50 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].pii[].confidence",
         "[].pii[].sources",
         "[].pii[].sources[]",
+        "[].columns",
+        "[].columns.count",
+        "[].columns.items",
+        "[].columns.items[]",
+        "[].column_lineage",
+        "[].column_lineage.status",
+        "[].column_lineage.output_count",
+        "[].column_lineage.no_input",
+        "[].column_lineage.no_input.count",
+        "[].column_lineage.no_input.items",
+        "[].column_lineage.no_input.items[]",
         "[].tests",
+        "[].entities",
+        "[].entities[]",
+        "[].entities[].name",
+        "[].entities[].type",
+        "[].dimensions",
+        "[].dimensions[]",
+        "[].dimensions[].name",
+        "[].dimensions[].type",
+        "[].measures",
+        "[].measures[]",
+        "[].measures[].name",
+        "[].measures[].agg",
         "[].tests.count",
         "[].tests.items",
         "[].tests.items[]",
         "[].tests.items[].kind",
         "[].tests.items[].test",
         "[].tests.items[].column",
+        "[].tests.items[].severity",
+        "[].tests.items[].thresholds",
+        "[].tests.items[].thresholds[]",
+        # A metric's type code and its inputs by role, name and node id (#1995):
+        # never its expression, a filter or an alias.
+        "[].metric",
+        "[].metric.type",
+        "[].metric.inputs",
+        "[].metric.inputs[]",
+        "[].metric.inputs[].role",
+        "[].metric.inputs[].kind",
+        "[].metric.inputs[].name",
+        "[].metric.inputs[].node",
+        "[].metric.inputs[].reason_code",
         "[].plan",
         "[].plan.role",
         "[].plan.evidence",
@@ -966,7 +1150,21 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].plan.evidence[].completed_at",
         "[].plan.evidence[].verified_for_plan",
     )
-    | _under("edges", "[]", "[].from", "[].to", "[].kind")
+    | _under(
+        "edges",
+        "[]",
+        "[].from",
+        "[].to",
+        "[].kind",
+        "[].columns",
+        "[].columns[]",
+        "[].columns[].from",
+        "[].columns[].to",
+        "[].row_columns",
+        "[].row_columns[]",
+        "[].other_columns",
+        "[].other_columns[]",
+    )
     | _under(
         "plan",
         ".plan_id",
@@ -994,9 +1192,253 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
 }
 
 
+#: What every drift finding holds (#2047). ``data`` is copied by an allowlist of
+#: keys (``maintain.withheld``) and names the rest in ``withheld_fields``.
+_FINDING = (
+    "",
+    "[]",
+    *(
+        f"[].{key}"
+        for key in (
+            "axis",
+            "code",
+            "finding_id",
+            "identifier",
+            "column",
+            "severity",
+            "detail",
+            "exact",
+            "impacted_models",
+            "impacted_models[]",
+            "impacted_metrics",
+            "impacted_metrics[]",
+            "data",
+            "data.withheld_fields",
+            "data.withheld_fields[]",
+            "data.candidates[]",
+        )
+    ),
+    *(f"[].data.{key}" for key in sorted(SAFE_KEYS | TYPE_KEYS)),
+)
+
+
+#: The commit and the configuration a baseline was taken at (#2050): object names,
+#: paths of project files, digests of settings and codes.
+_REVISION = (
+    "",
+    ".commit",
+    ".uncommitted_changes",
+    ".uncommitted_file_count",
+    ".uncommitted_files",
+    ".uncommitted_files[]",
+    ".reason",
+)
+_CONFIGURATION = ("", ".digest", ".reason")
+_PROVENANCE = tuple(
+    [f".revision{path}" for path in _REVISION]
+    + [f".configuration{path}" for path in _CONFIGURATION]
+)
+_PROVENANCE_COMPARED = (
+    *_PROVENANCE,
+    *(f".revision.current{path}" for path in _REVISION),
+    *(f".configuration.current{path}" for path in _CONFIGURATION),
+    *(
+        f".{block}.{name}"
+        for block in ("revision", "configuration")
+        for name in ("status", "status_reason")
+    ),
+    ".configuration.differs",
+    ".configuration.differs[]",
+)
+
+
+def _drift_fields(axis: str) -> frozenset[str]:
+    return (
+        _COMMON
+        | _under("findings", *_FINDING)
+        | _under(f"axes.{axis}.findings", *_FINDING)
+        | frozenset(
+            {
+                "finding_count",
+                # Always empty here (#646): no code the metadata axes report can
+                # be acknowledged, so no reason a person wrote is returned.
+                "acknowledged",
+                "axes_run",
+                "axes_run[]",
+                "axes",
+                f"axes.{axis}",
+                f"axes.{axis}.run_at",
+                f"axes.{axis}.scope",
+                f"axes.{axis}.scope[]",
+                f"axes.{axis}.finding_count",
+                "baseline",
+                "baseline.snapshot_created_at",
+                "baseline.from",
+                "baseline.values",
+                "drift_path",
+            }
+        )
+        | _under("baseline", *_PROVENANCE_COMPARED)
+        | _under("excluded", *_EXCLUDED)
+    )
+
+
+KNOWN_FIELDS["schema_drift"] = _drift_fields("schema")
+KNOWN_FIELDS["volume_drift"] = _drift_fields("volume")
+#: What becomes of each watched JSON column (#2111): names, counts, limits and codes.
+_SHAPE_COVERAGE = _under(
+    "shape_coverage",
+    "",
+    "[]",
+    *(
+        f"[].{key}"
+        for key in (
+            "relation",
+            "column",
+            "declared_on",
+            "declared_by",
+            "status",
+            "reason_code",
+            "reason",
+            "pinned_at",
+            "path_count",
+            "paths_unchecked",
+            "became_maps",
+            "became_maps[]",
+            "limits_changed",
+            "limits_changed[]",
+            *(
+                f"rows{k}"
+                for k in ("", ".read", ".valid", ".null", ".empty", ".invalid")
+            ),
+            *(f"limits{k}" for k in ("", ".depth", ".max_paths", ".map_keys")),
+            *(f"scan{k}" for k in ("", ".mode", ".sample_percent", ".reads")),
+        )
+    ),
+)
+_SHAPE_DATA = tuple(
+    f"[].data.{key}"
+    for key in (
+        "paths_below[]",
+        *(
+            f"types_{side}.{name}"
+            for side in ("before", "after")
+            for name in ("object", "array", "string", "number", "boolean", "null")
+        ),
+    )
+)
+KNOWN_FIELDS["shape_drift"] = (
+    _drift_fields("shape")
+    | _SHAPE_COVERAGE
+    | _under("findings", *_SHAPE_DATA)
+    | _under("axes.shape.findings", *_SHAPE_DATA)
+)
+#: ``maintain snapshot`` returns counts and names; the baseline itself is in the
+#: store, which the suite searches beside this payload.
+KNOWN_FIELDS["snapshot"] = (
+    _COMMON
+    | _under(
+        "baseline",
+        ".from",
+        ".values",
+        ".dataset_count",
+        ".relationship_count",
+        ".grain_baseline_count",
+        ".column_detail_count",
+        ".cache_updated_at",
+        ".carried_forward",
+        *_PROVENANCE,
+        *(
+            f".profile_check{path}"
+            for path in (
+                "",
+                ".schema",
+                ".schema.status",
+                ".schema.reason",
+                ".schema.compared",
+                ".schema.unreadable",
+                ".builds",
+                ".builds.status",
+                ".builds.reason",
+                ".builds.built_relations",
+                ".builds.unattributed",
+                ".stale_count",
+                ".elided",
+                ".stale",
+                ".stale[]",
+                ".stale[].identifier",
+                ".stale[].reason",
+                ".stale[].profiled_at",
+                ".stale[].rebuilt_at",
+                ".stale[].pinned",
+                ".stale[].counts_refreshed",
+                ".stale[].columns_added",
+                ".stale[].columns_added[]",
+                ".stale[].columns_dropped",
+                ".stale[].columns_dropped[]",
+                ".stale[].columns_changed",
+                ".stale[].columns_changed[]",
+            )
+        ),
+    )
+    | _under(
+        "advance",
+        "",
+        ".advanced",
+        ".advanced[]",
+        ".advanced[].kind",
+        ".advanced[].name",
+        ".advanced[].state",
+        ".advanced[].pinned_at",
+        ".carried_forward",
+        ".carried_forward.relation_count",
+        ".carried_forward.elided",
+        ".carried_forward.relations",
+        ".carried_forward.relations[]",
+        ".carried_forward.relations[].relation",
+        ".carried_forward.relations[].pinned_at",
+        ".carried_forward.relations[].open_findings",
+        ".accepted_findings",
+        ".accepted_findings[]",
+        ".still_reported",
+        ".still_reported[]",
+        ".still_reported[].finding_id",
+        ".still_reported[].code",
+        ".still_reported[].reason",
+        ".findings_kept",
+    )
+    | _under(
+        "transform_layer",
+        ".file_count",
+        ".model_count",
+        ".source_count",
+        ".declared_model_count",
+    )
+    | _under(
+        "semantic_layer",
+        ".semantic_model_count",
+        ".metric_count",
+        ".declared_model_count",
+    )
+    | _under(
+        "orchestration_layer",
+        ".schedule",
+        ".entry_count",
+        ".definition_count",
+        ".definitions_unread",
+        ".definitions_unread[]",
+        ".definitions_complete",
+        ".unread",
+    )
+    | frozenset({"snapshot_path"})
+    | _SHAPE_COVERAGE
+)
+
+
 class RecordingStore(MemoryStore):
     """A :class:`~.storage.MemoryStore` that also keeps every query-ledger row and
-    every cache document written, so the suite can search them.
+    every cache, drift baseline and drift report written, so the suite can search
+    them.
 
     ``ledger_rows`` leaves out each row's ``sql``: that is the statement the agent
     wrote, so any literal in it came from the agent rather than from a table, and
@@ -1008,6 +1450,8 @@ class RecordingStore(MemoryStore):
         super().__init__()
         self.ledger_rows: list[dict] = []
         self.saved_caches: list[str] = []
+        self.saved_baselines: list[str] = []
+        self.saved_reports: list[str] = []
 
     def append_query_log(self, entry: dict) -> None:
         super().append_query_log(entry)
@@ -1016,6 +1460,14 @@ class RecordingStore(MemoryStore):
     def save_cache(self, cache, *, now=None) -> str:
         self.saved_caches.append(cache.model_dump_json())
         return super().save_cache(cache, now=now)
+
+    def save_snapshot(self, snapshot) -> str:
+        self.saved_baselines.append(snapshot.model_dump_json())
+        return super().save_snapshot(snapshot)
+
+    def save_drift(self, report) -> str:
+        self.saved_reports.append(report.model_dump_json())
+        return super().save_drift(report)
 
 
 def sentinel_tables() -> tuple[DemoTable, ...]:
@@ -1391,6 +1843,7 @@ class ValuesFreeContract:
             lambda: engine.cluster(SENTINEL_TABLE),
             lambda: engine.semantic_values("tier"),
             lambda: engine.check(),
+            lambda: engine.grain_drift(),
             lambda: engine.verify(),
             lambda: engine.plans(),
         ):
@@ -1434,7 +1887,7 @@ class ValuesFreeContract:
         value = SENTINELS[0]
         model = "model.shop.orders"
         manifest = {
-            "metadata": {"project_name": "shop"},
+            "metadata": {"project_name": "shop", "adapter_type": "duckdb"},
             "nodes": {
                 model: {
                     "unique_id": model,
@@ -1444,6 +1897,13 @@ class ValuesFreeContract:
                     "original_file_path": "models/orders.sql",
                     "description": f"orders {value}",
                     "raw_code": f"select '{value}' as status",
+                    "relation_name": "w.main.orders",
+                    # Literals in a value, a filter and an expression with no name.
+                    "compiled_code": (
+                        f"select id, '{value}' as status, concat(name, '{value}') "  # noqa: S608
+                        f"as label, '{value}' from w.raw.orders "
+                        f"where tier = '{value}'"
+                    ),
                     "config": {
                         "materialized": "table",
                         "meta": {
@@ -1463,7 +1923,9 @@ class ValuesFreeContract:
                         "status": {
                             "name": "status",
                             "description": value,
-                            "config": {"meta": {"contains_pii": True}},
+                            "data_type": value,
+                            "expr": value,
+                            "config": {"meta": {"contains_pii": True, "extra": value}},
                         }
                     },
                     "depends_on": {"nodes": ["source.shop.raw.orders"]},
@@ -1477,7 +1939,14 @@ class ValuesFreeContract:
                         "name": "accepted_values",
                         "kwargs": {"values": [value]},
                     },
-                    "config": {"enabled": True},
+                    "config": {
+                        "enabled": True,
+                        "severity": "warn",
+                        "warn_if": value,
+                        "error_if": value,
+                        "where": value,
+                        "fail_calc": value,
+                    },
                     "depends_on": {"nodes": [model]},
                 },
             },
@@ -1488,6 +1957,7 @@ class ValuesFreeContract:
                     "name": "orders",
                     "source_name": "raw",
                     "package_name": "shop",
+                    "relation_name": "w.raw.orders",
                     "description": value,
                     "depends_on": {"nodes": []},
                 }
@@ -1498,6 +1968,20 @@ class ValuesFreeContract:
                     "resource_type": "semantic_model",
                     "name": "orders",
                     "package_name": "shop",
+                    "entities": [{"name": "order", "type": "primary", "expr": value}],
+                    "dimensions": [
+                        {"name": "status", "type": "categorical", "description": value}
+                    ],
+                    "measures": [
+                        {
+                            "name": "total",
+                            "agg": "sum",
+                            "expr": f"case when status = '{value}' then 1 end",
+                            "label": value,
+                            "agg_params": {"extra": value},
+                        },
+                        {"name": "amount", "agg": "sum", "expr": f"'{value}'"},
+                    ],
                     "description": value,
                     "depends_on": {"nodes": [model]},
                 }
@@ -1508,9 +1992,56 @@ class ValuesFreeContract:
                     "resource_type": "metric",
                     "name": "paid",
                     "package_name": "shop",
+                    "label": value,
+                    "description": value,
+                    "type": "simple",
+                    "type_params": {
+                        "measure": {
+                            "name": "amount",
+                            "filter": {"where_sql_template": f"x = '{value}'"},
+                            "alias": value,
+                        }
+                    },
                     "filter": {"where_sql_template": f"status = '{value}'"},
                     "depends_on": {"nodes": ["semantic_model.shop.orders"]},
-                }
+                },
+                # A ratio and a derived metric whose input filters, alias and
+                # expression carry the sentinel (#1995): only names come out.
+                "metric.shop.paid_share": {
+                    "unique_id": "metric.shop.paid_share",
+                    "resource_type": "metric",
+                    "name": "paid_share",
+                    "package_name": "shop",
+                    "type": "ratio",
+                    "type_params": {
+                        "numerator": {
+                            "name": "paid",
+                            "filter": {"where_sql_template": f"y = '{value}'"},
+                            "alias": value,
+                        },
+                        "denominator": {"name": "paid"},
+                    },
+                    "depends_on": {"nodes": ["metric.shop.paid"]},
+                },
+                "metric.shop.paid_delta": {
+                    "unique_id": "metric.shop.paid_delta",
+                    "resource_type": "metric",
+                    "name": "paid_delta",
+                    "package_name": "shop",
+                    "type": "derived",
+                    "type_params": {
+                        "expr": f"paid - '{value}'",
+                        "metrics": [
+                            {
+                                "name": "paid",
+                                "filter": {"where_sql_template": f"z = '{value}'"},
+                                "alias": value,
+                                "offset_window": {"count": 1, "granularity": value},
+                            }
+                        ],
+                    },
+                    "depends_on": {"nodes": ["metric.shop.paid"]},
+                },
             },
         }
         edit = SimpleNamespace(
@@ -1521,16 +2052,38 @@ class ValuesFreeContract:
         )
         result = compose(
             manifest,
+            newer_files=2,
             plan=PlanInput("p1", [edit]),
+            columns=True,
             full=True,
             result_mode=ResultMode.VALUES_FREE,
         )
         envelope = to_envelope(result)
         self.assert_no_sentinel(envelope.model_dump(mode="json"))
+        read = next(e for e in envelope.data["edges"] if e["to"] == model)
+        assert read["columns"] == [
+            {"from": "id", "to": "id"},
+            {"from": "name", "to": "label"},
+        ]
+        assert read["row_columns"] == ["tier"]
+        assert envelope.data["indeterminate"][0]["reason_code"] == "unnamed_output"
+        assert {
+            "code": "manifest_stale",
+            "count": 2,
+            "leaves_out": True,
+        } in envelope.data["warning_codes"]
         assert _unknown_paths("lineage", envelope.data) == []
         roles = {node["id"]: node["plan"]["role"] for node in envelope.data["nodes"]}
         assert roles[model] == "edited"
         assert roles["metric.shop.paid"] == "reached"
+        inputs = {
+            node["id"]: node["metric"]["inputs"]
+            for node in envelope.data["nodes"]
+            if node["metric"] is not None
+        }
+        assert inputs["metric.shop.paid"][0]["node"] == "semantic_model.shop.orders"
+        assert inputs["metric.shop.paid_share"][0]["role"] == "numerator"
+        assert inputs["metric.shop.paid_delta"][0]["node"] == "metric.shop.paid"
 
     def test_diagnose_codes_names_codes_and_never_a_value(
         self, warehouse: Path, tmp_path: Path
@@ -1772,8 +2325,438 @@ class ValuesFreeContract:
 
         codes = {f.code for e in entries for f in e.findings}
         assert {"unit_out_of_range", "column_missing"} <= codes, codes
+        assert {e.relation for e in entries if e.findings} == {
+            f"sentinel.main.{SENTINEL_TABLE}"
+        }
+        assert all("relation" in e.metadata() for e in entries)
         self.assert_no_sentinel([e.metadata() for e in entries])
         self.assert_no_sentinel(store.ledger_rows, *store.saved_caches)
+
+    @pytest.mark.parametrize("mode", list(ResultMode))
+    def test_a_declared_raw_log_carries_no_value(
+        self, warehouse: Path, tmp_path: Path, mode: ResultMode
+    ) -> None:
+        """A source declared as a raw log (#2112), its conditions comparing columns
+        with sentinels and its loads starting at sentinel times. ``profile`` and
+        ``map`` report it, and ``verify_codes`` judges it in the mode, with none of
+        them anywhere; the latest load is found, so the rows were read."""
+
+        from .verify_claims import Cadence, raw_log_claims
+
+        project = tmp_path / "project"
+        (project / "models").mkdir(parents=True)
+        (project / "target").mkdir()
+        (project / "dbt_project.yml").write_text("name: shop\nversion: '1.0'\n")
+        declared = {
+            "key": "id",
+            "operation": {"column": "tier", "delete": "ZQ7X_SILVER"},
+            "order": ["last_seen"],
+            "load": "referrer",
+            "loads": {
+                "relation": f"source('main', '{SENTINEL_TABLE}')",
+                "id": "id",
+                "match": {"tier": ["ZQ7X_GOLD", "ZQ7X_SILVER"]},
+                "started_at": "last_seen",
+                "complete": {"tier": "ZQ7X_GOLD"},
+                "full": True,
+            },
+            "deletes": "absent_from_full",
+            "freshness": {"max_lag": "1h"},
+        }
+        table = {"name": SENTINEL_TABLE, "meta": {"dex": {"raw_log": declared}}}
+        # JSON is YAML, and the suite needs no writer for it.
+        (project / "models" / "_sources.yml").write_text(
+            json.dumps({"sources": [{"name": "main", "tables": [table]}]})
+        )
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, mode.value)
+        engine.repo_root = str(project)
+
+        profiled = to_envelope(engine.profile(SENTINEL_TABLE, use_project=True)).data
+        mapped = to_envelope(engine.map(use_project=True)).data
+
+        [block] = [d["raw_log"] for d in profiled["datasets"]]
+        assert block["latest_complete_load"]["status"] == "found", block
+        shown = next(o["raw_log"] for o in mapped["objects"] if "raw_log" in o)
+        # Each command read the clock for itself.
+        for found in (block, shown):
+            assert found["latest_complete_load"].pop("age_seconds") > 0
+        assert block == shown
+        self.assert_no_sentinel(block)
+        if mode is not ResultMode.VALUES_FREE:
+            return
+        self.assert_no_sentinel(profiled, mapped, *store.saved_caches)
+        manifest = {
+            "metadata": {"project_name": "shop"},
+            "nodes": {},
+            "sources": {
+                f"source.shop.main.{SENTINEL_TABLE}": {
+                    **table,
+                    "source_name": "main",
+                    "package_name": "shop",
+                    "relation_name": f'"sentinel"."main"."{SENTINEL_TABLE}"',
+                }
+            },
+        }
+        (project / "target" / "manifest.json").write_text(json.dumps(manifest))
+        claims = raw_log_claims(manifest)
+        entries = engine.verify_codes(claims, cadence=Cadence.SCHEDULED)
+        assert [e.status.value for e in entries] == ["passed", "failed"], entries
+        self.assert_no_sentinel([e.metadata() for e in entries], *store.ledger_rows)
+
+    @pytest.mark.parametrize("mode", list(ResultMode))
+    def test_a_recognized_raw_log_carries_no_value(
+        self, warehouse: Path, store: RecordingStore, mode: ResultMode
+    ) -> None:
+        """A raw log known by its column names (#2114) beside the ledger that says how
+        to read it. Its stream, its key's paths and the path it is ordered by are text
+        of the ledger's rows, sentinels here, and the mode withholds them from every
+        report and from the cache. Its codes, the age of its latest load and the count
+        of them stay, so the rows were read. No payload is shown in either mode."""
+
+        text, moment = "VARCHAR", "TIMESTAMP"
+        when = "1911-03-17 13:37:00"
+        body = '{"zq7x_id": "zq7x", "zq7x_at": "zq7x"}'
+
+        def table(name: str, row: dict[str, tuple[str, Any]]) -> DemoTable:
+            return DemoTable(
+                name=name,
+                columns=tuple((column, kind) for column, (kind, _v) in row.items()),
+                rows=(tuple(value for _kind, value in row.values()),),
+                note="a raw log's layout",
+            )
+
+        landed = (
+            table(
+                "landed",
+                {
+                    "_dex_stream": (text, "zq7x.zq7x_people"),
+                    "_dex_key": (text, "zq7x"),
+                    "_dex_op": (text, "upsert"),
+                    "_dex_payload": (text, body),
+                    "_dex_observed_at": (moment, when),
+                    "_dex_run_id": (text, "zq7x"),
+                    "_dex_seq": ("BIGINT", 0),
+                },
+            ),
+            table(
+                "requests",
+                {
+                    "request_id": (text, "zq7x"),
+                    "connection": (text, "zq7x"),
+                    "status": (text, "succeeded"),
+                    '"at"': (moment, when),
+                },
+            ),
+            table(
+                "runs",
+                {
+                    "run_id": (text, "zq7x"),
+                    "stream": (text, "zq7x.zq7x_people"),
+                    "event": (text, "committed"),
+                    "started_at": (moment, when),
+                    "complete": ("BOOLEAN", True),
+                    "refresh": (text, "full"),
+                    "slice": (text, "zq7x"),
+                },
+            ),
+            table(
+                "streams",
+                {
+                    "contract_version": (text, "1"),
+                    "stream": (text, "zq7x.zq7x_people"),
+                    "landing_table": (text, "main.landed"),
+                    '"at"': (moment, when),
+                    "kind": (text, "change"),
+                    "key": (text, '["zq7x_id"]'),
+                    "delete_rule": (text, "absent_from_full"),
+                    "order_rule": (
+                        text,
+                        '{"by": "cursor", "path": "zq7x_at", "type": "timestamp"}',
+                    ),
+                    "payload_format": (text, "json"),
+                },
+            ),
+        )
+        warehouse.unlink()
+        generate_fixture_warehouse(warehouse, (*sentinel_tables(), *landed))
+        engine = self.make_engine(warehouse, store, mode.value)
+
+        results = {
+            "inventory": engine.inventory(),
+            "profile": engine.profile("landed"),
+            "map": engine.map(),
+        }
+        reported = {name: to_envelope(found).data for name, found in results.items()}
+        for name, data in reported.items():
+            entries = data.get("datasets") or data["objects"]
+            [block] = [e["raw_log"] for e in entries if "raw_log" in e]
+            assert block["status"] == "recognized", block
+            assert block["deletes"] == "absent_from_full", block
+            assert block["latest_complete_load"]["complete_loads"] == 1, block
+            if mode is ResultMode.VALUES_FREE:
+                assert "stream" in block["withheld_fields"]
+                self.assert_no_sentinel(data)
+                assert not _unknown_paths(name, data)
+            else:
+                assert block["stream"] == "zq7x.zq7x_people"
+        # The cache a map hands back to a library caller, beside its payload.
+        assert results["map"].cache.recognized_logs
+        if mode is ResultMode.VALUES_FREE:
+            self.assert_no_sentinel(*results.values(), *store.saved_caches)
+            return
+        # The contract a full run kept is not handed to a values-free one.
+        after = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value).map()
+        assert after.cache.recognized_logs
+        self.assert_no_sentinel(after)
+
+    def _rebuild(self, warehouse: Path, *, drifted: bool) -> None:
+        """The fixture written again with an enum table beside it, as it is
+        first or ``drifted`` on both free axes: a column gone, one retyped, an
+        enum label added, and a table that lost most of its rows. Rebuilt by the
+        fixture's own writer, since nothing else here may open one to write."""
+
+        labels = ["ZQ7X_GOLD", "ZQ7X_SILVER", *(["ZQ7X_LEAD"] if drifted else [])]
+        people, orders = sentinel_tables()
+        if drifted:
+            gone = [name for name, _ in people.columns].index("referrer")
+            people = replace(
+                people,
+                columns=tuple(
+                    (name, "BIGINT" if name == "visits" else data_type)
+                    for name, data_type in people.columns
+                    if name != "referrer"
+                ),
+                rows=tuple(row[:gone] + row[gone + 1 :] for row in people.rows),
+            )
+            orders = replace(orders, rows=orders.rows[:5])
+        enum = ", ".join(f"'{label}'" for label in labels)
+        members = DemoTable(
+            name=SENTINEL_ENUM_TABLE,
+            columns=(("id", "INTEGER"), ("tier", f"ENUM({enum})")),
+            rows=((1, "ZQ7X_GOLD"), (2, "ZQ7X_SILVER")),
+            note="an enum's type spells its values out",
+        )
+        warehouse.unlink()
+        generate_fixture_warehouse(warehouse, (people, orders, members))
+
+    def _with_documents(self, warehouse: Path, *, changed: bool = False) -> None:
+        """The fixture written again with a table of JSON documents beside it. Keys
+        that are values are maps by each of the two rules, and every leaf is a
+        sentinel; ``visits`` and the other field names are not. ``changed`` moves
+        every map key, turns ``visits`` into text and adds ``zone``."""
+
+        shift = 500 if changed else 0
+
+        documents = [
+            json.dumps(
+                {
+                    "visits": f"zq7x{i}" if changed else 9_404_401 + i,
+                    "seen_at": f"1911-03-17T13:37:{i:02d}",
+                    "by_email": {f"zq7x.person{i}@sentinel.test": {"note": "zq7x"}},
+                    "by_phone": {f"+1-415-555-{7000 + i}": 27182.5},
+                    "by_slug": {f"zq7x-page-{i + shift}": {"tags": ["ZQ7X_GOLD"]}},
+                    **({"zone": "zq7x"} if changed else {}),
+                }
+            )
+            for i in range(_ROWS)
+        ]
+        table = DemoTable(
+            name=SENTINEL_JSON_TABLE,
+            columns=(("id", "INTEGER"), ("document", "VARCHAR")),
+            rows=(*enumerate(documents), (_ROWS, "zq7x is not json"), (_ROWS + 1, "")),
+            note="JSON whose map keys and leaves are sentinels",
+        )
+        warehouse.unlink()
+        generate_fixture_warehouse(warehouse, (*sentinel_tables(), table))
+
+    @pytest.mark.parametrize("mode", list(ResultMode))
+    def test_the_shape_of_a_json_column_carries_no_value(
+        self, warehouse, store, mode
+    ) -> None:
+        self._with_documents(warehouse)
+        engine = self.make_engine(warehouse, store, mode.value)
+
+        result = engine.shape(SENTINEL_JSON_TABLE, column="document", map_keys=5)
+
+        payload = to_envelope(result).data
+        maps = {
+            entry["path"]: (entry["map"]["distinct_keys"], entry["map"]["rule"])
+            for entry in payload["paths"]
+            if entry["kind"] == "map"
+        }
+        assert maps == {
+            "$.by_email.*": (_ROWS, "identifier_keys"),
+            "$.by_phone.*": (_ROWS, "identifier_keys"),
+            "$.by_slug.*": (_ROWS, "distinct_keys"),
+        }
+        assert payload["withheld_fields"] == ["map_keys"]
+        assert payload["counts"]["invalid"] == 1
+        assert _unknown_paths("shape", payload) == []
+        self.assert_no_sentinel(result, *store.saved_caches, store.ledger_rows)
+
+    def test_the_drift_of_a_json_columns_shape_carries_no_value(
+        self, warehouse, monkeypatch
+    ) -> None:
+        """A watched JSON column pinned in the mode and compared after its map keys,
+        a type and a field changed (#2111): neither the results nor the baseline and
+        drift report stored carry a sentinel, and the drift is found."""
+
+        definitions = ProjectDefinitions(
+            present=True,
+            payload_columns=[
+                DeclaredPayload(
+                    declared_on=SENTINEL_JSON_TABLE,
+                    kind="model",
+                    column="document",
+                    limits={"map_keys": 6},
+                )
+            ],
+        )
+        store = RecordingStore()
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        monkeypatch.setattr(
+            engine,
+            "project_format",
+            lambda: SimpleNamespace(name="stub", definitions=lambda: definitions),
+        )
+        self._with_documents(warehouse)
+        pinned = engine.snapshot()
+        engine.close()
+        self._with_documents(warehouse, changed=True)
+        drift = engine.shape_drift()
+        [accepted] = [f for f in drift.findings if f.data["path"] == "$.zone"]
+        partial = engine.snapshot(findings=[accepted.finding_id])
+        engine.close()
+
+        assert {(f.code, f.data["path"]) for f in drift.findings} == {
+            ("payload_path_added", "$.zone"),
+            ("payload_path_retyped", "$.visits"),
+        }
+        self.assert_no_sentinel(pinned, drift, partial)
+        self.assert_no_sentinel(*store.saved_baselines, *store.saved_reports)
+        for command, result in (
+            ("snapshot", pinned),
+            ("shape_drift", drift),
+            ("snapshot", partial),
+        ):
+            assert _unknown_paths(command, to_envelope(result).data) == []
+
+    def test_a_shape_refusal_carries_no_value(self, engine) -> None:
+        for relation, column in ((SENTINEL_TABLE, "visits"), (SENTINEL_TABLE, "gone")):
+            with pytest.raises(ShapeRefusedError) as refused:
+                engine.shape(relation, column=column)
+            self.assert_no_sentinel(refused.value)
+
+    def _assert_drift_found(self, schema: Any, volume: Any) -> None:
+        found = {(f.code, f.identifier.rsplit(".", 1)[-1], f.column) for f in schema}
+        assert {
+            ("column_dropped", SENTINEL_TABLE, "referrer"),
+            ("column_retyped", SENTINEL_TABLE, "visits"),
+            ("column_retyped", SENTINEL_ENUM_TABLE, "tier"),
+        } <= found, found
+        assert [(f.code, f.identifier.rsplit(".", 1)[-1]) for f in volume] == [
+            ("row_count_changed", SENTINEL_CHILD_TABLE)
+        ]
+
+    def test_drift_against_a_baseline_pinned_in_the_mode_carries_no_value(
+        self, warehouse: Path
+    ) -> None:
+        """``maintain snapshot`` over a cache a full profile filled, then the
+        schema and volume axes (#2047): the baseline the store holds, every
+        result and the drift report carry no sentinel, and the drift is found."""
+
+        self._rebuild(warehouse, drifted=False)
+        store = RecordingStore()
+        full = self.make_engine(warehouse, store, ResultMode.FULL.value)
+        full.map(full=True)
+        full.close()
+        assert find_sentinels(store.saved_caches[-1]), "the cache holds no value"
+
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        pinned = engine.snapshot()
+        engine.close()
+        assert pinned.baseline_values == "none"
+        assert pinned.warehouse_from == "cache"
+        self._rebuild(warehouse, drifted=True)
+        schema = engine.schema_drift()
+        volume = engine.volume_drift()
+        engine.close()
+
+        self._assert_drift_found(schema.findings, volume.findings)
+        for result in (pinned, schema, volume):
+            assert result.result_mode is ResultMode.VALUES_FREE
+        assert schema.baseline_values == volume.baseline_values == "none"
+        self.assert_no_sentinel(pinned, schema, volume)
+        assert store.saved_baselines and store.saved_reports
+        self.assert_no_sentinel(*store.saved_baselines, *store.saved_reports)
+        assert {
+            command: _unknown_paths(command, to_envelope(result).data)
+            for command, result in (
+                ("snapshot", pinned),
+                ("schema_drift", schema),
+                ("volume_drift", volume),
+            )
+        } == {"snapshot": [], "schema_drift": [], "volume_drift": []}
+
+    def test_a_baseline_that_holds_values_is_never_read_silently(
+        self, warehouse: Path
+    ) -> None:
+        """A baseline pinned outside the mode (#2047) is read in it with its
+        values left out, and the result says the stored one holds some."""
+
+        self._rebuild(warehouse, drifted=False)
+        store = RecordingStore()
+        full = self.make_engine(warehouse, store, ResultMode.FULL.value)
+        full.map(full=True)
+        full.snapshot()
+        full.close()
+        assert find_sentinels(store.saved_baselines[-1]), "the baseline holds no value"
+
+        self._rebuild(warehouse, drifted=True)
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        schema = engine.schema_drift()
+        volume = engine.volume_drift()
+        carried = engine.snapshot(project_only=True)
+        engine.close()
+
+        self._assert_drift_found(schema.findings, volume.findings)
+        for result in (schema, volume):
+            assert result.baseline_values == "withheld"
+            assert any("holds column values" in w for w in result.warnings)
+        self.assert_no_sentinel(schema, volume, carried, *store.saved_reports)
+        # Carried forward in the mode, the stored baseline holds none either.
+        self.assert_no_sentinel(store.saved_baselines[-1])
+
+    def test_advancing_one_relation_in_the_mode_stores_no_value(
+        self, warehouse: Path
+    ) -> None:
+        """``maintain snapshot --relation`` over a baseline that holds values (#2049):
+        the relation advances, the rest is carried forward, and neither the result
+        nor the baseline and drift report stored carry a sentinel."""
+
+        self._rebuild(warehouse, drifted=False)
+        store = RecordingStore()
+        full = self.make_engine(warehouse, store, ResultMode.FULL.value)
+        full.map(full=True)
+        full.snapshot()
+        full.close()
+        self._rebuild(warehouse, drifted=True)
+        engine = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value)
+        engine.schema_drift()
+        engine.volume_drift()
+        partial = engine.snapshot(relations=[SENTINEL_CHILD_TABLE])
+        volume = engine.volume_drift()
+        engine.close()
+
+        assert partial.advance is not None
+        assert partial.advance.accepted_findings
+        assert partial.advance.carried_forward
+        assert not volume.findings
+        self.assert_no_sentinel(
+            partial, store.saved_baselines[-1], store.saved_reports[-1]
+        )
+        assert _unknown_paths("snapshot", to_envelope(partial).data) == []
 
     def test_coverage_names_tests_and_never_their_arguments(self) -> None:
         """``maintain coverage`` over a manifest carrying the sentinels (#1280).
@@ -1886,7 +2869,10 @@ class ValuesFreeContract:
         found = inventory(
             manifest,
             full=True,
-            statuses={"test.shop.accepted": "fail"},
+            statuses={
+                "test.shop.accepted": "fail",
+                "test.shop.assert_status": "before_deadline",
+            },
             records={model: record},
             referenced=reads,
         )
@@ -1918,6 +2904,8 @@ class ValuesFreeContract:
         envelope = to_envelope(result)
         self.assert_no_sentinel(envelope.model_dump(mode="json"))
         assert _unknown_paths("coverage", envelope.data) == []
+        assert envelope.data["summary"]["tests"]["by_last_run"]["before_deadline"] == 1
+        assert envelope.data["models"][0]["last_run"]["before_deadline"] == 1
 
     def test_every_field_is_known(self, engine) -> None:
         outputs = {

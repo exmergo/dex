@@ -127,8 +127,12 @@ NOT_CARRIED: tuple[dict[str, str], ...] = (
         "reason": "the dex_observe_<project> sensor and its observable source "
         "assets need a values-free engine built by the component; a model on "
         "cron that reads an observed source still waits for that source to be "
-        "observed, so observe it with your own code or set its schedule entry "
-        "to trigger: none",
+        "observed changing after the model's last build, so define it as an "
+        "observable source asset under the same key (Dagster reads no observation "
+        "on a key nothing defines) and run a sensor or job that observes it, "
+        "reporting a new data version when rows land; a source nothing observes "
+        "that way leaves its consumer waiting, so set its schedule entry to "
+        "trigger: none instead",
     },
     {
         "feature": "verify_checks",
@@ -843,17 +847,16 @@ def defs() -> dg.Definitions:
     from exmergo_dex_core.orchestration_schedule import read_schedule
 
     schedule = read_schedule(SCHEDULE_PATH)
-    translator = ScheduleTranslator(schedule{grouping})
+    manifest = json.loads(DBT_PROJECT.manifest_path.read_text(encoding="utf-8"))
+    selected = selected_ids(SELECTION, DBT_PROJECT, manifest)
+    translator = ScheduleTranslator(schedule, selected=selected{grouping})
     commit = commit_of(REPOSITORY)
     #: Where each held-out test runs, read once the assets are built (#1725).
     held: list[Placement] = []
 
-    manifest = json.loads(DBT_PROJECT.manifest_path.read_text(encoding="utf-8"))
     # Each model a `partitions` entry names is its own dbt assets, partitioned
     # and backfilled in a single run (#1738); the rest are built as before.
-    groups = partition_groups(
-        schedule, manifest, selected_ids(SELECTION, DBT_PROJECT, manifest)
-    )
+    groups = partition_groups(schedule, manifest, selected)
     refuse_partitions_with_selector(SELECTION.get("selector"), groups)
     base = dict(SELECTION)
     if groups:

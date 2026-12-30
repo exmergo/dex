@@ -26,6 +26,7 @@ from exmergo_dex_core.orchestration_templates import (
     component_file_problems,
     credential_name,
     expansion_problem,
+    load_documents,
     without_allowed_templates,
 )
 
@@ -305,23 +306,59 @@ def test_the_bound_is_far_above_a_real_component_file():
 # --- many openings and no closing (#1787's review) -----------------------------------
 
 
+#: Many openings make repeated searches or copies exceed a linear character
+#: budget. Count the work directly so the check is independent of runner
+#: speed, with and without a closing delimiter.
+OPENINGS = 2_048
+
+
+class TrackedText(str):
+    def __new__(cls, value):
+        instance = super().__new__(cls, value)
+        instance.copied_chars = 0
+        instance.searched_chars = 0
+        return instance
+
+    def __getitem__(self, key):
+        result = super().__getitem__(key)
+        if isinstance(key, slice):
+            self.copied_chars += len(result)
+        return result
+
+    def find(self, sub, start=None, end=None):
+        found = super().find(sub, start, end)
+        if sub == "}}":
+            low, high, _ = slice(start, end).indices(len(self))
+            stop = high if found < 0 else found + len(sub)
+            self.searched_chars += max(0, stop - low)
+        return found
+
+
 def test_many_unclosed_openings_are_read_in_linear_time():
-    attributes = {"target": "{{" * 131_072}
-    problems = _quick(lambda: attribute_problems(attributes))
-    assert len(problems) == 131_072
+    text = TrackedText("{{" * OPENINGS)
+    attributes = {"target": text}
+    problems = attribute_problems(attributes)
+    assert len(problems) == OPENINGS
     assert set(problems) == {TemplateProblem("target", "unclosed")}
-    assert _quick(lambda: without_allowed_templates(attributes)) == attributes
+    assert without_allowed_templates(attributes) == attributes
+    budget = 4 * len(text)
+    assert text.copied_chars <= budget
+    assert 0 < text.searched_chars <= budget
 
 
 def test_many_openings_one_closing_closes_are_read_in_linear_time():
     # One `}}` closes every opening: each opening is matched in place, never
     # by copying the rest of the span (#1785 and #1787, CodeRabbit's third
-    # pass). A copy per opening takes seconds here.
-    attributes = {"target": "{{" * 262_144 + "}}"}
-    problems = _quick(lambda: attribute_problems(attributes))
-    assert len(problems) == 262_144
+    # pass).
+    text = TrackedText("{{" * OPENINGS + "}}")
+    attributes = {"target": text}
+    problems = attribute_problems(attributes)
+    assert len(problems) == OPENINGS
     assert set(problems) == {TemplateProblem("target", "not_allowed")}
-    assert _quick(lambda: without_allowed_templates(attributes)) == attributes
+    assert without_allowed_templates(attributes) == attributes
+    budget = 4 * len(text)
+    assert text.copied_chars <= budget
+    assert 0 < text.searched_chars <= budget
 
 
 def test_closed_and_unclosed_templates_keep_their_verdicts():
@@ -371,3 +408,73 @@ def test_a_chain_within_the_depth_bound_is_read_as_any_value():
     assert expansion_problem(document) is None
     assert attribute_problems(attributes) == []
     assert without_allowed_templates(attributes) == attributes
+
+
+# --- load_documents: MAX_EXPANDED_VALUES applies only when aliases are used (#2133) ---
+
+
+def _schedule_entries(count: int) -> str:
+    entries = "".join(
+        f"  - model: m_{i}\n"
+        "    trigger: on_cron\n"
+        '    cron: "0 5 * * *"\n'
+        "    tz: Europe/Rome\n"
+        for i in range(count)
+    )
+    return f"version: 1\nentries:\n{entries}"
+
+
+def test_load_documents_admits_a_large_schedule_without_aliases():
+    [(document, problem)] = load_documents(_schedule_entries(2_000))
+    assert problem is None
+    assert len(document["entries"]) == 2_000
+
+
+def test_load_documents_refuses_an_alias_after_a_large_plain_section():
+    text = _schedule_entries(2_000) + "shared: &s [x, x]\ncopy: *s\n"
+    [(document, problem)] = load_documents(text)
+    assert problem == TemplateProblem("", "too_large")
+    assert document["entries"] is None
+
+
+def test_load_documents_refuses_alias_free_nesting_past_the_depth_bound():
+    depth = MAX_NESTING_DEPTH + 10
+    text = "a: " + "[" * depth + "]" * depth + "\n"
+    [(document, problem)] = _quick(lambda: load_documents(text))
+    assert problem == TemplateProblem("", "too_deep")
+    assert document == {"a": None}
+
+
+def _doubled_flow(depth: int) -> str:
+    """A flow list that doubles at each of ``depth`` levels of YAML aliases."""
+
+    anchors = ["&l0 [x, x]"] + [
+        f"&l{i} [*l{i - 1}, *l{i - 1}]" for i in range(1, depth)
+    ]
+    return f"[{', '.join(anchors)}]"
+
+
+#: A list built as a mapping key, which only `!!pairs` and `!!omap` allow, and
+#: the problem that stops it.
+KEYS = [
+    pytest.param("&a [*a]", "alias_cycle", id="contains-itself"),
+    pytest.param(_doubled_flow(22), "too_large", id="doubled-aliases"),
+    pytest.param("[" * 150 + "]" * 150, "too_deep", id="deep-without-an-alias"),
+]
+
+
+@pytest.mark.parametrize("tag", ["!!pairs", "!!omap"])
+@pytest.mark.parametrize(("key", "code"), KEYS)
+def test_load_documents_checks_a_list_built_as_a_key(tag, key, code):
+    text = f"a: {tag}\n  - ? {key}\n    : x\n"
+    [(document, problem)] = _quick(lambda: load_documents(text))
+    assert problem == TemplateProblem("", code)
+    assert document == {"a": None}
+
+
+@pytest.mark.parametrize("tag", ["!!pairs", "!!omap"])
+def test_load_documents_builds_a_short_list_as_a_key(tag):
+    text = f"a: {tag}\n  - ? [b, c]\n    : x\n"
+    [(document, problem)] = load_documents(text)
+    assert problem is None
+    assert document == {"a": [(["b", "c"], "x")]}

@@ -39,6 +39,7 @@ and a defect is a warning naming the exception type.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -224,8 +225,11 @@ def price(
     resolver = _Resolver(
         engine, connector, target, prod, view, container=_container(adapter)
     )
+    from .source_placement import changes
+
+    resolver.source_changes = changes(resolver.view, edits)
     resolver.changed, resolver.all_changed = placement_changes(
-        getattr(resolver.view, "root", None), edits
+        getattr(resolver.view, "root", None), edits, view=resolver.view
     )
     reads = {id(row): resolver.reads(row) for row in rows}
     paradigm = getattr(getattr(adapter, "paradigm", None), "value", None)
@@ -629,18 +633,27 @@ class _Resolver:
             **(manifest.get("nodes") or {}),
             **(manifest.get("sources") or {}),
         }
+        from .source_placement import project_name
+
+        self.project = project_name(view)
         self.sources = {
             (
                 str(node.get("source_name", "")).lower(),
                 str(node.get("name", "")).lower(),
             ): node
-            for node in (manifest.get("sources") or {}).values()
+            for node in sorted(
+                (manifest.get("sources") or {}).values(),
+                key=lambda n: n.get("package_name") == self.project,
+            )
         }
         self.naming = schema_naming(view)
         #: Models whose placement the plan changes, and whether it may change
         #: every model's (a ``dbt_project.yml`` edit): set by :func:`price`.
         self.changed: frozenset[str] = frozenset()
         self.all_changed = False
+        self.source_changes: dict[
+            tuple[str, str, str], tuple[str, str, str] | None
+        ] = {}
 
     def reads(self, row: Mapping[str, Any]) -> list[Relation]:
         listed = getattr(row, "reads", None)
@@ -742,6 +755,10 @@ class _Resolver:
 
     def source(self, source: str, table: str, label: str) -> Relation:
         node = self.sources.get((source.lower(), table.lower()))
+        if (self.project, source, table) in self.source_changes:
+            return self._from_source(
+                label, {"source_name": source, "name": table}, None
+            )
         if node is None:
             return Relation(
                 label,
@@ -753,12 +770,26 @@ class _Resolver:
         return self._from_source(label, node, node_id)
 
     def _from_source(self, label: str, node: Any, node_id: str | None) -> Relation:
-        identifier = _identifier(
-            self.connector,
-            node.get("database"),
-            node.get("schema"),
-            node.get("identifier") or node.get("name"),
+        from .source_placement import UNRESOLVED
+
+        key = (
+            node.get("package_name") or self.project,
+            node.get("source_name"),
+            node.get("name"),
         )
+        parts = self.source_changes.get(
+            key,
+            (
+                node.get("database"),
+                node.get("schema"),
+                node.get("identifier") or node.get("name"),
+            ),
+        )
+        if parts is None:
+            return Relation(
+                label, kind="source", reason=PLACEMENT_CHANGED, detail=UNRESOLVED
+            )
+        identifier = _identifier(self.connector, *parts)
         if not self._in_allowlist(identifier):
             return Relation(
                 label,
@@ -797,7 +828,7 @@ class _Resolver:
                     "not in production either"
                 ),
             )
-        if self.all_changed or str(node.get("name", "")).lower() in self.changed:
+        if self.all_changed or _node_names(node) & self.changed:
             # The manifest names the placement before the plan: what the plan
             # builds is only known once dbt parses it.
             return Relation(
@@ -965,16 +996,31 @@ _PLACEMENT_KEYS = ("alias", "schema", "database")
 
 
 def placement_changes(
-    root: str | Path | None, edits: Sequence[Any]
+    root: str | Path | None, edits: Sequence[Any], *, view: Any = None
 ) -> tuple[frozenset[str], bool]:
     """The models whose alias, schema or database ``edits`` change, read from
     each model's SQL ``config()`` and YAML ``config`` before and after, and
-    whether a ``dbt_project.yml`` edit may change any model's (#1462)."""
+    whether a ``dbt_project.yml`` edit may change any model's (#1462).
+
+    A model is named in lower case; a version of a versioned model by its
+    label, ``<name>.v<N>``. A model's ``config`` changes every version's
+    placement, so it names the model; a version's ``versions[].config`` (which
+    dbt merges over the model's) and its own file's ``config()`` name that
+    version, its file read as the version it builds rather than by its stem
+    (:func:`~exmergo_dex_core.model_versions.label_for_file`, over the project
+    as it stands and as the plan leaves it, so a deleted file is placed too). A
+    version whose ``defined_in`` the plan changes builds from another file, so
+    it is named as well. ``view`` is the project as parsed, for its files; a
+    view holding none (a test's stand-in) has the YAML and model files under
+    ``root`` read instead."""
 
     import yaml
 
+    from ..model_versions import label_for_file
+
     changed: set[str] = set()
     every = False
+    versions: tuple[Any, Any] | None = None
     for edit in edits:
         kind = str(getattr(getattr(edit, "kind", None), "value", ""))
         path = str(getattr(edit, "path", ""))
@@ -990,7 +1036,15 @@ def placement_changes(
                 every = True
         elif kind == "model_sql" and path.endswith(".sql"):
             if before is not None and _sql_placement(before) != _sql_placement(after):
-                changed.add(Path(path).stem.lower())
+                if versions is None:
+                    versions = (
+                        _version_map(root, view, ()),
+                        _version_map(root, view, edits),
+                    )
+                labels = {label_for_file(path, vmap) for vmap in versions} - {None}
+                changed.update(
+                    str(label).lower() for label in labels or {Path(path).stem}
+                )
         elif kind == "schema_yml":
             old, new = _yaml_placements(before, yaml), _yaml_placements(after, yaml)
             changed.update(
@@ -1018,21 +1072,94 @@ def _yaml_placements(text: str | None, yaml: Any) -> dict[str, dict[str, Any]]:
         loaded = yaml.safe_load(text or "") or {}
     except yaml.YAMLError:
         return {}
+    from ..model_versions import version_items
+
     out: dict[str, dict[str, Any]] = {}
     for entry in (loaded.get("models") if isinstance(loaded, Mapping) else None) or []:
         if not isinstance(entry, Mapping) or not isinstance(entry.get("name"), str):
             continue
-        config = entry.get("config") if isinstance(entry.get("config"), Mapping) else {}
-        placed = {key: config[key] for key in _PLACEMENT_KEYS if key in config}
-        if placed:
-            out[entry["name"].lower()] = placed
+        # The model's own config, then each version's, which dbt deep-merges
+        # over it: a version's alias, schema or database is that version's, and
+        # so is its `defined_in`, the file whose config() places it.
+        blocks: list[tuple[str, Mapping[str, Any]]] = [(entry["name"], entry)]
+        blocks.extend(version_items(entry))
+        for name, block in blocks:
+            config = block.get("config")
+            config = config if isinstance(config, Mapping) else {}
+            placed = {key: config[key] for key in _PLACEMENT_KEYS if key in config}
+            if block is not entry and block.get("defined_in") is not None:
+                placed["defined_in"] = block["defined_in"]
+            if placed:
+                out[name.lower()] = placed
     return out
 
 
-def _container(adapter: Any) -> str | None:
-    """The project (BigQuery) or database (Postgres, Redshift) the connection
-    reads, where the adapter keys a relation with one; ``None`` elsewhere."""
+#: Folders under a dbt project that hold no file of the project's own.
+_NOT_PROJECT = frozenset({"target", "dbt_packages", "logs", "node_modules"})
 
+
+def _version_map(root: Any, view: Any, edits: Sequence[Any]) -> Any:
+    """The project's versioned models with ``edits`` applied, from ``view``'s
+    files, else from the YAML and model files under ``root`` (the folders dbt
+    writes into left unread)."""
+
+    from ..model_versions import cached_version_map
+
+    files: dict[str, str] = {}
+    held = getattr(view, "files", None)
+    if isinstance(held, Mapping):
+        files = {path: getattr(f, "content", "") or "" for path, f in held.items()}
+    elif root is not None:
+        base = Path(root)
+        for folder, names, found in os.walk(base):
+            names[:] = sorted(
+                n for n in names if n not in _NOT_PROJECT and not n.startswith(".")
+            )
+            for name in sorted(found):
+                held_file = Path(folder) / name
+                relative = held_file.relative_to(base).as_posix()
+                if held_file.suffix in (".sql", ".py"):
+                    files[relative] = ""  # only its stem is read
+                elif held_file.suffix in (".yml", ".yaml"):
+                    try:
+                        files[relative] = held_file.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        continue
+    for edit in edits:
+        kind = str(getattr(getattr(edit, "kind", None), "value", ""))
+        op = str(getattr(getattr(edit, "op", None), "value", ""))
+        path = str(getattr(edit, "path", ""))
+        if kind == "orchestration_yml" or not path:
+            continue
+        if op == "delete":
+            files.pop(path, None)
+        elif getattr(edit, "new_content", None) is not None:
+            files[path] = edit.new_content
+    return cached_version_map(files, getattr(view, "model_paths", None))
+
+
+def _node_names(node: Mapping[str, Any]) -> set[str]:
+    """What :func:`placement_changes` may name a manifest node by: its model's
+    name, and for a version its label ``<name>.v<N>``."""
+
+    from ..model_versions import version_text
+
+    name = str(node.get("name", "")).lower()
+    version = node.get("version")
+    if version is None:
+        return {name}
+    return {name, f"{name}.v{version_text(version)}".lower()}
+
+
+def _container(adapter: Any) -> str | None:
+    """The project (BigQuery) or database (Postgres, Redshift, MotherDuck) the
+    connection reads, where the adapter keys a relation with one; ``None``
+    elsewhere."""
+
+    if getattr(adapter, "name", None) == "motherduck":
+        # Keyed `database.schema.table`, the one database the token reads (#1817).
+        database = getattr(getattr(adapter, "target", None), "database", None)
+        return database if isinstance(database, str) and database else None
     for attribute in ("project", "_database"):
         value = getattr(adapter, attribute, None)
         if isinstance(value, str) and value:

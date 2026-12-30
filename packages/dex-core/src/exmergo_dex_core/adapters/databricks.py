@@ -37,6 +37,7 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import ConnectorError
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape_dialects
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -50,6 +51,7 @@ from .base import (
     is_blob_type,
     is_integer_type,
     is_string_type,
+    json_column_kind,
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
@@ -65,6 +67,7 @@ from .base import (
     warehouse_refusal,
     with_dev_target,
 )
+from .json_shape import JsonShapeStatement, walk_seconds
 
 PARADIGM = "compute_time"
 DIALECT = "databricks"
@@ -83,6 +86,9 @@ _MIN_STATEMENT_SECONDS = 5.0
 # One DESCRIBE DETAIL is a metadata-served statement: quick, but it still
 # holds a moment of a running warehouse.
 _DETAIL_SECONDS = 2.0
+
+# How a note on a size that could not be learned starts.
+_PROBE_NOTE = "size probe"
 
 # Startup floors, charged once per command when the pinned warehouse is not
 # RUNNING: serverless warehouses come up in seconds, classic clusters in
@@ -224,6 +230,8 @@ class DatabricksAdapter:
         clock: Callable[[], float] = time.monotonic,
         owns_connection: bool = True,
     ):
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self._workspace = workspace
         self._sql_connect = sql_connect
         self._owns_connection = owns_connection
@@ -919,6 +927,8 @@ class DatabricksAdapter:
         return seconds + self._startup_floor()
 
     def _statement_estimate(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         total_bytes = 0
         known = 0
         self._load_inventory()
@@ -990,7 +1000,7 @@ class DatabricksAdapter:
         if not self.cost_gate.try_charge(_DETAIL_SECONDS + self._startup_floor()):
             self._note(
                 identifier,
-                "size probe skipped: the remaining budget could not cover "
+                f"{_PROBE_NOTE} skipped: the remaining budget could not cover "
                 "DESCRIBE DETAIL; estimates for this table stay at the floor",
             )
             return
@@ -1002,7 +1012,7 @@ class DatabricksAdapter:
         except Exception:
             self._note(
                 identifier,
-                "size probe unavailable (DESCRIBE DETAIL was refused for this "
+                f"{_PROBE_NOTE} unavailable (DESCRIBE DETAIL was refused for this "
                 "table); estimates stay at the floor and sampling is not applied",
             )
             return
@@ -1366,6 +1376,65 @@ class DatabricksAdapter:
     #: ``DESCRIBE QUERY`` runs on the SQL warehouse and can start a stopped one,
     #: so a comparison prices before it reads a schema here.
     describe_query_free = False
+
+    def json_column_kind(self, data_type: str) -> str | None:
+        """How ``explore shape`` reads a column of this type."""
+
+        return json_column_kind(data_type, frozenset({"VARIANT"}))
+
+    def json_shape_probe_estimate(self, identifier: str) -> float:
+        """What :meth:`json_shape_probe` adds to the quote of ``explore shape``."""
+
+        meta, _ = self.table_metadata(identifier)
+        return _DETAIL_SECONDS if meta.byte_size is None else 0.0
+
+    def json_shape_probe(self, identifier: str) -> None:
+        """Learn the table's size inside the confirmed budget. The price of the read
+        and whether to sample both follow from it, and the catalog does not say."""
+
+        self._ensure_detail(identifier)
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``: the whole column, or
+        the sample ``max_full_profile_bytes`` asks of a profile."""
+
+        meta, _ = self.table_metadata(identifier)
+        percent = self._sample_percent(identifier, meta.byte_size)
+        source = self._quote(identifier)
+        if percent is not None:
+            source += f" TABLESAMPLE ({percent} PERCENT)"
+        statement = JsonShapeStatement(
+            json_shape_dialects.databricks_statement(
+                source,
+                _quote_ident(column.name),
+                native=self.json_column_kind(column.data_type) == "native",
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+            percent,
+            # A size that could not be learned leaves the quote at its floor and the
+            # sampling setting without effect, and the caller has to know.
+            tuple(n for n in self.table_notes(identifier) if n.startswith(_PROBE_NOTE)),
+        )
+        self._walk_seconds[statement.sql] = walk_seconds(
+            self.name,
+            meta.row_count,
+            meta.byte_size,
+            percent,
+            unsized=0.0,
+        )
+        return statement
 
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, from ``DESCRIBE QUERY``, which reads no

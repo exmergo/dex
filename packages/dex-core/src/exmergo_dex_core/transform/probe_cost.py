@@ -89,6 +89,7 @@ def price(
     observed: Iterable[Any],
     relations: Mapping[str, str | None],
     *,
+    unresolved: frozenset[str] = frozenset(),
     adapter_factory: Callable[[], Any] | None = None,
 ) -> list[str]:
     """Add ``probe_cost`` to ``report`` (``data.orchestration``) and ``cost`` to
@@ -144,6 +145,13 @@ def price(
     for entry in entries:
         rung = entry.probe.rung
         relation = relations.get(entry.name)
+        if entry.name in unresolved:
+            from .source_placement import UNRESOLVED
+
+            records[entry.name] = _unknown(
+                entry, test_cost.PLACEMENT_CHANGED, UNRESOLVED
+            )
+            continue
         if relation is None:
             records[entry.name] = _unknown(
                 entry,

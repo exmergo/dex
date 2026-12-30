@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,11 +35,18 @@ from sqlglot import expressions as exp
 from .. import command_args, dbt_project
 from .. import envelope as env
 from ..adapters import get_dialect
-from ..adapters.base import Adapter, ObjectMeta, clip_cell_value, name_list
+from ..adapters.base import (
+    Adapter,
+    ColumnMeta,
+    ObjectMeta,
+    clip_cell_value,
+    name_list,
+)
 
 # Aliased: `QueryResult` here is the explore record, and the adapter's
 # same-named row carrier is only a type hint on one shaping helper.
 from ..adapters.base import QueryResult as AdapterQueryResult
+from ..adapters.json_shape import ROW_LIMIT, JsonShapeStatement
 from ..cache import (
     CACHE_SCHEMA_VERSION,
     ColumnProfile,
@@ -67,6 +75,7 @@ from ..errors import (
     DexError,
     PrerequisiteError,
     RequestError,
+    ShapeRefusedError,
     WarehouseQueryError,
 )
 from ..guards.cost_guard import (
@@ -112,6 +121,8 @@ from . import cumulative as cumulative_mod
 from . import diagram as diagram_mod
 from . import elementary as elementary_mod
 from . import inventory as inventory_mod
+from . import json_shape as json_shape_mod
+from . import landed_logs as landed_mod
 from . import profile as profile_mod
 from . import rank as rank_mod
 from . import relationships as rel_mod
@@ -129,6 +140,7 @@ from .results import (
     QueryStatementResult,
     RankedObject,
     RelationshipsResult,
+    ShapeResult,
 )
 from .summary import (
     MAX_DECLARED_COLUMNS,
@@ -139,6 +151,7 @@ from .summary import (
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
+    from ..recognized_log import RecognizedLog
 
 # Below this many objects, profile everything: enumeration is cheap and complete.
 # Above it, profile only the top-ranked unless --full is passed.
@@ -363,11 +376,17 @@ def inventory(
     recognised by their signature (see :mod:`.elementary`): they are not scored,
     not listed, and named under ``excluded``. ``include_elementary`` ranks them
     with the rest. An unranked call lists every object, theirs included.
+
+    A listed table that is a raw log by its column names carries ``raw_log``
+    (#2114). Recognizing it is free. Its contract is in rows of the ledger beside
+    it, which a free connector reads at once and a billed one offers, priced, as
+    ``pending_offer``: the inventory itself never waits on an answer.
     """
 
     mode = engine.resolve_result_mode(result_mode)
     adapter = engine._adapter("explore inventory")
     metas = inventory_mod.inventory(adapter)
+    live = [m.identifier for m in metas]
     cost = command_args.preflight_cost(adapter)
 
     notes: list[str] = []
@@ -430,7 +449,25 @@ def inventory(
     else:
         scores = {}
 
-    return InventoryResult(
+    raw_logs = _RawLogs(
+        engine,
+        adapter,
+        dbt_project.ProjectDefinitions(),
+        landed_mod.candidates(metas),
+        live=lambda: live,
+        cached=lambda: readable_cache(engine.store),
+    )
+    values_free = mode is ResultMode.VALUES_FREE
+    logs_offer = raw_logs.settle(
+        "explore inventory", asked=False, blocked=False, values_free=values_free
+    )
+    blocks = {
+        m.identifier: raw_logs.block(m.identifier, values_free=values_free)
+        for m in metas
+    }
+    notes.extend(raw_logs.notes)
+
+    result = InventoryResult(
         objects=[
             InventoryEntry(
                 identifier=m.identifier,
@@ -438,6 +475,7 @@ def inventory(
                 row_estimate=m.row_count,
                 column_count=m.column_count,
                 rank_score=scores.get(m.identifier) if rank else None,
+                raw_log=blocks[m.identifier],
             )
             for m in metas
         ],
@@ -446,8 +484,10 @@ def inventory(
         excluded=excluded,
         notes=notes,
         cost=cost,
+        pending_offer=logs_offer,
         result_mode=mode,
     )
+    return command_args.stamp_spend(result, adapter) if raw_logs else result
 
 
 def cmd_inventory(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
@@ -809,7 +849,16 @@ def _profile_into_cache(
     accumulated: list[Dataset] = []
     if command_args.cost_gate(adapter) is not None:
         checkpoint, accumulated = _profile_checkpointer(
-            store, prior, adapter.name, now, withhold=withhold
+            store,
+            prior,
+            adapter.name,
+            now,
+            partial(
+                _annotate_grain,
+                high_null_fraction=config.profile_high_null_fraction,
+                dialect=adapter.dialect,
+            ),
+            withhold=withhold,
         )
     reporter = _reporter(len(identifiers), "profiled", "objects")
     try:
@@ -931,6 +980,16 @@ def profile(
         values_free=values_free,
     )
     estimate, per_table = _profile_estimate(adapter, stale, include_blobs=blob_paths)
+    raw_logs = _RawLogs(
+        engine,
+        adapter,
+        defs,
+        identifiers,
+        live=lambda: _live_identifiers(adapter),
+        cached=lambda: prior,
+    )
+    if stale:
+        estimate, per_table = raw_logs.priced_with(estimate, per_table)
     handshake_notes = None
     if fresh_reused:
         handshake_notes = [
@@ -981,6 +1040,7 @@ def profile(
     # what to test, so it runs after the base profile is already saved and can
     # come back pending rather than discarding it.
     cumulative_pending: ConfirmationRequest | None = None
+    loads_offer: ConfirmationRequest | None = None
     if check_cumulative:
         candidates, candidate_notes = _cumulative_candidates(datasets)
         notes.extend(candidate_notes)
@@ -1079,6 +1139,15 @@ def profile(
         notes.extend(declaration_notes)
         if not show_all_columns:
             notes.extend(_declared_column_cap_notes(datasets, "--columns all"))
+    loads_offer = raw_logs.settle(
+        "explore profile",
+        asked=bool(stale),
+        blocked=cumulative_pending is not None,
+        values_free=values_free,
+    )
+    raw_logs.keep(store, now, cache, values_free=values_free)
+    datasets = raw_logs.apply(datasets, values_free=values_free)
+    notes.extend(raw_logs.notes)
     if values_free:
         # A fresh full entry was served as it is cached; the scanned ones are
         # already withheld. Copies, so the cache document is not touched.
@@ -1097,6 +1166,7 @@ def profile(
             *_override_mismatches(datasets, config.pii_overrides),
         ],
         pending_confirmation=cumulative_pending,
+        pending_offer=loads_offer,
         result_mode=mode,
     )
     return command_args.stamp_spend(result, adapter)
@@ -1245,7 +1315,16 @@ def relationships(
         checkpoint = None
         if command_args.cost_gate(adapter) is not None:
             checkpoint, accumulated = _profile_checkpointer(
-                store, prior, connector, now, withhold=values_free
+                store,
+                prior,
+                connector,
+                now,
+                partial(
+                    _annotate_grain,
+                    high_null_fraction=config.profile_high_null_fraction,
+                    dialect=adapter.dialect,
+                ),
+                withhold=values_free,
             )
 
         profile_reporter = _reporter(len(stale), "profiled", "objects")
@@ -2888,6 +2967,16 @@ def map(
     # them on re-issue; only the profiling scans below need the handshake.
     blob_paths = blob_override_paths(config.blob_overrides)
     estimate, per_table = _profile_estimate(adapter, stale, include_blobs=blob_paths)
+    raw_logs = _RawLogs(
+        engine,
+        adapter,
+        defs,
+        [m.identifier for m in metas],
+        candidates=landed_mod.candidates(metas),
+        cached=lambda: prior,
+    )
+    if stale:
+        estimate, per_table = raw_logs.priced_with(estimate, per_table)
     handshake_notes: list[str] = []
     if verify:
         handshake_notes.append(
@@ -2918,7 +3007,18 @@ def map(
         checkpoint = None
         if command_args.cost_gate(adapter) is not None:
             checkpoint, accumulated = _profile_checkpointer(
-                store, prior, adapter.name, now, withhold=values_free
+                store,
+                prior,
+                adapter.name,
+                now,
+                partial(
+                    _annotate_grain,
+                    orphaned=orphaned,
+                    baselined=baselined,
+                    high_null_fraction=config.profile_high_null_fraction,
+                    dialect=adapter.dialect,
+                ),
+                withhold=values_free,
             )
 
         profile_reporter = _reporter(len(stale), "profiled", "objects")
@@ -3439,6 +3539,18 @@ def map(
             values_free=values_free,
         )
         notes.extend(declaration_notes)
+    loads_offer = raw_logs.settle(
+        "explore map",
+        asked=bool(stale),
+        blocked=verify_pending is not None or overlap_pending is not None,
+        values_free=values_free,
+    )
+    known_logs = raw_logs.keep(store, now, cache, values_free=values_free)
+    if known_logs or raw_logs:
+        displayed = displayed.model_copy(deep=True)
+        displayed.recognized_logs = known_logs
+        displayed.datasets = raw_logs.apply(displayed.datasets, values_free=values_free)
+        notes.extend(raw_logs.notes)
     view = summarize_map(displayed, detail=detail, excluded=left_out)
     notes.extend(view.notes)
     if elementary:
@@ -3482,6 +3594,7 @@ def map(
         pending_confirmation=verify_pending
         if verify_pending is not None
         else overlap_pending,
+        pending_offer=loads_offer,
         result_mode=mode,
     )
     return command_args.stamp_spend(result, adapter)
@@ -3499,6 +3612,257 @@ def cmd_map(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             use_project=getattr(args, "use_project", False),
             use_hosted_semantic_layer=getattr(args, "use_hosted_semantic_layer", False),
             include_elementary=getattr(args, "include_elementary", False),
+        )
+    )
+
+
+def shape(
+    engine: DexEngine,
+    relation: str,
+    *,
+    column: str,
+    depth: int | None = None,
+    max_paths: int | None = None,
+    map_keys: int | None = None,
+    target: str | None = None,
+    result_mode: ResultMode | None = None,
+) -> ShapeResult:
+    """The structure of one text or JSON column that holds JSON (#2109).
+
+    Reads the column whole, or the block sample a profile of the relation would
+    read, and reports every path with its types and the rows that hold it. The
+    payload is the same in both result modes, because no field of it carries a
+    value; :mod:`.json_shape` states what makes an object a map, whose keys are
+    withheld. Nothing is cached, and no cached profile is needed: the column's name
+    and type come from the live catalog.
+
+    One read is priced and confirmed up front. A map found by its number of keys
+    needs one more read per nested level, admitted against what is left of the
+    confirmed budget, and asked for as ``pending_confirmation`` when it does not
+    fit.
+    """
+
+    command = "explore shape"
+    limits = json_shape_mod.ShapeLimits(
+        depth=json_shape_mod.DEFAULT_DEPTH if depth is None else depth,
+        max_paths=json_shape_mod.DEFAULT_MAX_PATHS if max_paths is None else max_paths,
+        map_keys=json_shape_mod.DEFAULT_MAP_KEYS if map_keys is None else map_keys,
+    )
+    mode = engine.resolve_result_mode(result_mode)
+    notes: list[str] = []
+    if target is not None:
+        from ..transform.build import assert_dev_target
+
+        assert_dev_target(
+            target,
+            engine.config.dbt_target,
+            prod=getattr(engine.config, "dbt_prod_target", None),
+        )
+        adapter, notes = _dev_target_adapter(engine, command)
+    else:
+        adapter = engine._adapter(command)
+    build = getattr(adapter, "json_shape_statement", None)
+    if not callable(build):
+        raise ShapeRefusedError(
+            f"`{command}` cannot read this connection: the {adapter.name} adapter "
+            "defines no `json_shape_statement`",
+            reason_code="unsupported_on_connector",
+        )
+
+    identifiers = _resolve_identifiers(adapter, [relation])
+    if len(identifiers) != 1:
+        raise RequestError(f"`{command}` reads one relation, and one column of it")
+    identifier = identifiers[0]
+    meta = _shape_column(adapter, identifier, column)
+    json_shape_mod.check_column_type(adapter, meta.name, meta.data_type)
+
+    def statement(map_parents: list[str]) -> JsonShapeStatement:
+        return build(
+            identifier,
+            meta,
+            depth=limits.depth,
+            map_parents=map_parents,
+            key_cap=limits.map_keys,
+            limit=ROW_LIMIT,
+        )
+
+    estimate = json_shape_mod.price(
+        adapter, statement([]).sql
+    ) + json_shape_mod.probe_price(adapter, identifier)
+    command_args.billed_handshake(
+        command,
+        adapter,
+        estimate,
+        per_table={identifier: estimate},
+        notes=[
+            "one read of the column. An object with more than "
+            f"{limits.map_keys} keys that do not read as identifiers is a map, and "
+            "the shape of its values takes one more read of the same size per "
+            "nested level of such maps; "
+            "those run inside the confirmed budget and are asked for when they do "
+            "not fit"
+        ],
+    )
+    json_shape_mod.probe(adapter, identifier)
+
+    def run(sql: str) -> list[list[Any]]:
+        return adapter.run_query(
+            sql,
+            max_rows=ROW_LIMIT,
+            timeout_seconds=json_shape_mod.SCAN_TIMEOUT_SECONDS,
+        ).cells
+
+    pending: list[ConfirmationRequest] = []
+
+    def admit(sql: str, number: int) -> bool:
+        ask = command_args.phase_handshake(
+            command,
+            adapter,
+            json_shape_mod.price(adapter, sql),
+            phase="map_values",
+            hint=partial(_map_values_hint, number=number),
+        )
+        if ask is not None:
+            pending.append(ask)
+        return ask is None
+
+    read = json_shape_mod.settle(statement, run, admit, limits)
+
+    flag, overridden = _shape_column_pii(engine, identifier, meta)
+    result = ShapeResult(
+        schema_name=json_shape_mod.SCHEMA,
+        schema_version=json_shape_mod.SCHEMA_VERSION,
+        object=identifier,
+        column=meta.name,
+        column_type=meta.data_type,
+        pii=flag,
+        limits={
+            "depth": limits.depth,
+            "max_paths": limits.max_paths,
+            "map_keys": limits.map_keys,
+        },
+        notes=notes,
+        result_mode=mode,
+    )
+    if overridden:
+        result.notes.append(
+            f"a pii_overrides entry clears the PII flag of column '{meta.name}'"
+        )
+    if read is None:
+        result.pending_confirmation = pending[0]
+        return command_args.stamp_spend(result, adapter)
+
+    result.shape = json_shape_mod.assemble(read, limits)
+    result.scan = {
+        "mode": "full" if read.sample_percent is None else "sample",
+        "sample_percent": read.sample_percent,
+        "reads": read.reads,
+    }
+    if any(entry["kind"] == "map" for entry in result.shape["paths"]):
+        result.withheld_fields = ["map_keys"]
+    result.notes.extend(read.notes)
+    result.notes.extend(_shape_notes(result, limits))
+    return command_args.stamp_spend(result, adapter)
+
+
+def _shape_column(adapter: Adapter, identifier: str, column: str) -> ColumnMeta:
+    """The named column from the live catalog, by exact name and then by case."""
+
+    table_columns = getattr(adapter, "table_columns", None)
+    columns = (
+        table_columns(identifier)
+        if table_columns
+        else adapter.table_metadata(identifier)[1]
+    )
+    found = [c for c in columns if c.name == column] or [
+        c for c in columns if c.name.lower() == column.lower()
+    ]
+    if len(found) != 1:
+        raise ShapeRefusedError(
+            f"'{identifier}' has no column '{column}'; it has "
+            f"{name_list([c.name for c in columns])}",
+            reason_code="column_not_found",
+        )
+    return found[0]
+
+
+def _shape_column_pii(
+    engine: DexEngine, identifier: str, meta: ColumnMeta
+) -> tuple[dict[str, Any] | None, bool]:
+    """The column's own flag, as a profile reports it, and whether a reviewed
+    override cleared one. A label: nothing here is gated on it."""
+
+    flag, _ = profile_mod.classify_pii(meta.name, meta.data_type)
+    if flag is None:
+        return None, False
+    cleared = f"{identifier}.{meta.name}".lower() in pii_override_paths(
+        engine.config.pii_overrides
+    )
+    return (None, True) if cleared else (flag.model_dump(mode="json"), False)
+
+
+def _shape_notes(result: ShapeResult, limits: json_shape_mod.ShapeLimits) -> list[str]:
+    """What the payload left out, or read only in part, in words."""
+
+    shape_data = result.shape or {}
+    notes: list[str] = []
+    percent = result.scan["sample_percent"]
+    if percent is not None:
+        notes.append(
+            f"read from a ~{percent}% sample (the table exceeds "
+            "max_full_profile_bytes): counts describe the sample, and a path rare "
+            "enough to miss it is not listed"
+        )
+    elided = shape_data["elided"]
+    if elided["cut_at_depth"]:
+        notes.append(
+            f"{elided['cut_at_depth']} path(s) hold something below depth "
+            f"{limits.depth} that was not walked; each is marked `truncated`, and "
+            "--depth walks further"
+        )
+    if elided["beyond_max_paths"]:
+        notes.append(
+            f"{elided['beyond_max_paths']} more path(s), the deepest, are not listed; "
+            "--max-paths lists more"
+        )
+    if any(
+        entry.get("map", {}).get("rule") == "distinct_keys"
+        for entry in shape_data["paths"]
+    ):
+        notes.append(
+            f"an object with more than {limits.map_keys} distinct keys is reported as "
+            "a map; if its keys are field names, --map-keys lists them"
+        )
+    return notes
+
+
+def _map_values_hint(
+    cost: float, paradigm: str, budget: int, confirmed: bool = True, *, number: int
+) -> str:
+    condition = (
+        "beyond what remains of the confirmed budget"
+        if confirmed
+        else "and needs confirming"
+    )
+    return (
+        "an object with more keys than --map-keys was found, and the shape of its "
+        f"values takes read {number} of the column, estimated at {cost:.0f} "
+        f"{paradigm} {condition}. Re-run with --confirm --budget {budget}, which "
+        "covers every read so far and this one; a map nested in that one takes one "
+        "more. Nothing is cached, so the re-run reads again from the start"
+    )
+
+
+def cmd_shape(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
+    return to_envelope(
+        shape(
+            engine,
+            args.relation,
+            column=args.column,
+            depth=getattr(args, "depth", None),
+            max_paths=getattr(args, "max_paths", None),
+            map_keys=getattr(args, "map_keys", None),
+            target=getattr(args, "target", None),
         )
     )
 
@@ -4742,6 +5106,359 @@ def _compose_semantic_catalogs(
             **local_view.computed_columns,
         },
     )
+
+
+class _RawLogs:
+    """The raw logs among the relations a command reads: the source tables declared
+    as one (#2112), and the tables that are one by their column names (#2114). What
+    is left to read of each is priced with the rest, and each one's dataset carries
+    the block.
+
+    Applied at output time to copies, as :func:`_apply_declarations` is, and for
+    its reason: the declaration is the repository's current word and is never
+    cached. Empty, and free, where there is no log of either kind.
+
+    **A declaration wins.** Exploration reads the project under ``--use-project``
+    alone, with one exception: where a table is recognized, the project is asked
+    whether it declares that table, so no report contradicts it.
+    """
+
+    def __init__(
+        self,
+        engine: DexEngine,
+        adapter: Adapter,
+        defs: dbt_project.ProjectDefinitions,
+        identifiers: list[str],
+        *,
+        candidates: list[str] | None = None,
+        live: Callable[[], list[str]] | None = None,
+        cached: Callable[[], DexCache | None] | None = None,
+    ) -> None:
+        from ..maintain import raw_logs as checks
+
+        self._engine = engine
+        self._adapter = adapter
+        self._cached = cached
+        self._timeout = engine.config.query.timeout_seconds
+        self.notes: list[str] = []
+        found = landed_mod.find_logs(
+            adapter, identifiers if candidates is None else candidates
+        )
+        declared, among = defs.raw_logs, identifiers
+        if found and not defs.present:
+            # Only the recognized: a bare run reports no other declaration.
+            defs = self._project()
+            declared, among = defs.raw_logs, found
+        # A model can keep the layout (a staging model of a log whose payload is
+        # text does), and what a model builds is no landing table.
+        built = {
+            checks.resolve(relation, found)
+            for relation in defs.model_relations.values()
+        }
+        found = [name for name in found if name not in built]
+        self._logs = {
+            identifier.lower(): log
+            for log in declared
+            if (identifier := checks.resolve(log.relation, among)) is not None
+        }
+        self._loads = (
+            checks.latest_loads(adapter, declared, set(self._logs_shown()))
+            if self._logs
+            else None
+        )
+        self._landed = landed_mod.LandedLogs(
+            adapter,
+            [name for name in found if name.lower() not in self._logs],
+            live or (lambda: identifiers),
+        )
+
+    def _project(self) -> dbt_project.ProjectDefinitions:
+        """The project, for a run that reads nothing of it but which raw logs it
+        declares and which relations it builds. Empty where there is none."""
+
+        root = self._engine.repo_root
+        if root is not None and (
+            self._engine.config.project.format != "dbt"
+            or dbt_project.discover_projects(root)
+        ):
+            try:
+                return self._engine.project_format().definitions()
+            except DexError:
+                self.notes.append(
+                    "the project could not be read, so whether it declares the raw "
+                    "logs recognized here is not known"
+                )
+        return dbt_project.ProjectDefinitions()
+
+    def _logs_shown(self) -> list[str]:
+        return [log.label for log in self._logs.values()]
+
+    def __bool__(self) -> bool:
+        return bool(self._logs) or bool(self._landed)
+
+    def _priced(self) -> dict[str, float]:
+        """Each read still to be made, by the name its price goes under."""
+
+        out = {}
+        if self._loads is not None and self._loads.estimate:
+            out["(raw log loads)"] = self._loads.estimate
+        if self._landed.estimate:
+            out["(raw log ledger)"] = self._landed.estimate
+        return out
+
+    def priced_with(
+        self, estimate: float, per_table: dict[str, float] | None
+    ) -> tuple[float, dict[str, float] | None]:
+        """The command's estimate with those reads folded into it."""
+
+        priced = self._priced()
+        if not priced:
+            return estimate, per_table
+        return estimate + sum(priced.values()), {**(per_table or {}), **priced}
+
+    def settle(
+        self, command: str, *, asked: bool, blocked: bool, values_free: bool
+    ) -> ConfirmationRequest | None:
+        """Read the loads and the ledgers, or hand back the offer to. ``asked``: this
+        command's own confirmation already covered the reads. ``blocked``: it is
+        waiting on another answer, and a result carries one question."""
+
+        from ..guards.cost_guard import CostGuardError
+        from ..maintain.raw_logs import BUDGET_EXHAUSTED
+        from ..recognized_log import ContractReason
+
+        loads = self._loads if self._loads and self._loads.statements else None
+        landed = self._landed if self._landed.statements else None
+
+        def decline(reason: ContractReason) -> None:
+            if landed is not None:
+                landed.decline(reason, self._kept(values_free))
+
+        if loads is None and landed is None:
+            return None
+        if blocked:
+            if loads is not None:
+                loads.decline()
+            decline(ContractReason.NOT_CONFIRMED)
+            return None
+        if not asked:
+            priced = self._priced()
+            axes, bought = [], []
+            if loads is not None:
+                axes.append("raw_log_loads")
+                bought.append(
+                    "the age of each declared raw log's latest complete load, read "
+                    "from the relation that records its loads"
+                )
+            if landed is not None:
+                axes.append("raw_log_contracts")
+                bought.append(
+                    "the contract and the latest complete load of each raw log "
+                    "recognized by its column names, read from the ledger beside it "
+                    "and never from the log"
+                )
+            try:
+                offer = command_args.confirmation_request(
+                    command,
+                    self._adapter,
+                    sum(priced.values()),
+                    per_table=priced,
+                    axes=axes,
+                    notes=[
+                        "everything in this envelope is final; the estimate buys "
+                        + ", and ".join(bought)
+                    ],
+                )
+            except CostGuardError as exc:
+                # Nobody asked for this read, so what it would cost cannot refuse
+                # an answer that is already complete.
+                self.notes.append(f"the raw logs' contracts were not read: {exc}")
+                if loads is not None:
+                    loads.decline(BUDGET_EXHAUSTED)
+                decline(ContractReason.BUDGET_EXHAUSTED)
+                return None
+            if offer is not None:
+                if loads is not None:
+                    loads.decline()
+                decline(ContractReason.NOT_CONFIRMED)
+                return offer
+        try:
+            if loads is not None:
+                loads.read(self._timeout)
+            if landed is not None:
+                landed.read(self._timeout, datetime.now(UTC).isoformat())
+        except CostGuardError:
+            # The profiles are saved and complete; only these reads are missing.
+            if loads is not None:
+                loads.decline(BUDGET_EXHAUSTED)
+            decline(ContractReason.BUDGET_EXHAUSTED)
+        return None
+
+    def _kept(self, values_free: bool) -> dict[str, RecognizedLog]:
+        """The contracts an earlier run read. One kept without its values serves a
+        values-free run alone."""
+
+        try:
+            cached = self._cached() if self._cached is not None else None
+        except DexError:
+            cached = None
+        if cached is None or cached.provenance.connector != self._adapter.name:
+            return {}
+        return {
+            log.identifier: log
+            for log in cached.recognized_logs
+            if log.known and (values_free or not log.values_withheld)
+        }
+
+    def keep(
+        self,
+        store: ExploreStore,
+        now: datetime,
+        cache: DexCache,
+        *,
+        values_free: bool,
+    ) -> list[RecognizedLog]:
+        """Save what was learned of each recognized log, and hand back every one the
+        cache then holds, as this run's mode may show it. One not read this time does
+        not replace a contract an earlier run did read."""
+
+        from ..adapters.base import scope_within
+        from ..recognized_log import UNREAD, ContractReason
+
+        def shown(logs: list[RecognizedLog]) -> list[RecognizedLog]:
+            return [log.withheld() if values_free else log for log in logs]
+
+        if not self._landed:
+            return shown(cache.recognized_logs)
+        unseen = {
+            ContractReason.LEDGER_NOT_FOUND.value,
+            ContractReason.STREAM_NOT_IN_LEDGER.value,
+        }
+        learned = self._landed.answers
+
+        def left_out(ledger: str | None) -> bool:
+            """Whether ``--scope`` narrowed this command past the ledger, so not
+            finding it says nothing of it."""
+
+            scopes = self._engine.scopes
+            if not scopes or ledger is None:
+                return False
+            return not (
+                scope_within(ledger, scopes)
+                or scope_within(ledger.rpartition(".")[2], scopes)
+            )
+
+        def stands(held: RecognizedLog, log: RecognizedLog) -> bool:
+            """Whether what is stored is kept over what this run learned."""
+
+            if log.reason_code in UNREAD:
+                return True
+            if held.known and log.reason_code in unseen and left_out(held.ledger):
+                return True
+            if held.known and log.known and (held.read_at or "") > (log.read_at or ""):
+                # Another command read the ledger after this one did.
+                return True
+            # Compared in full: a mode that withholds a path still has to see it
+            # change. The same contract stays as the run that could kept it.
+            return _same_contract(held, log)
+
+        def fold(latest: DexCache | None) -> DexCache:
+            same = (
+                latest is not None
+                and latest.provenance.connector == cache.provenance.connector
+            )
+            base = latest if latest is not None and same else cache
+            logs = {log.identifier: log for log in base.recognized_logs}
+            for identifier, log in learned.items():
+                held = logs.get(identifier)
+                if held is None or not stands(held, log):
+                    logs[identifier] = log.withheld() if values_free else log
+                elif _same_contract(held, log):
+                    # Read again and unchanged: it is as recent as this read.
+                    held.read_at = max(held.read_at or "", log.read_at or "") or None
+            base.recognized_logs = [logs[name] for name in sorted(logs)]
+            return base
+
+        saved, _locator = _save_over_latest(store, now, cache, fold)
+        return shown(saved.recognized_logs)
+
+    def apply(self, datasets: list[Dataset], *, values_free: bool) -> list[Dataset]:
+        from ..recognized_log import POSITIONS
+
+        out: list[Dataset] = []
+        for dataset in datasets:
+            block = self.block(dataset.identifier, values_free=values_free)
+            if block is None:
+                out.append(dataset)
+                continue
+            log = self._logs.get(dataset.identifier.lower())
+            copy = dataset.model_copy(deep=True)
+            copy.raw_log = block
+            if log is None:
+                _read_as_log(copy, POSITIONS)
+            elif log.raw_log is not None:
+                _read_as_log(copy, log.raw_log.positions())
+            out.append(copy)
+        return out
+
+    def block(self, identifier: str, *, values_free: bool) -> dict[str, Any] | None:
+        """What says the relation is a raw log, or ``None`` for any other."""
+
+        if identifier in self._landed.answers:
+            self._say(
+                "some tables are append-only raw logs by their column names, and "
+                "nothing declares them (`status: recognized` in raw_log on each): "
+                "every version of a record is a row, so the record key repeats by "
+                "design. `transform plan --scaffold <table>` writes the declaration"
+            )
+            return self._landed.block(identifier, values_free=values_free)
+        log = self._logs.get(identifier.lower())
+        if log is None:
+            return None
+        self._say(
+            "some objects are declared append-only raw logs (see raw_log on each): "
+            "every version of a record is a row, so the record key repeats by design. "
+            "Reduce one to its newest versions before joining to it"
+        )
+        block: dict[str, Any] = {"source": log.label}
+        if log.raw_log is None:
+            block |= {"status": "unreadable", "reason_code": log.reason_code}
+            if not values_free:
+                block["reason"] = log.problem
+            return block
+        block |= {"status": "declared", **log.raw_log.report()}
+        if self._loads is not None and log.label in self._loads.answers:
+            block["latest_complete_load"] = self._loads.answers[log.label]
+        return block
+
+    def _say(self, note: str) -> None:
+        if note not in self.notes:
+            self.notes.append(note)
+
+
+def _same_contract(held: RecognizedLog, log: RecognizedLog) -> bool:
+    apart = {"read_at"}
+    return held.model_dump(exclude=apart) == log.model_dump(exclude=apart)
+
+
+def _read_as_log(dataset: Dataset, positions: frozenset[str]) -> None:
+    """Take back what a profile says of a table with one row per record and is not
+    true of a log: that its record key is broken, or that it has no key at all.
+    ``positions`` are the columns that say where a row sits in the log."""
+
+    dataset.data_quality = [
+        note
+        for note in dataset.data_quality
+        if rel_mod.NOT_UNIQUE_NOTE not in note
+        and not note.startswith(rel_mod.NO_KEY_NOTE)
+    ]
+    if dataset.grain and not ({name.lower() for name in dataset.grain} & positions):
+        # One load deep, every record is there once. That is not what a row is, so
+        # what was found about that grain goes with it.
+        dataset.grain = None
+        dataset.findings = [
+            found for found in dataset.findings if found.code != "nullable_grain_column"
+        ]
 
 
 def _apply_declarations(
@@ -6146,6 +6863,7 @@ def _save_over_latest(
             latest = prior
         cache = compose(latest)
         _keep_newer_profiles(cache, latest)
+        _keep_recognized_logs(cache, latest)
         locator = store.save_cache(cache, now=now)
     return cache, locator
 
@@ -6159,6 +6877,18 @@ def _profiled_later(candidate: str | None, current: str | None) -> bool:
         return datetime.fromisoformat(candidate) > datetime.fromisoformat(current)
     except (TypeError, ValueError):
         return False
+
+
+def _keep_recognized_logs(cache: DexCache, latest: DexCache | None) -> None:
+    """Carry the recognized logs (#2114) a command did not read again, for the
+    tables the cache still holds."""
+
+    if latest is None or latest.provenance.connector != cache.provenance.connector:
+        return
+    held = {d.identifier for d in cache.datasets}
+    logs = {log.identifier: log for log in latest.recognized_logs}
+    logs |= {log.identifier: log for log in cache.recognized_logs}
+    cache.recognized_logs = [logs[name] for name in sorted(logs) if name in held]
 
 
 def _keep_newer_profiles(cache: DexCache, latest: DexCache | None) -> None:
@@ -6204,6 +6934,7 @@ def _profile_checkpointer(
     prior: DexCache | None,
     connector: str,
     now: datetime,
+    annotate: Callable[[list[Dataset]], None],
     *,
     withhold: bool = False,
 ) -> tuple[Callable[[Dataset], None], list[Dataset]]:
@@ -6214,6 +6945,12 @@ def _profile_checkpointer(
     a ``cmd_profile``-shaped result: fresh profiles folded over the same-connector
     prior, prior relationships preserved, no fabricated stubs. ``accumulated`` is
     returned so the failure handler can report "N of M".
+
+    What is saved has been through ``annotate``, the caller's
+    :func:`_annotate_grain` without the project definitions, because a re-run
+    reuses it as a cache hit and does not annotate it again (#2059). The
+    definitions stay out: ``--use-project`` applies them to a reused profile on
+    every run, and ``explore profile`` never caches them (#926).
     """
 
     accumulated: list[Dataset] = []
@@ -6223,7 +6960,11 @@ def _profile_checkpointer(
             # In place, so the dataset the scan goes on to return is the
             # withheld one too, and nothing later writes its values back.
             withhold_values(ds)
-        accumulated.append(ds)
+        # A copy, because the caller annotates the scan's own datasets once it
+        # finishes, and a second pass would repeat their data-quality notes.
+        saved = ds.model_copy(deep=True)
+        annotate([saved])
+        accumulated.append(saved)
         _save_over_latest(
             store,
             now,
@@ -6389,6 +7130,16 @@ def _persist_note(stats: dict, count: int, *, keeps_relationships: bool) -> str:
     )
 
 
+def _live_identifiers(adapter: Adapter) -> list[str]:
+    """Every identifier in scope, by a names-only listing where the adapter has one
+    (BigQuery, #2136): matching a name needs no table's metadata."""
+
+    list_identifiers = getattr(adapter, "list_identifiers", None)
+    if list_identifiers is not None:
+        return list_identifiers()
+    return [m.identifier for m in adapter.list_objects()]
+
+
 def _resolve_identifiers(adapter: Adapter, requested: list[str]) -> list[str]:
     """Map user-supplied object names (possibly bare) to full identifiers.
 
@@ -6398,7 +7149,7 @@ def _resolve_identifiers(adapter: Adapter, requested: list[str]) -> list[str]:
     space-separated ones, so both are accepted.
     """
 
-    known = [m.identifier for m in adapter.list_objects()]
+    known = _live_identifiers(adapter)
     names = [part.strip() for raw in requested for part in raw.split(",")]
     resolved: list[str] = []
     for name in (n for n in names if n):

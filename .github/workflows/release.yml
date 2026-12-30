@@ -8,12 +8,8 @@ name: Release
 # self-consistent before it publishes. Its one write outside PyPI is the Dex
 # section of the documentation site, committed to exmergo/docs after publish.
 #
-# There is no test gate here. A tag points at a commit on main, every commit on
-# main arrived through a pull request, and ci.yml's `tests` and `safety` jobs
-# gate that pull request; re-running the same suite on the same commit at tag
-# time would pay twice for an answer that cannot differ. The orchestration
-# fixture is part of that suite: it runs in ci.yml's groups on every pull
-# request, so it needs no gate of its own here.
+# The full test matrix runs on pull requests. Recheck the orchestration
+# data boundary on the tag itself, independent of the PR path selection.
 on:
   push:
     tags: ["v*.*.*"]
@@ -108,8 +104,29 @@ jobs:
           fi
           echo "Every plugin manifest is at ${VERSION}."
 
+  orchestration-channels:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/dex-core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+      - run: uv sync --locked --extra all --extra dev --python 3.14
+      - name: Check orchestration data channels
+        env:
+          DEX_TEST_ORCHESTRATION: "1"
+          DEX_TEST_CHANNELS: "1"
+        run: >-
+          uv run --no-sync pytest -q
+          tests/orchestration/test_hostile_channels.py
+          tests/orchestration/test_diagnosis_sensor.py::test_a_reader_that_takes_event_messages_turns_the_canary_red
+          tests/orchestration/test_observation_sensor.py::test_no_observation_carries_a_value_from_the_table
+
   publish:
-    needs: verify-coupling
+    needs: [verify-coupling, orchestration-channels]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

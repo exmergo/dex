@@ -818,3 +818,222 @@ def test_a_yaml_snapshot_pin_dex_cannot_read_is_not_the_latest(tmp_path: Path):
     assert [(r["child"], r["reason_code"]) for r in side.unresolved] == [
         ("customers_snap", "unread_version_pin")
     ]
+
+
+# --- the semantic layer (#1711) -------------------------------------------------
+
+SEMANTIC_YML = """\
+version: 2
+models:
+  - name: metricflow_time_spine
+    time_spine:
+      standard_granularity_column: date_day
+    columns:
+      - name: date_day
+        granularity: day
+semantic_models:
+  - name: orders
+    model: ref('fct_orders')
+    defaults: {agg_time_dimension: ordered_at}
+    entities:
+      - {name: order, type: primary, expr: order_id}
+      - {name: customer, type: foreign, expr: customer_id}
+    dimensions:
+      - {name: ordered_at, type: time, type_params: {time_granularity: day}}
+    measures:
+      - {name: order_total, agg: sum, expr: amount}
+      - {name: order_count, agg: count, expr: order_id, create_metric: true}
+  - name: customers
+    model: ref('dim_customers')
+    defaults: {agg_time_dimension: first_order_at}
+    entities:
+      - {name: customer, type: primary, expr: customer_id}
+    dimensions:
+      - {name: first_order_at, type: time, type_params: {time_granularity: day}}
+    measures:
+      - {name: customer_count, agg: count, expr: customer_id}
+  - name: legacy_customers
+    model: ref('dim_customers', v=1)
+    defaults: {agg_time_dimension: first_seen_at}
+    entities:
+      - {name: legacy_customer, type: primary, expr: customer_id}
+    dimensions:
+      - {name: first_seen_at, type: time, type_params: {time_granularity: day}}
+    measures:
+      - {name: legacy_count, agg: count, expr: customer_id}
+metrics:
+  - name: revenue
+    label: Revenue
+    type: simple
+    type_params: {measure: order_total}
+  - name: cumulative_revenue
+    label: Cumulative revenue
+    type: cumulative
+    type_params: {measure: order_total}
+  - name: average_order_value
+    label: AOV
+    type: ratio
+    type_params: {numerator: revenue, denominator: order_count}
+  - name: revenue_doubled
+    label: Revenue x2
+    type: derived
+    type_params:
+      expr: revenue * 2
+      metrics: [{name: revenue}]
+  - name: order_conversion
+    label: Order conversion
+    type: conversion
+    type_params:
+      conversion_type_params:
+        base_measure: customer_count
+        conversion_measure: order_count
+        entity: customer
+  - name: legacy_total
+    label: Legacy total
+    type: simple
+    type_params: {measure: legacy_count}
+"""
+
+SEMANTIC_FILES = {
+    **FILES,
+    "models/metricflow_time_spine.sql": (
+        "select cast('2026-01-01' as date) as date_day\n"
+    ),
+    "models/semantic.yml": SEMANTIC_YML,
+}
+
+#: The edges dbt writes into the semantic layer for SEMANTIC_FILES.
+SEMANTIC_EXPECTED = {
+    ("fct_orders", "semantic_model:orders"),
+    ("dim_customers.v2", "semantic_model:customers"),
+    ("dim_customers.v1", "semantic_model:legacy_customers"),
+    ("semantic_model:orders", "metric:revenue"),
+    ("semantic_model:orders", "metric:cumulative_revenue"),
+    ("semantic_model:orders", "metric:order_count"),
+    ("metric:revenue", "metric:average_order_value"),
+    ("metric:order_count", "metric:average_order_value"),
+    ("metric:revenue", "metric:revenue_doubled"),
+    ("semantic_model:customers", "metric:order_conversion"),
+    ("semantic_model:orders", "metric:order_conversion"),
+    ("semantic_model:legacy_customers", "metric:legacy_total"),
+}
+
+
+def test_the_index_holds_every_semantic_edge_dbt_parse_writes(tmp_path: Path):
+    """Every edge the manifest's ``depends_on.nodes`` holds for models, semantic
+    models and metrics is an edge in the index."""
+
+    dbt = _dbt()
+    root = _project(tmp_path, SEMANTIC_FILES)
+    (root / "profiles.yml").write_text(
+        f"shop:\n  target: dev\n  outputs:\n    dev: {{type: duckdb, path: "
+        f"{tmp_path / 'dev.duckdb'}}}\n",
+        encoding="utf-8",
+    )
+    completed = subprocess.run(  # noqa: S603 - the dbt beside this interpreter
+        [dbt, "parse", "--project-dir", str(root), "--profiles-dir", str(root)],
+        capture_output=True,
+        text=True,
+        cwd=root,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout[-2000:]
+    manifest = json.loads((root / "target" / "manifest.json").read_text("utf-8"))
+    graph = gc.from_manifest(manifest)
+    assert _edges(graph) == EXPECTED | SEMANTIC_EXPECTED
+    index = _index_side(root)
+    assert _edges(index) >= SEMANTIC_EXPECTED
+    found = gc.check(index, graph, _ids(root).merge(NodeIds.from_manifest(manifest)))
+    assert found.agrees, found
+
+
+def _semantic_manifest() -> dict:
+    manifest = _hand_manifest()
+    manifest["semantic_models"] = {
+        "semantic_model.shop.orders": _manifest_node(
+            "semantic_model", "orders", ["model.shop.fct_orders"]
+        )
+    }
+    manifest["metrics"] = {
+        "metric.shop.revenue": _manifest_node(
+            "metric", "revenue", ["semantic_model.shop.orders"]
+        ),
+        "metric.shop.revenue_growth": _manifest_node(
+            "metric", "revenue_growth", ["metric.shop.revenue"]
+        ),
+    }
+    manifest["disabled"] = {
+        "metric.shop.retired": [_manifest_node("metric", "retired", [])]
+    }
+    return manifest
+
+
+def test_the_manifest_side_reads_semantic_models_and_metrics():
+    side = gc.from_manifest(_semantic_manifest())
+    assert {
+        (parent, child, kind)
+        for parent, child, kind in side.edges
+        if kind in ("semantic_model", "metric_input")
+    } == {
+        ("fct_orders", "semantic_model:orders", "semantic_model"),
+        ("semantic_model:orders", "metric:revenue", "metric_input"),
+        ("metric:revenue", "metric:revenue_growth", "metric_input"),
+    }
+    assert "metric:retired" in side.disabled
+    # A graph file holds no semantic node, so its reduction keeps none.
+    kinds = {node.kind for node in gc.nodes_from_manifest(_semantic_manifest())}
+    assert kinds <= set(gc.NODE_KINDS)
+
+
+def test_a_semantic_edge_on_one_side_only_is_a_disagreement(tmp_path: Path):
+    root = _project(tmp_path, SEMANTIC_FILES)
+    manifest = _semantic_manifest()
+    graph = gc.from_manifest(manifest)
+    index = _index_side(root)
+    found = gc.check(index, graph, _ids(root).merge(NodeIds.from_manifest(manifest)))
+    only_in_index = {(row["parent"], row["child"]) for row in found.only_in_index}
+    assert ("semantic_model:orders", "metric:cumulative_revenue") in only_in_index
+    only_in_graph = {(row["parent"], row["child"]) for row in found.only_in_graph}
+    assert ("metric:revenue", "metric:revenue_growth") in only_in_graph
+    assert {"id": "metric:revenue_growth", "kind": "metric"} in (
+        found.nodes_only_in_graph
+    )
+
+
+def test_against_a_graph_file_semantic_edges_are_out_of_scope(tmp_path: Path):
+    root = _project(tmp_path, SEMANTIC_FILES)
+    view = load(root)
+    graph = _graph(EXPECTED | {("stg_orders", "metricflow_time_spine")})
+    found = gc.compare_project(view, graph=graph)
+    assert not any(
+        row["child"].startswith(("metric:", "semantic_model:"))
+        for row in found.only_in_index
+    )
+    assert found.out_of_scope >= len(SEMANTIC_EXPECTED)
+
+
+def test_a_metric_input_nothing_declares_is_unresolved(tmp_path: Path):
+    files = {
+        **SEMANTIC_FILES,
+        "models/semantic.yml": SEMANTIC_YML
+        + (
+            "  - name: ghost\n    label: Ghost\n    type: simple\n"
+            "    type_params: {measure: ghost_measure}\n"
+        ),
+    }
+    side = _index_side(_project(tmp_path, files))
+    assert [
+        (row["child"], row["reason_code"])
+        for row in side.unresolved
+        if row["reason_code"] == "undeclared_input"
+    ] == [("metric:ghost", "undeclared_input")]
+    # The metric is still a node of the index, with no edge into it.
+    assert side.nodes["metric:ghost"] == ("metric:ghost", "metric", "project")
+
+
+def test_each_semantic_edge_keeps_its_own_kind(tmp_path: Path):
+    side = _index_side(_project(tmp_path, SEMANTIC_FILES))
+    kinds = {(parent, child): kind for parent, child, kind in side.edges}
+    assert kinds[("fct_orders", "semantic_model:orders")] == "semantic_model"
+    assert kinds[("semantic_model:orders", "metric:revenue")] == "metric_input"
+    assert kinds[("metric:revenue", "metric:revenue_doubled")] == "metric_input"

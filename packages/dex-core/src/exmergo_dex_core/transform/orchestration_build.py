@@ -489,6 +489,11 @@ class OrchestratedBuild:
     scheduled: list[str]
     notes: list[str] = field(default_factory=list)
     timeout: float = DEFAULT_TIMEOUT_SECONDS
+    #: Set where Dex holds dbt to the confirmed budget on the clock (#1817):
+    #: the run stops there, ``on_expire`` first, and a run stopped at it
+    #: raises :class:`DbtStoppedAtBudgetError` so the build settles as stopped.
+    budget_seconds: float | None = None
+    on_expire: Any = None
     #: The ``--select`` the build was given, as given.
     requested_select: str | None = None
     #: Filled in by the selection and the run.
@@ -739,11 +744,33 @@ class OrchestratedBuild:
             cli_args=("--full-refresh",) if "--full-refresh" in argv else (),
             trace=trace,
         )
+        cap = (
+            self.timeout
+            if self.budget_seconds is None
+            else min(self.timeout, self.budget_seconds)
+        )
+        # The warehouse stop rides along only where a budget holds the run.
+        extra = {} if self.budget_seconds is None else {"on_expire": self.on_expire}
         self.run = run_dev_build(
-            self.orchestration_dir, build, selected, timeout=self.timeout
+            self.orchestration_dir, build, selected, timeout=cap, **extra
         )
         self.loaded = True
         stdout = "\n".join(json.dumps(event) for event in trace.events)
+        if (
+            self.budget_seconds is not None
+            and self.run.timed_out
+            and cap == self.budget_seconds
+        ):
+            from .build import DbtStoppedAtBudgetError, finished_execution_times
+
+            raise DbtStoppedAtBudgetError(
+                f"dbt ran for {cap:g}s through Dagster, all the confirmed budget "
+                "left for it, and Dex stopped it. Nothing on the warehouse caps a "
+                "statement this dbt adapter runs, so stopping dbt is the cap",
+                seconds=cap,
+                stop=trace.stop,
+                finished=finished_execution_times(stdout),
+            )
         if trace.returncodes:
             returncode = trace.returncodes[-1]
         else:

@@ -51,12 +51,17 @@ from ..yaml_spans import (
     block_end,
     indent_of,
     sequence_item_span,
+    with_leading_comments,
 )
 from .claims import CLAIM_KEY, without_claim
 
 
 class RewriteError(DexError):
     """A file dex cannot rewrite without guessing. Always names the file."""
+
+
+class DecisionNeededError(RewriteError):
+    """A rewrite that needs a decision about the model, not a better reader."""
 
 
 @dataclass
@@ -80,11 +85,12 @@ def splice(content: str, edits: list[tuple[int, int, str]]) -> str:
     """Replace each half-open ``[start, end)`` range with its text.
 
     Applied right to left so an earlier edit's offsets are never shifted by a
-    later one. Overlapping ranges are a caller bug rather than an input
-    condition, so they are asserted rather than reconciled.
+    later one, and an insertion lands ahead of a range that starts where it does.
+    Overlapping ranges are a caller bug rather than an input condition, so they
+    are asserted rather than reconciled.
     """
 
-    ordered = sorted(edits, key=lambda edit: edit[0], reverse=True)
+    ordered = sorted(edits, key=lambda edit: edit[:2], reverse=True)
     last_start = len(content) + 1
     out = content
     for start, end, text in ordered:
@@ -371,7 +377,7 @@ def _refuse_ungrouped(
         added = None
     if added is not None and list(added.find_all(exp.AggFunc)):
         return
-    raise RewriteError(
+    raise DecisionNeededError(
         f"{path}: this model groups its rows, so '{alias}' cannot simply be "
         "added to it. Decide what it means here: add it to the GROUP BY to make "
         "it part of the grain, or wrap it in an aggregate (min, max, any_value) "
@@ -545,7 +551,7 @@ def unproject_column_in_sql(
     if not matched:
         return SqlRewrite(content=content, changed=0)
     if len(spans) == 1:
-        raise RewriteError(
+        raise DecisionNeededError(
             f"{path}: '{column}' is the only column this model projects, so "
             "removing it would leave no query. Delete the model instead"
         )
@@ -597,7 +603,7 @@ def _refuse_hand_written_reads(
     target = column.lower()
     own = select.expressions[matched[0]] if matched else None
     if own is not None and _reads([own], target) and not _only_reads(own, target):
-        raise RewriteError(
+        raise DecisionNeededError(
             f"{path}: '{column}' is projected from an expression that also reads "
             "other columns, so dex removed nothing: what it becomes without "
             f"'{column}' is a decision about the model. Change it by hand or with "
@@ -612,7 +618,7 @@ def _refuse_hand_written_reads(
         if node.name.lower() == target and id(node) not in owned
     ]
     if elsewhere:
-        raise RewriteError(
+        raise DecisionNeededError(
             f"{path}: '{column}' is read by hand-written logic in this model "
             f"({_where_read(elsewhere[0], blanked)}), so dex removed nothing: what "
             "that logic becomes without the column is a decision about the model. "
@@ -712,6 +718,12 @@ class YamlName:
     #: The version whose ``versions:`` item this is written under, or ``None``
     #: at the model's top level.
     version: str | None = None
+    #: For a column of another relation (a relationship test's ``field``, a unit
+    #: test's fixture row), the ``ref()`` or ``source()`` it is a column of.
+    relation: str | None = None
+    #: Where a semantic member names its column only by its own name, the offset
+    #: an ``expr`` goes at and the text before its value.
+    implicit: tuple[int, str] | None = None
 
 
 def yaml_names(
@@ -740,7 +752,10 @@ def yaml_names(
 
     found: list[YamlName] = []
     for key, node in _mapping(root):
-        if key in ("models", "seeds", "snapshots"):
+        if key == "unit_tests":
+            for entry in _sequence(node):
+                _walk_unit_test(entry, found)
+        elif key in ("models", "seeds", "snapshots"):
             for entry in _sequence(node):
                 _walk_node_entry(entry, found)
         elif key == "sources":
@@ -759,7 +774,57 @@ def yaml_names(
                         name=name[0], form="project_yml_var", kind="var", span=name[1]
                     )
                 )
+    for name in found:
+        if name.relation is None:
+            continue
+        name.owner = _relation_target(name.relation)
+        label = (
+            mv.ref_target(
+                name.owner, mv.written_ref_version(name.relation), versioned or {}
+            )
+            if name.owner is not None and "." not in name.owner
+            else None
+        )
+        name.versions = [label] if label else None
+        name.version = None
+    for name in found:
+        if name.implicit is not None and name.implicit[1].startswith("\n"):
+            # On a line of its own, after a comment that shares the name's line.
+            end = content.find("\n", name.implicit[0])
+            name.implicit = (
+                len(content) if end < 0 else end,
+                name.implicit[1],
+            )
     return found
+
+
+def _walk_unit_test(entry: Any, found: list[YamlName]) -> None:
+    """The columns a unit test's inline rows name. Rows written as SQL, CSV or a
+    fixture file are not read here."""
+
+    fields = dict(_mapping(entry))
+    model = _scalar_value(fields.get("model"))
+    blocks = [
+        (_scalar_value(given_fields.get("input")), given_fields.get("rows"))
+        for given_fields in (dict(_mapping(g)) for g in _sequence(fields.get("given")))
+    ]
+    if model:
+        expect = dict(_mapping(fields.get("expect")))
+        blocks.append((f"ref('{model}')", expect.get("rows")))
+    for relation, rows in blocks:
+        if relation is None:
+            continue
+        found.extend(
+            YamlName(
+                name=name,
+                form="unit_test_row",
+                kind="column",
+                span=span,
+                relation=f"ref('{model}')" if relation.strip() == "this" else relation,
+            )
+            for row in _sequence(rows)
+            for (name, span), _value in _mapping(row, spans=True)
+        )
 
 
 def _walk_node_entry(entry: Any, found: list[YamlName]) -> None:
@@ -802,9 +867,66 @@ def _walk_node_entry(entry: Any, found: list[YamlName]) -> None:
                 )
             )
     _walk_columns(fields, found, owner)
+    _walk_declaration(fields, found, owner)
     for key in ("tests", "data_tests"):
         for test in _sequence(fields.get(key)):
             _walk_test(test, found, owner)
+
+
+def _walk_declaration(
+    fields: dict[str, Any],
+    found: list[YamlName],
+    owner: str | None,
+    versions: list[str] | None = None,
+    version: str | None = None,
+) -> None:
+    """The columns a model's ``meta.dex`` declaration names (#2054): its grain, its
+    population's filters and parent key, its assumptions and its partitions."""
+
+    config = dict(_mapping(fields.get("config")))
+    for meta in (config.get("meta"), fields.get("meta")):
+        dex = dict(_mapping(dict(_mapping(meta)).get("dex")))
+        population = dict(_mapping(dex.get("population")))
+        named = [
+            *_sequence(dex.get("grain")),
+            *(
+                dict(_mapping(item)).get("column")
+                for item in (
+                    *_sequence(population.get("filters")),
+                    *_sequence(dex.get("assumptions")),
+                    dex.get("partitions"),
+                )
+            ),
+        ]
+        parent = dict(_mapping(population.get("parent")))
+        key = parent.get("key")
+        named += [node for node, _v in key.value] if _mapping(key) else []
+        found.extend(
+            YamlName(
+                name=node.value,
+                form="yaml_declaration_column",
+                kind="column",
+                span=_span(node),
+                owner=owner,
+                versions=versions,
+                version=version,
+            )
+            for node in named
+            if isinstance(node, yaml.ScalarNode)
+        )
+        parent_model = _scalar_value(parent.get("model"))
+        if parent_model:
+            found.extend(
+                YamlName(
+                    name=node.value,
+                    form="yaml_declaration_column",
+                    kind="column",
+                    span=_span(node),
+                    relation=f"ref('{parent_model}')",
+                )
+                for _name, node in _mapping(key)
+                if isinstance(node, yaml.ScalarNode)
+            )
 
 
 def _walk_source_entry(entry: Any, found: list[YamlName]) -> None:
@@ -832,6 +954,7 @@ def _walk_columns(
     owner: str | None,
     versions: Any = None,
     version: str | None = None,
+    test_versions: Any = None,
 ) -> None:
     for column in _sequence(fields.get("columns")):
         column_fields = dict(_mapping(column))
@@ -853,7 +976,13 @@ def _walk_columns(
         )
         for key in ("tests", "data_tests"):
             for test in _sequence(column_fields.get(key)):
-                _walk_test(test, found, owner, reached, version)
+                _walk_test(
+                    test,
+                    found,
+                    owner,
+                    test_versions(name) if test_versions is not None else reached,
+                    version,
+                )
 
 
 def _walk_versioned_entry(
@@ -864,19 +993,30 @@ def _walk_versioned_entry(
     Mirrors ``ReferenceIndex._scan_versioned_entry``: a top-level column entry
     applies to every version that inherits it, a version's own entries and tests
     to that version, and a name in an ``include`` or ``exclude`` list to the
-    versions the top-level entry of that name reaches (#1126).
+    versions the top-level entry of that name reaches (#1126). A top-level entry
+    with tests also reaches the versions that run them beside an entry of their
+    own, since an edit to it moves those tests (#2100).
     """
 
-    _walk_columns(fields, found, owner, lambda c: mv.column_versions(parsed, c))
+    _walk_columns(
+        fields,
+        found,
+        owner,
+        lambda c: mv.column_entry_versions(parsed, c),
+        test_versions=lambda c: mv.column_versions(parsed, c, tests=True),
+    )
     shared = mv.versions_inheriting_tests(parsed)
     for key in ("tests", "data_tests"):
         for test in _sequence(fields.get(key)):
             _walk_test(test, found, owner, shared)
+    labels = [_version_label(owner, i) for i in _sequence(fields.get("versions"))]
+    _walk_declaration(fields, found, owner, [label for label in labels if label])
     for item in _sequence(fields.get("versions")):
         label = _version_label(owner, item)
         if label is None:
             continue
         item_fields = dict(_mapping(item))
+        _walk_declaration(item_fields, found, owner, [label], label)
         element = _include_element(item_fields.get("columns"))
         for key, form in (
             ("include", "yaml_version_include"),
@@ -890,7 +1030,7 @@ def _walk_versioned_entry(
                     kind="column",
                     span=_span(node),
                     owner=owner,
-                    versions=mv.column_versions(parsed, node.value),
+                    versions=mv.column_entry_versions(parsed, node.value),
                     version=label,
                 )
                 for node in _sequence(listed)
@@ -958,7 +1098,12 @@ def _walk_test(
         found.append(
             YamlName(name=name[0], form="yaml_test_ref", kind="macro", span=name[1])
         )
-        for key, value in _mapping(body):
+        # Since dbt 1.10 a test's inputs sit under `arguments:`, over the keys beside
+        # it, as `dbt_project._test_arguments` reads them.
+        inputs = dict(_mapping(body))
+        inputs.update(_mapping(inputs.get("arguments")))
+        related = _scalar_value(inputs.get("to"))
+        for key, value in inputs.items():
             if key == "to":
                 target = _relation_target(_scalar_value(value))
                 if target is not None:
@@ -983,6 +1128,7 @@ def _walk_test(
                         owner=owner,
                         versions=versions,
                         version=version,
+                        relation=related if key == "field" else None,
                     )
                     for node in carried
                     if isinstance(node, yaml.ScalarNode)
@@ -1043,8 +1189,21 @@ def _walk_semantic_model(
                         span=_span(expr_node),
                         owner=owner,
                         versions=versions,
+                        implicit=None
+                        if item_fields.get("expr")
+                        else _after_name(item, expr_node),
                     )
                 )
+
+
+def _after_name(item: Any, name: Any) -> tuple[int, str]:
+    """Where an ``expr`` goes in a semantic member that has none."""
+
+    at = name.end_mark.index
+    if item.flow_style:
+        return at, ", expr: "
+    column = next(key.start_mark.column for key, value in item.value if value is name)
+    return at, "\n" + " " * column + "expr: "
 
 
 def _walk_metric(entry: Any, found: list[YamlName]) -> None:
@@ -1219,7 +1378,7 @@ def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
                     found.extend(_column_blocks(content, fields, name))
                     continue
                 for block in _column_blocks(content, fields, name):
-                    block.versions = mv.column_versions(parsed, block.name)
+                    block.versions = mv.column_entry_versions(parsed, block.name)
                     found.append(block)
                 if not versions:
                     continue
@@ -1290,8 +1449,57 @@ def _column_blocks(
     return blocks
 
 
+def sole_column_removal(
+    content: str, span: tuple[int, int], start: int
+) -> tuple[int, int, str] | None:
+    """The splice leaving ``columns: []``, when the entry at ``span`` is the only
+    one in its list; ``start`` is where its plain removal would begin. A bare
+    ``columns:`` parses as None, which dbt refuses."""
+
+    declared = []
+    pending = [yaml.compose(content)]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, yaml.MappingNode):
+            continue
+        for key, value in node.value:
+            name = getattr(key, "value", None)
+            if name == "columns" and isinstance(value, yaml.SequenceNode):
+                declared.append((key, value))
+            elif name in _HOLDS_COLUMNS:
+                # Nothing else is walked: `meta` may have a `columns` key too.
+                pending.extend(_sequence(value))
+    for key, value in declared:
+        if len(value.value) != 1 or _entry_span(content, value.value[0]) != span:
+            continue
+        if sum(other is value for _, other in declared) > 1:
+            raise RewriteError(
+                "columns: this list is shared through a YAML alias, so emptying it "
+                "would change every entry that reuses it. Make this edit by hand"
+            )
+        if value.flow_style:
+            opening = content.index("[", value.start_mark.index)
+            return (opening, value.end_mark.index, "[]")
+        # Insert before any comment, after any anchor on the key line.
+        line = content[key.end_mark.index :].split("\n", 1)[0]
+        at = key.end_mark.index + len(re.split(r"\s+#", line)[0].rstrip())
+        return (at, span[1], " []" + content[at:start])
+    return None
+
+
+_HOLDS_COLUMNS = frozenset(
+    {"models", "seeds", "snapshots", "analyses", "sources", "tables", "versions"}
+)
+
+
 def stop_inheriting_column(
-    content: str, base: str, label: str, column: str, new: str | None
+    content: str,
+    base: str,
+    label: str,
+    column: str,
+    new: str | None,
+    *,
+    copied_from: str | None = None,
 ) -> list[tuple[int, int, str]]:
     """Splices that stop version ``label`` inheriting the top-level ``column``.
 
@@ -1300,7 +1508,9 @@ def stop_inheriting_column(
     version drops it from its ``include`` list, or adds it to its ``exclude``
     list, or gains an ``include: all`` element excluding it. With ``new`` the
     version also declares its own entry, a copy of the top-level one under the
-    new name, so the rename carries its description, tests and meta.
+    new name, so the rename carries its description, tests and meta. The copy is
+    read from ``copied_from`` where it is given: the same file with what else the
+    rename changes inside that entry already changed.
 
     Only block-style YAML is edited. A flow-style entry shares its lines with
     what is not being changed, so it is refused rather than rewritten.
@@ -1323,14 +1533,7 @@ def stop_inheriting_column(
         ),
         None,
     )
-    top = next(
-        (
-            node
-            for node in _sequence(fields.get("columns"))
-            if _scalar_value(dict(_mapping(node)).get("name")) == column
-        ),
-        None,
-    )
+    top = _top_level_column(entry, column)
     if item is None or top is None:
         raise RewriteError(f"{where}: dex could not find the version or the column")
     for node in (entry, fields.get("versions"), item, fields.get("columns")):
@@ -1341,7 +1544,9 @@ def stop_inheriting_column(
             )
     own = None
     if new is not None:
-        copied = _construct(top)
+        if copied_from is not None:
+            entry = _model_entry(yaml.compose(copied_from), base)
+        copied = _construct(_top_level_column(entry, column))
         own = {"name": new, **{k: v for k, v in copied.items() if k != "name"}}
 
     edits: list[tuple[int, int, str]] = []
@@ -1369,7 +1574,9 @@ def stop_inheriting_column(
     dash = _dash_indent(content, columns.value[0], where)
     element = _include_element(columns)
     if element is None:
-        first = content.rfind("\n", 0, columns.value[0].start_mark.index) + 1
+        first = with_leading_comments(
+            content, content.rfind("\n", 0, columns.value[0].start_mark.index) + 1
+        )
         edits.append(
             (first, first, dump_items([{"include": "all", "exclude": [column]}], dash))
         )
@@ -1431,6 +1638,19 @@ def _model_entry(root: Any, base: str) -> Any:
             if _scalar_value(dict(_mapping(entry)).get("name")) == base:
                 return entry
     return None
+
+
+def _top_level_column(entry: Any, column: str) -> Any:
+    """The top-level ``columns:`` item named ``column``, or ``None``."""
+
+    return next(
+        (
+            node
+            for node in _sequence(dict(_mapping(entry)).get("columns"))
+            if _scalar_value(dict(_mapping(node)).get("name")) == column
+        ),
+        None,
+    )
 
 
 def _dash_indent(content: str, item: Any, where: str) -> int:
