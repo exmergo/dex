@@ -2301,6 +2301,30 @@ def test_a_shared_versioned_entry_withholds_a_monitor_one_version_cannot_use():
     assert row["command"] == "explore profile dev.main.fct_orders"
 
 
+def test_a_shared_versioned_entry_withholds_a_type_one_version_cannot_monitor():
+    files = {"models/marts/fct_orders.yml": _VERSIONED}
+    mixed = mon.Domains(
+        cache=_versioned_cache(
+            ("fct_orders", _profile("share", 400, data_type="DOUBLE")),
+            ("fct_orders_v2", _profile("share", 4, data_type="DECFLOAT")),
+        ),
+        files=files,
+    )
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        dialect="snowflake",
+        domains=mixed,
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["reason"], row["data_type"]) == (mon.TYPE_NOT_MONITORED, "DECFLOAT")
+    assert row["command"] == "explore profile dev.main.fct_orders_v2"
+
+
 def test_a_not_numeric_row_names_the_version_that_typed_the_column():
     """A `not_numeric` row names the profile that typed the column, not the
     profile that supplied the largest count: v1 is DOUBLE with count 400
@@ -2895,6 +2919,82 @@ def test_a_unit_column_whose_cached_type_is_numeric_is_written(data_type):
     assert _column_rows(rows)["share"]["status"] == mon.ADDED
 
 
+@pytest.mark.parametrize(
+    ("dialect", "data_type"),
+    [
+        ("duckdb", "VARINT"),
+        ("motherduck", "VARINT"),
+        ("snowflake", "DECFLOAT"),
+        ("clickhouse", "Nullable(UInt128)"),
+        ("clickhouse", "UInt256"),
+        ("clickhouse", "Int128"),
+        ("clickhouse", "Int256"),
+        ("clickhouse", "BFloat16"),
+    ],
+)
+def test_a_numeric_type_elementary_does_not_list_is_withheld(dialect, data_type):
+    """Elementary's ``data_type_list`` for the connector lacks the type, so
+    its column monitor would compute no metric (#1689)."""
+
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        dialect=dialect,
+        domains=_domains(_profile("share", 400, data_type=data_type)),
+    )
+
+    assert _column_tests(out, "share") == []
+    row = _column_rows(rows)["share"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.TYPE_NOT_MONITORED)
+    assert row["data_type"] == data_type
+    assert row["command"] == "explore profile dev.main.fct_orders --target dev"
+
+
+@pytest.mark.parametrize(
+    ("dialect", "data_type"),
+    [
+        ("duckdb", "HUGEINT"),
+        ("snowflake", "FIXED"),
+        ("clickhouse", "Nullable(UInt64)"),
+    ],
+)
+def test_a_numeric_type_elementary_lists_is_still_written(dialect, data_type):
+    rows: list = []
+
+    out = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        rows=rows,
+        dialect=dialect,
+        domains=_domains(_profile("share", 400, data_type=data_type)),
+    )
+
+    [body] = _column_tests(out, "share")
+    assert body["arguments"]["column_anomalies"] == ["min", "max"]
+
+
+def test_a_column_monitor_on_a_type_elementary_does_not_list_is_stale_and_kept():
+    before = _render(_cols({"share": {"unit": "fraction"}}), dialect="snowflake")
+    rows: list = []
+    notes: list = []
+
+    after = _render(
+        _cols({"share": {"unit": "fraction"}}),
+        content=before,
+        rows=rows,
+        notes=notes,
+        dialect="snowflake",
+        domains=_domains(_profile("share", 4, data_type="DECFLOAT")),
+    )
+
+    assert _monitors(after, "share") == [["min", "max"]]
+    [stale] = [r for r in rows if r["status"] == mon.STALE]
+    assert (stale["changed"], stale["cause"]) == ("column", mon.TYPE_NOT_MONITORED)
+    [note] = [n for n in notes if "no longer gives one" in n]
+    assert "Elementary computes no metric" in note
+
+
 def test_a_unit_column_with_no_cached_profile_is_written_and_names_the_profile():
     from exmergo_dex_core.cache import DexCache
 
@@ -2912,6 +3012,29 @@ def test_a_unit_column_with_no_cached_profile_is_written_and_names_the_profile()
     assert row["status"] == mon.ADDED
     assert row["command"] == "explore profile dev.main.fct_orders --target dev"
     assert row["detail"] == "the cache has not profiled the model"
+
+
+def test_a_pii_flagged_unit_column_on_an_unprofiled_model_carries_no_profile_fields():
+    """A monitor withheld for another reason never asks the reader to
+    profile a column it will never be written on (#1700): `email` is
+    `pii_flagged` on an unprofiled model, so the row names no profile,
+    refresh command or detail."""
+    from exmergo_dex_core.cache import DexCache
+
+    rows: list = []
+
+    out = _render(
+        _cols({"email": {"unit": "fraction"}}),
+        rows=rows,
+        domains=_domains(cache=DexCache()),
+    )
+
+    assert _column_tests(out, "email") == []
+    row = _column_rows(rows)["email"]
+    assert (row["status"], row["reason"]) == (mon.NOT_RENDERED, mon.PII_FLAGGED)
+    assert "profile" not in row
+    assert "command" not in row
+    assert "detail" not in row
 
 
 @pytest.mark.parametrize(

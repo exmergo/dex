@@ -62,6 +62,7 @@ _EXPORTS = {
     "SetupResult": "onboarding",
     "BaselineUnreadableError": "maintain.commands",
     "BudgetExhaustedError": "results",
+    "GuardedBuildError": "guards.sql_guard",
     "BuildEvidenceError": "transform.evidence",
     "CacheLock": "storage",
     "CacheRequiredError": "explore.commands",
@@ -142,9 +143,13 @@ _EXPORTS = {
     "Relationship": "cache",
     "RepoRootRequiredError": "errors",
     "RequestError": "errors",
+    "PayloadDeclarationError": "payload_columns",
+    "RawLogError": "raw_log",
+    "ShapeRefusedError": "errors",
     "UndeclaredPopulationChangeError": "errors",
     "Result": "results",
     "ScaffoldError": "transform.scaffold",
+    "RawLogRecipeError": "transform.raw_log_recipes",
     "ScheduleFileError": "orchestration_schedule",
     "ScaffoldPrerequisiteError": "transform.scaffold",
     "ScopeError": "connect",
@@ -209,6 +214,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
         ProjectError,
         RepoRootRequiredError,
         RequestError,
+        ShapeRefusedError,
         StatementStage,
         StoreRequiredError,
         UndeclaredPopulationChangeError,
@@ -235,6 +241,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     )
     from .guards.dialect import DialectDependencyError
     from .guards.query_firewall import QueryRefusedError
+    from .guards.sql_guard import GuardedBuildError
     from .maintain.commands import BaselineUnreadableError, NoBaselineError
     from .maintain.commit_history import HistoryUnreadableError
     from .maintain.dagster_runs import QueryNotAllowedError
@@ -256,6 +263,8 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .orchestration_schedule import ScheduleFileError
     from .orchestration_templates import DexComponentError
     from .ossie.loader import OssieDependencyError
+    from .payload_columns import PayloadDeclarationError
+    from .raw_log import RawLogError
     from .results import (
         BudgetExhaustedError,
         ConfirmationRequest,
@@ -297,6 +306,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .transform.package_repair import RepairRefusedError
     from .transform.plans import PlanError, PlanNotFoundError
     from .transform.portable import PlanDigestMismatchError, PlanDocumentError
+    from .transform.raw_log_recipes import RawLogRecipeError
     from .transform.scaffold import (
         ScaffoldError,
         ScaffoldPrerequisiteError,
@@ -365,6 +375,7 @@ __all__ = [
     "FilesystemStore",
     "FoldInputError",
     "GraphFileError",
+    "GuardedBuildError",
     "HistoryUnreadableError",
     "IncompatibleArtifactsError",
     "InvalidConfigError",
@@ -390,6 +401,7 @@ __all__ = [
     "OssieDependencyError",
     "OverCeilingError",
     "Paradigm",
+    "PayloadDeclarationError",
     "PlanDeclaresMissingPackagesError",
     "PlanDigestMismatchError",
     "PlanDocumentError",
@@ -399,6 +411,8 @@ __all__ = [
     "ProjectError",
     "QueryNotAllowedError",
     "QueryRefusedError",
+    "RawLogError",
+    "RawLogRecipeError",
     "Relationship",
     "RepairRefusedError",
     "RepoRootRequiredError",
@@ -416,6 +430,7 @@ __all__ = [
     "SemanticViewDependencyError",
     "SessionCeilingDecisionRequiredError",
     "SetupResult",
+    "ShapeRefusedError",
     "SlayerDependencyError",
     "Snapshot",
     "SourcesFileError",

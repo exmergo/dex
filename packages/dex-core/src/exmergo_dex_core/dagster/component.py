@@ -19,8 +19,13 @@ What it applies, per entry the schedule file holds
   dbt source no ``observation`` entry names. Nothing materializes
   or observes such a source, so it is never newly updated, and
   ``all_deps_updated_since_cron`` would never be true for the model reading it.
-  An observed source stays in the condition, so its consumer still waits for
-  new data. The keys ignored are recorded in the graph file.
+  The keys ignored are recorded in the graph file. An observed source, and a
+  parent on another cron that waits on one, are read against the model's own
+  last build instead of the tick (:func:`~.ejected.cron_inputs`, #1957): what
+  landed before the tick is built at the tick, and with nothing new the model
+  still waits. A parent on another cron that waits on no observed source has
+  to be built since its own latest tick: a build before a tick it missed does
+  not count.
 - ``downstream``: ``AutomationCondition.any_downstream_conditions()``.
 - ``none``: no condition.
 - ``freshness``: ``FreshnessPolicy.cron`` for ``materialized_by``, in the
@@ -138,10 +143,13 @@ from ..values_free import ResultMode
 from ..verify_claims import Cadence, verify_claims
 from . import observation
 from .ejected import (
+    CronInputs,
     Ownership,
     PartitionGroup,
     Placement,
+    _condition,
     build_jobs,
+    cron_inputs,
     materialization_args,
     partition_groups,
     partitioned_dbt_assets,
@@ -613,16 +621,22 @@ class DexDbtProjectComponent(DbtProjectComponent):
     def get_cli_args(self, context: dg.AssetExecutionContext) -> list[str]:
         """The dbt arguments, with the held-out tests excluded from a run that
         materializes (#1725): they run only in a ``jobs:`` entry's job; a
+        ``dbt build`` of checks alone restricted to tests (#1887); a
         partitioned run's window as the vars ``min_date`` and ``max_date``
         (#1738); and ``--full-refresh`` where a partitioned run's config sets
         ``full_refresh`` (#1740)."""
 
+        args = super().get_cli_args(context)
+        added = materialization_args(context, getattr(self, "_placement", None))
+        if not context.selected_asset_keys and (
+            args[:1] != ["build"]
+            or any(str(arg).startswith("--resource-type") for arg in args)
+        ):
+            # `dbt run` refuses --resource-type, and dbt adds one to another,
+            # so the component's own stands rather than being widened.
+            added = []
         return with_window(
-            [
-                *super().get_cli_args(context),
-                *materialization_args(context, getattr(self, "_placement", None)),
-                *refresh_args(context),
-            ],
+            [*args, *added, *refresh_args(context)],
             window_vars(context),
         )
 
@@ -763,13 +777,13 @@ class DexDbtProjectComponent(DbtProjectComponent):
             dg.AssetSelection.assets(*self._unobserved) if self._unobserved else None
         )
 
-        applied: dict[str, _Applied] = {}
+        named: dict[str, ScheduleEntry] = {}
         for entry in schedule.models():
             unique_id = _model_unique_id(index, entry)
-            if unique_id in applied:
+            if unique_id in named:
                 # `orders` and `orders.v2` with v2 the latest: one model, two
                 # entries, and the second would replace the first unseen.
-                first = applied[unique_id].entry
+                first = named[unique_id]
                 raise DexComponentError(
                     "schedule_duplicate_model",
                     first_name=first.name,
@@ -778,6 +792,11 @@ class DexDbtProjectComponent(DbtProjectComponent):
                     line=entry.line,
                     unique_id=unique_id,
                 )
+            named[unique_id] = entry
+        inputs = self._cron_inputs(manifest, project, named, observed)
+
+        applied: dict[str, _Applied] = {}
+        for unique_id, entry in named.items():
             parents = (
                 manifest["nodes"][unique_id].get("depends_on", {}).get("nodes", [])
             )
@@ -794,11 +813,57 @@ class DexDbtProjectComponent(DbtProjectComponent):
             applied[unique_id] = _Applied(
                 entry=entry,
                 unique_id=unique_id,
-                condition=_condition(entry, selection),
+                condition=_condition(entry, selection, inputs.get(unique_id)),
                 policy=_policy(entry),
                 ignored=ignored,
             )
         return applied
+
+    def _cron_inputs(
+        self,
+        manifest: Mapping[str, Any],
+        project: DbtProject | None,
+        named: Mapping[str, ScheduleEntry],
+        observed: set[str],
+    ) -> dict[str, CronInputs]:
+        """What each ``on_cron`` model's condition reads against its own last
+        build (#1957), with every key read through the component's translator."""
+
+        if not any(entry.trigger == "on_cron" for entry in named.values()):
+            return {}
+        # A model's spec reads what is applied to it: nothing is, while the
+        # keys are read.
+        held = getattr(self, "_applied", None)
+        self._applied = {}
+        try:
+            return cron_inputs(
+                manifest,
+                named,
+                observed=observed,
+                selected=self._selected_ids(manifest, project),
+                key=lambda unique_id: (
+                    self.translator.get_asset_spec(manifest, unique_id, project).key
+                ),
+            )
+        finally:
+            self._applied = held
+
+    def _selected_ids(
+        self, manifest: Mapping[str, Any], project: DbtProject | None
+    ) -> set[str]:
+        """The nodes the component's dbt selection reaches, read once per
+        manifest."""
+
+        held = getattr(self, "_selection_read", None)
+        if held is None or held[0] is not manifest:
+            selection = {
+                "select": self.select,
+                "exclude": self.exclude,
+                "selector": self.selector,
+            }
+            held = (manifest, selected_ids(selection, project, manifest))
+            self._selection_read = held
+        return held[1]
 
     def get_asset_spec(
         self, manifest: Mapping[str, Any], unique_id: str, project: DbtProject | None
@@ -1010,13 +1075,8 @@ class DexDbtProjectComponent(DbtProjectComponent):
         )
         from dagster_dbt.core.resource import DbtCliResource
 
-        selection = {
-            "select": self.select,
-            "exclude": self.exclude,
-            "selector": self.selector,
-        }
         groups = partition_groups(
-            self._schedule_file, manifest, selected_ids(selection, project, manifest)
+            self._schedule_file, manifest, self._selected_ids(manifest, project)
         )
         self._partition_groups: tuple[PartitionGroup, ...] = ()
         self._partitions_not_exercised: tuple[str, ...] = ()
@@ -1667,23 +1727,6 @@ def _source_unique_id(index: _ManifestIndex, entry: ScheduleEntry) -> str:
             line=entry.line,
         )
     return found[0]
-
-
-def _condition(
-    entry: ScheduleEntry, unobserved: dg.AssetSelection | None
-) -> dg.AutomationCondition | None:
-    if entry.trigger == "on_cron":
-        # The trigger, stopped by a parent's failed blocking check: on_cron alone
-        # waits only for its parents to update, and a parent whose
-        # error-severity test failed has updated.
-        condition = (
-            dg.AutomationCondition.on_cron(entry.cron, cron_timezone=entry.tz or "UTC")
-            & dg.AutomationCondition.all_deps_blocking_checks_passed()
-        )
-        return condition if unobserved is None else condition.ignore(unobserved)
-    if entry.trigger == "downstream":
-        return dg.AutomationCondition.any_downstream_conditions()
-    return None
 
 
 def _policy(entry: ScheduleEntry) -> Any:

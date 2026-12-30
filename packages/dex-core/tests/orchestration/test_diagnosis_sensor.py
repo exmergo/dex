@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterator, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -342,7 +343,11 @@ class Canary:
 
 
 def _canary(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, capfd: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capfd: pytest.CaptureFixture[str],
+    *,
+    instance: Any = None,
 ) -> Canary:
     import dagster as dg
 
@@ -361,7 +366,11 @@ def _canary(
     _clean(fixture, quantity=int(ROW_SENTINEL))
     definitions = load_definitions(fixture)
     caplog.set_level(logging.DEBUG)
-    with dg.DagsterInstance.ephemeral() as instance:
+    with (
+        nullcontext(instance)
+        if instance is not None
+        else dg.DagsterInstance.ephemeral()
+    ) as instance:
         _run(definitions, instance, [STAGED], None)
         _tick(definitions, instance, None)
         _load_twice(fixture)

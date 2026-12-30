@@ -187,6 +187,26 @@ order Postgres evaluates a `CASE` in. A cast to any other type is reported
 The guard reads the value as text, so a numeric, float or boolean source
 that Postgres would cast (`2.00`, `1e15`, `true`) also counts as failed.
 
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads a `text`, `json` or `jsonb` column
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
+
+- **A text column needs Postgres 16.** `pg_input_is_valid` arrived there, and without
+  it one value that is not JSON fails the whole read. On an older server the command
+  refuses (`reason_code: engine_version_unsupported`). If every value is JSON, point it
+  at a view that casts the column to `jsonb`.
+- No Postgres text can hold the character `\u0000`, so a document with one counts as
+  `invalid`. So does one with half of a surrogate pair. In a `json` column on a server
+  older than 16, such a document fails the read instead.
+- Documents are walked as `jsonb`, which writes `1e3` as `1000`, so a number written
+  that way counts under the `integer` format.
+- The planner cannot price a recursive walk, so the quote comes from the table's rows
+  and size. The walk is slow for a database, at about 2,000 small documents a second on
+  a laptop, and runs on one core. Memory stays flat whatever the table holds; the
+  sorting spills to temporary files.
+- `postgres.max_full_profile_bytes` applies as it does to a profile.
+
 ## dbt builds
 
 `transform init` renders a `type: postgres` dev profile from the discovered

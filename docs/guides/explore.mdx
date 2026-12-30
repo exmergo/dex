@@ -39,6 +39,14 @@ them, and `dex explore diagram` draws none of them. They stay readable with
 `dex explore profile` and `dex explore query`, and `--include-elementary` on any
 of the four commands brings them back.
 
+Some raw tables are append-only logs, where every version of a record is a row. Dex
+recognizes one such layout by its column names and reports each table's record key,
+order, delete rule and latest complete load, before any project exists. On a warehouse
+that bills, the inventory stays free and offers that read with its price. The
+[command contract](/dex/reference/command-contract#recognized-raw-logs)
+has the fields. A declaration in the project always wins, and it is the way to describe
+a log of any other shape.
+
 Then profile the relations your question actually reads. On the demo:
 
 ```bash
@@ -49,6 +57,20 @@ dex explore relationships --verify
 Check whether a proposed key is unique, whether it contains NULLs, and whether
 the join has unmatched rows or multiplies the parent. A declared relationship
 states the project's intent; verification measures the data behind that claim.
+
+## Read the shape of a JSON column
+
+A raw table often holds each record as JSON text. Before you type it, ask which paths
+the documents have, of what type, and in how many rows:
+
+```bash
+dex explore shape raw_events --column payload
+```
+
+Every row is counted unless you configured sampling for large tables, so a field that
+one row in a thousand carries is in the answer. `data.scan` says if a sample was read, and `data.elided` counts what the depth and path limits left out.
+No value is returned, and an object used as a map (`$.by_user.*`) is reported without
+its keys. It runs on every connector. On Postgres, a text column needs version 16.
 
 ## Ask the data question
 
@@ -96,8 +118,59 @@ dex explore lineage --select metric:revenue --upstream
 ```
 
 The result lists the dbt project's sources, models, seeds, snapshots, semantic
-models and metrics, with typed edges, read from the manifest. It does not query
-the warehouse. Add `--for-plan <plan-id>` to see which nodes a plan edited and
+models and metrics, with typed edges, read from the manifest. Each metric says
+its type and what it reads in which role, such as a ratio's numerator and
+denominator. It does not query the warehouse. In the demo, follow the revenue
+metric upstream to the `orders` semantic model. Its `dimensions` include
+`status` (categorical) and `ordered_at` (time). Its `entities` identify the
+primary order and foreign customer, and its `measures` include `order_revenue`
+with aggregation `sum`. Use `--full` for more than 12 entries in any of these
+lists.
+
+To follow one column, name it:
+
+```bash
+dex explore lineage --column stg_orders.order_total
+dex explore lineage --column shop.orders.status --downstream
+```
+
+The first returns every column `order_total` is computed from, back to the sources. The
+second returns every model that reads `status`, and keeps apart the ones that
+compute something from it (`columns`) and the ones that only filter, join or group
+by it (`row_columns`). `--columns` adds the same to every edge that ends at a
+model or a snapshot. Semantic models and metrics carry no column detail.
+
+Dex reads this from the SQL dbt compiled, so run `dbt compile` first. Where it
+cannot trace a column it never guesses: `completeness` reads `incomplete` and
+`indeterminate` says which column and why. A model that selects `*` from a source
+needs `dex explore profile` on that source, which is how Dex learns its columns.
+
+On sources, seeds, snapshots and models, `columns` shows what the project
+declares. For example, `{"count": 2, "items": ["order_id", "amount"]}` means
+the manifest declares two columns in that order. The warehouse may have more.
+Use `--full` to see every declared name when the count exceeds 12.
+
+Read `tests.items` alongside the names. A test configured as `error` can
+still warn on a small number of failures. For example, this test uses
+a custom error threshold and the default warning threshold.
+
+```json
+{"kind": "generic", "test": "unique", "column": "order_id", "severity": "error", "thresholds": ["error_if"]}
+```
+
+`thresholds` lists applicable settings that differ from dbt’s defaults.
+An empty list means the defaults apply. A `warn` test ignores `error_if`.
+Lineage omits the expressions. Unit tests have `null` severity and source
+freshness reports the strongest configured policy. Both use `null` for
+`thresholds`. Use `--full` for more than 12 tests per node.
+
+Check `data.warning_codes` before publishing a graph. For example,
+`{"code": "manifest_stale", "count": 2, "leaves_out": true}` means two files
+changed after the manifest was written. Run `dbt parse` and check again.
+An unresolved metric input remains listed with a reason, so its warning has
+`leaves_out: false`. Check the `elided_*` counts separately for capped lists.
+
+Add `--for-plan <plan-id>` to see which nodes a plan edited and
 reached, and whether each one was compared or built. A node nothing checked is
 marked `unchecked`, with the reason.
 

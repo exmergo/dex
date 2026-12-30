@@ -121,10 +121,16 @@ def call_value(arguments: str, key: str) -> tuple[bool, Any]:
         None,
     )
     if call is None:
-        found = re.search(_ARGUMENT.format(key=re.escape(key)), arguments)
-        if found is None:
-            return False, None
-        return True, found.group(1) if found.group(1) is not None else found.group(2)
+        # Only a top-level setting: a keyword outside every bracket, or a key
+        # of a dictionary argument, never one nested in another value
+        # (`{'meta': {'enabled': false}}`).
+        for found in re.finditer(_ARGUMENT.format(key=re.escape(key)), arguments):
+            depth = _depth(arguments, found.start())
+            keyword = not found.group(0).lstrip().startswith(("'", '"'))
+            if depth == (0 if keyword else 1):
+                value = found.group(1) if found.group(1) is not None else found.group(2)
+                return True, value
+        return False, None
     stated: tuple[bool, Any] = (False, None)
     for argument in call.args:
         if isinstance(argument, ast.Dict):
@@ -135,6 +141,30 @@ def call_value(arguments: str, key: str) -> tuple[bool, Any]:
         if keyword.arg == key:
             stated = (True, _literal(keyword.value))
     return stated
+
+
+def _depth(text: str, end: int) -> int:
+    """How many brackets are open at ``end`` in ``text``, quoted text (its
+    escaped characters included) read as nothing."""
+
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    for char in text[:end]:
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True  # an escaped quote does not close the string
+            elif char == quote:
+                quote = None
+        elif char in "'\"":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+    return depth
 
 
 def _literal(node: Any) -> Any:

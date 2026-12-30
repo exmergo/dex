@@ -249,6 +249,107 @@ def test_over_ceiling_grain_cannot_be_confirmed_through(
     assert all(c.dry_run for c in fake_bq_client.query_calls)
 
 
+#: The Elementary package's dataset, beside the project's: three of its tables,
+#: one an anchor, is the signature that recognises them (#1311).
+ELEMENTARY_DATASET = "test-proj.shop_elementary"
+ELEMENTARY_TABLES = ("dbt_invocations", "dbt_run_results", "elementary_test_results")
+
+
+def _add_elementary_package(fake_bq_client, tmp_path: Path) -> list[str]:
+    """The package's tables in the warehouse and in the baseline, each with a
+    proven unique key, so a grain run that did not leave them out would plan a
+    scan on every one."""
+
+    from fakes.bigquery import FakeTable
+    from google.cloud import bigquery
+
+    identifiers = []
+    store = FilesystemStore(tmp_path)
+    snap = store.load_snapshot()
+    for name in ELEMENTARY_TABLES:
+        table = FakeTable(
+            project="test-proj",
+            dataset_id="shop_elementary",
+            table_id=name,
+            schema=[bigquery.SchemaField("id", "INTEGER", mode="REQUIRED")],
+            num_rows=100,
+            num_bytes=5_000,
+        )
+        fake_bq_client.tables[table.identifier] = table
+        identifiers.append(table.identifier)
+        snap.warehouse.datasets.append(
+            Dataset(
+                identifier=table.identifier,
+                row_count=100,
+                byte_size=5_000,
+                columns=[
+                    ColumnProfile(
+                        name="id",
+                        data_type="INTEGER",
+                        nullable=False,
+                        distinct_count=100,
+                        distinct_count_exact=True,
+                        is_unique=True,
+                    )
+                ],
+                candidate_keys=[["id"]],
+                grain=["id"],
+                profiled_at=snap.created_at,
+            )
+        )
+    store.save_snapshot(snap)
+    return sorted(identifiers)
+
+
+def test_grain_s_cost_ask_carries_what_it_leaves_out(
+    fake_bq_client, route_adapter, tmp_path
+):
+    """The ask is the answer an unconfirmed ``maintain grain`` gives, so it
+    carries ``data.excluded`` and its note as the settled result does (#1690).
+    The estimate already prices none of the package's tables."""
+
+    _seed_snapshot(tmp_path)
+    package = _add_elementary_package(fake_bq_client, tmp_path)
+    route_adapter(fake_bq_client)
+
+    envelope = _dispatch(tmp_path, "grain")
+    assert envelope.status.value == "needs_confirmation", envelope
+    assert envelope.data["per_table_bytes"] == {"test-proj.shop.customers": 10 * MB}
+    assert envelope.data["excluded"] == {
+        "count": len(package),
+        "reason": "elementary",
+        "by_namespace": [{"namespace": ELEMENTARY_DATASET, "count": len(package)}],
+        "objects": package,
+        "elided": 0,
+        "elided_namespaces": 0,
+    }
+    [note] = [n for n in envelope.data["notes"] if "Elementary" in n]
+    assert f"left {len(package)} table(s)" in note
+    assert "`maintain grain`" in note and "--include-elementary" in note
+    # The hint the ask is answered with is still the cost ask's own.
+    assert "--confirm" in envelope.data["hint"]
+    assert all(c.dry_run for c in fake_bq_client.query_calls)
+
+
+def test_grain_s_cost_ask_with_the_package_included_leaves_nothing_out(
+    fake_bq_client, route_adapter, tmp_path
+):
+    """The other arm: with ``--include-elementary`` the package's tables are
+    priced with the rest, and the block is there with ``count: 0`` and no note,
+    as the settled result reports it."""
+
+    _seed_snapshot(tmp_path)
+    package = _add_elementary_package(fake_bq_client, tmp_path)
+    route_adapter(fake_bq_client)
+
+    envelope = _dispatch(tmp_path, "grain", include_elementary=True)
+    assert envelope.status.value == "needs_confirmation", envelope
+    assert set(package) <= set(envelope.data["per_table_bytes"])
+    assert envelope.data["excluded"]["count"] == 0
+    assert envelope.data["excluded"]["reason"] is None
+    assert not any("Elementary" in n for n in envelope.data.get("notes", []))
+
+
 def test_unconfirmed_check_answers_and_offers(fake_bq_client, route_adapter, tmp_path):
     """The free axes are the answer, not a pending charge.
 
@@ -648,3 +749,209 @@ def test_the_counting_statement_is_one_aggregate_only_query(
     assert "mart_customers" in statement
     # The tables the catalog already answered for are not re-counted.
     assert "`customers`" not in statement
+
+
+# --- the shape of a watched JSON column (#2111) ---------------------------------
+
+_CUSTOMERS = "test-proj.shop.customers"
+
+
+def _watch_email(tmp_path: Path) -> None:
+    (tmp_path / "models").mkdir()
+    (tmp_path / "dbt_project.yml").write_text(
+        "name: shop\nversion: '1'\nprofile: shop\nmodel-paths: [models]\n"
+    )
+    (tmp_path / "models" / "s.yml").write_text(
+        "version: 2\nsources:\n  - name: shop\n    tables:\n      - name: customers\n"
+        "        columns:\n          - name: email\n"
+        "            meta: {dex: {payload: true}}\n"
+    )
+
+
+def _shape_answer(*keys: str, over: bool = False) -> list[dict]:
+    from exmergo_dex_core.adapters.json_shape import COLUMNS, encode_path
+
+    def row(tag, depth, path, kind, n):
+        cells = (tag, depth, path, kind, n, 0, 0, 0, 0, 0, 0, 1 + len(keys))
+        return dict(zip(COLUMNS, cells, strict=True))
+
+    rows = [row("s", 0, "valid", "", 50)]
+    if over:
+        rows.append(row("k", 1, "", "l", 900))
+    rows += [row("n", 0, "", kind, 50) for kind in ("*", "object")]
+    for key in keys:
+        path = encode_path([f"k{key}"])
+        rows += [row("n", 1, path, kind, 50) for kind in ("*", "string")]
+    return rows
+
+
+def _pinned_paths(tmp_path: Path) -> list[list[str]]:
+    snap = FilesystemStore(tmp_path).load_snapshot()
+    return [sorted(shape.paths) for shape in snap.warehouse.shapes]
+
+
+@pytest.fixture
+def watched(fake_bq_client, route_adapter, tmp_path):
+    _watch_email(tmp_path)
+    fake_bq_client.row_resolver = lambda sql: _shape_answer("a")
+    route_adapter(fake_bq_client)
+    return fake_bq_client
+
+
+def _executed(client) -> int:
+    return sum(not call.dry_run for call in client.query_calls)
+
+
+def test_an_unconfirmed_snapshot_is_written_and_offers_the_scan(watched, tmp_path):
+    first = _dispatch(tmp_path, "snapshot")
+    assert first.status.value == "ok" and _executed(watched) == 0
+    [record] = first.data["shape_coverage"]
+    assert (record["status"], record["reason_code"]) == ("not_pinned", "not_confirmed")
+    assert first.data["offer"]["axes"] == ["shape"]
+    assert first.data["offer"]["per_table_bytes"] == {
+        f"{_CUSTOMERS} (email shape)": 10 * MB
+    }
+    assert any("not pinned" in w for w in first.warnings)
+    assert FilesystemStore(tmp_path).load_snapshot().warehouse.datasets
+
+    done = _dispatch(tmp_path, "snapshot", confirm=True, budget=float(10 * MB))
+    assert done.data["shape_coverage"][0]["status"] == "pinned"
+    assert "offer" not in done.data and done.data["spend"]["bytes_billed"] == 5_000
+
+    # The next unconfirmed one never replaces what was pinned with nothing.
+    watched.row_resolver = lambda sql: _shape_answer("a", "b")
+    again = _dispatch(tmp_path, "snapshot")
+    assert again.data["shape_coverage"][0]["status"] == "carried_forward"
+    assert _pinned_paths(tmp_path) == [["$", "$.a"]]
+
+
+def test_a_ceiling_the_scan_does_not_fit_never_refuses_the_snapshot(watched, tmp_path):
+    envelope = _dispatch(tmp_path, "snapshot", budget=1_000.0)
+    assert envelope.status.value == "ok"
+    assert envelope.data["shape_coverage"][0]["reason_code"] == "over_ceiling"
+    assert FilesystemStore(tmp_path).load_snapshot() is not None
+    from exmergo_dex_core.maintain import commands as maintain_cmds
+
+    with pytest.raises(OverCeilingError):
+        maintain_cmds.snapshot(_engine(tmp_path, confirm=True, budget=1_000.0))
+
+
+def test_shape_asks_then_reads_and_check_offers_it(watched, tmp_path):
+    _dispatch(tmp_path, "snapshot", confirm=True, budget=float(10 * MB))
+    ran = _executed(watched)
+
+    ask = _dispatch(tmp_path, "shape")
+    assert ask.status.value == "needs_confirmation"
+    assert ask.data["shape_coverage"][0]["reason_code"] == "not_confirmed"
+    offered = _dispatch(tmp_path, "check")
+    assert offered.status.value == "ok"
+    assert "shape" in offered.data["offer"]["axes"]
+    assert "shape" not in offered.data["axes_run"]
+    assert offered.data["shape_coverage"][0]["status"] == "unchecked"
+    assert _executed(watched) == ran
+
+    watched.row_resolver = lambda sql: _shape_answer("a", "b")
+    done = _dispatch(tmp_path, "shape", confirm=True, budget=float(10 * MB))
+    assert [f["data"]["path"] for f in done.data["findings"]] == ["$.b"]
+    assert done.data["spend"]["bytes_billed"] == 5_000
+
+
+def test_accepting_a_path_reads_nothing(watched, tmp_path):
+    _dispatch(tmp_path, "snapshot", confirm=True, budget=float(10 * MB))
+    watched.row_resolver = lambda sql: _shape_answer("a", "b")
+    done = _dispatch(tmp_path, "shape", confirm=True, budget=float(10 * MB))
+    ran = len(watched.query_calls)
+    [finding] = done.data["findings"]
+    envelope = _dispatch(tmp_path, "snapshot", findings=[finding["finding_id"]])
+    assert envelope.status.value == "ok", envelope.errors
+    assert envelope.data["advance"]["accepted_findings"] == [finding["finding_id"]]
+    assert len(watched.query_calls) == ran
+    assert _pinned_paths(tmp_path) == [["$", "$.a", "$.b"]]
+
+
+def test_a_relation_named_but_not_confirmed_keeps_its_shape_findings(watched, tmp_path):
+    _dispatch(tmp_path, "snapshot", confirm=True, budget=float(10 * MB))
+    watched.row_resolver = lambda sql: _shape_answer("a", "b")
+    _dispatch(tmp_path, "shape", confirm=True, budget=float(10 * MB))
+    envelope = _dispatch(tmp_path, "snapshot", relations=["customers"])
+    assert envelope.status.value == "ok", envelope.errors
+    advance = envelope.data["advance"]
+    assert advance["accepted_findings"] == [] and advance["findings_kept"] == 1
+    assert advance["still_reported"][0]["reason"] == "evidence_not_refreshed"
+    assert any("--finding" in w for w in envelope.warnings)
+    assert envelope.data["offer"]["axes"] == ["shape"]
+    # Run again as it is, it completes this selection and not a whole snapshot.
+    assert envelope.data["offer"]["command"] == (
+        f"maintain snapshot --relation {_CUSTOMERS}"
+    )
+
+
+@pytest.mark.parametrize(("budget", "pinned"), [(20, 1), (30, 2)])
+def test_an_extra_read_never_spends_what_the_next_column_needs(
+    watched, tmp_path, budget, pinned
+):
+    from google.cloud import bigquery
+
+    customers = watched.tables[_CUSTOMERS]
+    customers.schema = [*customers.schema, bigquery.SchemaField("plan_tier", "STRING")]
+    source = tmp_path / "models" / "s.yml"
+    source.write_text(
+        source.read_text().replace(
+            "          - name: email\n",
+            "          - name: plan_tier\n"
+            "            meta: {dex: {payload: true}}\n"
+            "          - name: email\n",
+        )
+    )
+    reads: list[str] = []
+
+    def resolve(sql):
+        reads.append(sql)
+        return _shape_answer("a", over=len(reads) == 1)
+
+    watched.row_resolver = resolve
+    watched.result_billed_bytes = 10 * MB
+    done = _dispatch(tmp_path, "snapshot", confirm=True, budget=float(budget * MB))
+    records = done.data["shape_coverage"]
+    assert [r["status"] for r in records].count("pinned") == pinned, records
+    left = [r for r in records if r["status"] != "pinned"]
+    assert all(f"--budget {30 * MB}" in r["reason"] for r in left)
+
+
+def test_check_keeps_the_budget_of_the_scans_after_the_shapes(watched, tmp_path):
+    _dispatch(tmp_path, "snapshot", confirm=True, budget=float(10 * MB))
+    store = FilesystemStore(tmp_path)
+    snap = store.load_snapshot()
+    [customers] = [d for d in snap.warehouse.datasets if d.identifier == _CUSTOMERS]
+    customers.candidate_keys = [["id"]]
+    store.save_snapshot(snap)
+    offer = _dispatch(tmp_path, "check").data["offer"]
+    budget = sum(offer["per_table_bytes"].values())
+    assert set(offer["axes"]) == {"grain", "shape"}
+
+    def resolve(sql):
+        if "total_paths" in sql:
+            return _shape_answer("a", over=True)
+        return _aggregate_response(sql, distinct=90)
+
+    watched.row_resolver = resolve
+    watched.result_billed_bytes = 10 * MB
+    done = _dispatch(tmp_path, "check", confirm=True, budget=float(budget))
+    assert done.data["shape_coverage"][0]["reason_code"] == "budget_exhausted"
+    assert "key_lost_uniqueness" in {f["code"] for f in done.data["findings"]}
+
+
+def test_a_second_read_that_does_not_fit_leaves_the_column_unchecked(watched, tmp_path):
+    _dispatch(tmp_path, "snapshot", confirm=True, budget=float(10 * MB))
+    watched.row_resolver = lambda sql: _shape_answer("a", over=True)
+    watched.result_billed_bytes = 10 * MB
+    done = _dispatch(tmp_path, "shape", confirm=True, budget=float(10 * MB))
+    assert done.status.value == "ok" and done.data["findings"] == []
+    [record] = done.data["shape_coverage"]
+    assert (record["status"], record["reason_code"]) == (
+        "unchecked",
+        "budget_exhausted",
+    )
+    assert f"--budget {20 * MB}" in record["reason"]
+    assert done.data["axes_run"] == []
+    assert done.data["spend"]["bytes_billed"] == 10 * MB

@@ -36,6 +36,30 @@ that reads sources must be populated before the build can succeed. Follow the
 
 </Accordion>
 
+<Accordion title="Stage a raw log">
+
+A loader that appends every version of every record needs a staging model that
+picks the right rows: the newest version of each key, without the keys that are
+gone. Declare the table as a raw log in its dbt source (its key, what orders its
+versions, and what a deletion looks like), then scaffold it:
+
+```bash
+dex transform plan "Stage orders" --scaffold orders
+```
+
+Where the map shows the table as a recognized raw log, the same command writes the
+declaration too, for you to review in the diff.
+
+Dex writes the model the delete rule calls for, with the macros it reads the log
+through, and leaves mapping the payload to typed columns to you. Where the log marks
+deletions, a deleted key stays in the model with a flag, so filter on the flag to
+count records that exist. The
+[command reference](https://docs.exmergo.com/dex/reference/command-reference) names
+each recipe. A table with no
+such declaration gets a plain staging model that selects its columns.
+
+</Accordion>
+
 ## 2. Review the plan
 
 The agent submits the edits and declarations together:
@@ -250,9 +274,15 @@ unchecked rather than complete.
 
 By default, Dex writes dbt artifacts under `target/dex/<dbt-version>/` rather
 than mixing them with another runtime's artifacts. The build result's
-`data.artifact_directory` names the directory used. Follow that path when
-investigating a failure instead of assuming the project's previous manifest
-describes this run. See the
+`data.artifact_directory` names the directory used, relative to the dbt
+project directory, not the repository root or the working directory
+(`data.artifact_directory_relative_to` is `dbt_project`). When
+`data.artifact_directory_relative_to` is `dbt_project`, follow that path,
+joined to the dbt project, when investigating a failure instead of assuming
+the project's previous manifest describes this run. When the artifacts sit
+outside the dbt project, the value is only the final directory name and
+`data.artifact_directory_relative_to` is `directory_name`; it cannot be
+joined to the project. See the
 [build command contract](/dex/reference/command-contract).
 
 </Accordion>

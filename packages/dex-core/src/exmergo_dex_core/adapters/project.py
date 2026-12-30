@@ -64,6 +64,7 @@ from ..maintain import snapshot
 if TYPE_CHECKING:
     from ..dbt_project import DbtProjectView, ProjectDefinitions
     from ..maintain.snapshot import SemanticLayer, TransformLayer
+    from ..project_graph import ProjectGraph
     from ..semantic_catalog import SemanticCatalogView
     from ..transform.plans import EditKind
 
@@ -71,6 +72,7 @@ __all__ = [
     "DbtProject",
     "EditableProject",
     "ExploreProject",
+    "GraphProject",
     "MaintainProject",
     "PlacingProject",
     "ProjectAdapter",
@@ -178,6 +180,39 @@ class SemanticCatalogProject(Protocol):
         cannot be read *yet* as opposed to being empty. An uncompiled project and
         a project that declares no metrics are different answers, and only one of
         them is fixed by running a command.
+        """
+        ...
+
+
+@runtime_checkable
+class GraphProject(Protocol):
+    """Optional beside the tiers: the project as a graph of nodes and edges.
+
+    "What does this model read, and what reads it" is a question about the
+    project, not about dbt's files, so the answer is a
+    :class:`~..project_graph.ProjectGraph` the format supplies: nodes by id and
+    kind, the edges between them, and the edges it could not read. dbt's format
+    reads it from its files; a format with no files (an orchestrator's asset
+    graph, say) supplies its nodes and edges as it holds them, and every walk
+    over it (``above``, ``below``, and the completeness each reports) is the
+    same code for both (#1713).
+
+    **Its own protocol, following** :class:`SemanticCatalogProject`. The tiers
+    are satisfied structurally, so a member added to one would silently drop
+    every format that implements the existing ones; declining a graph is an
+    answer here rather than a regression there.
+    """
+
+    def graph(self) -> ProjectGraph:
+        """The project graph. Node ids follow #1710: a model by its label
+        (``dim_customers.v2`` for a version), a source as ``source.table``, a
+        semantic model or metric as ``semantic_model:<name>`` or
+        ``metric:<name>``. An edge the format could not read is an
+        :class:`~..project_graph.UnreadEdge`, never a dropped edge, since a
+        walk reports it as a limit of its answer.
+
+        May raise :class:`~..errors.ProjectError` where there is no project to
+        read, as :meth:`DbtProject.load` does.
         """
         ...
 
@@ -737,6 +772,14 @@ class DbtProject:
 
     def semantic_layer(self) -> SemanticLayer:
         return snapshot.semantic_layer(self.load())
+
+    def graph(self) -> ProjectGraph:
+        """Read from the reference index's scan of the loaded view, packages
+        included, since a project model's parents may be a package's."""
+
+        from ..references import ReferenceIndex
+
+        return ReferenceIndex(self.load()).graph()
 
     def semantic_catalog(self) -> SemanticCatalogView:
         """Read from the compiled artifact directly, without loading the view.

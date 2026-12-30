@@ -25,8 +25,8 @@ What each cadence holds:
   (a model reading at least two relations), ``grain`` (a declared grain),
   ``unit`` (``fraction`` or ``percent``), ``additivity`` (``additive``),
   ``population_filter`` (one per ``includes`` or ``excludes`` list),
-  ``population_parent``, ``history``, ``freshness`` (a ``max_lag``) and
-  ``deadline`` (a ``freshness.deadline``).
+  ``population_parent``, ``history``, ``freshness`` (a ``max_lag``),
+  ``deadline`` (a ``freshness.deadline``) and ``not_future``.
 
 A filter's values and a history block are hashed into the id and never carried
 anywhere else.
@@ -41,7 +41,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from .date_formats import read_format
 from .guards.pii_meta import entry_meta
+from .semantic_declarations import read_not_future
 from .transform.claims import claim_id
 
 __all__ = [
@@ -49,6 +51,7 @@ __all__ = [
     "Cadence",
     "ClaimKind",
     "VerifyClaim",
+    "raw_log_claims",
     "verify_claims",
 ]
 
@@ -71,13 +74,19 @@ class ClaimKind(str, Enum):
     ROW_POPULATION = "row_population"
     JOINS = "joins"
     GRAIN = "grain"
+    RANGE = "range"
     UNIT = "unit"
+    DATE_FORMAT = "date_format"
     ADDITIVITY = "additivity"
     POPULATION_FILTER = "population_filter"
     POPULATION_PARENT = "population_parent"
     HISTORY = "history"
     FRESHNESS = "freshness"
     DEADLINE = "deadline"
+    NOT_FUTURE = "not_future"
+    #: On a source table and not a model (:func:`raw_log_claims`).
+    RAW_LOG = "raw_log"
+    LOAD_FRESHNESS = "load_freshness"
 
 
 #: The cadence each kind runs at.
@@ -99,13 +108,18 @@ VERIFY_CLASS: Mapping[ClaimKind, str] = {
     ClaimKind.ROW_POPULATION: "row_population",
     ClaimKind.JOINS: "join_contract",
     ClaimKind.GRAIN: "grain",
+    ClaimKind.RANGE: "range",
     ClaimKind.UNIT: "unit",
+    ClaimKind.DATE_FORMAT: "date_format",
     ClaimKind.ADDITIVITY: "additivity",
     ClaimKind.POPULATION_FILTER: "population",
     ClaimKind.POPULATION_PARENT: "parent_population",
     ClaimKind.HISTORY: "temporal",
     ClaimKind.FRESHNESS: "freshness",
     ClaimKind.DEADLINE: "freshness",
+    ClaimKind.NOT_FUTURE: "not_future",
+    ClaimKind.RAW_LOG: "raw_log",
+    ClaimKind.LOAD_FRESHNESS: "load_freshness",
 }
 
 _CHECKED_UNITS = frozenset({"fraction", "percent"})
@@ -163,6 +177,69 @@ def verify_claims(manifest: Mapping[str, Any]) -> list[VerifyClaim]:
         label = manifest_node_label(unique_id, dict(node))
         out.extend(_model_claims(unique_id, label, node, materialized, nodes, sources))
     return out
+
+
+def raw_log_claims(manifest: Mapping[str, Any]) -> list[VerifyClaim]:
+    """The claims on each source table the manifest's own project declares as a
+    raw log (#2112), for a host to pass to ``DexEngine.verify_codes``.
+
+    Apart from :func:`verify_claims`, whose claims sit on models: here ``model``
+    is the source's label (``shop_raw.orders``) and ``unique_id`` its source id.
+    ``raw_log`` holds the declaration to its relations, and may scan the log for a
+    missing key. ``load_freshness``, where a limit is declared, reads the loads
+    relation alone, so a host may run it on its own and more often. A declaration
+    that cannot be read keeps its ``raw_log`` claim, which is then ``unchecked``
+    with the reason."""
+
+    from .raw_log import FIELD, declare
+
+    project = (manifest.get("metadata") or {}).get("project_name")
+    out: list[VerifyClaim] = []
+    for unique_id, node in sorted((manifest.get("sources") or {}).items()):
+        if not isinstance(node, Mapping):
+            continue
+        if project and node.get("package_name") not in (None, project):
+            continue
+        source_name, table = node.get("source_name"), node.get("name")
+        if not (isinstance(source_name, str) and isinstance(table, str)):
+            continue
+        log = declare(dict(node), source_name, table, source="manifest")
+        if log is None:
+            continue
+        stated: Mapping[str, Any]
+        if log.raw_log is None:
+            stated = {"unreadable": entry_meta(dict(node))["dex"][FIELD]}
+        else:
+            stated = log.raw_log.canonical()
+        parts = {
+            ClaimKind.RAW_LOG: {k: v for k, v in stated.items() if k != "freshness"}
+        }
+        if "freshness" in stated:
+            parts[ClaimKind.LOAD_FRESHNESS] = {
+                name: stated[name] for name in ("loads", "freshness")
+            }
+        for kind, content in parts.items():
+            out.append(
+                VerifyClaim(
+                    model=log.label,
+                    unique_id=unique_id,
+                    kind=kind,
+                    claim=claim_id(
+                        log.label,
+                        kind.value,
+                        [],
+                        # A digest, so a literal keeps its case: `OK` and `ok`
+                        # compare differently.
+                        {"check": CHECK, "declared": _exact_digest(content)},
+                    ),
+                )
+            )
+    return out
+
+
+def _exact_digest(content: Mapping[str, Any]) -> str:
+    text = json.dumps(content, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _model_claims(
@@ -255,12 +332,30 @@ def _model_claims(
         add(ClaimKind.HISTORY, [], {"history": dict(history)})
 
     for name, dex in _column_declarations(node):
+        from .ranges import read_bounds
+
+        bounds = read_bounds(dex.get("range"))
+        if bounds:
+            add(
+                ClaimKind.RANGE,
+                [name],
+                {"check": "dex_range", **bounds.arguments()},
+                column=name,
+            )
         unit = dex.get("unit")
         if isinstance(unit, str) and unit.strip().lower() in _CHECKED_UNITS:
             add(
                 ClaimKind.UNIT,
                 [name],
                 {"unit": unit.strip().lower()},
+                column=name,
+            )
+        date_format = read_format(dex.get("date_format"))
+        if date_format is not None:
+            add(
+                ClaimKind.DATE_FORMAT,
+                [name],
+                {"format": [date_format]},
                 column=name,
             )
         if dex.get("additivity") == "additive":
@@ -287,6 +382,17 @@ def _model_claims(
                     },
                     column=name,
                 )
+        not_future = read_not_future(dex.get("not_future"))
+        if not_future is not None:
+            add(
+                ClaimKind.NOT_FUTURE,
+                [name],
+                {
+                    "timezone": not_future.timezone,
+                    "tolerance_seconds": not_future.tolerance_seconds,
+                },
+                column=name,
+            )
     return claims
 
 

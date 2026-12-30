@@ -172,9 +172,11 @@ the project edits, migrations and dev builds described below.
    column that came back all NULL, a parent that vanished, or rows that
    multiplied is a defect to fix, not a data issue to report. Each record in
    `join_coverage`, `parent_population` and `temporal_contracts` is `satisfied`,
-   `contradicted` (a finding to fix), `not_applicable` (nothing to judge, such as
-   an empty input, which is not full coverage) or `unchecked` (its `reason_code`
-   says why, and it is not clean). The same holds for
+   `contradicted` (a finding to fix), `acknowledged` (a join finding a person
+   accepted in `.dex/config.yml`; adding one is never your decision),
+   `not_applicable` (nothing to judge, such as an empty input, which is not full
+   coverage) or `unchecked` (its `reason_code` says why, and it is not clean). The
+   same holds for
    `data.completion.obligations`: a `comparison` entry that is not `satisfied`
    (a rewrite applied uncompared, or compared without an `as_expected` or
    `equivalent` verdict) and an `incremental_replay` entry that is not
@@ -479,7 +481,8 @@ fetches the engine's dependencies from PyPI or your configured index.
    runs, `transform graph-check` compares the two edge for edge.
 3. **Author and plan.** Write the content into an edits file and run
    `transform plan "<intent>" --edits-file <path|->`
-   (`--scaffold <table>` drafts a staging model from the `.dex/` cache). The
+   (`--scaffold <table>` drafts a staging model from the `.dex/` cache, and for a
+   source declared a raw log the one its delete rule calls for). The
    payload shape and each `kind`'s rules are in
    `${CLAUDE_SKILL_DIR}/references/edit-kinds.md`. Add a `declarations` entry
    for every model you create or change, beside `edits` in the same payload (shape
@@ -811,7 +814,11 @@ a field, flag, or macro you need is not described here.
 - Build an orchestration plan with
   `transform build --target dev --verify --for-plan <plan-id>`. It runs through Dagster in `dev_build` mode, and
   `data.completion.orchestration` says what Dagster built. `orchestration_not_built`
-  or `orchestration_disagrees` under `unverified` is not done.
+  or `orchestration_disagrees` under `unverified` is not done. It builds only the
+  plan's models and reads their parents from dev: where a model fails because a
+  parent's relation does not exist, build dev first
+  (`transform build --target dev`) and build the plan again; the model's SQL is
+  not the defect.
 - `orchestration.vendor`, `orchestration.instance.url` and `transform
   orchestration eject` are the person's to choose. Offer them; never run them
   unasked.

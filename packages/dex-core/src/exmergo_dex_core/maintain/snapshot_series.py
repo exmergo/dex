@@ -139,7 +139,9 @@ def _measured(
     A warehouse block identical to the previous snapshot's was carried forward
     (``maintain snapshot --project-only``), so it keeps that snapshot's time. A
     block pinned from the exploration cache was measured when the cache was
-    (``cache_updated_at``). Otherwise the snapshot measured it when written.
+    (``cache_updated_at``), and one a partial snapshot carried forward when it was
+    pinned (``warehouse_pinned_at``). Otherwise the snapshot measured it when written.
+    A relation advanced on its own keeps its own time (#2049).
     """
 
     placed: list[SnapshotPoint] = []
@@ -147,6 +149,7 @@ def _measured(
     for point in points:
         snapshot = snapshots[point.commit]
         measured: datetime | None = None
+        measured_with_previous = False
         if (
             previous is not None
             and placed
@@ -154,14 +157,31 @@ def _measured(
             and snapshot.cache_updated_at == previous.cache_updated_at
         ):
             measured = placed[-1].placed_at()
+            measured_with_previous = True
         elif snapshot.warehouse_from == "cache" and snapshot.cache_updated_at:
-            try:
-                measured = datetime.fromisoformat(snapshot.cache_updated_at)
-            except ValueError:
-                measured = None
-        placed.append(point.model_copy(update={"measured_at": measured}))
+            measured = _time(snapshot.cache_updated_at)
+        elif snapshot.warehouse_pinned_at:
+            measured = _time(snapshot.warehouse_pinned_at)
+        # A block that did not move still holds each relation as it was measured,
+        # whichever snapshot wrote it down again.
+        carried = placed[-1].advanced if measured_with_previous else {}
+        advanced = carried | {
+            relation: at
+            for relation, text in snapshot.advanced.items()
+            if (at := _time(text)) is not None
+        }
+        placed.append(
+            point.model_copy(update={"measured_at": measured, "advanced": advanced})
+        )
         previous = snapshot
     return placed
+
+
+def _time(text: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
 
 
 def _git(

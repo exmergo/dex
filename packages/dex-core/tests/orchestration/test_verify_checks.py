@@ -98,6 +98,8 @@ def test_a_documented_column_never_built_fails_and_a_matching_contract_passes(
     held = checks[("metricflow_time_spine", "columns")]
     assert held.passed
     assert held.dex_verify["status"] == "passed"
+    assert held.dex_verify["version"] == 2
+    assert held.dex_verify["relation"].endswith(".metricflow_time_spine")
 
 
 def test_the_free_classes_run_in_the_materialization_and_the_paid_ones_do_not(

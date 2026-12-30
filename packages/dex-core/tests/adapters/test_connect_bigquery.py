@@ -5,6 +5,7 @@ client and the (simulated) server."""
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import re
 from pathlib import Path
 
@@ -1281,6 +1282,307 @@ def test_timeout_cancels_the_job(fake_bq_client):
     assert fake_bq_client.cancelled_jobs
 
 
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError("deadline"), KeyboardInterrupt(), ConnectionError("reset")],
+    ids=["timeout", "interrupt", "connection"],
+)
+def test_a_started_job_that_stops_being_waited_for_is_cancelled_and_booked(
+    fake_bq_client, error
+):
+    """Issue #2060: once a job exists, a timeout, an interrupt or a dropped
+    connection must cancel it and leave spend in the ledger. Falling out of
+    result() without booking let settle() release the whole reservation and the
+    day's total read as if the statement were free."""
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    sql = "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`"
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.result_error = error
+    with pytest.raises(type(error)):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    assert len(fake_bq_client.cancelled_jobs) == 1
+    adapter.cost_gate.settle()
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 7_000
+    assert (
+        settlements[0]["statement_sha256"]
+        == hashlib.sha256(sql.encode("utf-8")).hexdigest()[:16]
+    )
+    assert settlements[0]["job_id"] == fake_bq_client.cancelled_jobs[0]
+    assert sum(e["billed_bytes"] for e in entries) > 0
+
+
+def test_a_stopped_job_without_a_billed_figure_is_booked_at_its_estimate(
+    fake_bq_client,
+):
+    """BigQuery can report no bytes billed for a cancelled job even though it
+    may still incur costs, so an unknown bill is booked at the dry-run estimate
+    floored at BigQuery's per-table billing minimum rather than as zero."""
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    sql = "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`"
+    adapter.cost_gate.preflight_command(adapter.query_estimate(sql))
+    fake_bq_client.result_error = TimeoutError("deadline")
+    fake_bq_client.result_billed_bytes = 0
+    with pytest.raises(TimeoutError):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    adapter.cost_gate.settle()
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 10 * MB
+    assert settlements[0]["job_id"] == fake_bq_client.cancelled_jobs[0]
+    assert sum(e["billed_bytes"] for e in entries) > 0
+
+
+def test_a_stopped_multi_table_job_books_the_per_table_floor(fake_bq_client):
+    """The fallback floor is per referenced table: a two-table join that stops
+    being waited for books twice BigQuery's 10 MB minimum, not one floor."""
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    sql = (
+        "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers` c "
+        "JOIN `test-proj`.`shop`.`events` e ON c.id = e.id"
+    )
+    adapter.cost_gate.preflight_command(adapter.query_estimate(sql))
+    fake_bq_client.result_error = TimeoutError("deadline")
+    fake_bq_client.result_billed_bytes = 0
+    with pytest.raises(TimeoutError):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    adapter.cost_gate.settle()
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 2 * 10 * MB
+
+
+def test_a_stopped_job_books_its_dry_run_when_above_the_floor():
+    """When the dry-run estimate exceeds the billing floor, a stopped job with
+    no reported bytes books the estimate rather than the floor."""
+
+    from fakes.bigquery import FakeBigQueryClient, FakeTable
+
+    big = FakeTable(
+        project="test-proj",
+        dataset_id="shop",
+        table_id="huge",
+        schema=[bigquery.SchemaField("id", "INTEGER")],
+        num_rows=1,
+        num_bytes=20 * MB,
+    )
+    client = FakeBigQueryClient(project="test-proj", tables=[big])
+    entries: list[dict] = []
+    adapter = make_adapter(
+        client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    sql = "SELECT COUNT(*) FROM `test-proj`.`shop`.`huge`"
+    adapter.cost_gate.preflight_command(adapter.query_estimate(sql))
+    client.result_error = TimeoutError("deadline")
+    client.result_billed_bytes = 0
+    with pytest.raises(TimeoutError):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    adapter.cost_gate.settle()
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 20 * MB
+
+
+def test_a_cancelled_stopped_job_is_booked_before_cancel_can_be_interrupted(
+    fake_bq_client,
+):
+    """Booking runs before the cancel call, so an interrupt during that network
+    request cannot leave the stopped job unbooked and read as free."""
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_error = TimeoutError("deadline")
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.cancel_error = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        adapter.run_query(
+            "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`",
+            max_rows=10,
+            timeout_seconds=1,
+        )
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 7_000
+    assert fake_bq_client.cancelled_jobs
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError("deadline"), KeyboardInterrupt(), ConnectionError("reset")],
+    ids=["timeout", "interrupt", "connection"],
+)
+def test_a_stopped_job_is_cancelled_even_when_booking_fails(fake_bq_client, error):
+    """A ledger append that raises must not leave the stopped job running and
+    must not replace the failure that stopped it: the cancel request is still
+    attempted, the original error is raised with the ledger failure attached as
+    a note, and the reservation stands because its settlement never reached the
+    ledger."""
+
+    entries: list[dict] = []
+
+    def broken_ledger(entry: dict) -> None:
+        if entry["entry"] == "settlement":
+            raise OSError("ledger disk full")
+        entries.append(entry)
+
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=broken_ledger,
+    )
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.result_error = error
+    with pytest.raises(type(error)) as exc_info:
+        adapter.run_query(
+            "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`",
+            max_rows=10,
+            timeout_seconds=1,
+        )
+    assert any(
+        "ledger disk full" in note for note in getattr(exc_info.value, "__notes__", [])
+    )
+    assert len(fake_bq_client.cancelled_jobs) == 1
+    assert [e for e in entries if e["entry"] == "settlement"] == []
+    adapter.cost_gate.settle()
+    assert [e for e in entries if e["entry"] == "release"] == []
+    assert adapter.cost_gate.spend_summary()["reserved"] == 50 * MB
+
+
+def test_a_refused_job_keeps_the_refusal_when_booking_fails(fake_bq_client):
+    """A booking failure on the run-stage refusal path must not replace the
+    typed warehouse refusal with a ledger error, and its hold must stand."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.errors import WarehouseQueryError
+
+    entries: list[dict] = []
+
+    def broken_ledger(entry: dict) -> None:
+        if entry["entry"] == "settlement":
+            raise OSError("ledger disk full")
+        entries.append(entry)
+
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=broken_ledger,
+    )
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.result_error = api_exceptions.BadRequest(
+        "Query error: division by zero: 1 / 0 at [1:8]"
+    )
+    with pytest.raises(WarehouseQueryError) as exc_info:
+        adapter.run_query(
+            "SELECT 1 / id AS r FROM `test-proj`.`shop`.`customers`",
+            max_rows=10,
+            timeout_seconds=1,
+        )
+    assert "division by zero" in str(exc_info.value)
+    assert any(
+        "ledger disk full" in note for note in getattr(exc_info.value, "__notes__", [])
+    )
+    assert fake_bq_client.cancelled_jobs == []
+    assert [e for e in entries if e["entry"] == "settlement"] == []
+    adapter.cost_gate.settle()
+    assert [e for e in entries if e["entry"] == "release"] == []
+    assert adapter.cost_gate.spend_summary()["reserved"] == 50 * MB
+
+
+def test_a_job_bigquery_failed_at_run_records_what_it_billed(fake_bq_client):
+    """A job that existed when BigQuery refused the statement may have billed;
+    unlike a refusal before the insert, it cannot read as free."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.errors import WarehouseQueryError
+
+    entries: list[dict] = []
+    adapter = make_adapter(fake_bq_client, ceiling=1_000 * MB, record=entries.append)
+    sql = "SELECT 1 / id AS r FROM `test-proj`.`shop`.`customers`"
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.result_error = api_exceptions.BadRequest(
+        "Query error: division by zero: 1 / 0 at [1:8]"
+    )
+    with pytest.raises(WarehouseQueryError):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 7_000
+    assert (
+        settlements[0]["statement_sha256"]
+        == hashlib.sha256(sql.encode("utf-8")).hexdigest()[:16]
+    )
+    assert fake_bq_client.cancelled_jobs == []
+
+
+def test_a_query_refused_before_a_job_exists_records_nothing(fake_bq_client):
+    """The free dry run refuses the statement before any job is inserted, so
+    nothing ran, nothing is cancelled and no settlement is written."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.errors import WarehouseQueryError
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.dry_run_error = lambda _sql: api_exceptions.BadRequest(
+        "Unrecognized name: n at [1:12]"
+    )
+    with pytest.raises(WarehouseQueryError):
+        adapter.run_query(
+            "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`",
+            max_rows=10,
+            timeout_seconds=1,
+        )
+    adapter.cost_gate.settle()
+    assert [e for e in entries if e["entry"] == "settlement"] == []
+    assert sum(e["billed_bytes"] for e in entries) == 0
+    assert fake_bq_client.cancelled_jobs == []
+
+
 def test_run_query_truncates_and_shapes_columnar(fake_bq_client):
     fake_bq_client.row_resolver = lambda sql: [{"id": i} for i in range(5)]
     adapter = make_adapter(fake_bq_client)
@@ -2176,6 +2478,84 @@ def test_a_valid_scope_still_bounds_the_inventory(fake_bq_client):
         "test-proj.shop.events",
     ]
     assert fake_bq_client.query_calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("test-proj.shop.customers", "test-proj.shop.customers"),
+        ("shop.customers", "test-proj.shop.customers"),
+        ("events", "test-proj.shop.events"),
+        ("requests", None),
+        ("nope", None),
+    ],
+)
+def test_resolving_a_name_reads_the_table_listing_only(
+    fake_bq_client, monkeypatch, name, expected
+):
+    """A name resolves from ``tables.list``; ``tables.get`` runs for no table
+    (#2136). ``requests`` lives outside the configured dataset and is refused
+    like an unknown name."""
+
+    from exmergo_dex_core.errors import RequestError
+    from exmergo_dex_core.explore.commands import _resolve_identifiers
+
+    fetched: list[str] = []
+    get_table = fake_bq_client.get_table
+
+    def counting_get_table(ref):
+        fetched.append(str(ref))
+        return get_table(ref)
+
+    monkeypatch.setattr(fake_bq_client, "get_table", counting_get_table)
+    adapter = make_adapter(fake_bq_client, target=BigQueryTarget(datasets=["shop"]))
+    if expected is None:
+        with pytest.raises(
+            RequestError, match=f"no object named '{name}' in this connection"
+        ):
+            _resolve_identifiers(adapter, [name])
+    else:
+        assert _resolve_identifiers(adapter, [name]) == [expected]
+    assert fetched == []
+
+
+def test_an_ambiguous_bare_name_is_refused_with_both_identifiers(fake_bq_client):
+    from fakes.bigquery import FakeTable
+
+    from exmergo_dex_core.errors import RequestError
+    from exmergo_dex_core.explore.commands import _resolve_identifiers
+
+    twin = FakeTable(
+        project="test-proj",
+        dataset_id="logs",
+        table_id="customers",
+        schema=[bigquery.SchemaField("id", "INTEGER")],
+        num_rows=1,
+        num_bytes=1,
+    )
+    fake_bq_client.tables[twin.identifier] = twin
+    adapter = make_adapter(fake_bq_client)
+    with pytest.raises(
+        RequestError,
+        match=re.escape(
+            "'customers' is ambiguous: test-proj.logs.customers, "
+            "test-proj.shop.customers; qualify it"
+        ),
+    ):
+        _resolve_identifiers(adapter, ["customers"])
+
+
+def test_an_adapter_without_a_names_listing_resolves_from_list_objects(fake_bq_client):
+    """``list_identifiers`` is optional: an adapter a host supplies may lack it."""
+
+    from exmergo_dex_core.explore.commands import _resolve_identifiers
+
+    class HostAdapter:
+        def __init__(self, inner: BigQueryAdapter) -> None:
+            self.list_objects = inner.list_objects
+
+    adapter = HostAdapter(make_adapter(fake_bq_client))
+    assert _resolve_identifiers(adapter, ["requests"]) == ["test-proj.logs.requests"]
 
 
 # --- the dev-target preflight (free) --------------------------------------------------

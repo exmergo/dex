@@ -365,3 +365,41 @@ def test_an_unqualified_relation_resolves_too():
     definitions = ProjectDefinitions(model_relations={"orders_model": "orders_table"})
     ids = ni.NodeIds.from_definitions(definitions)
     assert ids.resolve("orders_table").label == "orders_model"
+
+
+# --- semantic models and metrics (#1711) -----------------------------------------
+
+
+def test_a_semantic_node_id_round_trips_through_its_unique_id():
+    from exmergo_dex_core.node_ids import (
+        parse_semantic_id,
+        semantic_id,
+        semantic_id_from_unique_id,
+        semantic_unique_id,
+    )
+
+    assert semantic_id("metric", "revenue") == "metric:revenue"
+    assert semantic_id("semantic_model", "orders") == "semantic_model:orders"
+    assert parse_semantic_id("metric:revenue") == ("metric", "revenue")
+    assert semantic_id_from_unique_id("metric.shop.revenue") == "metric:revenue"
+    assert (
+        semantic_id_from_unique_id("semantic_model.shop.orders")
+        == "semantic_model:orders"
+    )
+    assert semantic_unique_id("shop", "metric:revenue") == "metric.shop.revenue"
+
+
+def test_no_model_label_or_source_reads_as_a_semantic_id():
+    import pytest
+
+    from exmergo_dex_core.node_ids import (
+        parse_semantic_id,
+        semantic_id,
+        semantic_id_from_unique_id,
+    )
+
+    for text in ("orders", "dim_customers.v2", "raw.orders", "metric:", "model:x"):
+        assert parse_semantic_id(text) is None
+    assert semantic_id_from_unique_id("model.shop.orders") is None
+    with pytest.raises(ValueError, match="model"):
+        semantic_id("model", "orders")

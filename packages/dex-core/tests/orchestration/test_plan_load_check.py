@@ -474,3 +474,22 @@ def test_the_same_project_with_no_package_installed_is_refused_naming_it(
     message = str(raised.value)
     assert "dbt expects 1 declared package(s) and finds 0 installed" in message
     assert "dex transform deps" in message
+
+
+def test_the_load_finds_the_dbt_beside_this_interpreter_first(tmp_path, monkeypatch):
+    """#1973: a uv tool install links only `dex` onto PATH, and dagster-dbt finds
+    dbt on PATH, so the load puts this interpreter's scripts folder first."""
+
+    import sys
+
+    monkeypatch.setenv("PATH", os.pathsep.join(["/elsewhere/bin", "/usr/bin"]))
+    env = olc._environment(tmp_path, tmp_path / "home")
+    assert env["PATH"].split(os.pathsep) == [
+        str(Path(sys.executable).parent),
+        "/elsewhere/bin",
+        "/usr/bin",
+    ]
+
+    monkeypatch.delenv("PATH")
+    env = olc._environment(tmp_path, tmp_path / "home")
+    assert env["PATH"] == str(Path(sys.executable).parent)

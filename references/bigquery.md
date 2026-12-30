@@ -66,6 +66,21 @@ drifting estimate cannot overrun the budget. Where the billed bytes land
 afterwards, and when a ledger that cannot be read refuses a command, are in
 [`cost-controls.md`](cost-controls.md).
 
+Once a query job exists, a timeout, an interrupt or a lost connection requests
+cancellation (best effort) and still books its spend: the bytes BigQuery
+reports billed when it has them, otherwise the dry-run estimate floored at
+BigQuery's 10 MB-per-table billing minimum, with the job id on the row so the
+bill and the job's terminal state can be looked up later. That fallback is a
+provisional figure, not an upper bound: a dry run can report lower-bound or
+unknown accuracy and BigQuery rounds billed bytes up, so it can differ from the
+eventual bill in either direction. It still keeps a stopped job from being
+booked as zero, and a cancelled job can still incur costs, so it is never
+recorded as free. A ledger append that fails does not replace the timeout,
+interrupt, dropped connection or typed refusal with a storage error: the
+booking failure is attached as a note, and the reservation stays standing
+rather than being released, so the day still holds the estimated spend. A
+statement BigQuery refuses before it inserts a job books nothing.
+
 BigQuery bills a 10 MB minimum per query; a remaining budget below that is
 refused with the math rather than letting the job fail server-side. Query-cache
 hits bill zero and are recorded as such.
@@ -279,6 +294,23 @@ dbt-bigquery creates them on first build. Init's content preflight lists each
 target dataset through the free `tables.list` metadata API (never
 `INFORMATION_SCHEMA`, which bills a minimum per query) and warns when one
 already holds tables or views.
+
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads a `STRING` or a `JSON` column in one
+statement and bills the bytes of that column alone. A map found by its number of keys
+takes one more such read per nested level
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
+
+- Text is parsed with `SAFE.PARSE_JSON` and `wide_number_mode => 'round'`, so a number
+  wider than the native type does not make its document count as `invalid`.
+- `bigquery.max_full_profile_bytes` applies as it does to a profile: a larger table is
+  read from a block sample, and `data.scan` says so with its percentage. A path rare
+  enough to miss the sample is not listed.
+- A table that requires a partition filter is refused
+  (`reason_code: partition_filter_required`). A view that filters the partitions works.
+- DuckDB's parser is laxer than BigQuery's: it takes `NaN` and a trailing comma, so the
+  same text can count as valid there and `invalid` here.
 
 ## JSON quirks
 

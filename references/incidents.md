@@ -206,9 +206,13 @@ schedule and never shrink it. The clocks changing are read as Dagster reads
 them: a local time the zone skips (a clock moved forward) fires at the first
 instant after the gap, and one it repeats fires once, at its second
 occurrence, except on a cron firing every hour, which fires on both passes. The
-two day fields combine as cron's: where either is written from `*` (`*/2`
-included), a day fires where both match, otherwise where either does. A gap
-is counted tick by tick, never capped.
+two day fields combine as Dagster's iterator combines them (#1941). A day field
+restricts nothing when one of its items is a bare `*`, or when it names every
+day it can (`*/1`, `1-31`, `0-6`) and the other day field holds a `*`;
+otherwise it restricts the days, `*/2` included. Where both restrict, a day
+fires where either matches, so `0 0 */2 * 1` fires on odd days and on Mondays;
+otherwise where both do, so `0 0 */2 * 0-6` fires on odd days only. A gap is
+counted tick by tick, never capped.
 
 ### Order and commits
 
@@ -556,7 +560,12 @@ and takes each open incident to a cause, or to none.
   after the first failure is `snapshots.after`. A snapshot is placed by when
   its warehouse state was measured: `cache_updated_at` where it was pinned
   from the exploration cache, the earlier snapshot's time where a
-  `--project-only` snapshot carried the block forward. On a project's first day there is
+  `--project-only` snapshot carried the block forward. A relation advanced on its own
+  (`--finding`, `--relation`) is placed by its own time, so the check on one relation
+  can be held to another snapshot than the rest: a loader candidate's
+  `measured_against` names the one it used. The commit a version is
+  listed under is the one that stored the file, not the one the baseline was taken
+  at, which the snapshot records as its `revision`. On a project's first day there is
   no series (`series: none`), and the whole break is a window no recorded state
   of the warehouse covers (`unseen`, `no_snapshot_series`): a check then
   confirms a cause as present now, not when inside the break it entered. With a
@@ -760,8 +769,8 @@ and takes each open incident to a cause, or to none.
     (a `downstream` one builds only where a model below it runs on a cron,
     which diagnosis does not confirm, and a consumer triggered `none` builds
     when someone runs it, so neither gets an edit). The entry observes it with a `scan` probe on the
-    capture column, so a run on a cron waits for the source to update after
-    its tick, and the plan prices the probe under
+    capture column, so a run on a cron waits for the source to change since
+    the consumer's last build, and the plan prices the probe under
     `data.orchestration.probe_cost`. A source already observed, or any source
     while `orchestration.observation.enabled` is false (the component then
     observes nothing), gets `schedule_after_arrival`, which names the
@@ -817,11 +826,11 @@ and takes each open incident to a cause, or to none.
   or grouping on a dimension is not traced, nor is a semantic model written
   inline under a model's `models:` entry, which the fingerprint does not read.
   Repo-only: no warehouse query.
-- **Priced.** The incident read prices its own statements first; the checks
-  are then priced together as one handshake before any probe runs, within
-  what the per-command ceiling has left after the read. Checks that do not
-  fit are offered (`scan_offered`, `price.checks.offered`), not asked for
-  again, and `data.spend` sums both phases.
+- **Priced.** The first confirmation quotes the incident read. Once Dex knows
+  which incidents are open, it prices their checks against the remaining command
+  budget. `cost.estimate` adds the estimates for the read and the checks that
+  ran. Checks that exceed the budget are offered (`scan_offered`,
+  `price.checks.offered`). `data.spend` sums what both phases billed.
 
 ## No value crosses into an incident
 

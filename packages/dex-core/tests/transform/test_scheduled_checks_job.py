@@ -180,6 +180,35 @@ def test_runs_per_day_and_the_next_ticks():
     assert cc.runs_per_day("0 */6 * * *", "UTC", now) == 4
 
 
+@pytest.mark.parametrize(
+    "cron",
+    ["0 0 31 2 *", "0 0 31 2 MON", "0 0 30 2 1-5", "0 0 31 2 */1", "0 0 31 FEB MON"],
+)
+def test_a_february_30th_or_31st_alone_is_refused_as_dagster_refuses_it(cron):
+    # Dagster refuses these when the code location loads, whatever the day of
+    # the week says, so the refusal names that and not a tick that never comes.
+    refusal = cc.impossible_day(cron)
+    assert refusal is not None
+    assert "Dagster refuses a schedule on it" in refusal
+
+
+@pytest.mark.parametrize("cron", ["0 0 31 4 *", "0 0 31 4,6 *", "0 0 30-31 2 *"])
+def test_a_day_that_never_comes_is_refused_without_claiming_dagster_refuses_it(cron):
+    # Dagster accepts these and builds a schedule that never ticks; Dex refuses
+    # them for never firing, and the refusal must not say Dagster refuses them.
+    refusal = cc.impossible_day(cron)
+    assert refusal is not None
+    assert refusal.endswith("so it never fires")
+    assert "Dagster" not in refusal
+
+
+@pytest.mark.parametrize(
+    "cron", ["0 0 31 1-2 *", "0 0 29 2 *", "0 0 31 4 MON", "0 0 * 2 *"]
+)
+def test_a_cron_naming_a_day_that_exists_is_not_refused(cron):
+    assert cc.impossible_day(cron) is None
+
+
 # --- the reader ----------------------------------------------------------------
 
 
@@ -220,6 +249,10 @@ def _file(jobs: str) -> str:
         (
             'jobs:\n  - {name: n, cron: "0 3 31 2 *", tz: UTC, select: x}\n',
             "names no day that exists",
+        ),
+        (
+            'jobs:\n  - {name: n, cron: "0 3 31 2 MON", tz: UTC, select: x}\n',
+            "Dagster refuses a schedule on it",
         ),
     ],
 )
@@ -830,6 +863,34 @@ def test_a_job_zone_not_written_as_listed_is_refused_wherever_zoneinfo_finds_it(
     assert read.tz == "Europe/Rome"
 
 
+@pytest.mark.parametrize("tz", ["europe/rome", "utc", "america/new_york"])
+def test_a_model_zone_not_written_as_listed_is_refused_like_a_jobs(tz, monkeypatch):
+    # A model entry is held to the listed spelling a job is, wherever
+    # zoneinfo finds the name: the platform's own lookup set aside, as in
+    # the job test above, the rule alone refuses it and names the entry.
+    from exmergo_dex_core import orchestration_schedule
+
+    monkeypatch.setattr(orchestration_schedule, "valid_timezone", lambda value: value)
+    entry = (
+        "version: 1\nentries:\n  - model: orders\n    trigger: on_cron\n"
+        f'    cron: "0 3 * * *"\n    tz: {tz}\n'
+    )
+    with pytest.raises(ScheduleFileError) as raised:
+        load_schedule(entry)
+    assert "model orders" in str(raised.value)
+    assert "as the IANA database lists it" in str(raised.value)
+
+
+@pytest.mark.parametrize("tz", ["Europe/Rome", "UTC", "America/New_York"])
+def test_a_model_zone_written_as_listed_reads(tz):
+    entry = (
+        "version: 1\nentries:\n  - model: orders\n    trigger: on_cron\n"
+        f'    cron: "0 3 * * *"\n    tz: {tz}\n'
+    )
+    (read,) = load_schedule(entry).entries
+    assert read.tz == tz
+
+
 MARKER_ONLY_YML = """\
 version: 2
 models:
@@ -1082,6 +1143,55 @@ def test_a_shared_test_every_version_overrides_is_not_listed():
     # The pair: overridden by one version, it is the other's alone.
     one = VERSIONED_YML.replace("      - v: 2\n", "      - v: 2\n" + UNTAGGED)
     assert [t for t in _rows(one) if t[1] == "not_null"] == [("m.v1", "not_null")]
+
+
+@pytest.mark.parametrize(
+    ("shared_tagged", "expected"),
+    [
+        (False, [("m.v1", "not_null")]),
+        (True, [("m.v1", "unique")]),
+    ],
+)
+def test_a_versioned_column_keeps_each_columns_tags_with_its_tests(
+    shared_tagged, expected
+):
+    shared_tags = "        tags: [dex_scheduled]\n" if shared_tagged else ""
+    own_tags = "" if shared_tagged else "            tags: [dex_scheduled]\n"
+    yml = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: m\n"
+        "    columns:\n"
+        "      - name: id\n"
+        f"{shared_tags}"
+        "        data_tests: [unique]\n"
+        "    versions:\n"
+        "      - v: 1\n"
+        "        columns:\n"
+        "          - name: id\n"
+        f"{own_tags}"
+        "            data_tests: [not_null]\n"
+    )
+    assert _rows(yml) == expected
+
+
+def test_held_out_tests_skips_non_list_shared_column_tests():
+    yml = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: m\n"
+        "    columns:\n"
+        "      - name: id\n"
+        "        tags: [dex_scheduled]\n"
+        "        tests: unique\n"
+        "    versions:\n"
+        "      - v: 1\n"
+        "        columns:\n"
+        "          - name: id\n"
+        "            tags: [dex_scheduled]\n"
+        "            tests: [not_null]\n"
+    )
+    assert _rows(yml) == [("m.v1", "not_null")]
 
 
 def test_an_unversioned_models_rows_read_as_before():

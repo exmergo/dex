@@ -120,12 +120,16 @@ def test_the_flag_over_a_narrower_range_fails_before_dbt(
 def test_the_flag_over_the_whole_range_full_refreshes_every_partition(
     never_built, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from dagster._core.test_utils import freeze_time
+    from dagster._time import get_current_datetime
+
     fixture, definitions = never_built
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
     started = record_invocations(monkeypatch)
     before = run_results(fixture.root)
 
-    result = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
+    with freeze_time(get_current_datetime()):
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
+        result = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
 
     assert result.success, failure(result)
     assert len(relation_reads(started)) == 1
@@ -136,7 +140,7 @@ def test_the_flag_over_the_whole_range_full_refreshes_every_partition(
     assert ran and all(a.get("full_refresh") is True for a in ran)
     # Dagster recorded every partition, and the relation holds every row.
     assert len(materialized(result, INCREMENTAL_MODEL)) == partition_count(
-        definitions, INCREMENTAL_MODEL
+        definitions, INCREMENTAL_MODEL, first, last
     )
     assert relation_exists(fixture, SCHEMA, INCREMENTAL_MODEL)
     assert row_count(fixture, f"{SCHEMA}.{INCREMENTAL_MODEL}") == row_count(

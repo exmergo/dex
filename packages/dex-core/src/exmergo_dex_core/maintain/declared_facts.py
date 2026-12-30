@@ -10,6 +10,9 @@ relation dbt built, with one aggregate statement per relation:
   ``unit_out_of_range``. The first is arithmetic; the second is a diagnostic,
   since a column of genuinely small percentages lands there too, and the
   finding says so rather than calling it proof.
+- **Date format** (#2052). A non-NULL value of a text column that is not a date
+  in its declared ``date_format``, an impossible date included, is
+  ``date_format_mismatch``, stated as a count and never as the text.
 - **Additivity.** A column declared ``additive`` that the cumulative detector
   (:mod:`~..explore.cumulative`) reads as a running total is
   ``additivity_contradicted``: summing it multiplies the true value, which is
@@ -46,31 +49,43 @@ so a class that did not run is never an empty, clean-looking list.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from ..cache import match_identifier
+from ..date_formats import accepts as holds_text
+from ..date_formats import mismatch, read_format
 from ..dbt_project import manifest_node_label, strip_relation_quoting
 from ..guards.pii_meta import entry_meta
+from ..ranges import Bounds, read_bounds
 from . import freshness as freshness_mod
+from . import not_future as not_future_mod
 from . import temporal_contracts as temporal_mod
 from .drift import DriftFinding
+from .drift_codes import DriftCode
 
 #: The declared-fact finding classes this module owns, as `suppressed` names them.
 CLASSES = (
+    "range",
     "unit",
+    "date_format",
     "additivity",
     "population",
     "parent_population",
     "temporal",
     "freshness",
+    "not_future",
 )
 
 #: The units this module can check. Anything else (``currency:EUR``, ``count``,
 #: a plain unit) has no range to check against.
 _CHECKED_UNITS = frozenset({"fraction", "percent"})
+
+#: The classes the one aggregate statement measures, so an empty relation or a
+#: refused statement leaves each of them unmeasured.
+_AGGREGATE_CLASSES = ("range", "unit", "date_format", "population")
 
 #: How many of a filter's values a finding names before counting the rest.
 _VALUES_SHOWN = 5
@@ -128,7 +143,11 @@ class DeclaredModel:
     model: str
     unique_id: str
     relation: str
+    ranges: tuple[tuple[str, Bounds | None], ...] = ()
     units: tuple[tuple[str, str], ...] = ()
+    #: (column, format) per declared ``date_format`` (#2052), the format ``None``
+    #: where the YAML states one dex cannot read.
+    date_formats: tuple[tuple[str, str | None], ...] = ()
     additive: tuple[str, ...] = ()
     filters: tuple[PopulationRule, ...] = ()
     grain: tuple[str, ...] = ()
@@ -141,17 +160,22 @@ class DeclaredModel:
     history: temporal_mod.HistoryRule | None = None
     #: Each declared ``freshness`` on a time column (#1460).
     freshness: tuple[freshness_mod.FreshnessRule, ...] = ()
+    #: Each declared ``not_future`` on a time column (#2053).
+    not_future: tuple[not_future_mod.NotFutureRule, ...] = ()
 
     def declares(self, finding_class: str) -> bool:
         return bool(
             {
+                "range": self.ranges,
                 "unit": self.units,
+                "date_format": self.date_formats,
                 "additivity": self.additive,
                 "population": self.filters,
                 "parent_population": self.parent is not None
                 and not self.parent.drafted,
                 "temporal": self.history,
                 "freshness": self.freshness,
+                "not_future": self.not_future,
             }[finding_class]
         )
 
@@ -239,7 +263,17 @@ def plan(
         declared = _read(node)
         if declared is None:
             continue
-        units, additive, filters, grain, roles, types, stated_parent = declared
+        (
+            ranges,
+            units,
+            formats,
+            additive,
+            filters,
+            grain,
+            roles,
+            types,
+            stated_parent,
+        ) = declared
         parent = (
             ParentRule(
                 model=stated_parent[0],
@@ -260,8 +294,18 @@ def plan(
             uid,
         )
         freshness = _freshness_rules(node)
+        not_future = _not_future_rules(node)
         if not (
-            units or additive or filters or grain or parent or history or freshness
+            ranges
+            or units
+            or formats
+            or additive
+            or filters
+            or grain
+            or parent
+            or history
+            or freshness
+            or not_future
         ):
             continue
         models.append(
@@ -269,7 +313,9 @@ def plan(
                 model=name,
                 unique_id=uid,
                 relation=strip_relation_quoting(relation),
+                ranges=ranges,
                 units=units,
+                date_formats=formats,
                 additive=additive,
                 filters=filters,
                 grain=grain,
@@ -279,6 +325,7 @@ def plan(
                 parent=parent,
                 history=history,
                 freshness=freshness,
+                not_future=not_future,
             )
         )
     return sorted(models, key=lambda m: m.model), []
@@ -287,7 +334,9 @@ def plan(
 def _read(node: dict[str, Any]):
     model_dex = entry_meta(node).get("dex")
     model_dex = model_dex if isinstance(model_dex, dict) else {}
+    ranges = []
     units: list[tuple[str, str]] = []
+    formats: list[tuple[str, str | None]] = []
     additive: list[str] = []
     roles: list[tuple[str, str]] = []
     types: list[tuple[str, str]] = []
@@ -303,9 +352,13 @@ def _read(node: dict[str, Any]):
         dex = entry_meta(column).get("dex")
         if not isinstance(dex, dict):
             continue
+        if "range" in dex:
+            ranges.append((name, read_bounds(dex["range"])))
         unit = dex.get("unit")
         if isinstance(unit, str) and unit.strip().lower() in _CHECKED_UNITS:
             units.append((name, unit.strip().lower()))
+        if dex.get("date_format") is not None:
+            formats.append((name, read_format(dex["date_format"])))
         if dex.get("additivity") == "additive":
             additive.append(name)
         if isinstance(dex.get("role"), str):
@@ -340,7 +393,9 @@ def _read(node: dict[str, Any]):
         else ()
     )
     return (
+        tuple(ranges),
         tuple(units),
+        tuple(formats),
         tuple(additive),
         tuple(filters),
         grain_columns,
@@ -354,18 +409,34 @@ def _freshness_rules(node: dict[str, Any]) -> tuple[freshness_mod.FreshnessRule,
     """Each check each column's declared ``freshness`` states (#1460, #1486),
     in column order."""
 
-    out: list[freshness_mod.FreshnessRule] = []
+    # A lag, a deadline (#1486), or both: one rule per check.
+    return tuple(
+        rule
+        for name, dex in _column_dex(node)
+        for rule in freshness_mod.read_rules(name, dex.get("freshness"))
+    )
+
+
+def _not_future_rules(
+    node: dict[str, Any],
+) -> tuple[not_future_mod.NotFutureRule, ...]:
+    """Each column's declared ``not_future`` (#2053), in column order."""
+
+    rules = (not_future_mod.read_rule(name, dex) for name, dex in _column_dex(node))
+    return tuple(rule for rule in rules if rule is not None)
+
+
+def _column_dex(node: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Each column of ``node`` with a ``config.meta.dex``, in column order."""
+
     columns = node.get("columns")
     for key, column in columns.items() if isinstance(columns, dict) else []:
         if not isinstance(column, dict):
             continue
         name = column.get("name") if isinstance(column.get("name"), str) else key
         dex = entry_meta(column).get("dex")
-        if not isinstance(name, str) or not name or not isinstance(dex, dict):
-            continue
-        # A lag, a deadline (#1486), or both: one rule per check.
-        out.extend(freshness_mod.read_rules(name, dex.get("freshness")))
-    return tuple(out)
+        if isinstance(name, str) and name and isinstance(dex, dict):
+            yield name, dex
 
 
 def _values(raw: Any) -> tuple[Any, ...] | None:
@@ -385,7 +456,9 @@ class _Probe:
     model: DeclaredModel
     identifier: str
     aggregate_sql: str | None = None
+    ranges: list[tuple[int, str]] = field(default_factory=list)
     units: list[tuple[int, str, str, str | None]] = field(default_factory=list)
+    date_formats: list[tuple[int, str, str]] = field(default_factory=list)
     filters: list[tuple[int, PopulationRule, str]] = field(default_factory=list)
     grain: list[str] | None = None
     cumulative: Any = None
@@ -405,6 +478,8 @@ class _Probe:
     temporal: temporal_mod.Written | None = None
     #: The freshness statement (#1460) and the rules it measures.
     freshness: freshness_mod.Written | None = None
+    #: The not-in-the-future statement (#2053) and the rules it measures.
+    not_future: not_future_mod.Written | None = None
 
     def statements(self) -> list[str]:
         return [
@@ -415,6 +490,7 @@ class _Probe:
                 self.parent_sql,
                 self.temporal.sql if self.temporal else None,
                 self.freshness.sql if self.freshness else None,
+                self.not_future.sql if self.not_future else None,
             )
             if s
         ]
@@ -447,6 +523,12 @@ class Prepared:
     #: no statement could be written for, by (model, column, check), with why.
     freshness_models: list[DeclaredModel] = field(default_factory=list)
     freshness_unwritten: dict[tuple[str, str, str], tuple[str, str]] = field(
+        default_factory=dict
+    )
+    #: Every model in scope that declares a ``not_future`` (#2053), and each
+    #: column no statement could be written for, with why.
+    not_future_models: list[DeclaredModel] = field(default_factory=list)
+    not_future_unwritten: dict[tuple[str, str], tuple[str, str]] = field(
         default_factory=dict
     )
     #: Each parent check no statement could be written for, with code and why.
@@ -504,6 +586,7 @@ def prepare(
     prepared.parent_models = [m for m in models if m.parent is not None]
     prepared.temporal_models = [m for m in models if m.history is not None]
     prepared.freshness_models = [m for m in models if m.freshness]
+    prepared.not_future_models = [m for m in models if m.not_future]
 
     for model in models:
         grain_here = check_grain and (tested_grain or grain_untested(model))
@@ -571,6 +654,14 @@ def prepare(
         if model.freshness:
             freshness_mod.write_probe(
                 probe, live, adapter.dialect, prepared, pii_overrides
+            )
+        if model.not_future:
+            not_future_mod.write_probe(
+                probe,
+                live,
+                adapter.dialect,
+                prepared,
+                pricing=live_identifiers is None,
             )
         if probe.statements():
             prepared.probes.append(probe)
@@ -643,6 +734,27 @@ def _probe(
     parts = ["COUNT(*) AS dex_rows"]
     missing: dict[str, list[str]] = {}
 
+    for index, (column, bounds) in enumerate(model.ranges):
+        if bounds is None:
+            reason = f"{model.model}.{column}: invalid declared range, not checked"
+            prepared.notes.append(reason)
+            prepared.dropped["range"].append(reason)
+            continue
+        resolved = resolve(column)
+        if not resolved or not resolved[1] or not bounds.accepts(resolved[1]):
+            reason = (
+                f"the declared range of {model.model}.{column} was not checked: "
+                "missing column or incompatible or unknown type"
+            )
+            prepared.notes.append(reason)
+            prepared.dropped["range"].append(reason)
+            continue
+        q = _quote(resolved[0])
+        parts.append(
+            f"COUNT({q}) AS dex_range_n_{index}, "
+            f"COUNT(CASE WHEN {bounds.predicate(q)} THEN 1 END) AS dex_bad_{index}"
+        )
+        probe.ranges.append((index, column))
     for index, (column, unit) in enumerate(model.units):
         resolved = resolve(column)
         if resolved is None:
@@ -667,6 +779,32 @@ def _probe(
                 f"COUNT(CASE WHEN {q} < 0 OR {q} > 1 THEN 1 END) AS dex_out_{index}"
             )
         probe.units.append((index, column, unit, data_type))
+
+    for index, (column, stated) in enumerate(model.date_formats):
+        if stated is None:
+            prepared.notes.append(
+                f"the declared date_format of {model.model}.{column} was not checked: "
+                "it is not a format dex supports"
+            )
+            continue
+        resolved = resolve(column)
+        if resolved is None:
+            missing.setdefault("date_format", []).append(column)
+            continue
+        spelled, data_type = resolved
+        if data_type is not None and not holds_text(data_type):
+            prepared.notes.append(
+                f"the declared date_format of {model.model}.{column} was not checked: "
+                f"the column is {data_type}, not text"
+            )
+            continue
+        q = _quote(spelled)
+        # The rows dex_date_format fails with, by the same comparison.
+        parts.append(
+            f"COUNT({q}) AS dex_fmt_n_{index}, "
+            f"COUNT(CASE WHEN {mismatch(q, stated)} THEN 1 END) AS dex_fmt_{index}"
+        )
+        probe.date_formats.append((index, column, stated))
 
     for index, rule in enumerate(model.filters):
         resolved = resolve(rule.column)
@@ -728,7 +866,13 @@ def _probe(
             )
         )
 
-    if probe.units or probe.filters or probe.grain:
+    if (
+        probe.ranges
+        or probe.units
+        or probe.date_formats
+        or probe.filters
+        or probe.grain
+    ):
         sql = f"SELECT {', '.join(parts)} FROM {_quote_relation(identifier)}"  # noqa: S608
         probe.aggregate_sql = assert_select_only(
             _transpile(sql, dialect), dialect=dialect
@@ -753,10 +897,14 @@ def _probe(
                 dialect=dialect,
             )
 
-    for finding_class in ("unit", "population"):
-        if model.declares(finding_class) and not (
-            probe.units if finding_class == "unit" else probe.filters
-        ):
+    probed = {
+        "range": probe.ranges,
+        "unit": probe.units,
+        "date_format": probe.date_formats,
+        "population": probe.filters,
+    }
+    for finding_class in _AGGREGATE_CLASSES:
+        if model.declares(finding_class) and not probed[finding_class]:
             prepared.dropped[finding_class].append(
                 f"{model.model}: no declared column could be measured"
             )
@@ -1159,6 +1307,8 @@ class DeclaredFactsResult:
     temporal_contracts: list[dict] = field(default_factory=list)
     #: One record per declared freshness, measured or not (#1460).
     freshness: list[dict] = field(default_factory=list)
+    #: One record per declared ``not_future``, measured or not (#2053).
+    not_future: list[dict] = field(default_factory=list)
     #: One record per drafted parent, measured or not (#1228): the population
     #: a model with no declared parent holds against the entity dex drafted.
     population_delta: list[dict] = field(default_factory=list)
@@ -1177,7 +1327,9 @@ class DeclaredFactsResult:
 
 def nothing_declared(finding_class: str, where: str) -> str:
     return {
+        "range": f"no model {where} declares a range",
         "unit": f"no model {where} declares a column's unit as fraction or percent",
+        "date_format": f"no model {where} declares a column's date_format",
         "additivity": f"no model {where} declares a column additive",
         "population": (
             f"no model {where} declares population filters with includes or excludes"
@@ -1185,6 +1337,7 @@ def nothing_declared(finding_class: str, where: str) -> str:
         "parent_population": f"no model {where} declares a population.parent",
         "temporal": f"no model {where} declares a history temporal contract",
         "freshness": f"no model {where} declares a freshness on a time column",
+        "not_future": f"no model {where} declares a not_future on a time column",
     }[finding_class]
 
 
@@ -1245,6 +1398,7 @@ def findings(
             _unchecked_parents(prepared, result, "scan_offered", reason)
             temporal_mod.record_unmeasured(prepared, result, "scan_offered", reason)
             freshness_mod.record_unmeasured(prepared, result, "scan_offered", reason)
+            not_future_mod.record_unmeasured(prepared, result, "scan_offered", reason)
             return result
 
     checked: dict[str, int] = dict.fromkeys(CLASSES, 0)
@@ -1268,7 +1422,7 @@ def findings(
                     result.grain_coverage.append(
                         _grain_record(model, probe.grain, "unchecked", "refused")
                     )
-                for finding_class in ("unit", "population"):
+                for finding_class in _AGGREGATE_CLASSES:
                     if probe.model.declares(finding_class):
                         prepared.dropped[finding_class].append(reason)
             else:
@@ -1292,6 +1446,10 @@ def findings(
                 prepared,
                 timeout_seconds,
                 pii_overrides,
+            )
+        if probe.not_future is not None:
+            not_future_mod.run_probe(
+                adapter, probe, result, checked, prepared, timeout_seconds
             )
         if probe.cumulative is not None:
             try:
@@ -1318,6 +1476,7 @@ def findings(
     _unchecked_parents(prepared, result, "not_measured", None)
     temporal_mod.record_unmeasured(prepared, result, "not_measured", None)
     freshness_mod.record_unmeasured(prepared, result, "not_measured", None)
+    not_future_mod.record_unmeasured(prepared, result, "not_measured", None)
     for finding_class in CLASSES:
         if finding_class in result.suppressed:
             continue
@@ -1541,9 +1700,9 @@ def _judge_parent(
             else ""
         )
         result.findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="declaration",
-                code="parent_population_missing",
+                code=DriftCode.PARENT_POPULATION_MISSING,
                 identifier=model,
                 severity="medium" if unapplied else "high",
                 detail=(
@@ -1559,9 +1718,9 @@ def _judge_parent(
     if unexpected > 0:
         contradicted = True
         result.findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="declaration",
-                code="parent_population_unexpected",
+                code=DriftCode.PARENT_POPULATION_UNEXPECTED,
                 identifier=model,
                 severity="high",
                 detail=(
@@ -1683,9 +1842,9 @@ def _judge_delta(
         **counts,
     }
     result.findings.append(
-        DriftFinding(
+        DriftFinding.builtin(
             axis="declaration",
-            code="population_delta",
+            code=DriftCode.POPULATION_DELTA,
             identifier=model,
             severity=severity,
             detail=(
@@ -1782,11 +1941,42 @@ def _judge_aggregate(
             f"the declared facts on {model} were not checked: the built relation "
             "has no rows, so there is nothing for a declaration to be wrong about yet"
         )
-        for finding_class in ("unit", "population"):
+        for finding_class in _AGGREGATE_CLASSES:
             if probe.model.declares(finding_class):
                 prepared.dropped[finding_class].append(reason)
         return
 
+    range_checked = False
+    for index, column in probe.ranges:
+        n = int(row.get(f"dex_range_n_{index}") or 0)
+        bad = row.get(f"dex_bad_{index}")
+        if not n or bad is None:
+            reason = f"the declared range of {model}.{column} was not checked: "
+            reason += "no non-NULL observations"
+            result.notes.append(reason)
+            prepared.dropped["range"].append(reason)
+            continue
+        range_checked = True
+        result.measured.add((model, "range", column.lower()))
+        if int(bad):
+            result.findings.append(
+                DriftFinding.builtin(
+                    axis="declaration",
+                    code=DriftCode.RANGE_OUT_OF_BOUNDS,
+                    identifier=model,
+                    column=column,
+                    severity="medium",
+                    detail=f"{model}.{column}: {int(bad)} rows outside range",
+                    data={
+                        "model": model,
+                        "column": column,
+                        "non_null_count": n,
+                        "out_of_range_rows": int(bad),
+                    },
+                )
+            )
+    if range_checked:
+        checked["range"] += 1
     unit_checked = False
     for index, column, unit, data_type in probe.units:
         non_null = int(row.get(f"dex_n_{index}") or 0)
@@ -1832,6 +2022,25 @@ def _judge_aggregate(
         )
     if unit_checked:
         checked["unit"] += 1
+
+    format_checked = False
+    for index, column, stated in probe.date_formats:
+        non_null = int(row.get(f"dex_fmt_n_{index}") or 0)
+        if non_null == 0:
+            result.notes.append(
+                f"the declared date_format of {model}.{column} was not checked: the "
+                "column holds no non-NULL value"
+            )
+            continue
+        format_checked = True
+        result.measured.add((model, "date_format", column.lower()))
+        mismatched = int(row.get(f"dex_fmt_{index}") or 0)
+        if mismatched:
+            result.findings.append(
+                _date_format_finding(model, column, stated, mismatched, non_null)
+            )
+    if format_checked:
+        checked["date_format"] += 1
 
     population_checked = False
     for index, rule, _column in probe.filters:
@@ -1915,14 +2124,41 @@ def _unit_finding(
         data.update({"min": low, "max": high})
     else:
         data["values_withheld"] = True
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="declaration",
-        code="unit_out_of_range",
+        code=DriftCode.UNIT_OUT_OF_RANGE,
         identifier=model,
         column=column,
         severity="medium",
         detail=detail,
         data=data,
+    )
+
+
+def _date_format_finding(
+    model: str, column: str, stated: str, mismatched: int, non_null: int
+) -> DriftFinding:
+    """A count and the declared format, never the text that failed (#2052)."""
+
+    return DriftFinding.builtin(
+        axis="declaration",
+        code=DriftCode.DATE_FORMAT_MISMATCH,
+        identifier=model,
+        column=column,
+        severity="medium",
+        detail=(
+            f"'{model}.{column}' is declared as dates written {stated}, but "
+            f"{mismatched} of its {non_null} non-NULL value(s) are not: the text has "
+            "another shape, or names a date the calendar does not have. A cast to a "
+            "date fails on those rows or returns NULL"
+        ),
+        data={
+            "model": model,
+            "column": column,
+            "declared_format": stated,
+            "non_null_count": non_null,
+            "mismatched_rows": mismatched,
+        },
     )
 
 
@@ -1957,9 +2193,9 @@ def _population_finding(
     else:
         data["includes"] = list(rule.includes or ())
         data["null_rows"] = nulls
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="declaration",
-        code="population_contradicted",
+        code=DriftCode.POPULATION_CONTRADICTED,
         identifier=model,
         column=rule.column,
         severity="high",
@@ -2003,9 +2239,9 @@ def _judge_additivity(
         if not verdict:
             continue
         result.findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="declaration",
-                code="additivity_contradicted",
+                code=DriftCode.ADDITIVITY_CONTRADICTED,
                 identifier=model,
                 column=measure,
                 severity="medium",

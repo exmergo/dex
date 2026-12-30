@@ -22,7 +22,7 @@ step reads:
   observation sensor, the scheduled-checks job and the diagnosis sensor.
 - :func:`load_twice`: step 5, the batch delivered again.
 - :func:`read_incidents`: step 7, the instance served and read by ``maintain``.
-- :func:`partitioned_plan` and :func:`one_clock`: step 8's model and its range.
+- :func:`partitioned_plan` and :func:`partitioned`: step 8's model and its range.
 
 Every "ran" a test asserts is read from what Dagster, dbt or the warehouse did:
 the warehouse's relations, dbt's ``run_results.json``, Dagster's
@@ -262,10 +262,19 @@ def _dex_guarded_getnameinfo(address, flags):
     return _dex_getnameinfo(address, flags)
 
 
+def _dex_role():
+    # The program this process runs: a script's name, or the module after -m.
+    argv = [str(a) for a in (getattr(_sys, "argv", None) or [])]
+    if argv[:1] == ["-m"]:
+        orig = [str(a) for a in (getattr(_sys, "orig_argv", None) or [])]
+        return orig[orig.index("-m") + 1] if "-m" in orig[:-1] else "-m"
+    return _os.path.splitext(_os.path.basename(argv[0]))[0] if argv else ""
+
+
 _dex_started = _os.environ.get("DEX_TEST_NETWORK_STARTED")
 if _dex_started:
     with open(_dex_started, "a", encoding="utf-8") as _out:
-        _out.write(str(_os.getpid()) + "\\n")
+        _out.write(_json.dumps({"pid": _os.getpid(), "role": _dex_role()}) + "\\n")
 _socket.socket.connect = _dex_guarded_connect
 _socket.socket.connect_ex = _dex_guarded_connect_ex
 _socket.socket.sendto = _dex_guarded_sendto
@@ -290,17 +299,34 @@ class Guard:
             return []
         return [json.loads(line) for line in self.log.read_text("utf-8").splitlines()]
 
-    def processes(self) -> list[str]:
+    def processes(self) -> list[tuple[str, str]]:
+        """Each record of a process the guard started in, as its pid and role.
+        A list, not a map by pid: a process that execs another Python, or a
+        reused pid, records again, and each record keeps its role."""
+
         if not self.started.exists():
             return []
-        return self.started.read_text("utf-8").split()
+        lines = self.started.read_text("utf-8").splitlines()
+        return [(str(r["pid"]), r["role"]) for r in map(json.loads, lines)]
 
-    def children(self, control: list[dict[str, Any]]) -> set[str]:
-        """The processes the guard started in other than this one and the
-        planted control child: the ones the chain itself started."""
+    def children(self, control: list[dict[str, Any]]) -> list[tuple[str, str]]:
+        """The records of the processes the guard started in other than this
+        one and the planted control child, as pid and role: the ones the chain
+        itself started."""
 
         planted = {str(attempt["pid"]) for attempt in control}
-        return set(self.processes()) - planted - {str(os.getpid())}
+        own = str(os.getpid())
+        return [
+            (pid, role)
+            for pid, role in self.processes()
+            if pid not in planted and pid != own
+        ]
+
+
+#: The processes the chain starts that could reach the network, by the role
+#: each records when the guard installs: dbt (which asks PyPI through
+#: ``dbt --version``), ``dg check defs`` and the webserver step 7 reads.
+ROLES = frozenset({"dbt", "dg", "dagster_webserver"})
 
 
 #: The name lookups the guard wraps, beside the socket methods.
@@ -1002,31 +1028,8 @@ def _range_run(
     )
 
 
-#: How close to a UTC midnight step 8's clock is not read: a run that crosses
-#: it sees one more daily partition than the range read before it (#1913).
-MIDNIGHT_MARGIN = timedelta(minutes=20)
 #: How far back step 8's partitions start: past the demo's oldest shipment.
 PARTITION_DAYS = 42
-
-
-def one_clock(margin: timedelta = MIDNIGHT_MARGIN) -> datetime:
-    """The one clock reading step 8's start, range and week are taken from.
-    Read clear of a UTC midnight: within ``margin`` of the next one, it waits
-    until it has passed, so every run that follows starts on the same day.
-
-    Dagster reads the clock again when it creates each run (the whole range a
-    full refresh is held to is read at the run's start), so this holds while
-    step 8, from its plan to its last run, takes less than ``margin``: a few
-    minutes against twenty."""
-
-    now = datetime.now(UTC)
-    midnight = datetime.combine(
-        now.date() + timedelta(days=1), datetime.min.time(), UTC
-    )
-    if midnight - now < margin:
-        time.sleep((midnight - now).total_seconds() + 5)
-        now = datetime.now(UTC)
-    return now
 
 
 def partitioned_plan(made: Demo, start: str) -> Any:
@@ -1083,9 +1086,12 @@ class Partitioned:
         return self.keys[-7], self.keys[-1]
 
 
-def partitioned(made: Demo) -> Partitioned:
+def partitioned(made: Demo, now: datetime | None = None) -> Partitioned:
     """Step 8's plan applied and its definitions loaded, with the range and
-    the week read from one clock.
+    the week read from one clock: ``now``, or the wall clock where none is
+    given. That same time is the create time :func:`run_partitions` gives
+    each run, so the whole range a run is held to is the range selected
+    here, whenever the run itself executes (#1927).
 
     A plan that writes a model's SQL withholds the ``dex_relations_exist``
     macro a partitioned run reads its relations through, and its warning names
@@ -1094,7 +1100,7 @@ def partitioned(made: Demo) -> Partitioned:
 
     from .partition_runs import assets_def
 
-    now = one_clock()
+    now = now if now is not None else datetime.now(UTC)
     start = (now.date() - timedelta(days=PARTITION_DAYS)).isoformat()
     plan = partitioned_plan(made, start)
     apply(made, plan.plan_id)
@@ -1109,6 +1115,27 @@ def partitioned(made: Demo) -> Partitioned:
     )
 
 
+def _created_at(patch: pytest.MonkeyPatch, at: datetime) -> None:
+    """Give every run record read while a run executes the create time ``at``.
+
+    Dagster stamps a run's ``create_timestamp`` from the wall clock when it
+    creates the run, and ``check_first_build`` reads the whole range at that
+    stamp (``run_started``). Step 8 selects its keys at one time, so its runs
+    are created at that same time here: only the stamp on the record read
+    back changes, and the full-range validation itself runs as it does in
+    production (#1927)."""
+
+    import dagster as dg
+
+    read = dg.DagsterInstance.get_run_record_by_id
+
+    def record(instance: Any, run_id: str) -> Any:
+        found = read(instance, run_id)
+        return None if found is None else found._replace(create_timestamp=at)
+
+    patch.setattr(dg.DagsterInstance, "get_run_record_by_id", record)
+
+
 def run_partitions(
     made: Demo,
     step: Partitioned,
@@ -1116,11 +1143,13 @@ def run_partitions(
     last: str,
     *,
     full_refresh: bool | None,
+    created_at: datetime | None = None,
     instance: Any = None,
 ) -> PartitionedRun:
     """One run of the model over ``first`` to ``last``, on ``instance`` where
     one is given (else an ephemeral one), every dbt command line it started
-    recorded.
+    recorded. The run is created at ``created_at``, or at the step's clock
+    where none is given: the time its keys were selected at (#1927).
 
     It is the one run Dagster launches for a backfill of the range under the
     assets' single-run backfill policy, which the test reads on the asset:
@@ -1133,6 +1162,7 @@ def run_partitions(
     before = run_results(made.root)
     with pytest.MonkeyPatch.context() as patch:
         started = record_invocations(patch)
+        _created_at(patch, step.now if created_at is None else created_at)
         if instance is None:
             result = run(
                 step.definitions,

@@ -10,6 +10,9 @@ a label selects one, the way `--select` and `transform declare` read them.
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,6 +22,7 @@ from exmergo_dex_core.cli import main
 from exmergo_dex_core.dbt_project import EditOp, load
 from exmergo_dex_core.model_versions import entry_variants
 from exmergo_dex_core.references import find_references
+from exmergo_dex_core.transform.plans import EditKind, PlanEdit
 from exmergo_dex_core.transform.propagate import PropagationRefusedError, propagate
 
 SCHEMA = (
@@ -132,6 +136,22 @@ def _occurrences(root: Path, name: str) -> list[tuple[str, int, str, str, list]]
         for entry in target["files"]
         for occurrence in entry["occurrences"]
     ]
+
+
+def test_inherited_column_test_reference_reaches_own_column(project):
+    path = project / "models/schema.yml"
+    content = path.read_text()
+    content = content.replace(
+        "          - unique",
+        "          - relationships:\n"
+        "              to: ref('stg_teams')\n              field: team_code",
+    )
+    content = content.replace("          - name: region", "          - name: team_id")
+    path.write_text(content)
+    found = _occurrences(project, "dim_teams.v2.team_code")
+    tests = [o for o in found if o[2] == "yaml_test_column"]
+    assert tests
+    assert all("dim_teams.v2" in o[4] for o in tests)
 
 
 def _edits(result) -> dict[str, str | None]:
@@ -588,6 +608,38 @@ class TestRemove:
         assert "fct_pinned" not in str(exc.value)
 
 
+class TestDeclarations:
+    """A `meta.dex` declaration follows the version it is written for (#2054)."""
+
+    GRAIN = "config: {meta: {dex: {grain: [team_label]}}}\n"
+
+    def test_a_versions_own_declaration_follows_only_that_version(self, project):
+        path = project / "models/schema.yml"
+        text = path.read_text(encoding="utf-8")
+        text = text.replace("      - v: 1\n", f"      - v: 1\n        {self.GRAIN}")
+        text = text.replace("      - v: 2\n", f"      - v: 2\n        {self.GRAIN}")
+        path.write_text(text, encoding="utf-8")
+        result = propagate(
+            load(project), project, "column", "dim_teams.v2.team_label", "team_name"
+        )
+        yml = next(e.new_content for e in result.edits if e.path.endswith(".yml"))
+        versions = {v["v"]: v for v in yaml.safe_load(yml)["models"][0]["versions"]}
+        assert versions[1]["config"]["meta"]["dex"]["grain"] == ["team_label"]
+        assert versions[2]["config"]["meta"]["dex"]["grain"] == ["team_name"]
+
+    def test_a_declaration_the_versions_share_refuses(self, project):
+        path = project / "models/schema.yml"
+        text = path.read_text(encoding="utf-8")
+        text = text.replace(
+            "    latest_version: 2\n", f"    latest_version: 2\n    {self.GRAIN}"
+        )
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(PropagationRefusedError, match="between versions"):
+            propagate(
+                load(project), project, "column", "dim_teams.v2.team_label", "team_name"
+            )
+
+
 class TestRefusals:
     """The issue's last criterion: the existing refusals still apply."""
 
@@ -651,5 +703,347 @@ class TestRefusals:
 
         with pytest.raises(PropagationRefusedError) as exc:
             _rename(project, "dim_teams.v2.team_label", "x")
+
+        assert "will not split one test between versions" in str(exc.value)
+
+
+SHARED = "        description: shared\n        data_tests: [unique]\n"
+OWN = (
+    "      - v: 2\n"
+    "        columns:\n"
+    "          - include: all\n"
+    "          - name: code\n"
+    "            description: own\n"
+)
+
+
+def _dim(
+    versions: str = "      - v: 1\n" + OWN, *, shared: str = SHARED, more: str = ""
+) -> str:
+    """`dim`, whose top-level `code` holds `shared`, above these `versions:`."""
+
+    return (
+        "version: 2\n"
+        "models:\n"
+        "  - name: dim\n"
+        "    latest_version: 2\n"
+        "    columns:\n"
+        "      - name: id\n"
+        "      - name: code\n"
+        f"{shared}{more}"
+        f"    versions:\n{versions}"
+    )
+
+
+def _entries(schema: str) -> dict[str, dict[str, dict]]:
+    """Each version's column entries, by name, as dbt builds them."""
+
+    entry = yaml.safe_load(schema)["models"][0]
+    return {
+        label: {column["name"]: column for column in variant.get("columns", [])}
+        for label, variant in entry_variants(entry)
+    }
+
+
+def _dbt_tests(root: Path) -> list[str]:
+    """The names of the tests dbt itself parses from the project."""
+
+    pytest.importorskip("dbt.cli.main")
+    pytest.importorskip("dbt.adapters.duckdb")
+    sibling = Path(sys.executable).with_name("dbt")
+    dbt = str(sibling) if sibling.exists() else (shutil.which("dbt") or "dbt")
+    completed = subprocess.run(  # noqa: S603 - the dbt beside this interpreter
+        [dbt, "parse", "--no-partial-parse", "--profiles-dir", str(root)],
+        capture_output=True,
+        text=True,
+        cwd=root,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    manifest = json.loads((root / "target/manifest.json").read_text(encoding="utf-8"))
+    return sorted(
+        node["name"]
+        for node in manifest["nodes"].values()
+        if node["resource_type"] == "test"
+    )
+
+
+class TestAVersionWithItsOwnEntry:
+    """dbt runs a top-level column's tests on a version that has its own entry
+    of that name, so a change on another version has to leave them (#2100)."""
+
+    @pytest.fixture
+    def dim(self, tmp_path: Path) -> Path:
+        root = tmp_path / "dim"
+        _write(
+            root / "dbt_project.yml",
+            'name: p\nprofile: p\nversion: "1.0"\nmodel-paths: [models]\n',
+        )
+        _write(
+            root / "profiles.yml",
+            "p:\n  target: dev\n  outputs:\n"
+            "    dev: {type: duckdb, path: dev.duckdb}\n",
+        )
+        for v in (1, 2):
+            _write(root / f"models/dim_v{v}.sql", "select 1 as id, 2 as code\n")
+        _write(root / "models/schema.yml", _dim())
+        return root
+
+    def _change(self, root: Path, name: str, new: str | None) -> str:
+        """The project's schema after the change, which is written to disk."""
+
+        target = name.split(".")[1]
+        dropped = [
+            PlanEdit(
+                path=f"models/dim_{v}.sql",
+                new_content="select 1 as id\n",
+                kind=EditKind.MODEL_SQL,
+            )
+            for v in ("v1", "v2")
+            if new is None and target in (v, "code")
+        ]
+        result = propagate(load(root), root, "column", name, new, extra_edits=dropped)
+        for edit in result.edits:
+            _write(root / edit.path, edit.new_content)
+        return (root / "models/schema.yml").read_text(encoding="utf-8")
+
+    def test_dbt_parses_the_other_versions_tests_as_before(self, dim, tmp_path):
+        """The issue's first criterion. Each change is made on its own, and dbt
+        parses the results together, one model per case, since a parse is slow."""
+
+        cases = {
+            "rename_v1": ("dim.v1.code", "code2", ["v1_code2", "v2_code"]),
+            "remove_v1": ("dim.v1.code", None, ["v2_code"]),
+            "remove_v2": ("dim.v2.code", None, ["v1_code"]),
+            "rename_all": ("dim.code", "code2", ["v1_code2", "v2_code2"]),
+            "remove_all": ("dim.code", None, []),
+        }
+        every = tmp_path / "every"
+        for name in ("dbt_project.yml", "profiles.yml"):
+            _write(every / name, (dim / name).read_text(encoding="utf-8"))
+        models, expected = [], []
+        for key in ("data_tests", "tests"):
+            for case, (name, new, left) in cases.items():
+                model = f"{case}_{key}"
+                shared = SHARED.replace("data_tests", key)
+                _write(dim / "models/schema.yml", _dim(shared=shared))
+                for v in (1, 2):
+                    sql = "select 1 as id, 2 as code\n"
+                    _write(dim / f"models/dim_v{v}.sql", sql)
+                    _write(every / f"models/{model}_v{v}.sql", sql)
+                (entry,) = yaml.safe_load(self._change(dim, name, new))["models"]
+                models.append({**entry, "name": model})
+                expected += [f"unique_{model}_{test}" for test in left]
+        _write(every / "models/schema.yml", yaml.safe_dump({"models": models}))
+
+        assert _dbt_tests(every) == sorted(expected)
+
+    @pytest.mark.parametrize("new", ["code2", None], ids=["rename", "remove"])
+    @pytest.mark.parametrize(
+        "versions",
+        [
+            "      - v: 1\n" + OWN,
+            "      - v: 1\n" + OWN.replace("include: all", "include: [id, code]"),
+            "      - v: 1\n" + OWN.replace("          - include: all\n", ""),
+            "      - v: 1\n        columns:\n          - include: [id, code]\n" + OWN,
+            "      - v: 1\n" + OWN + OWN.replace("v: 2", "v: 3"),
+            "      - v: 1\n"
+            + OWN
+            + "      - v: 3\n        columns:\n"
+            + "          - include: all\n            exclude: [code]\n",
+        ],
+        ids=[
+            "include_all",
+            "include_list",
+            "no_include",
+            "changed_version_lists",
+            "two_own",
+            "third_excludes",
+        ],
+    )
+    def test_every_other_version_keeps_its_columns(self, dim, versions, new):
+        """Whole entries, so its description stays its own too."""
+
+        before = _dim(versions)
+        _write(dim / "models/schema.yml", before)
+        _write(dim / "models/dim_v3.sql", "select 1 as id\n")
+
+        after = _entries(self._change(dim, "dim.v1.code", new))
+
+        was = _entries(before)
+        shared = was.pop("dim.v1")["code"]
+        changed = after.pop("dim.v1")
+        assert after == was
+        assert changed == {
+            "id": {"name": "id"},
+            **({} if new is None else {new: {**shared, "name": new}}),
+        }
+
+    @pytest.mark.parametrize("new", ["code2", None], ids=["rename", "remove"])
+    @pytest.mark.parametrize("tests", ["", "        data_tests: []\n"])
+    def test_an_entry_with_no_tests_is_changed_in_place(self, dim, tests, new):
+        """The issue's second criterion: v2 runs nothing from it."""
+
+        shared = "        description: shared\n" + tests
+        before = _dim(shared=shared)
+        _write(dim / "models/schema.yml", before)
+
+        after = self._change(dim, "dim.v1.code", new)
+
+        entry = "      - name: code\n" + shared
+        assert after == before.replace(
+            entry, "" if new is None else entry.replace("code", new)
+        )
+
+    @pytest.mark.parametrize(
+        "own",
+        [
+            OWN,
+            OWN.replace("          - include: all\n", "          # about code\n"),
+        ],
+        ids=["after_include", "first_with_a_comment"],
+    )
+    def test_removing_it_from_that_version_takes_both_entries(self, dim, own):
+        _write(dim / "models/schema.yml", _dim("      - v: 1\n" + own))
+
+        after = self._change(dim, "dim.v2.code", None)
+
+        assert after == _dim(
+            "      - v: 1\n"
+            "      - v: 2\n"
+            "        columns:\n"
+            "          - include: all\n"
+            "            exclude:\n"
+            "              - code\n"
+        )
+
+    def test_renaming_it_on_that_version_is_refused(self, dim):
+        """Both entries would become `code2`, and dbt keeps the last one's
+        description."""
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _rename(dim, "dim.v2.code", "code2")
+
+        message = str(exc.value)
+        assert message.startswith(
+            "models/schema.yml:7: 'dim.v2' has its own entry for 'code'"
+        )
+        assert "which dim.v1 still uses" in message
+        assert "take 'code' out of the columns 'dim.v2' includes" in message
+        assert "write the tests it needs in its own entry" in message
+
+    def test_what_that_refusal_asks_for_works(self, dim):
+        own = OWN.replace(
+            "include: all\n", "include: all\n            exclude: [code]\n"
+        )
+        own += "            data_tests: [unique]\n"
+        before = _dim("      - v: 1\n" + own)
+        _write(dim / "models/schema.yml", before)
+
+        after = self._change(dim, "dim.v2.code", "code2")
+
+        assert after == before.replace(own, own.replace("name: code", "name: code2"))
+
+    def test_a_name_the_version_already_declares_is_refused(self, dim):
+        more = "      - name: code2\n        description: other\n"
+        _write(dim / "models/schema.yml", _dim(more=more))
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _rename(dim, "dim.v1.code", "code2")
+
+        assert "'dim.v1' already declares a column 'code2'" in str(exc.value)
+
+    @pytest.mark.parametrize("declared", ["code2", "Code2"])
+    @pytest.mark.parametrize("more", ["", "      - name: code2\n"])
+    def test_a_name_in_the_versions_own_entry_is_refused(self, dim, declared, more):
+        """v2 takes the shared `code`, so v1 gets a copy of it, which would sit
+        beside v1's own `code2` and replace its description (#2119)."""
+
+        versions = (
+            "      - v: 1\n        columns:\n          - include: all\n"
+            f"          - name: {declared}\n            description: v1's own\n"
+            "      - v: 2\n"
+        )
+        _write(dim / "models/schema.yml", _dim(versions, more=more))
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _rename(dim, "dim.v1.code", "code2")
+
+        assert str(exc.value).startswith(
+            "models/schema.yml:7: 'dim.v1' already declares a column 'code2'"
+        )
+
+    def test_a_name_only_the_other_version_declares_is_not_refused(self, dim):
+        more = "      - name: code2\n        description: other\n"
+        versions = (
+            "      - v: 1\n        columns:\n"
+            "          - include: all\n            exclude: [code2]\n" + OWN
+        )
+        before = _dim(versions, more=more)
+        _write(dim / "models/schema.yml", before)
+
+        after = _entries(self._change(dim, "dim.v1.code", "code2"))
+
+        assert after["dim.v2"] == _entries(before)["dim.v2"]
+        assert after["dim.v1"]["code2"]["description"] == "shared"
+
+    def test_a_plainly_shared_entry_does_not_refuse_the_name(self, dim):
+        """v2 selects `code2`, which the top-level entry describes for it."""
+
+        more = "      - name: code2\n        description: other\n"
+        before = _dim("      - v: 1\n      - v: 2\n", more=more)
+        _write(dim / "models/schema.yml", before)
+
+        after = _entries(self._change(dim, "dim.v1.code", "code2"))
+
+        assert after["dim.v1"]["code2"]["description"] == "shared"
+        assert after["dim.v2"] == _entries(before)["dim.v2"]
+
+    def test_the_copy_follows_the_column_a_relationship_test_reads(self, dim):
+        """v1's parent renames `code` with it, so the copy cannot name the old
+        column; a test on another parent keeps the name it has there."""
+
+        for name in ("stg", "other"):
+            _write(dim / f"models/{name}.sql", "select 1 as id, 2 as code\n")
+        _write(dim / "models/dim_v1.sql", "select id, code from {{ ref('stg') }}\n")
+        _write(dim / "models/dim_v2.sql", "select id, code from {{ ref('other') }}\n")
+        shared = "        data_tests:\n" + "".join(
+            f"          - relationships: {{to: ref('{parent}'), field: code}}\n"
+            for parent in ("stg", "other")
+        )
+        _write(dim / "models/schema.yml", _dim(shared=shared))
+
+        after = _entries(self._change(dim, "stg.code", "code2"))
+
+        renamed = [
+            {"relationships": {"to": "ref('stg')", "field": "code2"}},
+            {"relationships": {"to": "ref('other')", "field": "code"}},
+        ]
+        assert after["dim.v1"]["code2"]["data_tests"] == renamed
+        assert after["dim.v2"]["code"]["data_tests"] == renamed
+
+    def test_the_copy_follows_a_relationship_to_the_changed_version(self, dim):
+        shared = (
+            "        data_tests:\n"
+            "          - relationships: {to: \"ref('dim', v=1)\", field: code}\n"
+        )
+        _write(dim / "models/schema.yml", _dim(shared=shared))
+
+        after = _entries(self._change(dim, "dim.v1.code", "code2"))
+
+        renamed = [{"relationships": {"to": "ref('dim', v=1)", "field": "code2"}}]
+        assert after["dim.v1"]["code2"]["data_tests"] == renamed
+        assert after["dim.v2"]["code"]["data_tests"] == renamed
+
+    def test_a_shared_test_that_names_the_column_is_refused(self, dim):
+        shared = (
+            "        data_tests:\n"
+            "          - dbt_utils.unique_combination_of_columns:\n"
+            "              combination_of_columns: [id, code]\n"
+        )
+        _write(dim / "models/schema.yml", _dim(shared=shared))
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _rename(dim, "dim.v1.code", "code2")
 
         assert "will not split one test between versions" in str(exc.value)
