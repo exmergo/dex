@@ -540,3 +540,81 @@ def test_snapshot_project_only_reports_carried_forward(maintain_repo):
     )
     assert rc == 0 and project_only_payload["status"] == "ok"
     assert project_only_payload["data"]["baseline"]["carried_forward"] is True
+
+
+# --- replacing a baseline from another semantic vendor (#535) ----------------
+
+
+def _rewrite_semantic_layer(root: Path, **changes) -> None:
+    path = root / ".dex" / "snapshot.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["semantic_layer"].update(changes)
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+
+def test_snapshot_warns_when_replacing_a_different_semantic_vendor(maintain_repo):
+    """Replacing a baseline written under another vendor must warn by name (#535)."""
+
+    maintain_repo.snapshot()
+    _rewrite_semantic_layer(maintain_repo.root, vendor="ossie")
+
+    payload = maintain_repo.snapshot()
+    vendor_warnings = [w for w in payload["warnings"] if "semantic layer" in w]
+    assert len(vendor_warnings) == 1
+    assert "'ossie'" in vendor_warnings[0]
+    assert "'dbt'" in vendor_warnings[0]
+
+    snap = FilesystemStore(maintain_repo.root).load_snapshot()
+    assert snap.semantic_layer.vendor == "dbt"
+
+    # Re-pinning under the same vendor emits no replacement warning.
+    second = maintain_repo.snapshot()
+    assert not [w for w in second["warnings"] if "semantic layer" in w]
+
+
+def test_snapshot_warns_once_when_replacing_a_legacy_baseline_without_vendor(
+    maintain_repo,
+):
+    """A pre-vendor baseline is treated as unknown and reported once on overwrite."""
+
+    maintain_repo.snapshot()
+    _rewrite_semantic_layer(maintain_repo.root, vendor=None)
+
+    payload = maintain_repo.snapshot()
+    vendor_warnings = [w for w in payload["warnings"] if "semantic layer" in w]
+    assert len(vendor_warnings) == 1
+    assert "no vendor" in vendor_warnings[0]
+    assert "'dbt'" in vendor_warnings[0]
+
+    snap = FilesystemStore(maintain_repo.root).load_snapshot()
+    assert snap.semantic_layer.vendor == "dbt"
+
+    second = maintain_repo.snapshot()
+    assert not [w for w in second["warnings"] if "semantic layer" in w]
+
+
+def test_snapshot_does_not_warn_for_empty_vendorless_semantic_layer(maintain_repo):
+    """An unreadable empty semantic layer recorded no vendor and no definitions."""
+
+    maintain_repo.snapshot()
+    _rewrite_baseline(
+        maintain_repo.root,
+        semantic_layer={"notes": ["semantic definitions could not be read"]},
+    )
+
+    payload = maintain_repo.snapshot()
+    assert not [w for w in payload["warnings"] if "semantic layer" in w]
+
+
+def test_project_only_snapshot_warns_on_semantic_vendor_mismatch(maintain_repo):
+    """--project-only also replaces the semantic layer and must warn on mismatch."""
+
+    maintain_repo.snapshot()
+    _rewrite_semantic_layer(maintain_repo.root, vendor="cube")
+
+    rc, payload = maintain_repo.dex("maintain", "snapshot", "--project-only")
+    assert rc == 0 and payload["status"] == "ok"
+    vendor_warnings = [w for w in payload["warnings"] if "semantic layer" in w]
+    assert len(vendor_warnings) == 1
+    assert "'cube'" in vendor_warnings[0]
+    assert "'dbt'" in vendor_warnings[0]

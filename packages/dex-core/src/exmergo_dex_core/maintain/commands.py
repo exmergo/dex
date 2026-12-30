@@ -730,6 +730,7 @@ def snapshot(
     advanced: dict[str, str] = {}
     shapes: _PinnedShapes | None = None
 
+    previous: snapshot_mod.Snapshot | None = None
     if project_only:
         previous = _require_baseline(store)
         # Copy the old warehouse block as a unit.  Project-only mode must not
@@ -790,7 +791,11 @@ def snapshot(
                     "to give the grain and cardinality axes a baseline"
                 )
 
-        shapes = _pin_shapes(engine, store, connector, values_free)
+        try:
+            previous = store.load_snapshot()
+        except ValueError:
+            previous = None  # it is being replaced, whatever it held
+        shapes = _pin_shapes(engine, previous, connector, values_free)
         if shapes is not None:
             warehouse.shapes = shapes.shapes
             warnings.extend(shapes.warnings)
@@ -807,7 +812,7 @@ def snapshot(
     # Read after the adapter could have opened, which is what names the target where
     # nothing configured one.
     configuration = provenance_mod.configuration_stamp(engine)
-    if project_only:
+    if project_only and previous is not None:
         configuration = configuration.carrying(previous.configuration)
     now = datetime.now(UTC)
     snap = snapshot_mod.Snapshot(
@@ -841,6 +846,7 @@ def snapshot(
     warnings.extend(
         _layer_notes(transform_layer, semantic_layer, values_free=values_free)
     )
+    warnings.extend(_semantic_vendor_warnings(previous, snap))
     locator = store.save_snapshot(snap)
 
     result = _snapshot_result(
@@ -904,7 +910,7 @@ def _payload_columns(
 
 def _pin_shapes(
     engine: DexEngine,
-    store: MaintainStore,
+    previous: snapshot_mod.Snapshot | None,
     connector: str | None,
     values_free: bool,
 ) -> _PinnedShapes | None:
@@ -916,10 +922,6 @@ def _pin_shapes(
     pinned says so, and the scan is offered.
     """
 
-    try:
-        previous = store.load_snapshot()
-    except ValueError:
-        previous = None  # it is being replaced, whatever it held
     earlier = (
         previous.warehouse.shapes
         if previous is not None and previous.connector in (None, connector)
@@ -5781,6 +5783,42 @@ def _authored_notes(notes: list[str], values_free: bool) -> list[str]:
     return [
         f"{len(notes)} note(s) from the project's own readers, which can say what "
         f"was not checked: {_DETAIL_WITHHELD}"
+    ]
+
+
+def _semantic_vendor_warnings(
+    previous: snapshot_mod.Snapshot | None,
+    current: snapshot_mod.Snapshot,
+) -> list[str]:
+    """Warn when a snapshot replaces a semantic baseline from another or unknown
+    vendor (#535)."""
+
+    before_layer = previous.semantic_layer if previous is not None else None
+    after_layer = current.semantic_layer
+    if before_layer is None or after_layer is None:
+        return []
+    before, after = before_layer.vendor, after_layer.vendor
+    if after is None:
+        return []
+    if before is not None:
+        if before == after:
+            return []
+        return [
+            f"the previous baseline's semantic layer was written under '{before}', "
+            f"and this snapshot replaces it under '{after}'; the previous semantic "
+            "baseline is no longer kept"
+        ]
+    if not (
+        before_layer.semantic_models
+        or before_layer.metrics
+        or before_layer.relationships
+        or before_layer.opaque_definitions
+    ):
+        return []
+    return [
+        "the previous baseline's semantic layer recorded no vendor (unknown), "
+        f"and this snapshot replaces it under '{after}'; the previous semantic "
+        "baseline is no longer kept"
     ]
 
 
