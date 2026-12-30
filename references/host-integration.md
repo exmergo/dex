@@ -839,6 +839,65 @@ already names in it. For the findings `selection.shared_files` names, call it ag
 once the earlier plan is applied: a plan made for them before that conflicts
 ([Reconciling selected findings](command-contract.md#reconciling-selected-findings)).
 
+### What the maintain calls start and read
+
+A host that runs these calls on a project it did not write, in a process holding a
+warehouse credential, can rely on this table. It describes a `DexEngine` built with
+`config=` and `store=`. `tests/maintain/test_maintain_side_effects.py` holds it: each
+call runs on a fixture project, once as a plain directory and once as a Git
+repository, with process creation, environment reads and in-process Jinja rendering
+recorded. A call marked as starting no process, or as reading no environment
+variable, fails that test the day it starts to.
+
+| Command | `DexEngine` method | Starts a process | Invokes dbt | Renders the project's Jinja | Reads from the project tree | Reads the environment |
+| --- | --- | --- | --- | --- | --- | --- |
+| `maintain check` | `check` | `git`, [read-only](#the-git-revision-stamp), only in a Git repository | No | No | `dbt_project.yml`, `profiles.yml`, the model SQL and YAML | `DBT_ENGINE_TARGET_PATH`, `DBT_TARGET_PATH`; for `git`, the whole environment |
+| `maintain schema` | `schema_drift` | As `check` | No | No | As `check` | As `check` |
+| `maintain volume` | `volume_drift` | As `check` | No | No | `dbt_project.yml` | None; for `git`, the whole environment |
+| `maintain grain` | `grain_drift` | As `check` | No | No | As `check` | As `check` |
+| `maintain shape` | `shape_drift` | As `check` | No | No | As `check` | As `check` |
+| `maintain semantic` | `semantic_drift` | As `check` | No | No | As `check` | As `check` |
+| `maintain snapshot` | `snapshot` | As `check` | No | No | As `check`, and the run records under the dbt target path (`dex_node_runs.json`) | As `check` |
+| `maintain reconcile` | `reconcile` | No | No | No | Nothing outside the store | None |
+| `maintain verify` | `verify` | `dbt parse` | Yes, on a throwaway copy of the project | Not in process; the dbt child does | The project, to copy it, including `profiles.yml` | `DBT_ENGINE_TARGET_PATH`, `DBT_TARGET_PATH`, `DBT_PROFILES_DIR`, and `PATH` (with `PATHEXT` on Windows) to find `dbt`; for the child, the whole environment |
+| (the Dagster asset checks) | `verify_codes` | No | No | No | `dbt_project.yml`, the artifact directory's `manifest.json` and run records | `DBT_ENGINE_TARGET_PATH`, `DBT_TARGET_PATH` |
+| `maintain coverage` | `coverage` | `dbt parse` | Yes, as `verify` | As `verify` | As `verify` | As `verify` |
+
+"The store" is the `ExploreStore` the engine was given. With the default filesystem
+store it is `.dex/` (`cache.json`, `snapshot.json`, `drift.json`), and every call
+that reads a baseline or a report reads it there. A supplied store answers those reads
+instead. The test uses the filesystem store.
+
+No call resolves `env_var()` or any other Jinja in `profiles.yml` or the models in
+process. Dex reads the model files to find `ref()`, `source()` and column names
+without rendering them. A call that names `profiles.yml` above reads it as YAML. The
+two target-path variables are read to find dbt's artifacts, as dbt 1.12 resolves
+them.
+
+"The whole environment" means the environment is copied to build a child's, and
+only a call that starts a process copies it:
+
+- for `git`, minus the `GIT_*` variables that would choose a different repository,
+  with prompts and optional locks off (`git_env` in `maintain/commit_history.py`);
+- for dbt, minus the credentials dbt never reads and the `DBT_*` settings that
+  change what a parse means, since a shadow parse's verdict must not depend on the
+  host (`_child_environ(isolated=True)` in `transform/build.py`).
+
+#### The Git revision stamp
+
+The drift detectors and `snapshot` record which revision of the project a result was
+measured at. When the project is inside a Git repository, that takes four `git`
+calls per stamp, each run with `-C <project>`: `rev-parse --verify --quiet`,
+`rev-parse --show-toplevel`, `ls-files -z` and `diff --numstat -z`, with
+`core.fsmonitor` and the index refresh off. None of them writes. `snapshot` stamps
+twice. Outside a repository there is no call, and the stamp says
+`not_a_repository`. A host that must start no process at all can run these calls on
+an export of the project without its `.git`.
+
+The table covers the calls with their defaults. `coverage(mutate=True)` also opens a
+warehouse connection to refresh mutation scores, and `diagnose`, which is not in the
+table, reads the history of `snapshot.json` with `git log` and `git show`.
+
 ### Check raw log freshness on every run
 
 A source declared a raw log with a `freshness.max_lag` is stale when its latest complete
