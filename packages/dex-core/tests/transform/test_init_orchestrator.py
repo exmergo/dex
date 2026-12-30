@@ -1619,6 +1619,46 @@ def _interrupt_after_mkdir(monkeypatch, name: str) -> None:
     monkeypatch.setattr(Path, "mkdir", mkdir)
 
 
+def _folder_appears_before_mkdir(monkeypatch, name: str, interrupt_after=None):
+    """Make folder ``name`` appear just before the writer's own ``mkdir()``
+    of it, as another process making it in the meantime would, and raise
+    KeyboardInterrupt just after ``interrupt_after`` is made."""
+
+    real = Path.mkdir
+    done = set()
+
+    def mkdir(self, *args, **kwargs):
+        if self.name == name and name not in done:
+            done.add(name)
+            real(self, *args, **kwargs)
+            return real(self, *args, **kwargs)
+        result = real(self, *args, **kwargs)
+        if (
+            interrupt_after is not None
+            and self.name == interrupt_after
+            and interrupt_after not in done
+        ):
+            done.add(interrupt_after)
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+
+
+def _interrupt_after_files(scaffold, first, count=1):
+    """Make the scaffold's file stream raise ``first`` after ``count``
+    files, where an interrupt part way through the write would."""
+
+    class Interrupted(dict):
+        def items(self):
+            entries = iter(dict.items(self))
+            for _ in range(count):
+                yield next(entries)
+            raise first
+
+    scaffold.files = Interrupted(scaffold.files)
+
+
 def test_an_interrupt_just_after_mkdir_leaves_no_folder(tmp_path, monkeypatch):
     from exmergo_dex_core.transform import init as init_mod
 
@@ -1636,6 +1676,23 @@ def test_a_folder_that_existed_before_init_is_kept(tmp_path, monkeypatch):
 
     (tmp_path / "analytics").mkdir()
     _interrupt_after_mkdir(monkeypatch, "models")
+    with pytest.raises(KeyboardInterrupt):
+        init_mod.init_project(
+            "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
+        )
+    assert _tree(tmp_path) == {}
+    assert _dirs(tmp_path) == {"analytics"}
+
+
+def test_a_folder_another_process_made_just_before_mkdir_is_kept(tmp_path, monkeypatch):
+    """The folder appears between recording it and making it, then an
+    interrupt lands later in the write: the rollback removes what this
+    init made and keeps the other process's folder. Its pair is a folder
+    this init made itself, removed above."""
+
+    from exmergo_dex_core.transform import init as init_mod
+
+    _folder_appears_before_mkdir(monkeypatch, "analytics", interrupt_after="models")
     with pytest.raises(KeyboardInterrupt):
         init_mod.init_project(
             "analytics", "duckdb", path="w.duckdb", repo_root=tmp_path
@@ -1669,6 +1726,21 @@ def test_an_interrupt_just_after_orchestration_mkdir_leaves_no_folder(
     assert _dirs(tmp_path) == folders
 
 
+def test_an_orchestration_folder_another_process_made_is_kept(tmp_path, monkeypatch):
+    """The orchestration folder appears between recording it and making
+    it, then an interrupt lands later in the write: the rollback removes
+    what this write made and keeps the other process's folder. Its pair
+    is a folder this write made itself, removed above."""
+
+    scaffold = _orchestration_scaffold(tmp_path)
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    _folder_appears_before_mkdir(monkeypatch, "orchestration", interrupt_after="src")
+    with pytest.raises(KeyboardInterrupt):
+        scaffold_mod.write(tmp_path, scaffold)
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders | {"orchestration"}
+
+
 def test_an_interrupt_just_after_open_x_leaves_no_file(tmp_path, monkeypatch):
     scaffold = _orchestration_scaffold(tmp_path)
     before, folders = _tree(tmp_path), _dirs(tmp_path)
@@ -1699,7 +1771,7 @@ def test_a_file_that_existed_before_the_write_is_refused_and_kept(tmp_path):
     # Made after the scaffold was prepared, as another process would: the
     # write refuses it as it always has, and the rollback keeps it.
     (tmp_path / "orchestration").mkdir()
-    (tmp_path / "orchestration/pyproject.toml").write_text("ours\n", encoding="utf-8")
+    (tmp_path / "orchestration/pyproject.toml").write_bytes(b"ours\n")
     with pytest.raises(RequestError):
         scaffold_mod.write(tmp_path, scaffold)
     assert _tree(tmp_path) == {
@@ -1740,35 +1812,61 @@ def test_a_second_interrupt_during_the_rollback_still_takes_everything_back(
 
 
 def test_a_second_ctrl_c_during_the_rollback_is_held_off(tmp_path, monkeypatch):
+    """A real second Ctrl-C on every unlink of the rollback, not only the
+    first: the retry alone cannot cover that, so this holds only where
+    the handler is really installed. Its pair is the rollback with no
+    second interrupt, above."""
+
     scaffold = _orchestration_scaffold(tmp_path)
     before, folders = _tree(tmp_path), _dirs(tmp_path)
     first = KeyboardInterrupt()
-
-    class Interrupted(dict):
-        def items(self):
-            yield next(iter(dict.items(self)))
-            raise first
-
-    scaffold.files = Interrupted(scaffold.files)
+    _interrupt_after_files(scaffold, first, count=4)
     real = Path.unlink
-    done = {"hit": False}
+    hits = []
 
     def unlink(self, *args, **kwargs):
-        if not done["hit"]:
-            done["hit"] = True
-            signal.raise_signal(signal.SIGINT)
+        hits.append(self)
+        signal.raise_signal(signal.SIGINT)
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", unlink)
     previous = signal.getsignal(signal.SIGINT)
     with pytest.raises(KeyboardInterrupt) as raised:
         scaffold_mod.write(tmp_path, scaffold)
-    assert done["hit"]
+    assert len(hits) == 4
     assert raised.value is first
     assert any(
         "second interrupt" in note for note in getattr(raised.value, "__notes__", [])
     )
     assert signal.getsignal(signal.SIGINT) is previous
+    assert _tree(tmp_path) == before
+    assert _dirs(tmp_path) == folders
+
+
+def test_a_sigint_handler_python_did_not_install_is_left_alone(tmp_path, monkeypatch):
+    """``signal.getsignal`` returns ``None`` for a handler Python did not
+    install, as when dex runs inside another program. The rollback leaves
+    it untouched instead of trying to restore ``None``, and the first
+    error is the one raised. Its pair is the installed-handler rollback
+    above, where the previous handler is put back."""
+
+    from exmergo_dex_core.transform import interrupts
+
+    scaffold = _orchestration_scaffold(tmp_path)
+    before, folders = _tree(tmp_path), _dirs(tmp_path)
+    first = KeyboardInterrupt()
+    _interrupt_after_files(scaffold, first)
+    installed = []
+    monkeypatch.setattr(interrupts.signal, "getsignal", lambda signum: None)
+    monkeypatch.setattr(
+        interrupts.signal,
+        "signal",
+        lambda signum, handler: installed.append((signum, handler)),
+    )
+    with pytest.raises(KeyboardInterrupt) as raised:
+        scaffold_mod.write(tmp_path, scaffold)
+    assert raised.value is first
+    assert installed == []
     assert _tree(tmp_path) == before
     assert _dirs(tmp_path) == folders
 

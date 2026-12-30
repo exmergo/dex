@@ -67,7 +67,9 @@ def _held_interrupt() -> Iterator[list[bool]]:
     Yields a one-item list the handler sets where an interrupt arrived. The
     previous handler is restored on the way out, whatever it was; where
     ``SIGINT`` is ignored it stays ignored, since the rollback is already
-    safe from it and the person's setting is not this module's to change.
+    safe from it and the person's setting is not this module's to change. A
+    handler Python did not install reads back as ``None`` and cannot be
+    restored by name, so it is left alone the same way.
     """
 
     held = [False]
@@ -75,7 +77,7 @@ def _held_interrupt() -> Iterator[list[bool]]:
         yield held
         return
     previous = signal.getsignal(signal.SIGINT)
-    if previous is signal.SIG_IGN:
+    if previous is signal.SIG_IGN or previous is None:
         yield held
         return
 
