@@ -406,12 +406,21 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
             # Register the file before anything else can fail, so the cleanup
             # below removes it; fdopen takes over closing the descriptor.
             temporaries.append((temporary, target, edit))
+            mode = _mode_for(target)
             with os.fdopen(handle, "wb") as out:
                 out.write((edit.new_content or "").encode("utf-8"))
-            # mkstemp creates the file owner-only; the written file keeps the
-            # target's mode, or a new file's usual mode under the umask. chmod
-            # by path because os.fchmod is missing on Windows before 3.13.
-            temporary.chmod(_mode_for(target))
+                out.flush()
+                # mkstemp creates the file owner-only; the written file keeps
+                # the target's mode, or a new file's usual mode under the
+                # umask. Set it through the open descriptor, after the flush,
+                # so a symlink swapped in for the path cannot redirect it and
+                # a later write cannot clear setuid or setgid bits.
+                # os.fchmod is missing on Windows before 3.13, so fall back to
+                # chmod by path there.
+                if hasattr(os, "fchmod"):
+                    os.fchmod(out.fileno(), mode)
+            if not hasattr(os, "fchmod"):
+                temporary.chmod(mode)
     except OSError:
         for temporary, _, _ in temporaries:
             with contextlib.suppress(OSError):

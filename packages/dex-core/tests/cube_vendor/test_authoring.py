@@ -11,6 +11,8 @@ authored bytes or nothing at all.
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -660,7 +662,38 @@ def test_apply_removes_the_staged_file_when_setting_its_mode_fails(
         raise PermissionError("mode change refused")
 
     monkeypatch.setattr("os.chmod", refuse)
+    if hasattr(os, "fchmod"):
+        monkeypatch.setattr("os.fchmod", refuse)
     with pytest.raises(OSError):
         layer.write_semantic_edits(edits)
 
     assert not [p for p in root.rglob("*.dex") if p.is_file()]
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "fchmod") or sys.platform == "win32",
+    reason="needs os.fchmod and POSIX permission bits",
+)
+def test_apply_sets_the_mode_through_the_open_descriptor(tmp_path, monkeypatch):
+    root = layered(tmp_path)
+    target = root / ORDERS_FILE
+    target.chmod(0o644)
+    layer = CubeSemanticLayer(root, [ORDERS_FILE, CUSTOMERS_FILE])
+    edits = [_edit(layer, ORDERS_FILE, dump(dict(ORDERS, title="Orders, revised")))]
+    real_fchmod = os.fchmod
+    seen: list[int] = []
+
+    def record(fd, mode):
+        seen.append(mode)
+        real_fchmod(fd, mode)
+
+    def no_path_chmod(*_args, **_kwargs):  # pragma: no cover - fails the test
+        raise AssertionError("the mode was set by path, not by descriptor")
+
+    monkeypatch.setattr("os.fchmod", record)
+    monkeypatch.setattr("os.chmod", no_path_chmod)
+
+    layer.write_semantic_edits(edits)
+
+    assert seen == [0o644]
+    assert target.stat().st_mode & 0o777 == 0o644
