@@ -160,18 +160,22 @@ def test_the_config_verbs_refuse_a_config_root(checkouts, argv):
     "argv",
     [
         ["init"],
+        ["demo"],
+        ["transform", "init", "shop", "--connector", "duckdb"],
         ["explore", "query", "--session-ceiling", "5", COUNT],
         ["explore", "query", "--no-session-ceiling", COUNT],
     ],
-    ids=["init", "session-ceiling", "no-session-ceiling"],
+    ids=["init", "demo", "transform-init", "session-ceiling", "no-session-ceiling"],
 )
 def test_commands_that_write_the_projects_config_refuse_a_config_root(checkouts, argv):
     base, head = checkouts
     before = (head / ".dex" / "config.yml").read_text(encoding="utf-8")
+    listing = sorted(p.relative_to(head) for p in head.rglob("*"))
     rc, envelope = _cli(*argv, "--repo-root", str(head), "--config-root", str(base))
     assert rc != 0 and envelope["status"] == "error"
     assert "--config-root" in json.dumps(envelope)
     assert (head / ".dex" / "config.yml").read_text(encoding="utf-8") == before
+    assert sorted(p.relative_to(head) for p in head.rglob("*")) == listing
 
 
 def test_the_mirror_stays_the_projects_file_under_a_config_root(tmp_path):
@@ -186,3 +190,27 @@ def test_the_mirror_stays_the_projects_file_under_a_config_root(tmp_path):
     view = connect.mirror_view(config, head)
     assert Path(view.duckdb.path) == connect.mirror_path(config, head)
     assert Path(view.duckdb.path).is_absolute()
+
+
+def test_a_relative_repo_root_opens_the_mirror_it_names(tmp_path, monkeypatch):
+    """A relative root is resolved once: the adapter must not join it onto the
+    installed path a second time and miss the file."""
+
+    from exmergo_dex_core import connect
+    from exmergo_dex_core.config import DexConfig
+
+    config = DexConfig(connector="motherduck", motherduck={"database": "shop"})
+    monkeypatch.chdir(tmp_path)
+    mirror = connect.mirror_path(config, "head")
+    mirror.parent.mkdir(parents=True)
+    con = duckdb.connect(str(mirror))
+    con.execute("create table orders as select * from range(3) r(id)")
+    con.close()
+
+    view = connect.mirror_view(config, "head")
+    assert Path(view.duckdb.path) == (tmp_path / mirror).resolve()
+    adapter = connect.open_adapter(config=view, repo_root="head")
+    try:
+        assert [o.name for o in adapter.list_objects()] == ["orders"]
+    finally:
+        adapter.close()

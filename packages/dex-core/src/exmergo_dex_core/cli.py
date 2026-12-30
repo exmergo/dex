@@ -2596,7 +2596,14 @@ def main(argv: list[str] | None = None) -> int:
                     "cost-confirmation flow when running exploration or builds"
                 )
             if getattr(args, "config_root", None) is not None and (
-                args.group == "init"
+                args.group in {"init", "demo"}
+                # Naming a sample scaffolds a dbt project and amends the
+                # project's config; the bare, orchestrator-only form does not.
+                or (
+                    args.group == "transform"
+                    and args.subcommand == "init"
+                    and bool((getattr(args, "argument", None) or "").strip())
+                )
                 or getattr(args, "session_ceiling", None) is not None
                 or getattr(args, "no_session_ceiling", False)
             ):
@@ -2606,8 +2613,9 @@ def main(argv: list[str] | None = None) -> int:
                 # configuration is not.
                 raise RequestError(
                     "--config-root reads a configuration from another tree and "
-                    "writes none; dex init and the session-ceiling answers write "
-                    "the project's own .dex/config.yml, so run them without it"
+                    "writes none; dex init, dex demo, transform init <name> and "
+                    "the session-ceiling answers write the project's own "
+                    ".dex/config.yml, so run them without it"
                 )
             supplied = _supplied_config(getattr(args, "config_root", None))
             engine = DexEngine.from_repo(

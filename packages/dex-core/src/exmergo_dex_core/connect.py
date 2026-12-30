@@ -770,11 +770,13 @@ def mirror_view(config: DexConfig, repo_root: str | Path | None = None) -> DexCo
         update={
             "connector": "duckdb",
             # Absolute when the root is known, so a supplied configuration's
-            # config_root never moves the project's own mirror (#2143).
+            # config_root never moves the project's own mirror (#2143), and a
+            # relative root is not joined onto the path a second time when the
+            # adapter resolves it.
             "duckdb": DuckDBTarget(
                 path=config.motherduck.mirror_relative
                 if repo_root is None
-                else str(mirror_path(config, repo_root))
+                else str(Path(repo_root).resolve() / config.motherduck.mirror_relative)
             ),
         }
     )
