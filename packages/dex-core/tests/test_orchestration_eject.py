@@ -283,6 +283,48 @@ def test_source_keys_are_written_into_the_translator(tmp_path, mapped):
     assert ("source_keys" in result.data()["eject"]["carried"]) is mapped
 
 
+@pytest.mark.parametrize(
+    ("op", "configured", "connector", "written"),
+    [
+        (None, None, "duckdb", ("dex/duckdb", 1, "connector", "connector")),
+        (None, {"name": "a:b"}, "duckdb", ("a:b", 1, "config", "connector")),
+        ({"pool": "own"}, {"name": "c"}, "duckdb", ("own", 1, "op", "connector")),
+        (None, {"limit": 3}, "snowflake", ("dex/snowflake", 3, "connector", "config")),
+        (None, None, "snowflake", ("dex/snowflake", None, "connector", None)),
+    ],
+)
+def test_the_components_pool_is_written_into_the_module(
+    tmp_path, op, configured, connector, written
+):
+    """The pool and its limit (#1753), as the component derives them."""
+
+    from exmergo_dex_core.orchestration_pool import PoolPolicy
+
+    attributes = {
+        "project": "../dbt",
+        "schedule": "s.yml",
+        "target": "prod",
+        **({"op": op} if op else {}),
+    }
+    root = _repo(tmp_path, attributes)
+    path = root / ".dex" / "config.yml"
+    config = yaml.safe_load(path.read_text())
+    config["connector"] = connector
+    if connector == "snowflake":
+        config["snowflake"] = {"account": "a", "warehouse": "w", "database": "d"}
+    if configured:
+        config["orchestration"]["pool"] = configured
+    path.write_text(yaml.safe_dump(config))
+    result = DexEngine.from_repo(root).orchestration("eject")
+    assert "concurrency_pool" in result.data()["eject"]["carried"]
+    module = _module(result)
+    text = module[module.index("POOL = PoolPolicy(") :]
+    text = text[: text.index("\n)\n") + 2]
+    names: dict = {}
+    exec(text, {"PoolPolicy": PoolPolicy}, names)  # noqa: S102
+    assert names["POOL"] == PoolPolicy(*written)
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_code_references_on_or_off_are_carried_to_the_translator(tmp_path, enabled):
     root = _repo(
@@ -486,6 +528,24 @@ def test_a_retry_over_an_applied_tree_settles_the_plan(tmp_path):
                 "schedule": "s.yml",
                 "target": "prod",
                 "cli_args": ["run"],
+            },
+            "unsupported_attribute",
+        ),
+        (
+            {
+                "project": "../dbt",
+                "schedule": "s.yml",
+                "target": "prod",
+                "op": {"pool": "warehouse", "tags": {"team": "data"}},
+            },
+            "unsupported_attribute",
+        ),
+        (
+            {
+                "project": "../dbt",
+                "schedule": "s.yml",
+                "target": "prod",
+                "op": {"pool": "two words"},
             },
             "unsupported_attribute",
         ),

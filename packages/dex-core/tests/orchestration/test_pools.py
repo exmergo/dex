@@ -10,22 +10,38 @@ Real Dagster and real dbt over the fixture's demo warehouse, opt-in with
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import yaml
 
 from exmergo_dex_core.config import DexConfig
+from exmergo_dex_core.demo.project import PROJECT_NAME
 
-from .fixture import GRAPH, OrchestrationFixture, build, requires_orchestration
-from .harness import load_definitions, materialize, persistent_instance, query
+from .fixture import (
+    GRAPH,
+    OrchestrationFixture,
+    build,
+    dbt_executable,
+    requires_orchestration,
+)
+from .harness import (
+    FixtureLoadError,
+    load_definitions,
+    materialize,
+    persistent_instance,
+    query,
+)
 
 pytestmark = requires_orchestration
 
@@ -206,7 +222,7 @@ def _config(connector: str, **pool) -> DexConfig:
 
 def test_a_warehouse_connector_joins_its_pool_with_no_limit_unless_one_is_set():
     from exmergo_dex_core.dagster import PoolPolicy
-    from exmergo_dex_core.dagster.component import pool_policy
+    from exmergo_dex_core.orchestration_pool import pool_policy
 
     assert pool_policy(None, _config("snowflake")) == PoolPolicy(
         "dex/snowflake", None, "connector", None
@@ -219,7 +235,7 @@ def test_a_warehouse_connector_joins_its_pool_with_no_limit_unless_one_is_set():
 
 
 def test_duckdb_takes_one_writer_whatever_is_configured():
-    from exmergo_dex_core.dagster.component import pool_policy
+    from exmergo_dex_core.orchestration_pool import pool_policy
 
     assert pool_policy(None, _config("duckdb")).limit == 1
     assert pool_policy(None, _config("duckdb", limit=1)).limit_from == "connector"
@@ -264,16 +280,6 @@ def test_an_instance_without_the_limit_refuses_before_dbt_starts(tmp_path, pools
     assert MODEL not in _built_relations(fixture)
 
 
-def test_one_pool_name_with_two_limits_in_one_process_is_refused():
-    from exmergo_dex_core.dagster import DexPoolError
-    from exmergo_dex_core.dagster.component import _process_pool
-
-    first = _process_pool("dex/test-conflict", 1)
-    assert _process_pool("dex/test-conflict", 1) is first
-    with pytest.raises(DexPoolError, match="held to a limit of 1 in this process"):
-        _process_pool("dex/test-conflict", 2)
-
-
 def test_an_ephemeral_instance_serializes_its_own_runs(tmp_path, monkeypatch):
     """An ephemeral instance keeps no pool limits; its runs are this
     process's, and a process-wide hold of the pool's size keeps them apart."""
@@ -285,3 +291,193 @@ def test_an_ephemeral_instance_serializes_its_own_runs(tmp_path, monkeypatch):
     assert first.success and second.success
     assert len(intervals) == 2
     assert _apart(intervals), intervals
+
+
+def test_a_partitioned_run_is_refused_before_its_relation_check_starts_dbt(
+    built, tmp_path, monkeypatch
+):
+    """A partitioned model's run starts dbt twice, the relation check before
+    the build (#1740), and one hold covers both. The pair: with the limit set,
+    the same run starts the check."""
+
+    from .fixture import INCREMENTAL_MODEL
+    from .partition_runs import record_invocations, relation_reads, run
+
+    day = "2026-03-05"
+    definitions = load_definitions(built("partitioned"))
+    started = record_invocations(monkeypatch)
+    for pools, refused in (({}, True), ({"dex/duckdb": 1}, False)):
+        with persistent_instance(
+            tmp_path / f"home-{len(pools)}", pools=pools
+        ) as instance:
+            result = run(definitions, INCREMENTAL_MODEL, day, day, instance=instance)
+            failure = _failure(instance, result.run_id)
+        assert ("dbt was not started" in failure) is refused
+        assert bool(relation_reads(started)) is not refused
+        assert bool(started) is not refused
+    # Never built, so the check itself refused the second.
+    assert "never built" in failure
+
+
+def test_an_op_pool_no_command_can_name_is_refused_at_load(built, tmp_path):
+    fixture = _copy(built("scheduled"), tmp_path)
+    _with_attributes(fixture, op={"pool": "a`b"})
+    with pytest.raises(FixtureLoadError, match="pool_name_refused"):
+        load_definitions(fixture)
+
+
+# --- run granularity ----------------------------------------------------------------
+
+
+def _by_run(home: Path) -> Path:
+    """An instance's home holding pools by run, each to one. It captures no
+    compute logs: two runs in one process hold each other's capture open, and
+    Dagster waits a minute on it at each run's end."""
+
+    home.mkdir()
+    (home / "dagster.yaml").write_text(
+        "telemetry:\n  enabled: false\n"
+        "concurrency:\n  pools:\n    default_limit: 1\n    granularity: run\n"
+        "compute_logs:\n  module: dagster._core.storage.noop_compute_log_manager\n"
+        "  class: NoOpComputeLogManager\n",
+        encoding="utf-8",
+    )
+    return home
+
+
+def _two_steps(tmp_path: Path, monkeypatch, **env: str) -> tuple[bool, Path]:
+    """The two-op job on Dagster's multiprocess executor, under run
+    granularity: whether the run succeeded, and what its steps wrote."""
+
+    import dagster as dg
+    from dagster._core.definitions.reconstruct import ReconstructableJob
+
+    folder = tmp_path / "steps"
+    folder.mkdir()
+    monkeypatch.setenv("DEX_TEST_POOL_STEPS", str(folder))
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    job = ReconstructableJob.for_file(
+        str(Path(__file__).with_name("pool_steps.py")), "two_steps"
+    )
+    with persistent_instance(_by_run(tmp_path / "home"), pools={}) as instance:
+        result = dg.execute_job(job, instance=instance, raise_on_error=False)
+        info = instance.event_log_storage.get_concurrency_info("dex/duckdb")
+        # Whatever became of the steps, no slot stays claimed.
+        assert not info.claimed_slots and not info.pending_steps
+        return result.success, folder
+
+
+def test_two_steps_of_one_run_never_overlap_under_run_granularity(
+    tmp_path, monkeypatch
+):
+    success, folder = _two_steps(tmp_path, monkeypatch)
+    assert success
+    intervals = [
+        tuple(map(float, (folder / name).read_text(encoding="utf-8").split()))
+        for name in ("first", "second")
+    ]
+    assert _apart(intervals), intervals
+
+
+def test_a_step_killed_in_its_hold_does_not_keep_the_pool(tmp_path, monkeypatch):
+    """Its process gone, nothing freed the slot it claimed: the other step of
+    the run, already waiting, reads that the step failed and takes it."""
+
+    success, folder = _two_steps(
+        tmp_path, monkeypatch, DEX_TEST_POOL_DIES="first", DEX_TEST_POOL_WAITS="second"
+    )
+    assert not success
+    assert not (folder / "first").exists()
+    assert (folder / "second").exists()
+
+
+def test_runs_no_queue_admitted_never_overlap_under_run_granularity(
+    tmp_path, monkeypatch
+):
+    """Dagster holds a pool by run in its queue alone, which an in-process run
+    never enters: the slot each step claims holds the two apart."""
+
+    fixture = _fresh(tmp_path)
+    definitions = load_definitions(fixture)
+    home = _by_run(tmp_path / "home")
+
+    def run():
+        with persistent_instance(home, pools={}) as instance:
+            return materialize(definitions, [MODEL], instance)
+
+    with persistent_instance(home, pools={}):
+        pass
+    with _dbt_intervals(monkeypatch) as intervals:
+        first, second = _concurrently(run)
+    assert first.success and second.success
+    assert len(intervals) == 2
+    assert _apart(intervals), intervals
+
+
+# --- Dex's own build ------------------------------------------------------------------
+
+
+def test_a_dev_build_waiting_for_the_pool_times_out_and_starts_no_dbt(
+    built, tmp_path, monkeypatch
+):
+    """The pair: the pool free, the same build starts dbt."""
+
+    from exmergo_dex_core.dagster import dev_build
+    from exmergo_dex_core.orchestration_pool import _process_pool
+
+    from .build_through import copy_fixture
+    from .partition_runs import record_invocations
+
+    # Its own warehouse, since the second build writes it.
+    fixture = copy_fixture(built("scheduled"), tmp_path)
+    # `transform build` parses the project before it loads the location.
+    subprocess.run(  # noqa: S603
+        [
+            *(dbt_executable(), "parse", "--target", "dev"),
+            *("--target-path", str(tmp_path / "artifacts")),
+        ],
+        cwd=fixture.dbt_dir,
+        check=True,
+        capture_output=True,
+    )
+    build_of = dev_build.DevBuild(
+        target="dev",
+        target_path=tmp_path / "artifacts",
+        profiles_dir=fixture.dbt_dir,
+        project_dir=fixture.dbt_dir,
+        dbt_executable=dbt_executable(),
+        environ=dict(os.environ),
+        trace=dev_build.RunTrace(),
+    )
+    definitions = dev_build.load(fixture.orchestration_dir, build_of)
+    unique_id = f"model.{PROJECT_NAME}.{MODEL}"
+    started = record_invocations(monkeypatch)
+    holder = _holder()
+    with _process_pool("dex/duckdb", 1).held(None, holder, None):
+        began = time.monotonic()
+        waited = dev_build.materialize(
+            definitions, [unique_id], build_of.trace, timeout=5
+        )
+        took = time.monotonic() - began
+    assert waited.timed_out and not waited.success
+    assert waited.materialized == ()
+    assert started == [] and build_of.trace.invoked == 0
+    # Well before the holder let go, which it never did.
+    assert took < 60
+    build_of.trace.expired.clear()
+    dev_build.materialize(definitions, [unique_id], build_of.trace, timeout=300)
+    assert len(started) == 1
+
+
+def _holder():
+    """A step of another run in this process, still going."""
+
+    from exmergo_dex_core.orchestration_pool import _Step
+
+    instance = SimpleNamespace(
+        event_log_storage=SimpleNamespace(supports_global_concurrency_limits=False),
+        get_run_by_id=lambda run_id: SimpleNamespace(is_finished=False),
+        get_run_step_stats=lambda run_id, keys: [],
+    )
+    return _Step(run_id="another", key="dbt", attempt=0, instance=instance)

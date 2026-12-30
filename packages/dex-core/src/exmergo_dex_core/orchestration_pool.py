@@ -1,0 +1,421 @@
+"""The concurrency pool a project's dbt runs join, and the hold dbt runs under
+(#1753). No Dagster import: the Dex component and the module an eject writes
+(#1751) both run dbt through :func:`pool_held`, so the two share one rule and,
+in one process, one set of holds.
+
+**The pool** is derived by :func:`pool_policy`. Dagster keeps a pool's limit on
+the instance, not in the code location, so where a limit is required
+(:attr:`PoolPolicy.limit`) the instance is checked before any dbt starts: one
+holding no limit for the pool, or a larger one, refuses the run.
+
+**The hold** is one step's, from before its first dbt command to after its
+last. What makes it depends on the instance:
+
+- *Op granularity* (Dagster's default): Dagster claimed a slot for the step
+  before it started. The hold is that claim, and is checked.
+- *Run granularity*: Dagster admits whole runs, and claims nothing for a step,
+  so two steps of one admitted run may start together. The step claims a slot
+  itself, from the same table, and frees it.
+- *An instance that keeps no pool limits* (an ephemeral one, which lives in one
+  process): the runs that could overlap are this process's, and the process
+  keeps the holds (:class:`_ProcessPool`).
+
+**A hold never outlives its step.** dbt runs inside a generator Dagster
+iterates, and a step that fails on what the generator yielded leaves it
+suspended, its ``finally`` unrun, for as long as anything references it. So a
+hold is not released by the generator alone: one waiting for a slot reads
+whether each holder's step is over, and takes the slot of one that is. In one
+process the holder's dbt must have exited too, since dbt runs on after Dagster
+fails the step.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import subprocess
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from .orchestration_templates import DexPoolError
+
+if TYPE_CHECKING:
+    from .config import DexConfig
+
+__all__ = [
+    "POOL_PREFIX",
+    "PoolPolicy",
+    "dbt_started",
+    "pool_held",
+    "pool_policy",
+]
+
+_LOG = logging.getLogger(__name__)
+
+#: The pool a project's dbt runs join where neither the component's ``op.pool``
+#: nor ``orchestration.pool.name`` names one.
+POOL_PREFIX = "dex/"
+
+#: How often a wait reads again whether a holder's step is over, and whether
+#: the build's own timeout passed. A hold released in this process ends the
+#: wait at once.
+_POLL_SECONDS = 0.5
+
+
+@dataclass(frozen=True)
+class PoolPolicy:
+    """The concurrency pool the dbt assets join, and the most of its steps that
+    may run dbt at once (``None``: the instance decides, Dex checks nothing).
+
+    ``name_from`` says where the name came from (``op``, ``config`` or
+    ``connector``) and ``limit_from`` the limit (``connector``, ``config`` or
+    ``None``)."""
+
+    name: str
+    limit: int | None
+    name_from: str
+    limit_from: str | None
+
+    def as_graph(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "limit": self.limit,
+            "name_from": self.name_from,
+            "limit_from": self.limit_from,
+        }
+
+
+def pool_policy(op_pool: str | None, config: DexConfig) -> PoolPolicy:
+    """The pool derived from the connector: ``op.pool`` where the component
+    sets one, else ``orchestration.pool.name``, else ``dex/<connector>``; held
+    to the connector's writer limit (one on DuckDB), else to
+    ``orchestration.pool.limit``, else to nothing."""
+
+    from .connect import writer_limit
+
+    configured = config.orchestration.pool
+    if op_pool:
+        name, name_from = op_pool, "op"
+    elif configured.name:
+        name, name_from = configured.name, "config"
+    else:
+        name, name_from = f"{POOL_PREFIX}{config.connector}", "connector"
+    writers, capped = writer_limit(config.connector), configured.limit
+    if writers is not None and (capped is None or capped >= writers):
+        return PoolPolicy(name, writers, name_from, "connector")
+    return PoolPolicy(name, capped, name_from, None if capped is None else "config")
+
+
+# --- one step's hold ---------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Step:
+    """One attempt of one step of a run, on the instance that records it."""
+
+    run_id: str
+    key: str
+    attempt: int
+    instance: Any = field(compare=False, repr=False)
+
+    @classmethod
+    def of(cls, context: Any) -> _Step:
+        return cls(
+            run_id=context.run_id,
+            key=context.get_step_execution_context().step.key,
+            attempt=context.retry_number,
+            instance=context.instance,
+        )
+
+
+#: The steps whose dbt runs under a hold in this process, so a hold taken
+#: around a step's preflight covers the build inside it.
+_HELD: set[_Step] = set()
+_HELD_GUARD = threading.Lock()
+
+
+@contextmanager
+def pool_held(
+    context: Any,
+    pool: PoolPolicy | None,
+    *,
+    expired: threading.Event | None = None,
+) -> Iterator[None]:
+    """Run the step's dbt under ``pool``'s limit, or refuse the run
+    (:class:`~.orchestration_templates.DexPoolError`) before dbt starts.
+
+    Entered again inside itself by the same step, it is the hold already
+    taken. ``expired`` is set once the build's own timeout has passed: a wait
+    for the pool ends then, refusing the step, and a slot that frees after it
+    is not taken.
+
+    The pool complements the store's spend lock and never replaces it: a CLI
+    run, or a run outside the pool, still takes the store's lock.
+    """
+
+    if pool is None or pool.limit is None:
+        yield
+        return
+    step = _Step.of(context)
+    with _HELD_GUARD:
+        nested = step in _HELD
+    if nested:
+        yield
+        return
+    with _limit_held(context, pool, pool.limit, step, expired):
+        with _HELD_GUARD:
+            _HELD.add(step)
+        try:
+            yield
+        finally:
+            with _HELD_GUARD:
+                _HELD.discard(step)
+
+
+@contextmanager
+def _limit_held(
+    context: Any,
+    pool: PoolPolicy,
+    limit: int,
+    step: _Step,
+    expired: threading.Event | None,
+) -> Iterator[None]:
+    storage = step.instance.event_log_storage
+    if not storage.supports_global_concurrency_limits:
+        with _process_pool(pool.name, limit).held(context, step, expired):
+            yield
+        return
+    info = storage.get_concurrency_info(pool.name)
+    if info.limit is None or info.limit > limit:
+        current = "no limit" if info.limit is None else f"a limit of {info.limit}"
+        raise DexPoolError(
+            "pool_limit_not_held",
+            detail=f"it holds {current}"
+            + (
+                "; a DuckDB file takes one writer"
+                if pool.limit_from == "connector"
+                else ""
+            ),
+            pool=pool.name,
+            limit=limit,
+            basis="connector" if pool.limit_from == "connector" else "config",
+        )
+    granularity = getattr(
+        step.instance.get_concurrency_config().pool_config, "pool_granularity", None
+    )
+    if getattr(granularity, "value", granularity) == "run":
+        with _slot_claimed(context, pool, step, expired):
+            yield
+        return
+    if not any(
+        (slot.run_id, slot.step_key) == (step.run_id, step.key)
+        for slot in info.claimed_slots
+    ):
+        raise DexPoolError("pool_slot_not_held", pool=pool.name)
+    yield
+
+
+def _stop_if_expired(pool: str, expired: threading.Event | None) -> None:
+    if expired is not None and expired.is_set():
+        raise DexPoolError("pool_wait_timed_out", pool=pool)
+
+
+def _step_over(step_instance: Any, run_id: str, key: str) -> bool:
+    """Whether the instance records the step, or its run, as over. An ephemeral
+    instance that no longer answers was disposed of, and its runs with it."""
+
+    lasting = step_instance.event_log_storage.supports_global_concurrency_limits
+    try:
+        run = step_instance.get_run_by_id(run_id)
+        if run is None:
+            return bool(lasting)
+        if run.is_finished:
+            return True
+        stats = step_instance.get_run_step_stats(run_id, [key])
+    except Exception as error:
+        if lasting:
+            _LOG.warning(
+                "whether a pool's holder is over could not be read (%s)",
+                type(error).__name__,
+            )
+        return not lasting
+    return any(
+        getattr(stat.status, "value", None) in ("SUCCESS", "FAILURE", "SKIPPED")
+        for stat in stats
+    )
+
+
+# --- run granularity: a slot the step claims itself ----------------------------------
+
+
+@contextmanager
+def _slot_claimed(
+    context: Any, pool: PoolPolicy, step: _Step, expired: threading.Event | None
+) -> Iterator[None]:
+    """One of the pool's slots on the instance, claimed for the step as Dagster
+    claims one under op granularity: it holds apart the steps of one run, in
+    whatever process each runs, and those of a run no queue admitted."""
+
+    storage = step.instance.event_log_storage
+    if storage.get_concurrency_info(pool.name).using_default_limit:
+        # `pools: default_limit` alone: the slots exist only once a claim
+        # makes them, as Dagster's own does.
+        storage.initialize_concurrency_limit_to_default(pool.name)
+    waited = False
+    try:
+        while True:
+            _stop_if_expired(pool.name, expired)
+            claim = storage.claim_concurrency_slot(pool.name, step.run_id, step.key)
+            if claim.is_claimed:
+                break
+            if not waited:
+                waited = True
+                _log_wait(context, pool.name)
+            if _free_finished(storage, pool.name, step):
+                continue
+            # A wait of its own where the build has no timeout to end it.
+            (expired or threading.Event()).wait(_POLL_SECONDS)
+        # The claim may have been granted as the timeout passed.
+        _stop_if_expired(pool.name, expired)
+        yield
+    finally:
+        storage.free_concurrency_slot_for_step(step.run_id, step.key)
+
+
+def _free_finished(storage: Any, pool: str, step: _Step) -> bool:
+    """Free each slot and each place in the queue a step that is over still
+    has (its process was killed, or its generator never closed). Whether there
+    was one."""
+
+    info = storage.get_concurrency_info(pool)
+    others = {
+        (entry.run_id, entry.step_key)
+        for entry in (*info.claimed_slots, *info.pending_steps)
+    } - {(step.run_id, step.key)}
+    freed = False
+    for run_id, key in sorted(others):
+        if _step_over(step.instance, run_id, key):
+            storage.free_concurrency_slot_for_step(run_id, key)
+            freed = True
+    return freed
+
+
+def _log_wait(context: Any, pool: str) -> None:
+    context.log.info(f"waiting for the pool '{pool}' before dbt starts")
+
+
+# --- one process: the holds of an instance that keeps no limits ----------------------
+
+
+@dataclass(eq=False)
+class _Hold:
+    step: _Step
+    released: bool = False
+    #: The dbt processes started under it.
+    processes: list[subprocess.Popen] = field(default_factory=list)
+    _drained: bool = False
+
+    def over(self, waiting: _Step) -> bool:
+        """Whether the slot is free: the step let it go or is over (a later
+        attempt of the same step says so too), and none of its dbt runs on."""
+
+        mine = (self.step.run_id, self.step.key)
+        if not (
+            self.released
+            or mine == (waiting.run_id, waiting.key)
+            or _step_over(self.step.instance, *mine)
+        ):
+            return False
+        running = [p for p in self.processes if p.poll() is None]
+        if running and not self._drained:
+            # Nothing reads its output any more, and dbt stops on a full pipe.
+            self._drained = True
+            for process in running:
+                threading.Thread(target=_drain, args=(process,), daemon=True).start()
+        return not running
+
+
+def _drain(process: subprocess.Popen) -> None:
+    with contextlib.suppress(OSError, ValueError):
+        while process.stdout is not None and process.stdout.read(65536):
+            pass
+
+
+class _ProcessPool:
+    """The holds of one pool among this process's own runs."""
+
+    def __init__(self, name: str, limit: int) -> None:
+        self.name = name
+        self.limit = limit
+        self._holds: list[_Hold] = []
+        self._changed = threading.Condition()
+
+    @contextmanager
+    def held(
+        self, context: Any, step: _Step, expired: threading.Event | None
+    ) -> Iterator[None]:
+        hold = _Hold(step)
+        waited = False
+        while not self._take(hold, expired):
+            if not waited:
+                waited = True
+                _log_wait(context, self.name)
+        try:
+            yield
+        finally:
+            with self._changed:
+                hold.released = True
+                self._changed.notify_all()
+
+    def _take(self, hold: _Hold, expired: threading.Event | None) -> bool:
+        # Read outside the lock: whether a holder is over is a read of its
+        # instance.
+        with self._changed:
+            holds = list(self._holds)
+        over = [h for h in holds if h.over(hold.step)]
+        with self._changed:
+            self._holds = [h for h in self._holds if h not in over]
+            _stop_if_expired(self.name, expired)
+            if len(self._holds) < self.limit:
+                self._holds.append(hold)
+                return True
+            self._changed.wait(_POLL_SECONDS)
+            return False
+
+    def started(self, step: _Step, process: subprocess.Popen) -> None:
+        with self._changed:
+            for hold in self._holds:
+                if hold.step == step:
+                    hold.processes.append(process)
+
+
+_PROCESS_POOLS: dict[str, _ProcessPool] = {}
+_PROCESS_POOLS_GUARD = threading.Lock()
+
+
+def _process_pool(name: str, limit: int) -> _ProcessPool:
+    """The process's holds for the pool ``name``, shared by every component
+    naming it. Two components naming one pool with different limits are refused
+    rather than given a pool each, which would let both run."""
+
+    with _PROCESS_POOLS_GUARD:
+        held = _PROCESS_POOLS.setdefault(name, _ProcessPool(name, limit))
+    if held.limit != limit:
+        raise DexPoolError(
+            "pool_limits_differ", pool=name, held=held.limit, limit=limit
+        )
+    return held
+
+
+def dbt_started(context: Any, pool: PoolPolicy | None, process: Any) -> None:
+    """Tell the step's hold of the dbt it started, so the slot is not taken
+    while that dbt still runs, whatever became of the step."""
+
+    if pool is None or pool.limit is None or process is None:
+        return
+    held = _PROCESS_POOLS.get(pool.name)
+    if held is not None:
+        held.started(_Step.of(context), process)

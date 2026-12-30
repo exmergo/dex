@@ -43,6 +43,8 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import DexError
+from ..orchestration_pool import dbt_started
+from ..orchestration_templates import DexComponentError
 from ..transform.orchestration_build import DevBuildLoadError
 from .component import (
     DEV_BUILD,
@@ -750,6 +752,10 @@ def execute_dev_build(
     for name in _JOB_VARIABLES:
         if name in os.environ:
             environ[name] = os.environ[name]
+    if trace.expired.is_set():
+        # The cap passed before this step reached dbt (a wait for the pool, an
+        # earlier step): it does not start.
+        raise DexComponentError("build_timed_out")
     with _environ_as(environ):
         invocation = dbt.cli(
             [
@@ -762,6 +768,7 @@ def execute_dev_build(
         )
     trace.invoked += 1
     trace.processes.append(invocation.process)
+    dbt_started(context, getattr(component, "_pool", None), invocation.process)
     if trace.expired.is_set():
         # The cap passed while Dagster was starting dbt: it does not run.
         _kill(invocation.process)

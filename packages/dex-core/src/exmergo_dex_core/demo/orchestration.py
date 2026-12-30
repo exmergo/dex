@@ -115,6 +115,12 @@ _DAGSTER_YAML = (
     "# dex maintain incidents reads it. Telemetry is off.\n"
     "telemetry:\n"
     "  enabled: false\n"
+    "# The demo's DuckDB file takes one writer, so each pool lets one step run at\n"
+    "# a time. The Dex component runs no dbt on an instance that does not hold\n"
+    "# its pool (dex/duckdb) to that limit.\n"
+    "concurrency:\n"
+    "  pools:\n"
+    "    default_limit: 1\n"
 )
 
 

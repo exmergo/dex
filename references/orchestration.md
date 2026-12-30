@@ -107,7 +107,7 @@ orchestration:
     enabled: true
     minimum_interval: 15m
   pool:
-    name: dex/warehouse
+    name: dex/duckdb
     limit: 1
   source_keys:
     shop.orders: fivetran/shop/orders
@@ -164,9 +164,11 @@ What each refuses, and why:
 - **`pool.limit` is a whole number of at least 1, and no more than the
   connector's writers.** On `connector: duckdb` a limit above 1 is refused,
   since a DuckDB file takes one writer and a second dbt run writing at once
-  fails on the file's lock rather than queuing. `pool.name` is one word with
-  no space or control character, because it is typed on the command line that
-  sets its limit.
+  fails on the file's lock rather than queuing. `pool.name` is one word of at
+  most 128 characters: letters, digits and any of `_ . : / -`, beginning with a
+  letter, a digit or `_`. It is typed on the command line that sets its limit,
+  and a refusal prints that command with the name in it. An `op.pool` in
+  `defs.yaml` is held to the same where a limit is required.
 - **`instance.url` is a plain API base:** http or https, naming a host, with
   no user, password, query string or fragment, since this file is committed.
 - **`instance.token_env` is a name, not a token.** It names the environment
@@ -303,7 +305,7 @@ with the settings a load with no network needs:
 | `.../defs/analytics/defs.yaml` | the Dex component: `project` as a mapping (`project_dir` the dbt project, `profiles_dir` the orchestration folder, `target_path: target/dagster`, `install_deps: false`), `schedule`, and `target: prod` |
 | `demo_project/orchestration/profiles.yml` | the `prod` output dbt runs on under Dagster: the demo's DuckDB file, by the absolute path it had when the demo ran, in a `prod` schema |
 | `demo_project/orchestration/dex_schedule.yml` | the derivation `transform plan` writes for the same tree, written by the demo on its own clock with no plan stored: `fct_landed_shipments`' 07:00 `Europe/Rome` deadline, and `shop.shipments` observed |
-| `demo_project/dagster_home/dagster.yaml` | the instance's settings, telemetry off: the `DAGSTER_HOME` the printed `dg dev` sets |
+| `demo_project/dagster_home/dagster.yaml` | the instance's settings, telemetry off and each concurrency pool held to one step at a time, which the component requires on DuckDB: the `DAGSTER_HOME` the printed `dg dev` sets |
 
 Each setting answers one thing a plain scaffold would stop on offline: a
 deployment load refuses the dev target, so the component names `prod`;
@@ -1482,21 +1484,39 @@ operator sets it once per instance:
 dagster instance concurrency set dex/duckdb 1
 ```
 
-(or `pools: default_limit` in `dagster.yaml`, which applies to every pool).
-Where a limit is required, the component checks it before dbt starts, and a
-run whose instance holds no limit for the pool, or a larger one, fails before
-dbt runs, naming the pool, the limit and that command. Under Dagster's default
-op granularity the run must also hold one of the pool's slots, which is the
-claim that keeps a second run's dbt from starting. Under `pools: granularity:
-run` the run queue enforces the limit when it launches a run, so a run started
-outside the queue (an `execute_in_process`, a `dagster asset materialize`
-against an instance with no queued run coordinator) is not held by it. On an
-instance whose storage keeps no pool limits (an ephemeral instance, which
-lives in one process) the runs that could overlap are that process's own, and
-a process-wide hold of the pool's size keeps them apart. With no limit
-required (a warehouse connector with no `orchestration.pool.limit`) the assets
-still join the pool, so an operator can cap it from the CLI or the UI, and
-nothing is checked.
+(with the project's own name where `op.pool` or `orchestration.pool.name` sets
+one), or `pools: default_limit` in `dagster.yaml`, which applies to every pool.
+`dex demo` writes the second into its own instance, so its `dg dev` runs with
+nothing to set.
+
+Where a limit is required, the component checks it before any dbt starts, a
+partitioned run's relation check included, and a run whose instance holds no
+limit for the pool, or a larger one, fails there, naming the pool, the limit
+and that command. One hold then covers all the dbt a step starts. What makes
+the hold depends on the instance:
+
+- **Op granularity**, Dagster's default: Dagster claims one of the pool's slots
+  before the step starts, and the component checks that the step holds it.
+- **`pools: granularity: run`:** Dagster's run queue admits whole runs and
+  claims nothing for a step, so two dbt steps of one admitted run (a job whose
+  checks sit on two dbt ops) could start together. The step claims a slot of
+  the pool itself and waits, in its own process, until it has one. That also
+  holds a run started outside the queue (an `execute_in_process`, a `dagster
+  asset materialize` against an instance with no queued run coordinator).
+- **An instance whose storage keeps no pool limits** (an ephemeral instance,
+  which lives in one process, as Dex's own dev build uses): the runs that could
+  overlap are that process's own, and a process-wide hold of the pool's size
+  keeps them apart.
+
+In the last two a step that is over keeps no hold: one whose process was killed,
+or that Dagster failed before dbt's output was read to its end, gives its slot
+to the next step waiting, in one process once its dbt has exited. A `transform
+build` through Dagster waiting for the pool stops at its own timeout, reports
+the run timed out and starts no dbt.
+
+With no limit required (a warehouse connector with no
+`orchestration.pool.limit`) the assets still join the pool, so an operator can
+cap it from the CLI or the UI, and nothing is checked.
 
 A pool holds apart only the runs Dagster launches. It complements the store's
 spend lock and never replaces it: a person running the CLI against the same
@@ -2384,10 +2404,14 @@ first full refresh's `full_refresh` run config and the never-built check before
 dbt builds (#1740), the op named after the dbt project, the refusal
 of a dev target Dex builds into, read from `.dex/config.yml` where the module
 loads as well as the ones the eject read (and of a load naming no target), the
-`dex/git-sha` commit stamp, and `ORCHESTRATOR=dagster` and `JOB_RUN_ID` for the
-dbt each step starts. The component's `project`, `schedule`, `target`,
-`dbt_executable`, `select`, `exclude`, `selector` and `group_by_folder` are
-written as the same
+`dex/git-sha` commit stamp, `ORCHESTRATOR=dagster` and `JOB_RUN_ID` for the
+dbt each step starts, and the [concurrency pool](#concurrency-pools) with its
+guard: the pool's name and limit are written as a literal, `POOL`, as `op.pool`,
+`orchestration.pool` and the connector gave them at the eject, and dbt runs under
+the same hold as the component's
+(`exmergo_dex_core.orchestration_pool.pool_held`). The component's `project`, `schedule`, `target`,
+`dbt_executable`, `select`, `exclude`, `selector`, `group_by_folder` and
+`op.pool` are written as the same
 Python, and `orchestration.source_keys` is written into the translator as a
 literal (`data.eject.carried` lists `source_keys`), so each mapped source keeps
 its key and a meta key that disagrees still refuses the load: `{{ context.project_root }}` as the Dagster project's root, a relative
@@ -2416,7 +2440,7 @@ only `project_dir` is resolved from the component's folder, and `target_path`,
 load on (`no_target`, `target_twice`, `dev_target`, `no_schedule`, a `template_*`
 code the template rule refuses, a component file holding another document,
 `several_documents`), anything it cannot write as the same Python
-(`unsupported_attribute` for `translation`, `cli_args`, `op`,
+(`unsupported_attribute` for `translation`, `cli_args`, any `op` key but `pool`,
 `include_metadata`, any `translation_settings` key but
 `enable_code_references`, and the rest; `unsupported_project`
 for a remote project), no component or more than one (`no_component`,

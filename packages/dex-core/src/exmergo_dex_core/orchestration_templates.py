@@ -41,7 +41,7 @@ from typing import Any
 
 import yaml
 
-from .config import is_env_name
+from .config import POOL_NAME, is_env_name
 from .envelope import secret_like
 from .errors import DexError
 
@@ -621,7 +621,9 @@ _PARAMETER_KINDS: dict[str, re.Pattern[str]] = {
     "ids": re.compile(r"[A-Za-z0-9_.\-]{1,200}(?:,[A-Za-z0-9_.\-]{1,200}){0,9}"),
     "kind": re.compile(r"model|source"),
     # A concurrency pool's name, the one kind that holds a `/`: `dex/duckdb`.
-    "pool": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]{0,127}"),
+    # The pattern `orchestration.pool.name` is held to, so a refusal prints
+    # every name the config takes.
+    "pool": POOL_NAME,
     # A pool's limit.
     "count": re.compile(r"[0-9]{1,9}"),
     # Where a pool's limit comes from.
@@ -845,6 +847,20 @@ COMPONENT_REFUSALS: dict[str, _Refusal] = {
         "run's dbt from overlapping it; dbt was not started. Run it through a "
         "Dagster instance that claims the pool's slots",
         {"pool": "pool"},
+    ),
+    "pool_wait_timed_out": _Refusal(
+        "the build's timeout passed while it waited for the pool '$pool'; dbt "
+        "was not started",
+        {"pool": "pool"},
+    ),
+    "pool_name_refused": _Refusal(
+        "attribute `op.pool` names a pool no command can set the limit of; "
+        "write it as one word of at most 128 characters, letters, digits and "
+        "any of _ . : / -, beginning with a letter, a digit or _",
+        {},
+    ),
+    "build_timed_out": _Refusal(
+        "the build's timeout passed before dbt started; dbt was not started", {}
     ),
     "pool_limits_differ": _Refusal(
         "the pool '$pool' is held to a limit of $held in this process and this "

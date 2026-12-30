@@ -1414,6 +1414,12 @@ class OrchestrationObservation(BaseModel):
 CONNECTOR_WRITER_LIMITS: dict[str, int] = {"duckdb": 1}
 
 
+#: A concurrency pool's name, as the orchestrator's command line takes it and a
+#: refusal prints it back in the command that sets the pool's limit: nothing a
+#: shell reads as more than text, and nothing that ends the refusal's bracket.
+POOL_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/\-]{0,127}")
+
+
 class OrchestrationPool(BaseModel):
     """The orchestrator's concurrency pool the project's dbt runs join.
 
@@ -1442,11 +1448,12 @@ class OrchestrationPool(BaseModel):
                 "such as 'dex/warehouse'; leave it out for dex/<connector>"
             )
         name = value.strip()
-        if any(char.isspace() or not char.isprintable() for char in name):
+        if not POOL_NAME.fullmatch(name):
             raise ValueError(
-                "orchestration.pool.name holds a space or a control character; "
-                "a pool's name is typed on the command line that sets its limit, "
-                "so write it as one word, such as 'dex/warehouse'"
+                "orchestration.pool.name is typed on the command line that sets "
+                "the pool's limit, so write it as one word of at most 128 "
+                "characters, letters, digits and any of _ . : / - , beginning "
+                "with a letter, a digit or _, such as 'dex/warehouse'"
             )
         return name
 

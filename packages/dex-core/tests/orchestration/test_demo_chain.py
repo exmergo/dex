@@ -102,7 +102,7 @@ def told(tmp_path_factory: pytest.TempPathFactory) -> Told:
         first, last = step.keys[0], step.keys[-1]
         assert story.home is not None
         # Step 8 runs on the chain's own instance, after step 7 served it.
-        with persistent_instance(story.home) as instance:
+        with persistent_instance(story.home, pools={}) as instance:
             full = run_partitions(
                 story.made, step, first, last, full_refresh=True, instance=instance
             )

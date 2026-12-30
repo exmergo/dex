@@ -17,6 +17,7 @@ effect where it is received:
 | `root_module`, `--target-path` | `dg` finds the project | dg |
 | `[tool.dg.cli.telemetry]` | `dg`'s own config | telemetry |
 | `dagster.yaml` `telemetry` | the instance `DAGSTER_HOME` names | telemetry |
+| `dagster.yaml` `concurrency` | the instance, then the component's guard | pool |
 | `orchestration.path` | the harness and the incident reader | loads |
 
 The first six are `defs.yaml` attributes.
@@ -55,7 +56,13 @@ from exmergo_dex_core.demo.orchestration import (
 from exmergo_dex_core.demo.project import MART_MODEL, PROJECT_DIR
 
 from .fixture import OrchestrationFixture, requires_orchestration
-from .harness import FixtureLoadError, load_definitions, materialize, query
+from .harness import (
+    FixtureLoadError,
+    load_definitions,
+    materialize,
+    persistent_instance,
+    query,
+)
 
 pytestmark = requires_orchestration
 
@@ -266,6 +273,28 @@ def test_the_observation_sensor_reads_shipments(loaded):
     entry = entry.data if hasattr(entry, "data") else entry
     assert entry["status"] == "baseline"
     assert entry["rung"] == "scan"
+
+
+def test_the_demos_own_instance_holds_the_pool_its_runs_need(loaded, tmp_path):
+    """`concurrency` at its receiver (#1753): on the instance the printed `dg
+    dev` runs with, with no limit set by hand, a run builds. The pair: with the
+    block removed, the component refuses it before dbt starts."""
+
+    fixture, definitions, _ = loaded
+    written = (fixture.root / DAGSTER_HOME_DIR / "dagster.yaml").read_text("utf-8")
+    settings = yaml.safe_load(written)
+    assert settings.pop("concurrency") == {"pools": {"default_limit": 1}}
+    for name, text, succeeds in (
+        ("as_written", written, True),
+        ("without", yaml.safe_dump(settings), False),
+    ):
+        home = tmp_path / name
+        home.mkdir()
+        (home / "dagster.yaml").write_text(text, encoding="utf-8")
+        with persistent_instance(home, pools={}) as instance:
+            run = materialize(definitions, ["stg_orders"], instance)
+        assert run.success is succeeds
+        assert run.materialized == (("stg_orders",) if succeeds else ())
 
 
 def test_dg_finds_the_project_at_the_printed_target_path(loaded):
