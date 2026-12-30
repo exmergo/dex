@@ -236,34 +236,50 @@ def expansion_problem(value: Any, where: str = "") -> TemplateProblem | None:
     return TemplateProblem(where, counted) if isinstance(counted, str) else None
 
 
-def _node_problem(root: Any) -> str | None:
+def _node_problem(root: Any) -> tuple[str | None, bool]:
     """:func:`expansion_problem` over a composed YAML node tree, before anything
-    is constructed from it.
+    is constructed from it, and whether the tree reuses a mapping or sequence
+    through a YAML alias.
 
     A merge key (``<<: [*a, *a]``) is copied pair by pair while PyYAML builds
     the mapping, so a short file of chained merges costs exponential work to
     construct, before the built value can be measured. Counted here on the
     nodes, a merged mapping counts as the nodes it merges, so the count is never
     below what construction would build, and the walk is linear in the distinct
-    nodes, as :func:`expansion_problem` is."""
+    nodes, as :func:`expansion_problem` is.
+
+    The :data:`MAX_EXPANDED_VALUES` bound applies only when a mapping or
+    sequence is reused through an alias: a tree without one cannot expand past
+    what is written, so a large generated ``dex_schedule.yml`` is admitted while
+    aliases and merge chains are still refused."""
 
     sizes: dict[int, tuple[int, int]] = {}
     open_: set[int] = set()
+    has_alias = False
 
     def size(node: Any, level: int) -> tuple[int, int] | str:
+        nonlocal has_alias
         if isinstance(node, yaml.MappingNode):
-            children = [value for _key, value in node.value]
+            # `!!pairs` and `!!omap` build a key that is itself a mapping or list.
+            children = [
+                child
+                for key, value in node.value
+                for child in (key, value)
+                if child is value or not isinstance(key, yaml.ScalarNode)
+            ]
         elif isinstance(node, yaml.SequenceNode):
             children = list(node.value)
         else:
             return 1, 0
         key = id(node)
         if key in sizes:
+            has_alias = True
             total, height = sizes[key]
             if level + height - 1 > MAX_NESTING_DEPTH:
                 return "too_deep"
             return total, height
         if key in open_:
+            has_alias = True
             return "alias_cycle"
         if level > MAX_NESTING_DEPTH:
             return "too_deep"
@@ -273,9 +289,9 @@ def _node_problem(root: Any) -> str | None:
             counted = size(child, level + 1)
             if isinstance(counted, str):
                 return counted
-            total += counted[0]
+            total = min(total + counted[0], MAX_EXPANDED_VALUES + 1)
             height = max(height, counted[1] + 1)
-            if total > MAX_EXPANDED_VALUES:
+            if has_alias and total > MAX_EXPANDED_VALUES:
                 return "too_large"
         open_.discard(key)
         sizes[key] = (total, height)
@@ -285,7 +301,11 @@ def _node_problem(root: Any) -> str | None:
         counted = size(root, 1)
     except RecursionError:
         counted = "too_deep"
-    return counted if isinstance(counted, str) else None
+    if isinstance(counted, str):
+        return counted, has_alias
+    if has_alias and counted[0] > MAX_EXPANDED_VALUES:
+        return "too_large", True
+    return None, has_alias
 
 
 def load_documents(text: str) -> list[tuple[Any, TemplateProblem | None]]:
@@ -293,12 +313,13 @@ def load_documents(text: str) -> list[tuple[Any, TemplateProblem | None]]:
     stops it, or None.
 
     A document is constructed only where its node tree is within
-    :data:`MAX_EXPANDED_VALUES` and :data:`MAX_NESTING_DEPTH`, so neither a
-    chain of merge keys nor a deep nest costs more than the check; a document
-    that is not is returned beside its problem as its top-level keys alone (each
-    None), or None where it is no mapping. Nesting deep enough to
-    exhaust the parser's own stack is ``too_deep`` for the whole text, since no
-    document of it could be read. The built value is held to
+    :data:`MAX_NESTING_DEPTH` and, if it reuses a mapping or sequence through a
+    YAML alias, :data:`MAX_EXPANDED_VALUES`, so neither a chain of merge keys
+    nor a deep nest costs more than the check; a document that is not is
+    returned beside its problem as its top-level keys alone (each None), or
+    None where it is no mapping. Nesting deep enough to exhaust the parser's
+    own stack is ``too_deep`` for the whole text, since no document of it could
+    be read. When a document uses such an alias, the built value is held to
     :func:`expansion_problem` too. Raises ``yaml.YAMLError`` where ``text`` is
     not YAML."""
 
@@ -308,7 +329,7 @@ def load_documents(text: str) -> list[tuple[Any, TemplateProblem | None]]:
         return [(None, TemplateProblem("", "too_deep"))]
     documents: list[tuple[Any, TemplateProblem | None]] = []
     for node in nodes:
-        code = _node_problem(node)
+        code, has_alias = _node_problem(node)
         if code is not None:
             # Not built: only its top-level keys stand in for it, every value
             # None, so a reader can still tell a component file by its `type`.
@@ -328,7 +349,8 @@ def load_documents(text: str) -> list[tuple[Any, TemplateProblem | None]]:
             value = loader.construct_document(node)
         finally:
             loader.dispose()
-        documents.append((value, expansion_problem(value)))
+        problem = expansion_problem(value) if has_alias else None
+        documents.append((value, problem))
     return documents
 
 

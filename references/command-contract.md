@@ -191,7 +191,10 @@ dex explore inventory [--rank]    -> ranked object summary (counts, sizes; no ro
                                      it; both no-ops without --rank
   [--include-elementary]             a ranked call leaves the Elementary dbt package's own tables out
                                      (#1311), named in data.excluded with a note; this ranks them
-                                     with the rest. An unranked call lists every object
+                                     with the rest. An unranked call lists every object.
+                                     A table that is a raw log by its column names carries raw_log
+                                     (#2114); a billed connector offers its ledger's read under
+                                     data.offer, and the inventory itself stays free
 dex explore profile <objects>     -> column profiles + PII flags + candidate keys, grain, data-quality warnings.
   [--columns all]                    Verdict fields (grain, keys, data quality, row count) lead the
                                      payload, columns trails; by default columns is summarized to the
@@ -261,6 +264,15 @@ dex explore lineage               -> the project graph from the dbt manifest on 
                                      --compare marks each node both, first or second, by
                                      which of two selectors reads it (--feeds: feeds it),
                                      with uncapped counts in data.comparison
+  [--columns]                        adds to each ref and source edge the parent's columns
+                                     the child reads, from dbt's compiled SQL: columns
+                                     ({from, to}, what feeds a value), row_columns (what
+                                     decides its rows) and other_columns (named, no use
+                                     found); data.indeterminate lists what was not traced
+                                     with a reason_code and data.completeness says whether
+                                     that is empty; never an edge the manifest lacks
+  [--column <model>.<column>]        one column's path: up to its sources, or with
+                                     --downstream down to what reads it
                                      data.warning_codes lists lineage warnings in order
                                      (code, leaves_out and count when stated). Shared CLI
                                      notices may precede them in warnings
@@ -1821,7 +1833,9 @@ default, or a filter or operator after it is refused. A key naming a location
   `latest_slices`), `deletes`, `materialized`, `unique_key`, `macros`,
   `payload_columns`, `payload_paths_unmapped`, `payload_shape` (`baseline` or
   `not_pinned`), `incremental_unit_test` (`written`, `owed` or `not_applicable`)
-  and, where deletes are flagged, `deleted_flag`. A declaration the recipes cannot
+  and, where deletes are flagged, `deleted_flag`. A raw log that only its column
+  names say is one ([Recognized raw logs](#recognized-raw-logs)) is declared first,
+  in the same plan, and its entry names the file in `declaration_written`. A declaration the recipes cannot
   serve is refused with `data.reason_code` and stores no plan:
   `declaration_unreadable`, `declared_column_missing`, `payload_path_unsupported`,
   `column_name_reserved`, `source_relation_unresolved`, `loads_relation_undeclared` or `loads_not_separated`. From Python the refusal is
@@ -3490,6 +3504,51 @@ Two rules make it a cost control rather than a hint, both in
 honored or named in an error, never dropped. `--project` and `--dataset` are
 BigQuery vocabulary and error on any other connector; DuckDB has no namespace to
 scope and refuses all three (its target is `--path`).
+
+## Recognized raw logs
+
+`explore inventory`, `explore profile` and `explore map` report a raw log that no
+project declares (#2114). Dex looks for one layout, by its names:
+
+- **The log** is a table whose columns are exactly `_dex_stream`, `_dex_key`, `_dex_op`,
+  `_dex_payload`, `_dex_observed_at`, `_dex_run_id` and `_dex_seq`, in any case. One
+  column more, one fewer or one renamed is another table, and so is a view.
+- **Its ledger** is a schema or dataset that holds `requests`, `runs` and `streams`. It
+  may sit apart from the logs: the `landing_table` of a stream says which log is its.
+
+Dex reads the ledger and never the log. The layout may change, and a table that has it
+today is not promised to be recognized by a later release. The declaration
+(`meta.dex.raw_log`) is the stable way to say what a table is, and it always wins.
+
+`raw_log` is absent on every other object. Its `status` says what it was read from:
+
+| `status` | Read from |
+|---|---|
+| `declared`, `unreadable` | the project's declaration. For a table with this layout it is read without `--use-project` too |
+| `recognized` | the column names and the ledger |
+
+A recognized log whose ledger was read has `contract: known` and the fields a declared
+one has, with `stream`, `kind` (`change` or `full_only`), `record_key` (the payload's
+paths that form the key, empty where the key is a digest), `payload_format` (`json` or
+`text`), `ledger` and `latest_complete_load`. In values-free mode `stream`, `record_key`
+and the path in `order` are left out and named in `withheld_fields`.
+
+Otherwise it has `contract: unknown`, the columns that play each part, and a
+`reason_code`:
+
+| `reason_code` | Meaning |
+|---|---|
+| `ledger_not_found` | no ledger in the scope this command reads |
+| `stream_not_in_ledger` | no current stream names this table. One that spells another database names another table |
+| `ledger_ambiguous` | two ledgers, or two current rows of one, name it |
+| `ledger_too_large` | a ledger holds more than 10,000 streams, so none of its contracts is known to be the only one |
+| `contract_unreadable` | the row holds a word or a name Dex does not accept. It is not quoted |
+| `contract_version_unsupported` | the row was written under a version Dex does not know |
+| `not_confirmed`, `budget_exhausted`, `probe_refused` | the ledger was not read: its price is under `data.offer`, the budget or a ceiling has no room for it, or the warehouse refused the statement |
+
+What was read is kept in the `.dex/` cache for `transform plan --scaffold`, except the
+age of a load. A relation one of the project's own models builds is never recognized,
+where a parsed manifest names it.
 
 ## Baseline provenance
 

@@ -96,6 +96,22 @@
         "selected_count": {
           "type": "integer",
           "minimum": 0
+        },
+        "column": {
+          "description": "With --column: the node and column followed.",
+          "type": "object",
+          "required": [
+            "node",
+            "name"
+          ],
+          "properties": {
+            "node": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          }
         }
       }
     },
@@ -174,7 +190,8 @@
                   "manifest_stale",
                   "column_entries_unreadable",
                   "semantic_model_entries_unreadable",
-                  "metric_inputs_unplaced"
+                  "metric_inputs_unplaced",
+                  "column_lineage_incomplete"
                 ]
               },
               {
@@ -226,6 +243,35 @@
     },
     "comparison": {
       "$ref": "#/$defs/comparison"
+    },
+    "completeness": {
+      "description": "With --columns or --column: complete only where indeterminate is empty before any cap.",
+      "anyOf": [
+        {
+          "enum": [
+            "complete",
+            "incomplete"
+          ]
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "indeterminate": {
+      "description": "With --columns or --column: each column, or model, Dex could not trace. Nothing of what such a column reads is drawn.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/untraced"
+      }
+    },
+    "elided_column_edge_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "elided_indeterminate_count": {
+      "type": "integer",
+      "minimum": 0
     }
   },
   "$defs": {
@@ -755,6 +801,60 @@
             }
           ],
           "description": "With --compare: which of the two selectors reads the node, or feeds it."
+        },
+        "column_lineage": {
+          "description": "With --columns or --column: how far this node's own SQL could be traced. Null on a node with no SQL of its own.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "status",
+            "output_count",
+            "no_input"
+          ],
+          "properties": {
+            "status": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "traced",
+                    "partial",
+                    "indeterminate"
+                  ]
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "output_count": {
+              "description": "The outputs Dex could name.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "no_input": {
+              "description": "Outputs traced to no column, such as a literal or count(*). Count includes names beyond the cap.",
+              "type": "object",
+              "required": [
+                "count",
+                "items"
+              ],
+              "properties": {
+                "count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
         }
       },
       "allOf": [
@@ -1005,6 +1105,54 @@
               "type": "string"
             }
           ]
+        },
+        "columns": {
+          "description": "With --columns or --column, on ref and source edges: each column of the parent an output of the child is computed from. Null where the child's SQL could not be read.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "from",
+              "to"
+            ],
+            "properties": {
+              "from": {
+                "type": "string",
+                "minLength": 1
+              },
+              "to": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "row_columns": {
+          "description": "The parent's columns that decide the child's rows or their grouping: filters, joins, grouping, ordering, unnested arrays. A column can also be in columns. With --column, only the columns followed.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "other_columns": {
+          "description": "The parent's columns the child's SQL names with no use found, such as one a CTE selects and nothing reads. With --column, only the columns followed.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       }
     },
@@ -1323,6 +1471,69 @@
         "second_count": {
           "type": "integer",
           "minimum": 0
+        }
+      }
+    },
+    "untraced": {
+      "type": "object",
+      "required": [
+        "node",
+        "column",
+        "reads",
+        "reason_code"
+      ],
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "column": {
+          "description": "Null for the whole model, or for columns Dex cannot name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reads": {
+          "description": "What was not traced: an output's value, what decides the rows, or a name with no use found.",
+          "anyOf": [
+            {
+              "enum": [
+                "value",
+                "rows",
+                "other"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "reason_code": {
+          "anyOf": [
+            {
+              "enum": [
+                "not_compiled",
+                "not_sql",
+                "dialect_unknown",
+                "unparsed",
+                "ambiguous_column",
+                "pivot",
+                "recursive_cte",
+                "relation_not_a_parent",
+                "self_reference",
+                "star_columns_unknown",
+                "star_transform",
+                "table_function",
+                "unnamed_output",
+                "unresolved_column",
+                "unsupported_sql",
+                "whole_row"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
         }
       }
     }

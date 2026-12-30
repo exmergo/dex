@@ -368,6 +368,15 @@ _RAW_LOG = (
     ".latest_complete_load.reason_code",
     ".latest_complete_load.complete_loads",
     ".latest_complete_load.age_seconds",
+    # One recognized by its column names (#2114): its ledger's codes and names, and
+    # which parts of its contract the mode withholds.
+    ".contract",
+    ".observed_at",
+    ".kind",
+    ".payload_format",
+    ".ledger",
+    ".withheld_fields",
+    ".withheld_fields[]",
 )
 _DECLARATION = (
     "",
@@ -987,6 +996,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].row_estimate",
         "[].column_count",
         "[].rank_score",
+        *(f"[].raw_log{p}" for p in _RAW_LOG),
     ),
     "diagram": _COMMON
     | frozenset(
@@ -1042,6 +1052,17 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         ".unmatched",
         ".unmatched[]",
         ".selected_count",
+        ".column",
+        ".column.node",
+        ".column.name",
+    )
+    # Column names and reason codes from compiled SQL (#1768): never a literal or an
+    # expression of it.
+    | frozenset(
+        {"completeness", "elided_column_edge_count", "elided_indeterminate_count"}
+    )
+    | _under(
+        "indeterminate", "[]", "[].node", "[].column", "[].reads", "[].reason_code"
     )
     | _under("warning_codes", "[]", "[].code", "[].count", "[].leaves_out")
     | _under("schedule", ".read", ".reason_code")
@@ -1074,6 +1095,13 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].columns.count",
         "[].columns.items",
         "[].columns.items[]",
+        "[].column_lineage",
+        "[].column_lineage.status",
+        "[].column_lineage.output_count",
+        "[].column_lineage.no_input",
+        "[].column_lineage.no_input.count",
+        "[].column_lineage.no_input.items",
+        "[].column_lineage.no_input.items[]",
         "[].tests",
         "[].entities",
         "[].entities[]",
@@ -1122,7 +1150,21 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].plan.evidence[].completed_at",
         "[].plan.evidence[].verified_for_plan",
     )
-    | _under("edges", "[]", "[].from", "[].to", "[].kind")
+    | _under(
+        "edges",
+        "[]",
+        "[].from",
+        "[].to",
+        "[].kind",
+        "[].columns",
+        "[].columns[]",
+        "[].columns[].from",
+        "[].columns[].to",
+        "[].row_columns",
+        "[].row_columns[]",
+        "[].other_columns",
+        "[].other_columns[]",
+    )
     | _under(
         "plan",
         ".plan_id",
@@ -1845,7 +1887,7 @@ class ValuesFreeContract:
         value = SENTINELS[0]
         model = "model.shop.orders"
         manifest = {
-            "metadata": {"project_name": "shop"},
+            "metadata": {"project_name": "shop", "adapter_type": "duckdb"},
             "nodes": {
                 model: {
                     "unique_id": model,
@@ -1855,6 +1897,13 @@ class ValuesFreeContract:
                     "original_file_path": "models/orders.sql",
                     "description": f"orders {value}",
                     "raw_code": f"select '{value}' as status",
+                    "relation_name": "w.main.orders",
+                    # Literals in a value, a filter and an expression with no name.
+                    "compiled_code": (
+                        f"select id, '{value}' as status, concat(name, '{value}') "  # noqa: S608
+                        f"as label, '{value}' from w.raw.orders "
+                        f"where tier = '{value}'"
+                    ),
                     "config": {
                         "materialized": "table",
                         "meta": {
@@ -1908,6 +1957,7 @@ class ValuesFreeContract:
                     "name": "orders",
                     "source_name": "raw",
                     "package_name": "shop",
+                    "relation_name": "w.raw.orders",
                     "description": value,
                     "depends_on": {"nodes": []},
                 }
@@ -2004,11 +2054,19 @@ class ValuesFreeContract:
             manifest,
             newer_files=2,
             plan=PlanInput("p1", [edit]),
+            columns=True,
             full=True,
             result_mode=ResultMode.VALUES_FREE,
         )
         envelope = to_envelope(result)
         self.assert_no_sentinel(envelope.model_dump(mode="json"))
+        read = next(e for e in envelope.data["edges"] if e["to"] == model)
+        assert read["columns"] == [
+            {"from": "id", "to": "id"},
+            {"from": "name", "to": "label"},
+        ]
+        assert read["row_columns"] == ["tier"]
+        assert envelope.data["indeterminate"][0]["reason_code"] == "unnamed_output"
         assert {
             "code": "manifest_stale",
             "count": 2,
@@ -2345,6 +2403,112 @@ class ValuesFreeContract:
         entries = engine.verify_codes(claims, cadence=Cadence.SCHEDULED)
         assert [e.status.value for e in entries] == ["passed", "failed"], entries
         self.assert_no_sentinel([e.metadata() for e in entries], *store.ledger_rows)
+
+    @pytest.mark.parametrize("mode", list(ResultMode))
+    def test_a_recognized_raw_log_carries_no_value(
+        self, warehouse: Path, store: RecordingStore, mode: ResultMode
+    ) -> None:
+        """A raw log known by its column names (#2114) beside the ledger that says how
+        to read it. Its stream, its key's paths and the path it is ordered by are text
+        of the ledger's rows, sentinels here, and the mode withholds them from every
+        report and from the cache. Its codes, the age of its latest load and the count
+        of them stay, so the rows were read. No payload is shown in either mode."""
+
+        text, moment = "VARCHAR", "TIMESTAMP"
+        when = "1911-03-17 13:37:00"
+        body = '{"zq7x_id": "zq7x", "zq7x_at": "zq7x"}'
+
+        def table(name: str, row: dict[str, tuple[str, Any]]) -> DemoTable:
+            return DemoTable(
+                name=name,
+                columns=tuple((column, kind) for column, (kind, _v) in row.items()),
+                rows=(tuple(value for _kind, value in row.values()),),
+                note="a raw log's layout",
+            )
+
+        landed = (
+            table(
+                "landed",
+                {
+                    "_dex_stream": (text, "zq7x.zq7x_people"),
+                    "_dex_key": (text, "zq7x"),
+                    "_dex_op": (text, "upsert"),
+                    "_dex_payload": (text, body),
+                    "_dex_observed_at": (moment, when),
+                    "_dex_run_id": (text, "zq7x"),
+                    "_dex_seq": ("BIGINT", 0),
+                },
+            ),
+            table(
+                "requests",
+                {
+                    "request_id": (text, "zq7x"),
+                    "connection": (text, "zq7x"),
+                    "status": (text, "succeeded"),
+                    '"at"': (moment, when),
+                },
+            ),
+            table(
+                "runs",
+                {
+                    "run_id": (text, "zq7x"),
+                    "stream": (text, "zq7x.zq7x_people"),
+                    "event": (text, "committed"),
+                    "started_at": (moment, when),
+                    "complete": ("BOOLEAN", True),
+                    "refresh": (text, "full"),
+                    "slice": (text, "zq7x"),
+                },
+            ),
+            table(
+                "streams",
+                {
+                    "contract_version": (text, "1"),
+                    "stream": (text, "zq7x.zq7x_people"),
+                    "landing_table": (text, "main.landed"),
+                    '"at"': (moment, when),
+                    "kind": (text, "change"),
+                    "key": (text, '["zq7x_id"]'),
+                    "delete_rule": (text, "absent_from_full"),
+                    "order_rule": (
+                        text,
+                        '{"by": "cursor", "path": "zq7x_at", "type": "timestamp"}',
+                    ),
+                    "payload_format": (text, "json"),
+                },
+            ),
+        )
+        warehouse.unlink()
+        generate_fixture_warehouse(warehouse, (*sentinel_tables(), *landed))
+        engine = self.make_engine(warehouse, store, mode.value)
+
+        results = {
+            "inventory": engine.inventory(),
+            "profile": engine.profile("landed"),
+            "map": engine.map(),
+        }
+        reported = {name: to_envelope(found).data for name, found in results.items()}
+        for name, data in reported.items():
+            entries = data.get("datasets") or data["objects"]
+            [block] = [e["raw_log"] for e in entries if "raw_log" in e]
+            assert block["status"] == "recognized", block
+            assert block["deletes"] == "absent_from_full", block
+            assert block["latest_complete_load"]["complete_loads"] == 1, block
+            if mode is ResultMode.VALUES_FREE:
+                assert "stream" in block["withheld_fields"]
+                self.assert_no_sentinel(data)
+                assert not _unknown_paths(name, data)
+            else:
+                assert block["stream"] == "zq7x.zq7x_people"
+        # The cache a map hands back to a library caller, beside its payload.
+        assert results["map"].cache.recognized_logs
+        if mode is ResultMode.VALUES_FREE:
+            self.assert_no_sentinel(*results.values(), *store.saved_caches)
+            return
+        # The contract a full run kept is not handed to a values-free one.
+        after = self.make_engine(warehouse, store, ResultMode.VALUES_FREE.value).map()
+        assert after.cache.recognized_logs
+        self.assert_no_sentinel(after)
 
     def _rebuild(self, warehouse: Path, *, drifted: bool) -> None:
         """The fixture written again with an enum table beside it, as it is

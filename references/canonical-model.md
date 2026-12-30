@@ -62,6 +62,10 @@ informs proposals, never the source of truth:
                   carried-forward profiles stay attributable, and the file carries a
                   schema version, so a profile written before the artifact exclusions
                   existed is re-profiled rather than read as if they had applied.
+                  It keeps the contract of each raw log recognized by its column
+                  names (recognized_logs) with the time it was read (read_at): a
+                  measurement of the warehouse, unlike a declaration, which is never
+                  cached.
                   provenance.tool_version is the engine release that last wrote it
                   (null where unknown), so a cache two releases share says which
                   one it came from

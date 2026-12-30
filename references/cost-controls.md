@@ -196,6 +196,15 @@ every profile is cached and they would ask nothing, they answer for free, mark t
 `not_confirmed` and offer the read under `data.offer`. `maintain verify` prices it with
 its other counts; `maintain verify <source>.<table>` prices that log alone.
 
+A raw log [recognized by its column names](command-contract.md#recognized-raw-logs) is
+found for free, and its contract takes one read of the ledger beside it: on BigQuery
+20 MB for each ledger in scope, however many logs it has. The same rule holds.
+`explore profile` and `explore map` fold it into their ask, with or without
+`--use-project`, and offer it where every profile is cached. `explore inventory` never
+asks: it answers `ok`, marks the contract `not_confirmed` and offers the read. The
+contract an earlier run paid for is shown from the cache, and only the age of the load
+is missing.
+
 ## The spend ledger
 
 `.dex/spend.jsonl` is one JSON object per line, appended and never rewritten.
