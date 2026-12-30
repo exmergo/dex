@@ -59,7 +59,7 @@ Nothing here opens a Snowflake connection or deploys a view.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -146,6 +146,7 @@ def derive(
         return annotate(layer, request)
 
     texts = dict(request.documents)
+    proposed_texts: dict[str, str] = {}
     prefix = sibling_prefix(
         (_base_table(table) for _path, raw in _views(texts) for table in _tables(raw)),
         request.project_identifiers.values(),
@@ -154,10 +155,11 @@ def derive(
 
     built: list[DerivedDefinition] = []
     changed: list[str] = []
-    for declaration in request.declarations:
+    for declaration in _order_declarations(request.declarations):
         definition = _build(
             declaration,
             texts,
+            proposed_texts,
             layer=layer,
             prefix=prefix,
             directory=directory,
@@ -170,6 +172,8 @@ def derive(
     for definition in built:
         if definition.status == "included":
             definition.content = texts[definition.path or ""]
+        elif definition.status == "proposed" and definition.path in proposed_texts:
+            definition.content = proposed_texts[definition.path or ""]
 
     _validate(layer, texts, built, changed)
     definitions = {d.model: d for d in built}
@@ -186,12 +190,55 @@ def derive(
     )
 
 
+def _order_declarations(
+    declarations: Sequence[SemanticDeclaration],
+) -> list[SemanticDeclaration]:
+    """Order declarations so a parent mart is derived before any child that
+    references it, keeping the original order where nothing depends on another."""
+
+    by_name: dict[str, int] = {}
+    for index, declaration in enumerate(declarations):
+        by_name.setdefault(declaration.model.lower(), index)
+        by_name.setdefault((declaration.identifier or declaration.model).lower(), index)
+
+    parents: list[set[int]] = []
+    for index, declaration in enumerate(declarations):
+        deps: set[int] = set()
+        for reference in declaration.references:
+            for name in (reference.parent_identifier, reference.parent_model):
+                if not name:
+                    continue
+                parent = by_name.get(name.lower())
+                if parent is not None and parent != index:
+                    deps.add(parent)
+                    break
+        parents.append(deps)
+
+    ordered: list[SemanticDeclaration] = []
+    placed: set[int] = set()
+    while len(placed) < len(declarations):
+        ready = next(
+            (
+                i
+                for i in range(len(declarations))
+                if i not in placed and parents[i] <= placed
+            ),
+            None,
+        )
+        if ready is None:
+            ready = next(i for i in range(len(declarations)) if i not in placed)
+        placed.add(ready)
+        ordered.append(declarations[ready])
+    return ordered
+
+
 # --- building one logical table ------------------------------------------------------
 
 
 def _build(
     declaration: SemanticDeclaration,
     texts: dict[str, str],
+    proposed_texts: dict[str, str],
     *,
     layer: SemanticViewSemanticLayer,
     prefix: str | None,
@@ -220,7 +267,14 @@ def _build(
         )
         return definition
 
-    views = _views(texts)
+    views = _views({**texts, **proposed_texts})
+    new_configured = (
+        layer.files[0]
+        if len(layer.files) == 1
+        and layer.files[0] not in texts
+        and layer.files[0] not in proposed_texts
+        else None
+    )
     # The relation the table would read, so an existing table is matched on its
     # whole base_table: two marts sharing a table name in different schemas are
     # different marts.
@@ -251,8 +305,13 @@ def _build(
     target: str | None = None
     if len(homes) == 1:
         target = homes[0]
-    elif not homes and not declaration.references and len(layer.files) == 1 and views:
-        target = views[0][0]
+    elif (
+        not homes
+        and not declaration.references
+        and len(layer.files) == 1
+        and layer.files[0] in dict(views)
+    ):
+        target = layer.files[0]
     elif len(homes) > 1:
         notes.append(
             "its foreign keys reference logical tables in different files "
@@ -260,10 +319,17 @@ def _build(
             "only, so it is derived as a view of its own with no relationship"
         )
     elif declaration.references:
-        notes.append(
-            "no configured Semantic View holds a logical table its foreign keys "
-            "reference, so it is derived as a view of its own"
-        )
+        if new_configured is not None:
+            notes.append(
+                "no configured Semantic View holds a logical table its foreign keys "
+                f"reference, so it is written into {new_configured} without a "
+                "relationship"
+            )
+        else:
+            notes.append(
+                "no configured Semantic View holds a logical table its foreign keys "
+                "reference, so it is derived as a view of its own"
+            )
 
     if target is not None:
         holder = dict(views)[target]
@@ -428,31 +494,40 @@ def _build(
     )
 
     if target is None:
-        definition.path = f"{directory}/{model}{suffix}"
-        definition.name = f"{model}.{model}"
-        if definition.path in texts:
+        if new_configured is not None:
+            definition.path = new_configured
+            view_name = PurePosixPath(new_configured).stem or model
+        else:
+            definition.path = f"{directory}/{model}{suffix}"
+            view_name = model
+        definition.name = f"{view_name}.{model}"
+        if definition.path in texts or definition.path in proposed_texts:
             return finish(
                 "failed",
                 f"{definition.path} already exists; a derived view is written to a "
                 "file of its own and never over another",
             )
-        if any(str(raw.get("name", "")).lower() == model.lower() for _p, raw in views):
+        if any(
+            str(raw.get("name", "")).lower() == view_name.lower() for _p, raw in views
+        ):
             return finish(
                 "failed",
-                f"a Semantic View named '{model}' is already configured; dex does "
+                f"a Semantic View named '{view_name}' is already configured; dex does "
                 "not rename one",
             )
-        definition.content = dump_yaml({"name": model, "tables": [body]})
+        definition.content = dump_yaml({"name": view_name, "tables": [body]})
         if definition.path in layer.files:
             texts[definition.path] = definition.content
             definition.status = "included"
         else:
+            proposed_texts[definition.path] = definition.content
             definition.status = "proposed"
             definition.next = _adopt(layer, [definition.path])
         return definition
 
     holder_name = str(dict(views)[target].get("name"))
-    text: str | None = append_item(texts[target], "tables", body, dumper=Dumper)
+    source_text = texts[target] if target in texts else proposed_texts[target]
+    text: str | None = append_item(source_text, "tables", body, dumper=Dumper)
     for relationship in relationships:
         text = (
             append_item(text, "relationships", relationship, dumper=Dumper)
@@ -465,11 +540,16 @@ def _build(
             f"the lists in {target} are not written block-style, so dex cannot add a "
             "logical table without rewriting lines it did not author",
         )
-    texts[target] = text
     definition.path = target
     definition.name = f"{holder_name}.{model}"
     definition.content = text
-    definition.status = "included"
+    if target in layer.files:
+        texts[target] = text
+        definition.status = "included"
+    else:
+        proposed_texts[target] = text
+        definition.status = "proposed"
+        definition.next = _adopt(layer, [target])
     return definition
 
 
@@ -868,13 +948,17 @@ def _proposal(
     """The ``data.semantic_proposal`` body for the batch."""
     proposed = [d for d in definitions.values() if d.status == "proposed" and d.content]
     included = [d for d in definitions.values() if d.status == "included"]
+    proposed_by_path: dict[str, str] = {}
+    for definition in proposed:
+        if definition.path and definition.content:
+            proposed_by_path[definition.path] = definition.content
     data: dict[str, Any] = {
         "vendor": VENDOR,
         "mode": "included" if included else "proposed",
         "definitions": {
             "edits": [
-                {"path": d.path, "kind": "semantic_document", "content": d.content}
-                for d in proposed
+                {"path": path, "kind": "semantic_document", "content": content}
+                for path, content in proposed_by_path.items()
             ]
         },
         "models": {name: _model_data(d) for name, d in definitions.items()},
@@ -885,11 +969,8 @@ def _proposal(
         "<file> $$, TRUE)` (verify_only), then create it without the flag"
     ]
     if proposed:
-        data["next"] = (
-            proposed[0].next
-            if len(proposed) == 1
-            else _adopt(layer, [d.path or "" for d in proposed])
-        )
+        paths = list(proposed_by_path)
+        data["next"] = proposed[0].next if len(paths) == 1 else _adopt(layer, paths)
     if included:
         notes.append(
             "included tables are stored as a plan of their own on the Semantic View "

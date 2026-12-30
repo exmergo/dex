@@ -1,0 +1,1 @@
+**Snowflake Semantic Views: derive related marts into one view.** When one plan declares related marts, derivation now orders parents before children and places them in one view so their relationships are carried, and writes into the sole configured file when it does not exist yet. (#1369)
