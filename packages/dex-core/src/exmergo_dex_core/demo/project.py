@@ -70,6 +70,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1594,18 +1595,41 @@ def rollback_paths(files: list[Path], directories: list[Path]) -> list[Path]:
     return left
 
 
+def _already_named(message: str, path: Path) -> bool:
+    """Whether ``message`` names ``path`` whole, not as part of a longer
+    path: a message naming ``.../packages.yml`` does not name
+    ``.../packages``, and one naming ``.../packages`` does not name
+    ``packages``."""
+
+    whole = re.compile(
+        r"(?<![A-Za-z0-9_./-])"
+        + re.escape(path.as_posix())
+        + r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])"
+    )
+    return whole.search(message) is not None
+
+
 def name_left(error: BaseException, left: list[Path]) -> None:
     """Name the paths a rollback left in the error itself, not only in a note:
     the CLI's envelope reads ``str(exc)`` alone, so a note never reaches the
-    caller (#1898). The original error stays primary, and a path the message
-    already names is not named twice."""
+    caller (#1898). The original error stays primary, a path the message
+    already names whole is not named twice, and a path that is already gone
+    is not named at all. An OS error with an errno carries the report in its
+    ``strerror``, since its ``args[0]`` is the errno, not the message."""
 
-    unnamed = [path for path in left if path.as_posix() not in str(error)]
+    message = str(error)
+    unnamed = [
+        path
+        for path in dict.fromkeys(left)
+        if os.path.lexists(path) and not _already_named(message, path)
+    ]
     if not unnamed:
         return
     named = ", ".join(path.as_posix() for path in unnamed)
     note = f"dex demo left in place what it could not remove, or did not make: {named}"
-    if error.args and isinstance(error.args[0], str) and error.args[0]:
+    if isinstance(error, OSError) and error.errno is not None:
+        error.strerror = f"{error.strerror}. {note}" if error.strerror else note
+    elif error.args and isinstance(error.args[0], str) and error.args[0]:
         error.args = (f"{error.args[0]}. {note}", *error.args[1:])
     else:
         error.add_note(note)
@@ -1625,7 +1649,9 @@ def write_project(
 
     ``made`` is given the demo's directory the moment it is created, and
     ``made_files``/``made_dirs`` every file and folder as it is created, for a
-    caller whose own later step fails to take them back (#1741)."""
+    caller whose own later step fails to take them back (#1741). A caller
+    holding both lists names what is left itself, once, after its own final
+    cleanup: naming it here would name paths that cleanup then removes."""
 
     refuse_collision(root)
     owned = root / DEMO_DIR
@@ -1671,7 +1697,8 @@ def write_project(
         # paths left are named on the error either way.
         if made is not None and owned in made and not owned.exists():
             made.remove(owned)
-        name_left(error, left)
+        if made_files is None or made_dirs is None:
+            name_left(error, left)
         raise
     return [f"{PROJECT_DIR}/{relative}" for relative, _ in project.files]
 

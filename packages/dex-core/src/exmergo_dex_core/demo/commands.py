@@ -364,7 +364,7 @@ def _foreign_left(owned: Path, made: set[Path]) -> list[Path]:
     than file by file (#1898)."""
 
     left: list[Path] = []
-    if not owned.is_dir() or owned.is_symlink():
+    if not _is_folder(owned):
         return left
     try:
         children = sorted(owned.iterdir())
@@ -373,9 +373,21 @@ def _foreign_left(owned: Path, made: set[Path]) -> list[Path]:
     for child in children:
         if child not in made:
             left.append(child)
-        elif child.is_dir() and not child.is_symlink():
+        elif _is_folder(child):
             left.extend(_foreign_left(child, made))
     return left
+
+
+def _is_folder(path: Path) -> bool:
+    """Whether ``path`` is a folder of its own, not a link to one. A folder
+    that cannot be read answers no rather than raising: this scan only
+    reports what a rollback left, so its failure must neither replace the
+    original error nor stop the rest of the rollback."""
+
+    try:
+        return path.is_dir() and not path.is_symlink()
+    except OSError:
+        return False
 
 
 def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
