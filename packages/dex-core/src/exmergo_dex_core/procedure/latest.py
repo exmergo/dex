@@ -50,7 +50,7 @@ ENGINE_UNKNOWN = "engine_version_unknown"  # the running engine carries no versi
 #: Set by the skills' ``scripts/run.py`` on the engine it starts.
 ROUTE_VARIABLE = "DEX_INSTALL_ROUTE"
 
-_RELEASE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+_RELEASE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
 
 
 class LookupFailedError(DexError):
@@ -86,12 +86,17 @@ def http_get(url: str) -> bytes:
         )
         with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
             body = response.read(MAX_RESPONSE_BYTES + 1)
+            # A bounded read returns what arrived before a connection was cut,
+            # without an error. ``length`` is what Content-Length still owes.
+            cut_short = len(body) <= MAX_RESPONSE_BYTES and bool(response.length)
     except urllib.error.HTTPError as error:
         error.close()
         raise LookupFailedError(REFUSED) from None
     except (urllib.error.URLError, OSError, http.client.HTTPException):
         # Its text may name a proxy or a host, so none of it is kept.
         raise LookupFailedError(UNREACHABLE) from None
+    if cut_short:
+        raise LookupFailedError(UNREACHABLE)
     if len(body) > MAX_RESPONSE_BYTES:
         raise LookupFailedError(UNREADABLE)
     return body
@@ -127,7 +132,7 @@ def read_latest(get: Transport | None = None) -> Latest:
 def _version_in(body: bytes) -> str:
     try:
         version = json.loads(body)["info"]["version"]
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         raise LookupFailedError(UNREADABLE) from None
     # The version goes into the next URL, so it has to be a plain release.
     if not isinstance(version, str) or _RELEASE.fullmatch(version) is None:

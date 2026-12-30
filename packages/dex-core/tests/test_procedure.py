@@ -19,8 +19,10 @@ Held here:
 from __future__ import annotations
 
 import argparse
+import http.server
 import json
 import re
+import threading
 from pathlib import Path
 
 import pytest
@@ -246,7 +248,16 @@ def test_an_engine_with_no_version_is_unchecked(copy_file, capsys, monkeypatch):
 
 @pytest.mark.parametrize(
     "body",
-    [b"not json", b"[]", b'{"info": {}}', b'{"info": {"version": "1.0.0/../x"}}'],
+    [
+        b"not json",
+        b"[]",
+        b'{"info": {}}',
+        b'{"info": {"version": "1.0.0/../x"}}',
+        # Digits, but not the ones a tag is written with.
+        '{"info": {"version": "\u0661.\u0662.\u0663"}}'.encode(),
+        b"[" * 200_000,
+    ],
+    ids=["text", "list", "empty", "path", "other-digits", "nested"],
 )
 def test_an_answer_that_is_no_release_is_never_put_in_a_url(body):
     asked: list[str] = []
@@ -277,6 +288,29 @@ def test_the_flag_needs_a_file_to_compare(bare_dir, capsys, monkeypatch):
     code, envelope = _against_latest(capsys)
     assert code == 1 and envelope["reason"] == "request" and asked == []
     assert "--check" in envelope["errors"][0]
+
+
+@pytest.mark.parametrize(("sent", "whole"), [(b"All of it", True), (b"All", False)])
+def test_an_answer_cut_short_is_no_answer(sent, whole):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b"All of it")))
+            self.end_headers()
+            self.wfile.write(sent)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.handle_request, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/"
+        if whole:
+            assert latest_module.http_get(url) == sent
+        else:
+            with pytest.raises(latest_module.LookupFailedError) as failed:
+                latest_module.http_get(url)
+            assert failed.value.reason_code == latest_module.UNREACHABLE
 
 
 @pytest.mark.parametrize("bundle", [None, "not a certificate"])
