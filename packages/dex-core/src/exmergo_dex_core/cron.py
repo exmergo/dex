@@ -17,7 +17,9 @@ project declared rather than to one guessed from the runs. Dialects also
 disagree on how the two day fields combine, and the reader that matters is the
 one that runs the schedule: :func:`restricted_day_fields` reads them as
 Dagster's iterator does (#1941), for :func:`ticks` and for the plan's schedule
-view alike.
+view alike. An unrestricted cron that fires every hour is placed as Dagster
+places it too, on the UTC hour rather than the local one (#1943):
+:func:`every_hour_utc_minutes` names that case for both walkers.
 
 Stdlib only, so the config model can validate a cron without an extra.
 """
@@ -231,6 +233,66 @@ def _restricts_nothing(field: str, other: str, every: bool) -> bool:
     return "*" in field.split(",") or (every and "*" in other)
 
 
+def every_hour_utc_minutes(cron: str) -> tuple[int, ...] | None:
+    """The minutes of a cron Dagster ticks on the UTC hour, else ``None``.
+
+    A cron naming every hour, every month and no restricting day field
+    (``0 * * * *``, and the same written ``0 0-23 * * *``) is placed by
+    Dagster's iterator at its minute past each UTC hour, whatever zone the
+    schedule names (#1943, read against the supported Dagster, 1.13.32).
+    In ``Australia/Lord_Howe``, whose clocks move half an hour, that is
+    half past the local hour in standard time and on the local hour in
+    daylight time, so an eight-day window holds 192 hourly ticks across
+    either change: reading the minute on the local clock instead holds
+    191 across the fall change, where no local hour repeats, and 193
+    across the spring change, where the skipped local hour is placed at
+    the end of its gap beside the hour after it. In a zone whose offset
+    is a whole number of hours the two readings name the same instants,
+    both passes of a repeated hour included. A cron naming some hours,
+    some months or a restricting day field is placed on the local clock
+    as before, so a fixed local time keeps its local meaning.
+
+    The cron must be one :func:`valid_cron` accepts: anything else is
+    misread, never refused. If a later Dagster places this case on the
+    local clock, the contract cases pinning both lists fail and this
+    rule is the one to revisit.
+    """
+
+    fields = cron.split()
+    if len(fields) != len(_FIELDS):
+        return None
+    minutes, hours, _days, months, _weekdays = (
+        _values(field, low, high, names)
+        for field, (_, low, high, names) in zip(fields, _FIELDS, strict=True)
+    )
+    if len(hours) != 24 or len(months) != 12:
+        return None
+    if any(restricted_day_fields(fields[2], fields[4])):
+        return None
+    return tuple(sorted(minutes))
+
+
+def utc_hourly_ticks(
+    minutes: tuple[int, ...],
+    start: datetime,
+    end: datetime,
+    *,
+    inclusive_start: bool = False,
+) -> Iterator[datetime]:
+    """Each UTC hour's ``minutes`` after ``start`` (at it, where
+    ``inclusive_start``) and at or before ``end``, in UTC and in order:
+    the ticks of the cron :func:`every_hour_utc_minutes` names."""
+
+    lo, hi = start.astimezone(UTC), end.astimezone(UTC)
+    hour = lo.replace(minute=0, second=0, microsecond=0)
+    while hour <= hi:
+        for minute in minutes:
+            moment = hour + timedelta(minutes=minute)
+            if (lo <= moment if inclusive_start else lo < moment) and moment <= hi:
+                yield moment
+        hour += timedelta(hours=1)
+
+
 def _gap_end(local: datetime) -> datetime:
     """The first instant after the gap the zone's clocks skip ``local`` in,
     in UTC: Dagster ticks a skipped time there."""
@@ -269,6 +331,12 @@ def _iter_ticks(
     every_hour = len(hours) == 24
     zone = ZoneInfo(tz)
     lo, hi = start.astimezone(UTC), end.astimezone(UTC)
+    utc_minutes = every_hour_utc_minutes(text)
+    if utc_minutes is not None:
+        # Dagster ticks an unrestricted every-hour cron on the UTC hour
+        # (#1943), not on the local clock the walk below reads.
+        yield from utc_hourly_ticks(utc_minutes, lo, hi)
+        return
     day: date = lo.astimezone(zone).date() - timedelta(days=1)
     last: date = hi.astimezone(zone).date() + timedelta(days=1)
     clock = sorted((hour, minute) for hour in hours for minute in minutes)
@@ -316,9 +384,14 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> list[datetime]:
     Mondays; where either restricts nothing, a day matching both fires; ``7``
     is Sunday, as ``0`` is. The clocks changing are read as Dagster's schedules
     read them: a local time the zone skips fires at the first instant after the
-    gap, and one it repeats fires once, at its second occurrence, except on a
-    cron firing every hour, which fires on both passes of the repeated hour.
-    More than :data:`MAX_TICKS` ticks raise :class:`TooManyTicksError`.
+    gap, and one it repeats fires once, at its second occurrence. An
+    unrestricted cron firing every hour is the exception
+    (:func:`every_hour_utc_minutes`): Dagster ticks it at its minute past
+    each UTC hour, so across a half-hour clock change in
+    ``Australia/Lord_Howe`` it holds one tick an hour with no gap and no
+    extra tick at the end of the skipped half hour, while in a whole-hour
+    zone it still fires on both passes of the repeated hour. More than
+    :data:`MAX_TICKS` ticks raise :class:`TooManyTicksError`.
     """
 
     found: list[datetime] = []
@@ -340,7 +413,9 @@ __all__ = [
     "MAX_TICKS",
     "TooManyTicksError",
     "count_ticks",
+    "every_hour_utc_minutes",
     "restricted_day_fields",
     "ticks",
+    "utc_hourly_ticks",
     "valid_cron",
 ]
