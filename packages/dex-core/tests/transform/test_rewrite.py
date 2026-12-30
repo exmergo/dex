@@ -302,6 +302,41 @@ class TestYaml:
         assert expr.owner == "orders"
         assert expr.versions == ["orders.v1", "orders.v2"]
 
+    def test_a_null_column_member_is_refused_not_given_a_type(self):
+        for value in ("", " ~", " null"):
+            content = (
+                "version: 2\nmodels:\n  - name: orders\n"
+                "    columns:\n      - name: ordered_at\n"
+                f"        dimension:{value}\n"
+            )
+
+            member = next(
+                n for n in yaml_names(content) if n.form.startswith("semantic_")
+            )
+
+            assert member.form == "semantic_member_shared"
+            assert member.keep is None
+
+    def test_a_versioned_columns_shared_member_is_refused(self):
+        """The alias sits under a version's own ``columns:``, where the
+        shared-node set must still reach the walk."""
+        content = (
+            "version: 2\nmodels:\n  - name: orders\n"
+            "    columns:\n      - name: ordered_at\n"
+            "        dimension: &dim\n          type: time\n"
+            "    versions:\n      - v: 2\n        columns:\n"
+            "          - name: ordered_at\n            dimension: *dim\n"
+        )
+
+        members = [n for n in yaml_names(content) if n.form.startswith("semantic_")]
+
+        assert [n.form for n in members] == [
+            "semantic_member_shared",
+            "semantic_member_shared",
+        ]
+        assert members[1].version == "orders.v2"
+        assert members[1].keep is None
+
     def test_a_block_scalar_nested_expr_spans_only_the_column(self):
         content = (
             "version: 2\n"

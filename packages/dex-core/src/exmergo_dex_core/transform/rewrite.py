@@ -1203,7 +1203,11 @@ def _walk_column_semantic(
             continue
         if isinstance(node, yaml.ScalarNode):
             start, end = _span(node)
-            if id(node) in shared:
+            if id(node) in shared or node.tag == "tag:yaml.org,2002:null":
+                # A null member (`dimension:` with no value, or `~`) states
+                # no type to keep, and splicing a typed mapping in its place
+                # would write a type YAML never read, or bytes that do not
+                # parse. Refuse it by line, as a shared member is refused.
                 found.append(
                     YamlName(
                         name=column,
@@ -1331,10 +1335,10 @@ def _walk_versioned_entry(
         content=content,
         shared=shared,
     )
-    shared = mv.versions_inheriting_tests(parsed)
+    inheriting = mv.versions_inheriting_tests(parsed)
     for key in ("tests", "data_tests"):
         for test in _sequence(fields.get(key)):
-            _walk_test(test, found, owner, shared)
+            _walk_test(test, found, owner, inheriting)
     labels = [_version_label(owner, i) for i in _sequence(fields.get("versions"))]
     _walk_declaration(fields, found, owner, [label for label in labels if label])
     for item in _sequence(fields.get("versions")):
