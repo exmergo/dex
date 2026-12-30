@@ -52,7 +52,7 @@ from .config import (
 )
 from .connect import ConnectionSource, SemanticSource
 from .envelope import Connection, Paradigm
-from .errors import RepoRootRequiredError, StoreRequiredError
+from .errors import ConfigurationError, RepoRootRequiredError, StoreRequiredError
 from .results import ConnectResult, Result
 from .session_cap import (
     SessionCeilingCap,
@@ -234,6 +234,7 @@ class DexEngine:
         config: DexConfig | None = None,
         store: ExploreStore | None = None,
         repo_root: str | Path | None = None,
+        config_root: str | Path | None = None,
         scopes: list[str] | None = None,
         project: str | None = None,
         datasets: list[str] | None = None,
@@ -257,6 +258,14 @@ class DexEngine:
         self.config: DexConfig = config if config is not None else DexConfig()
         self.store: ExploreStore = store if store is not None else MemoryStore()
         self.repo_root: str | None = None if repo_root is None else str(repo_root)
+        # What a relative path the configuration names (``duckdb.path``) resolves
+        # against. Unset, that is ``repo_root``. A host reading two checkouts under
+        # one supplied configuration pins it to the tree the configuration came
+        # from (#2143). Files that belong to the project, ``.dex/`` state and the
+        # dbt project, stay on ``repo_root``.
+        if config_root is not None and not str(config_root).strip():
+            raise ConfigurationError("config_root must name a directory")
+        self.config_root: str | None = None if config_root is None else str(config_root)
         self.connector = connector
         self.path = path
         # Populated only by the run-directory DuckDB auto-detect (issue #199);
@@ -368,10 +377,20 @@ class DexEngine:
         command. See :meth:`project_format`. ``project_format_name`` is the CLI's
         ``--project-format``, and a ``project_format=`` instance passed here wins
         over both, exactly as ``store=`` does.
+
+        A ``config=`` passed here is the whole configuration, and nothing of the
+        configuration is read from ``repo_root``: not ``.dex/config.yml``, so a
+        file there that does not parse does not stop the engine. This is how a
+        host reads two checkouts of one project, such as the base and the head of
+        a change, under one warehouse, allowlist and budget (#2143). A relative
+        path in that configuration (``duckdb.path``) resolves against
+        ``config_root=`` when given, and against ``repo_root`` otherwise; pass the
+        tree the configuration came from to read the same file on every checkout.
         """
 
         root = str(repo_root)
-        overrides.setdefault("config", load_config(root))
+        if "config" not in overrides:
+            overrides["config"] = load_config(root)
         if "store" not in overrides:
             cache = getattr(overrides["config"], "cache", None) or CacheConfig()
             selected = cache_backend or cache.backend
@@ -480,6 +499,7 @@ class DexEngine:
                 datasets=self.datasets,
                 scopes=self.scopes,
                 repo_root="." if self.repo_root is None else self.repo_root,
+                config_root=self.config_root,
                 config=resolved_config,
                 store=self.store,
                 budget=budget,
@@ -764,10 +784,9 @@ class DexEngine:
             path = getattr(adapter, "path", None) or self.path
             if path is None and configured is not None:
                 raw = Path(configured.path)
+                base = self.repo_root if self.config_root is None else self.config_root
                 path = str(
-                    raw
-                    if raw.is_absolute() or self.repo_root is None
-                    else Path(self.repo_root) / raw
+                    raw if raw.is_absolute() or base is None else Path(base) / raw
                 )
             if path is not None and not str(path).strip().lower().startswith(
                 ("md:", "motherduck:")
@@ -1195,7 +1214,7 @@ class DexEngine:
         self.close()
         self._last_spend = None
         refreshed_at = connect.mirror_refreshed_at(self.config, self.repo_root or ".")
-        view = connect.mirror_view(self.config)
+        view = connect.mirror_view(self.config, self.repo_root or ".")
         self.config = view
         self._declared = view
         self.connector = None

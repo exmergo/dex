@@ -753,6 +753,8 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      no_watermark_test) (#1739). A test inherits vars it does not
                                      override from the root project's own block and global vars
                                      in dbt_project.yml, not from a dependency's block (#1909).
+                                     A model whose partitions the plan adds, changes or removes in
+                                     YAML alone is listed too (#1903).
                                      obligations.comparison (--for-plan only) holds each required
                                      rewrite to its recorded compare verdict: equivalent or
                                      as_expected satisfied, different or unexpected contradicted,
@@ -3440,8 +3442,8 @@ all three accept `--refresh`.
 
 Global flags (shared resolution path): `--connector`, `--path` (DuckDB),
 `--scope`, `--project` and `--dataset` (BigQuery only), `--repo-root`,
-`--confirm`, `--budget`, `--session-ceiling`, `--no-session-ceiling`, and
-`--values-free`.
+`--config-root`, `--confirm`, `--budget`, `--session-ceiling`,
+`--no-session-ceiling`, and `--values-free`.
 
 `--values-free` runs the command in values-free mode, where no value read from a
 table appears in any result, refusal, error, note or warning: `explore profile`
@@ -3494,6 +3496,20 @@ target opens from any subdirectory; a live `--path` stays relative to the shell 
 one to read: a relative one resolves against the `--repo-root` directory itself
 (not the walked-up project root), so the demo writes exactly what
 `cd <repo-root> && dex demo` would.
+
+`--config-root <dir>` takes the configuration from `<dir>/.dex/config.yml`
+instead, and nothing of the configuration is read from the project: a
+`.dex/config.yml` there is not opened, so one that does not parse does not stop
+the command. A relative `duckdb.path` in it resolves against `<dir>`, so two
+checkouts read under one `--config-root` open the same file. `--repo-root` stays
+the project: the dbt project, the `.dex/` cache and baselines are its own. A
+`<dir>` without a `.dex/config.yml` is refused (`reason: configuration`) rather
+than falling back to the project's. The flag reads a configuration and writes
+none, so the commands that write the project's own `.dex/config.yml` refuse it:
+`dex init`, `dex demo`, `transform init <name>`, every `dex config` verb,
+and the `--session-ceiling` / `--no-session-ceiling` answers. The library's spelling is
+`DexEngine.from_repo(repo_root, config=..., config_root=...)`
+([Read two checkouts under one configuration](host-integration.md#read-two-checkouts-under-one-configuration)).
 
 `--scope` is repeatable and narrows the source allowlist for one command. Each
 connector reads it in its own namespace vocabulary: a `dataset` on BigQuery, a
