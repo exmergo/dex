@@ -59,6 +59,7 @@ _RUN_OVERRIDES = (
     ("budget", "--budget"),
     ("cache_backend", "--cache-backend"),
     ("project_format", "--project-format"),
+    ("config_root", "--config-root"),
     ("session_ceiling", "--session-ceiling"),
     ("no_session_ceiling", "--no-session-ceiling"),
 )

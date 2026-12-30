@@ -755,7 +755,7 @@ def mirror_required(group: str | None, subcommand: str | None) -> bool:
     return group in {"explore", "maintain"}
 
 
-def mirror_view(config: DexConfig) -> DexConfig:
+def mirror_view(config: DexConfig, repo_root: str | Path | None = None) -> DexConfig:
     """The config as a mirror-served command sees it: the DuckDB connector on
     the mirror file. The ``motherduck`` block stays, since `dex mirror` and the
     dev-target preflight read it. Nothing is written to ``.dex/config.yml``."""
@@ -769,7 +769,13 @@ def mirror_view(config: DexConfig) -> DexConfig:
     return config.model_copy(
         update={
             "connector": "duckdb",
-            "duckdb": DuckDBTarget(path=config.motherduck.mirror_relative),
+            # Absolute when the root is known, so a supplied configuration's
+            # config_root never moves the project's own mirror (#2143).
+            "duckdb": DuckDBTarget(
+                path=config.motherduck.mirror_relative
+                if repo_root is None
+                else str(mirror_path(config, repo_root))
+            ),
         }
     )
 

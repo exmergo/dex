@@ -759,8 +759,13 @@ from exmergo_dex_core.engine import DexEngine
 
 config = load_config("/checkouts/base")
 for checkout in ("/checkouts/base", "/checkouts/head"):
-    with DexEngine.from_repo(checkout, config=config, config_root="/checkouts/base") as engine:
-        print(checkout, engine.query("select count(*) as n from main.orders").data()["cells"])
+    with DexEngine.from_repo(
+        checkout, config=config, config_root="/checkouts/base"
+    ) as engine:
+        print(
+            checkout,
+            engine.query("select count(*) as n from main.orders").data()["cells"],
+        )
 ```
 
 With `config=` given, `from_repo` reads nothing of the configuration from the

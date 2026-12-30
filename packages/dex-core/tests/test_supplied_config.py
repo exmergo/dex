@@ -124,3 +124,65 @@ def test_the_cli_refuses_a_config_root_without_a_config(checkouts, tmp_path):
     assert rc != 0
     assert envelope["status"] == "error"
     assert ".dex/config.yml" in json.dumps(envelope)
+
+
+def test_an_empty_config_root_is_refused_not_ignored(checkouts):
+    base, head = checkouts
+    with pytest.raises(DexError, match="config_root must name a directory"):
+        DexEngine.from_repo(head, config=load_config(base), config_root="")
+    rc, envelope = _cli(
+        "explore", "query", "--repo-root", str(head), "--config-root", "", COUNT
+    )
+    assert rc != 0 and envelope["status"] == "error"
+    assert "--config-root needs a directory" in json.dumps(envelope)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["config", "get"],
+        ["config", "set", "budget.ceiling", "77", "--confirm"],
+    ],
+    ids=["config-get", "config-set"],
+)
+def test_the_config_verbs_refuse_a_config_root(checkouts, argv):
+    """They read and write the project's own file, so the flag would do nothing."""
+
+    base, head = checkouts
+    before = (head / ".dex" / "config.yml").read_text(encoding="utf-8")
+    rc, envelope = _cli(*argv, "--repo-root", str(head), "--config-root", str(base))
+    assert rc != 0 and envelope["status"] == "error"
+    assert "--config-root" in json.dumps(envelope)
+    assert (head / ".dex" / "config.yml").read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["init"],
+        ["explore", "query", "--session-ceiling", "5", COUNT],
+        ["explore", "query", "--no-session-ceiling", COUNT],
+    ],
+    ids=["init", "session-ceiling", "no-session-ceiling"],
+)
+def test_commands_that_write_the_projects_config_refuse_a_config_root(checkouts, argv):
+    base, head = checkouts
+    before = (head / ".dex" / "config.yml").read_text(encoding="utf-8")
+    rc, envelope = _cli(*argv, "--repo-root", str(head), "--config-root", str(base))
+    assert rc != 0 and envelope["status"] == "error"
+    assert "--config-root" in json.dumps(envelope)
+    assert (head / ".dex" / "config.yml").read_text(encoding="utf-8") == before
+
+
+def test_the_mirror_stays_the_projects_file_under_a_config_root(tmp_path):
+    """The mirror is written under the project, so its path is installed absolute
+    and a pinned config_root cannot send it to the other checkout."""
+
+    from exmergo_dex_core import connect
+    from exmergo_dex_core.config import DexConfig
+
+    config = DexConfig(connector="motherduck", motherduck={"database": "shop"})
+    head = tmp_path / "head"
+    view = connect.mirror_view(config, head)
+    assert Path(view.duckdb.path) == connect.mirror_path(config, head)
+    assert Path(view.duckdb.path).is_absolute()

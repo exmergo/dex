@@ -2437,11 +2437,13 @@ def _supplied_config(config_root: str | None) -> dict:
     nothing. A directory without a configuration is an error, not a fallback to
     the project's own: the caller asked for that tree's configuration."""
 
-    if not config_root:
+    if config_root is None:
         return {}
     from .config import load_config
     from .errors import ConfigurationError
 
+    if not config_root.strip():
+        raise ConfigurationError("--config-root needs a directory")
     config = load_config(config_root)
     if config is None:
         raise ConfigurationError(
@@ -2592,6 +2594,20 @@ def main(argv: list[str] | None = None) -> int:
                 raise RequestError(
                     "dex init does not set spending limits; use the "
                     "cost-confirmation flow when running exploration or builds"
+                )
+            if getattr(args, "config_root", None) is not None and (
+                args.group == "init"
+                or getattr(args, "session_ceiling", None) is not None
+                or getattr(args, "no_session_ceiling", False)
+            ):
+                from .errors import RequestError
+
+                # Each writes the project's own .dex/config.yml, which a supplied
+                # configuration is not.
+                raise RequestError(
+                    "--config-root reads a configuration from another tree and "
+                    "writes none; dex init and the session-ceiling answers write "
+                    "the project's own .dex/config.yml, so run them without it"
                 )
             supplied = _supplied_config(getattr(args, "config_root", None))
             engine = DexEngine.from_repo(

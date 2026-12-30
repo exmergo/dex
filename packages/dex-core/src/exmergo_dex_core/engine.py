@@ -52,7 +52,7 @@ from .config import (
 )
 from .connect import ConnectionSource, SemanticSource
 from .envelope import Connection, Paradigm
-from .errors import RepoRootRequiredError, StoreRequiredError
+from .errors import ConfigurationError, RepoRootRequiredError, StoreRequiredError
 from .results import ConnectResult, Result
 from .session_cap import (
     SessionCeilingCap,
@@ -263,6 +263,8 @@ class DexEngine:
         # one supplied configuration pins it to the tree the configuration came
         # from (#2143). Files that belong to the project, ``.dex/`` state and the
         # dbt project, stay on ``repo_root``.
+        if config_root is not None and not str(config_root).strip():
+            raise ConfigurationError("config_root must name a directory")
         self.config_root: str | None = None if config_root is None else str(config_root)
         self.connector = connector
         self.path = path
@@ -782,7 +784,7 @@ class DexEngine:
             path = getattr(adapter, "path", None) or self.path
             if path is None and configured is not None:
                 raw = Path(configured.path)
-                base = self.config_root or self.repo_root
+                base = self.repo_root if self.config_root is None else self.config_root
                 path = str(
                     raw if raw.is_absolute() or base is None else Path(base) / raw
                 )
@@ -1212,7 +1214,7 @@ class DexEngine:
         self.close()
         self._last_spend = None
         refreshed_at = connect.mirror_refreshed_at(self.config, self.repo_root or ".")
-        view = connect.mirror_view(self.config)
+        view = connect.mirror_view(self.config, self.repo_root or ".")
         self.config = view
         self._declared = view
         self.connector = None

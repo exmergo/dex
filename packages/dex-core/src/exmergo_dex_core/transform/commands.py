@@ -3608,6 +3608,7 @@ def test_mutations(
         repo_root,
         store=store,
         connection=engine.connection,
+        config_root=engine.config_root,
     )
 
     warnings: list[str] = list(dev_warnings)
@@ -7260,6 +7261,7 @@ def _build_project(
         repo_root,
         store=store,
         connection=engine.connection,
+        config_root=engine.config_root,
     )
 
     binding = (
