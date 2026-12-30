@@ -382,8 +382,12 @@ it" while one is listed. What settles the common ones:
 | `star_columns_unknown`, `ambiguous_column`, `whole_row` | `explore profile` the source it reads, then run lineage again |
 | `recursive_cte`, `pivot`, `table_function`, others | read the model's SQL and say what you found |
 
-A column is followed through dbt models only. Which metrics read a model is
-`--select <model> --downstream`.
+`completeness` says what was traced, not what was shown: with a non-zero
+`elided_*` count, pass `--full` before calling a list of readers whole.
+
+A column is followed through dbt models only, and downstream it stops at a model
+that only filters or joins on it. For what a change can reach, take each reader and
+run `--select <model> --downstream`, which includes semantic models and metrics.
 
 `--for-plan <id>` marks each node `edited`, `reached` or `outside`. Each edited
 and reached node lists one `evidence` entry per check that applies to it:

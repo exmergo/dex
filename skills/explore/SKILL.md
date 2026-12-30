@@ -511,7 +511,10 @@ fetches the engine's dependencies from PyPI or your configured index.
    every `unchecked` node with its `reason_code`; never call it verified. For
    "where does this column come from" pass `--column <model>.<column>`, and for
    "what breaks if it goes" add `--downstream`. Read `data.completeness` before
-   you answer: an `indeterminate` model may read the column. Use
+   you answer: an `indeterminate` model may read the column. Pass `--full` when an
+   `elided_*` count is not zero. The walk stops at a model that only filters on
+   the column, so add what is below each reader, metrics included, with
+   `--select <model> --downstream`. Use
    `diagram` for joins and `transform references` for code sites.
 8. `explore query "<SELECT ...>" ["<SELECT ...>" ...]` answers questions the
    fixed commands do not. Read `${CLAUDE_SKILL_DIR}/references/probe-playbook.md`

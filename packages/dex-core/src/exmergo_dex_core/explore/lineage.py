@@ -1318,7 +1318,8 @@ def _seed_headers(
     """Each of the project's seeds with the column names its CSV starts with.
 
     Only the header is read. A seed whose file is not here (an installed
-    package's) or cannot be read is left out, and its columns stay unknown.
+    package's), lies outside the project or cannot be read is left out, and its
+    columns stay unknown.
     """
 
     import csv
@@ -1326,6 +1327,7 @@ def _seed_headers(
     nodes = manifest.get("nodes")
     meta = manifest.get("metadata")
     project = meta.get("project_name") if isinstance(meta, Mapping) else None
+    root = project_dir.resolve()
     found: dict[str, list[str]] = {}
     for uid, node in nodes.items() if isinstance(nodes, Mapping) else ():
         if not isinstance(node, Mapping) or node.get("resource_type") != "seed":
@@ -1336,9 +1338,11 @@ def _seed_headers(
         config = node.get("config")
         delimiter = config.get("delimiter") if isinstance(config, Mapping) else None
         try:
-            with (project_dir / posix(path)).open(
-                encoding="utf-8-sig", newline=""
-            ) as handle:
+            # The manifest's path is data: it opens a file of this project or none.
+            file = (root / posix(path)).resolve()
+            if not file.is_relative_to(root) or not file.is_file():
+                continue
+            with file.open(encoding="utf-8-sig", newline="") as handle:
                 header = next(csv.reader(handle, delimiter=delimiter or ","), [])
         except (OSError, ValueError, TypeError, csv.Error):
             continue

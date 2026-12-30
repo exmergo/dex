@@ -122,14 +122,15 @@ lists.
 To follow one column, name it:
 
 ```bash
-dex explore lineage --column fct_orders.total
-dex explore lineage --column raw.orders.status --downstream
+dex explore lineage --column stg_orders.order_total
+dex explore lineage --column shop.orders.status --downstream
 ```
 
-The first returns every column `total` is computed from, back to the sources. The
+The first returns every column `order_total` is computed from, back to the sources. The
 second returns every model that reads `status`, and keeps apart the ones that
 compute something from it (`columns`) and the ones that only filter, join or group
-by it (`row_columns`). `--columns` adds the same to every edge of a graph.
+by it (`row_columns`). `--columns` adds the same to every edge that ends at a
+model or a snapshot. Semantic models and metrics carry no column detail.
 
 Dex reads this from the SQL dbt compiled, so run `dbt compile` first. Where it
 cannot trace a column it never guesses: `completeness` reads `incomplete` and

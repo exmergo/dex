@@ -33,6 +33,7 @@ identifier; no literal, expression or parser message does.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -383,6 +384,8 @@ class _SetOperation(_Relation):
         self.modes = any(node.args.get(k) for k in ("kind", "side", "on"))
         #: Only a union hands on the right side's values; the others filter by it.
         self.union = isinstance(node, exp.Union)
+        #: All but UNION ALL compare whole rows, so every column decides them.
+        self.compares = not self.union or bool(node.args.get("distinct"))
 
     def columns(self) -> list[str]:
         if self.by_name:
@@ -435,17 +438,72 @@ class _SetOperation(_Relation):
 
     def rows(self) -> Found:
         out = _merged(self.left.rows(), self.right.rows())
-        if not self.union:
-            right = self.right.everything()
-            out.rows |= right.values
-            out.row_failed |= right.failed
+        if self.compares:
+            for side in (self.left.everything(), self.right.everything()):
+                out.rows |= side.values
+                out.row_failed |= side.failed
         return out
 
     def everything(self) -> Found:
-        return _merged(self.left.everything(), self.right.everything())
+        left = self.left.everything()
+        return _merged(left, self.right.everything()) if self.union else left
 
     def ordered(self) -> bool:
         return self.left.ordered()
+
+
+class _Arranged(_Relation):
+    """A set operation, or a query in parentheses, with an ORDER BY of its own.
+
+    It sees the output columns alone, and with a LIMIT it decides which rows stay.
+    """
+
+    def __init__(self, inner: _Relation, order: exp.Expression, key: Any) -> None:
+        self.inner = inner
+        self.order = order
+        self.key = key
+
+    def columns(self) -> list[str]:
+        return self.inner.columns()
+
+    def has(self, key: str) -> bool | None:
+        return self.inner.has(key)
+
+    def reads(self, key: str) -> Reads:
+        return self.inner.reads(key)
+
+    def positions(self) -> list[Callable[[], Reads]]:
+        return self.inner.positions()
+
+    def everything(self) -> Found:
+        return self.inner.everything()
+
+    def ordered(self) -> bool:
+        return self.inner.ordered()
+
+    def rows(self) -> Found:
+        out = _merged(self.inner.rows())
+        for item in self.order.expressions:
+            bare = item.this if isinstance(item, exp.Ordered) else item
+            try:
+                out.rows |= self._item(bare)
+            except UntracedError as why:
+                out.row_failed.add(why.code)
+        return out
+
+    def _item(self, item: exp.Expression) -> Reads:
+        if isinstance(item, exp.Literal) and not item.is_string:
+            places = self.inner.positions()
+            at = int(item.name) - 1 if item.name.isdigit() else -1
+            if not 0 <= at < len(places):
+                raise UntracedError("unresolved_column")
+            return places[at]()
+        if item.find(exp.Query) or item.find(exp.Star):
+            raise UntracedError("unsupported_sql")
+        found: Reads = NOTHING
+        for column in item.find_all(exp.Column):
+            found |= self.inner.reads(self.key(column.this))
+        return found
 
 
 def _merged(*parts: Found) -> Found:
@@ -829,14 +887,26 @@ class _Select(_Relation):
         return out
 
     def _named_window(self, name: str, out: Found) -> list[exp.Expression]:
-        for window in self.node.args.get("windows") or []:
-            if self.model.key(window.this) == name:
-                # Its own `this` is the name, not something it reads.
-                return [
-                    child for child in window.iter_expressions() if child != window.this
-                ]
+        """What a named window reads, with any window it is built on."""
+
+        named = {
+            self.model.key(window.this): window
+            for window in self.node.args.get("windows") or []
+        }
+        found: list[exp.Expression] = []
+        while (window := named.pop(name, None)) is not None:
+            base = window.args.get("alias")
+            # Its own name and its base's are names, not something it reads.
+            found += [
+                child
+                for child in window.iter_expressions()
+                if child is not window.this and child is not base
+            ]
+            if base is None:
+                return found
+            name = self.model.key(base)
         out.failed.add("unsupported_sql")
-        return []
+        return found
 
     # the select list
 
@@ -1094,6 +1164,9 @@ class _Select(_Relation):
                 out.row_failed.add("unsupported_sql")
                 continue
             clauses += self._clause(name, value)
+        distinct = self.node.args.get("distinct")
+        if distinct is not None and not distinct.args.get("on"):
+            clauses.append(self.everything())  # rows alike in every column are one
         parts += [
             Found(rows=c.values | c.rows, row_failed=c.failed | c.row_failed)
             for c in clauses
@@ -1344,17 +1417,22 @@ class _Model:
             return _Select(self, node, env, outer, beside)
         if isinstance(node, SET_OPERATIONS):
             env = self.with_ctes(node, env, None)
-            return _SetOperation(
+            both = _SetOperation(
                 node,
                 self.query(node.this, env, outer, beside),
                 self.query(node.expression, env, outer, beside),
             )
+            return self._arranged(both, node)
         if isinstance(node, exp.Subquery) and isinstance(node.this, exp.Query):
             if node.args.get("pivots"):
                 return _Failed("pivot")
             env = self.with_ctes(node, env, None)
-            return self.query(node.this, env, outer, beside)
+            return self._arranged(self.query(node.this, env, outer, beside), node)
         return _Failed("unsupported_sql")
+
+    def _arranged(self, relation: _Relation, node: exp.Expression) -> _Relation:
+        order = node.args.get("order")
+        return relation if order is None else _Arranged(relation, order, self.key)
 
     # what a FROM names
 
@@ -1400,21 +1478,20 @@ class _Model:
         return self._table(node, env, select)
 
     def _table(self, node: exp.Table, env: _Env, select: _Select) -> _Relation:
-        parts = tuple(p.name for p in node.parts if isinstance(p, exp.Identifier))
-        if len(parts) == 1:
+        path = self.tracer.path(node)
+        if len(path) == 1:
             name = self.key(node.this)
             held = self.ephemeral.get(name)
             if held:
                 return held[0] if len(held) == 1 else _Failed("relation_not_a_parent")
             if name in env.relations:
                 return env.relations[name]
-        path = tuple(part.casefold() for part in parts)
         if path == self.own:
             return _Own(lambda: self.root)
         found = self.relations.get(path)
         if found is not None and len(found) == 1:
             return found[0]
-        if len(parts) > 1:
+        if len(path) > 1:
             # `from t, t.items`: an array column read as a relation.
             keys = [self.key(p) for p in node.parts if isinstance(p, exp.Identifier)]
             try:
@@ -1465,16 +1542,30 @@ def _renamed(relation: _Relation, names: list[str]) -> _Relation:
 # --- the project -----------------------------------------------------------
 
 
+#: The logger is the whole process's, so the last reader out restores it.
+_QUIET_LOCK = threading.Lock()
+_quieted = 0
+_was_disabled = False
+
+
 @contextmanager
 def _quiet() -> Iterator[None]:
     """sqlglot's own warnings quote the SQL they are about, so none is let out."""
 
+    global _quieted, _was_disabled
     logger = logging.getLogger("sqlglot")
-    before, logger.disabled = logger.disabled, True
+    with _QUIET_LOCK:
+        if _quieted == 0:
+            _was_disabled = logger.disabled
+            logger.disabled = True
+        _quieted += 1
     try:
         yield
     finally:
-        logger.disabled = before
+        with _QUIET_LOCK:
+            _quieted -= 1
+            if _quieted == 0:
+                logger.disabled = _was_disabled
 
 
 class Tracer:
@@ -1639,7 +1730,19 @@ class Tracer:
             table = exp.to_table(relation, dialect=self.dialect)
         except Exception:
             return None
-        return tuple(p.name.casefold() for p in table.parts)
+        return self.path(table)
+
+    def path(self, table: exp.Table) -> tuple[str, ...]:
+        """A relation's name as the dialect compares one: BigQuery tells the case of
+        a table apart, though not a column's."""
+
+        return tuple(
+            part.name
+            if self.dialect == "bigquery"
+            else self.name_key(part.name, quoted=bool(part.args.get("quoted")))
+            for part in table.parts
+            if isinstance(part, exp.Identifier)
+        )
 
     def _trace(self, uid: str, node: Any, tree: exp.Expression) -> ModelColumns:
         relations: dict[tuple[str, ...], list[_Parent]] = {}

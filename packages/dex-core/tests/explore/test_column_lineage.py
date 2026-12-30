@@ -256,7 +256,12 @@ def test_a_union_pairs_columns_by_position_named_or_not():
     }
     model = _read(sql.replace("union all", "except"))
     assert _names(model.values["v"]) == {"orders.amount"}
-    assert _names(model.rows) == {"rates.ccy", "rates.rate"}
+    assert _names(model.rows) == {
+        "orders.id",
+        "orders.amount",
+        "rates.ccy",
+        "rates.rate",
+    }
 
 
 def test_a_column_list_renames_by_position():
@@ -375,6 +380,64 @@ def test_an_order_by_an_expression_over_an_alias_is_not_guessed():
     assert _names(_read(only, known=KNOWN).rows) == {"orders.fx"}
 
 
+ROWS_AS_A_WHOLE = [
+    "select distinct * from db.raw.rates",
+    "select * from db.raw.rates union select * from db.raw.rates",
+    "select * from db.raw.rates except select ccy, 0 as rate from db.raw.rates",
+    "select ccy, 0 as rate from db.raw.rates intersect select * from db.raw.rates",
+]
+
+
+@pytest.mark.parametrize("inner", ROWS_AS_A_WHOLE)
+def test_comparing_whole_rows_reads_every_column_for_the_rows(inner):
+    sql = f"with s as ({inner}) select ccy from s"  # noqa: S608
+    assert _names(_read(sql, known=KNOWN).rows) == {"rates.ccy", "rates.rate"}
+    # With the columns unknown, that is said rather than left out.
+    assert "star_columns_unknown" in _read(sql).row_failed
+
+
+def test_union_all_and_distinct_on_compare_no_more_than_they_say():
+    both = "select * from db.raw.rates union all select * from db.raw.rates"
+    assert not _read(f"with s as ({both}) select ccy from s", known=KNOWN).rows  # noqa: S608
+    model = _read("select distinct on (ccy) ccy, rate from db.raw.rates", known=KNOWN)
+    assert _names(model.rows) == {"rates.ccy"}
+
+
+@pytest.mark.parametrize("order", ["rate", "2", "rate + 1"])
+def test_an_order_by_on_a_union_reads_its_outputs(order):
+    both = "select * from db.raw.rates union all select * from db.raw.rates"
+    for inner in (both, f"({both})"):
+        sql = f"with s as ({inner} order by {order} limit 1) select ccy from s"  # noqa: S608
+        model = _read(sql, known=KNOWN)
+        assert _names(model.rows) == {"rates.rate"}, inner
+        assert _names(model.values["ccy"]) == {"rates.ccy"}
+
+
+def test_the_right_side_of_except_is_never_a_value():
+    model = _read(
+        "select (select id from db.raw.orders except select amount from "
+        "db.raw.orders) as x"
+    )
+    assert _names(model.values["x"]) == {"orders.id"}
+    assert _names(model.rows) == {"orders.id", "orders.amount"}
+
+
+def test_a_window_built_on_another_reads_both():
+    windows = "window w1 as (partition by amount), w2 as (w1 order by id)"
+    sql = f"select row_number() over w2 as rn from db.raw.orders {windows}"  # noqa: S608
+    assert _values(sql) == {"rn": {"orders.amount", "orders.id"}}
+
+
+def test_a_relation_is_compared_as_the_dialect_compares_it():
+    sql = 'select id from "db"."raw"."Orders"'
+    assert _codes(sql, "postgres") == {"relation_not_a_parent"}
+    assert _values(sql, "duckdb") == {"id": {"orders.id"}}
+    assert _codes("select id from db.raw.Orders", "bigquery") == {
+        "relation_not_a_parent"
+    }
+    assert _values("select id from DB.Raw.ORDERS", "postgres") == {"id": {"orders.id"}}
+
+
 def test_exists_reads_its_condition_and_not_its_list():
     model = _read(
         "select id from db.raw.orders o where exists "
@@ -448,6 +511,20 @@ def test_the_parser_never_prints_the_sql_it_warns_about(caplog, capfd):
     _read("select 1 as a; alter session set secret_word = 'x'", "snowflake")
     assert "secret_word" not in caplog.text
     assert "secret_word" not in "".join(capfd.readouterr())
+
+
+def test_the_parser_stays_quiet_until_the_last_reader_is_done():
+    import logging
+
+    logger = logging.getLogger("sqlglot")
+    assert not logger.disabled
+    first, second = tracing._quiet(), tracing._quiet()
+    first.__enter__()
+    second.__enter__()
+    first.__exit__(None, None, None)
+    assert logger.disabled
+    second.__exit__(None, None, None)
+    assert not logger.disabled
 
 
 def test_a_fault_in_one_model_is_that_models_problem(monkeypatch):
@@ -918,3 +995,15 @@ def test_the_seed_header_is_all_that_is_read(tmp_path):
     }
     (tmp_path / "seeds/fx.csv").unlink()
     assert lineage_mod._seed_headers(manifest, tmp_path) == {}
+
+
+def test_a_seed_outside_the_project_is_never_opened(tmp_path):
+    (tmp_path / "secret.csv").write_text("password\n", encoding="utf-8")
+    project = tmp_path / "project"
+    (project / "seeds").mkdir(parents=True)
+    (project / "seeds/link.csv").symlink_to(tmp_path / "secret.csv")
+    manifest = _manifest()
+    seed = manifest["nodes"]["seed.shop.fx"]
+    for path in ("../secret.csv", str(tmp_path / "secret.csv"), "seeds/link.csv"):
+        seed["original_file_path"] = path
+        assert lineage_mod._seed_headers(manifest, project) == {}
