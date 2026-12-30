@@ -558,9 +558,7 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
     ``materialized_within``, the gap from the last tick before ``now`` (else
     from ``now``) to the first after it, each gap between two ticks, and the
     gap after the year's last tick are judged, each a miss only where the
-    window passes within the year. A ``fail_window`` longer than the year is
-    not judged: the answer is ``{"not_judged": <why>}``, which the plan says in
-    a warning."""
+    window passes within the year."""
 
     tz = entry.tz or "UTC"
     freshness = entry.freshness
@@ -597,24 +595,32 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
         return None
     window = timedelta(seconds=freshness.fail_window or 0)
     stated = normalized_lag(int(window.total_seconds()))
-    if window > _YEAR:
-        # The judge reads a year of ticks either side of the coming year, and a
-        # sparse cron can still miss a longer window within it: said, never
-        # taken as met.
+    if not _cron_can_match_any_day(entry.cron):
         return {
-            "not_judged": (
-                f"its fail_window of {stated} is longer than the year the judge reads"
-            )
+            "policy": "materialized_within",
+            "day": _local_day(start, tz).isoformat(),
+            "detail": "its cron does not tick in the coming year",
         }
-    found = sorted(set(ticks(entry.cron, tz, start - window, end + window)))
+    try:
+        lower_bound: datetime | None = start - window
+    except OverflowError:
+        lower_bound = None
+    last_before = _last_tick_at_or_before(entry.cron, tz, start, lower_bound)
     # From the last tick before the year starts, else from its start: a gap
     # before the first tick, between two, and after the last are each judged.
-    previous = max((t for t in found if t <= start), default=start)
-    for tick in found:
+    previous = last_before if last_before is not None else start
+    if last_before is not None and window >= end - previous:
+        # Once the window reaches past the coming year, no miss can happen inside it.
+        return None
+    try:
+        forward_end = min(_MAX_TICK_AT, end + window)
+    except OverflowError:
+        forward_end = _MAX_TICK_AT
+    for tick in ticks(entry.cron, tz, start, forward_end):
         if tick <= start:
             continue
         if tick - previous > window:
-            if previous + window >= end:
+            if window >= end - previous:
                 # The window passes after the coming year: no miss within it.
                 return None
             gap = int((tick - previous).total_seconds())
@@ -628,7 +634,7 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
                 ),
             }
         previous = tick
-        if previous > end:
+        if window >= end - previous or previous > end:
             return None
     if previous <= start:
         return {
@@ -636,7 +642,7 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
             "day": _local_day(start, tz).isoformat(),
             "detail": "its cron does not tick in the coming year",
         }
-    if previous + window >= end:
+    if window >= end - previous:
         return None
     return {
         "policy": "materialized_within",
@@ -647,6 +653,106 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
             f"{_local_day(previous, tz).isoformat()}"
         ),
     }
+
+
+_MAX_TICK_AT = datetime(9999, 12, 31, 23, 59, tzinfo=UTC)
+
+
+def _parse_cron(
+    cron: str,
+) -> tuple[list[int], list[int], set[int], set[int], set[int], bool, bool, bool]:
+    fields = cron.split()
+    minutes, hours, days, months, weekdays = (
+        _field(text, low, high, names)
+        for text, (low, high, names) in zip(fields, _CRON_FIELDS, strict=True)
+    )
+    weekdays = {0 if d == 7 else d for d in weekdays}
+    restricted_day, restricted_weekday = restricted_day_fields(fields[2], fields[4])
+    both_passes = hours == set(range(24))
+    return (
+        sorted(minutes),
+        sorted(hours),
+        days,
+        months,
+        weekdays,
+        restricted_day,
+        restricted_weekday,
+        both_passes,
+    )
+
+
+def _cron_can_match_any_day(cron: str) -> bool:
+    (
+        minutes,
+        hours,
+        days,
+        months,
+        weekdays,
+        restricted_day,
+        restricted_weekday,
+        _both_passes,
+    ) = _parse_cron(cron)
+    if not minutes or not hours or not months or not days or not weekdays:
+        return False
+    if restricted_day and restricted_weekday:
+        return True
+    day = date(2024, 1, 1)
+    end_day = date(2024, 12, 31)
+    while day <= end_day:
+        if day.month in months and day.day in days:
+            return True
+        day += timedelta(days=1)
+    return False
+
+
+def _last_tick_at_or_before(
+    cron: str, tz: str, at: datetime, lower_bound: datetime | None
+) -> datetime | None:
+    """Latest tick of ``cron`` in ``tz`` at or before ``at``, not earlier than
+    ``lower_bound`` when supplied, walked backward one local day at a time."""
+
+    (
+        minutes,
+        hours,
+        days,
+        months,
+        weekdays,
+        restricted_day,
+        restricted_weekday,
+        both_passes,
+    ) = _parse_cron(cron)
+    zone = ZoneInfo(tz)
+    at_local = at.astimezone(zone).date()
+    day = at_local + timedelta(days=1) if at_local < date.max else date.max
+    if lower_bound is None:
+        floor_day = date.min
+    else:
+        try:
+            low_local = lower_bound.astimezone(zone).date()
+            floor_day = (
+                low_local - timedelta(days=1) if low_local > date.min else date.min
+            )
+        except OverflowError:
+            floor_day = date.min
+
+    latest: datetime | None = None
+    while day >= floor_day:
+        if day.month in months and _day_matches(
+            day, days, weekdays, restricted_day, restricted_weekday
+        ):
+            for hour in reversed(hours):
+                for minute in reversed(minutes):
+                    for instant in _placed(day, hour, minute, tz, zone, both_passes):
+                        if instant <= at and (
+                            lower_bound is None or instant >= lower_bound
+                        ):
+                            latest = instant if latest is None else max(latest, instant)
+            if latest is not None and day <= at_local:
+                return latest
+        if day == floor_day:
+            break
+        day -= timedelta(days=1)
+    return latest
 
 
 def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[datetime]:
@@ -661,19 +767,16 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
     time, or the time the gap ends on, can share. Dagster fires that instant
     once."""
 
-    minutes, hours, days, months, weekdays = (
-        _field(text, low, high, names)
-        for text, (low, high, names) in zip(cron.split(), _CRON_FIELDS, strict=True)
-    )
-    weekdays = {0 if d == 7 else d for d in weekdays}
-    fields = cron.split()
-    # As Dagster's iterator reads a cron (croniter's rules): the day fields
-    # combine by :func:`~exmergo_dex_core.cron.restricted_day_fields`, so
-    # ``*/2`` restricts the days and ``*/1`` beside a ``*`` does not; and a
-    # cron that ticks every hour however written (``*``, ``0-23``, ``*/1``)
-    # ticks both passes of a repeated hour.
-    restricted_day, restricted_weekday = restricted_day_fields(fields[2], fields[4])
-    both_passes = hours == set(range(24))
+    (
+        minutes,
+        hours,
+        days,
+        months,
+        weekdays,
+        restricted_day,
+        restricted_weekday,
+        both_passes,
+    ) = _parse_cron(cron)
     zone = ZoneInfo(tz)
     first = start.astimezone(zone).date() - timedelta(days=1)
     last = end.astimezone(zone).date() + timedelta(days=1)
@@ -690,8 +793,8 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
         ):
             held = [
                 instant
-                for hour in sorted(hours)
-                for minute in sorted(minutes)
+                for hour in hours
+                for minute in minutes
                 for instant in _placed(day, hour, minute, tz, zone, both_passes)
                 if start <= instant <= end
             ]
