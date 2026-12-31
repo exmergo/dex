@@ -446,6 +446,44 @@ def test_wake_time_is_billed_to_the_first_statement(fake_databricks):
     assert entries[0]["billed_seconds"] == pytest.approx(11.0)
 
 
+def test_startup_floor_is_settled_when_statement_time_excludes_the_wake(
+    fake_databricks,
+):
+    # #663: the warehouse was stopped, so the estimate carried the wake floor, but
+    # the statement's own wall-clock time did not include it.
+    entries: list[dict] = []
+    fake_databricks.connection.startup_pending = False
+    fake_databricks.connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n": 1}], seconds=1.0
+    )
+    adapter = make_adapter(fake_databricks, record=entries.append)
+    adapter.run_query(
+        "SELECT COUNT(*) AS n FROM `shop`.`core`.`customers`",
+        max_rows=10,
+        timeout_seconds=200,
+    )
+    adapter.cost_gate.settle()
+    billed = sum(e["billed_seconds"] for e in entries)
+    assert billed == pytest.approx(_STARTUP_SERVERLESS_SECONDS)
+    assert adapter.cost_gate.settlement_notes
+
+
+def test_no_overhead_is_settled_on_a_running_warehouse(fake_databricks):
+    entries: list[dict] = []
+    warm(fake_databricks)
+    fake_databricks.connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n": 1}], seconds=1.0
+    )
+    adapter = make_adapter(fake_databricks, record=entries.append)
+    adapter.run_query(
+        "SELECT COUNT(*) AS n FROM `shop`.`core`.`customers`",
+        max_rows=10,
+        timeout_seconds=200,
+    )
+    adapter.cost_gate.settle()
+    assert sum(e["billed_seconds"] for e in entries) == pytest.approx(1.0)
+
+
 def test_session_remainder_binds_across_commands(fake_databricks):
     adapter = make_adapter(
         fake_databricks,

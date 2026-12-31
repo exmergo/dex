@@ -254,7 +254,15 @@ class DatabricksAdapter:
         # The startup floor is charged once per command, by whichever billed
         # statement runs first.
         self._startup_floor_pending: bool | None = None
+        # What the wake charge was and when the first billed statement began,
+        # and the statement seconds already booked: the gate's settlement tops
+        # the ledger up to the floor (the Snowflake `_WarehouseUptime` model).
+        self._wake_floor = 0.0
+        self._wake_started: float | None = None
+        self._recorded_seconds = 0.0
+        self._overhead_settled = False
         self._cap_was_wall = False
+        self.cost_gate.settle_overhead = self._settle_wake
 
     # --- capabilities (free) ---------------------------------------------------
 
@@ -997,14 +1005,15 @@ class DatabricksAdapter:
         self._detail_attempted.add(identifier)
         # The wake charge stays pending if the probe cannot be afforded, so
         # the first statement that does run still carries it.
-        if not self.cost_gate.try_charge(_DETAIL_SECONDS + self._startup_floor()):
+        floor = self._startup_floor()
+        if not self.cost_gate.try_charge(_DETAIL_SECONDS + floor):
             self._note(
                 identifier,
                 f"{_PROBE_NOTE} skipped: the remaining budget could not cover "
                 "DESCRIBE DETAIL; estimates for this table stay at the floor",
             )
             return
-        self._startup_floor_pending = False
+        self._mark_wake(floor)
         try:
             rows, labels = self._run(f"DESCRIBE DETAIL {self._quote(identifier)}")
         except OverCeilingError:
@@ -1543,6 +1552,7 @@ class DatabricksAdapter:
 
     def _record_elapsed(self, started: float, cursor: Any, sql: str) -> None:
         elapsed = max(self._clock() - started, 0.0)
+        self._recorded_seconds += elapsed
         self.cost_gate.record_billed(
             elapsed,
             job_id=getattr(cursor, "query_id", None),
@@ -1554,8 +1564,34 @@ class DatabricksAdapter:
         charge when it was not running; later ones do not."""
 
         floor = self._startup_floor()
-        self._startup_floor_pending = False
+        self._mark_wake(floor)
         return floor
+
+    def _mark_wake(self, floor: float) -> None:
+        """Note that this command's first billed statement carries the wake."""
+
+        self._startup_floor_pending = False
+        if floor > 0 and self._wake_started is None:
+            self._wake_floor = floor
+            self._wake_started = self._clock()
+
+    def _settle_wake(self) -> tuple[float, list[str]]:
+        """The cost gate's ``settle_overhead``: the wake charge the statements'
+        wall-clock time did not already carry, booked once at settlement."""
+
+        if self._overhead_settled or self._wake_started is None:
+            return 0.0, []
+        self._overhead_settled = True
+        uptime = max(self._clock() - self._wake_started, self._wake_floor)
+        overhead = max(uptime - self._recorded_seconds, 0.0)
+        if overhead <= 0:
+            return 0.0, []
+        return overhead, [
+            f"This command started the warehouse, which bills at least "
+            f"{self._wake_floor:g} seconds to wake; {overhead:g} seconds beyond "
+            "statement time are booked. The idle time until auto-stop is not "
+            "modeled."
+        ]
 
     def _translate(self, exc: Exception, timeout_seconds: float | None) -> Exception:
         message = str(exc).lower()
