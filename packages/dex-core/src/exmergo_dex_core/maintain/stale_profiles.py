@@ -55,6 +55,10 @@ STALE_LIST_CAP = 25
 #: The resource types whose build replaces a relation a profile may describe.
 _RELATION_TYPES = frozenset({"model", "seed", "snapshot"})
 
+#: Connectors whose ``table_metadata`` row count is a catalog estimate until a
+#: profiling scan in this process records an exact count.
+_ESTIMATED_CATALOG_COUNTS = frozenset({"postgres", "redshift", "motherduck"})
+
 
 @dataclass
 class StaleProfile:
@@ -432,6 +436,13 @@ def check_pinned(
             refreshed = dataset.model_copy(deep=True)
             if meta.row_count is not None:
                 refreshed.row_count = meta.row_count
+                # The profile's column statistics stay, dated by profiled_at.
+                # A catalog estimate is not that profiled count, so the volume
+                # finding must not call the new baseline exact.
+                if meta.row_count != dataset.row_count and not _metadata_count_is_exact(
+                    adapter, dataset.identifier
+                ):
+                    refreshed.row_count_exact = False
             if meta.byte_size is not None:
                 refreshed.byte_size = meta.byte_size
         if meta.row_count is not None and meta.row_count != dataset.row_count:
@@ -445,6 +456,21 @@ def check_pinned(
             )
         pinned.append(refreshed)
     return pinned
+
+
+def _metadata_count_is_exact(adapter: Any, identifier: str) -> bool:
+    """Whether ``table_metadata`` just returned an exact row count.
+
+    A profiling scan in this process records the exact count, and every
+    connector that keeps one reports it from ``table_metadata`` afterwards.
+    Without that scan, Postgres, Redshift and MotherDuck report a catalog
+    estimate. The other connectors' metadata counts are the counts they store.
+    """
+
+    exact_rows = getattr(adapter, "_exact_rows", None)
+    if isinstance(exact_rows, dict) and identifier in exact_rows:
+        return True
+    return getattr(adapter, "name", None) not in _ESTIMATED_CATALOG_COUNTS
 
 
 def _rebuilt_after(

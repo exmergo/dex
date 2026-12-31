@@ -635,6 +635,103 @@ def test_unreadable_metadata_keeps_the_cached_row_count(maintain_repo, monkeypat
     assert not any(entry["reason"] == "row_count_moved" for entry in check["stale"])
 
 
+def test_a_catalog_estimate_pinned_over_a_profile_is_not_exact():
+    """Postgres metadata can return reltuples. Replacing the profiled count
+    with that estimate must not leave the volume finding marked exact."""
+
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.adapters.base import ColumnMeta, ObjectMeta
+    from exmergo_dex_core.cache import ColumnProfile, Dataset
+    from exmergo_dex_core.maintain.drift import volume_drift
+    from exmergo_dex_core.maintain.snapshot import Snapshot, WarehouseBaseline
+    from exmergo_dex_core.maintain.stale_profiles import ProfileCheck, check_pinned
+
+    dataset = Dataset(
+        identifier="warehouse.main.orders",
+        row_count=200,
+        columns=[ColumnProfile(name="order_id", data_type="INTEGER", nullable=False)],
+        profiled_at="2026-01-01T00:00:00Z",
+    )
+    columns = [
+        ColumnMeta(name="order_id", data_type="INTEGER", nullable=False, ordinal=1)
+    ]
+    meta = ObjectMeta(
+        identifier=dataset.identifier,
+        object_type="table",
+        schema="main",
+        name="orders",
+        row_count=180,
+        byte_size=None,
+        column_count=1,
+    )
+    pinned = check_pinned(
+        [dataset],
+        adapter=SimpleNamespace(
+            name="postgres",
+            _exact_rows={},
+            table_metadata=lambda _identifier: (meta, columns),
+        ),
+        builds=None,
+        connector="postgres",
+        check=ProfileCheck(),
+    )
+    assert pinned[0].row_count == 180
+    assert pinned[0].profiled_at == dataset.profiled_at
+    assert pinned[0].row_count_exact is False
+
+    findings = volume_drift(
+        [Dataset(identifier=dataset.identifier, row_count=40)],
+        Snapshot(
+            created_at="2026-01-02T00:00:00Z",
+            warehouse=WarehouseBaseline(datasets=pinned),
+        ),
+    )
+    assert len(findings) == 1
+    assert findings[0].exact is False
+    assert findings[0].data["row_count_before"] == 180
+
+
+def test_a_scanned_metadata_count_stays_exact():
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.adapters.base import ColumnMeta, ObjectMeta
+    from exmergo_dex_core.cache import ColumnProfile, Dataset
+    from exmergo_dex_core.maintain.stale_profiles import ProfileCheck, check_pinned
+
+    dataset = Dataset(
+        identifier="warehouse.main.orders",
+        row_count=200,
+        columns=[ColumnProfile(name="order_id", data_type="INTEGER", nullable=False)],
+        profiled_at="2026-01-01T00:00:00Z",
+    )
+    columns = [
+        ColumnMeta(name="order_id", data_type="INTEGER", nullable=False, ordinal=1)
+    ]
+    meta = ObjectMeta(
+        identifier=dataset.identifier,
+        object_type="table",
+        schema="main",
+        name="orders",
+        row_count=300,
+        byte_size=None,
+        column_count=1,
+    )
+    pinned = check_pinned(
+        [dataset],
+        adapter=SimpleNamespace(
+            name="postgres",
+            _exact_rows={dataset.identifier: 300},
+            table_metadata=lambda _identifier: (meta, columns),
+        ),
+        builds=None,
+        connector="postgres",
+        check=ProfileCheck(),
+    )
+    assert pinned[0].row_count == 300
+    assert pinned[0].row_count_exact is None
+
+
 def test_a_byte_size_change_alone_is_not_row_count_moved():
     from types import SimpleNamespace
 
