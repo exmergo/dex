@@ -622,14 +622,15 @@ def _check_pinned_profiles(
     warehouse: snapshot_mod.WarehouseBaseline,
     connector: str | None,
 ) -> stale_mod.ProfileCheck:
-    """Replace or refresh each cached profile that no longer describes its relation.
+    """Leave out each cached relation a plain `maintain check` does not list, then
+    replace or refresh each profile that no longer describes its relation.
 
-    Both reads are free: table metadata (the call the schema axis makes) and the
-    dbt runs on disk. Either can be missing, and then that half is reported
-    ``unchecked`` rather than skipped silently (see :mod:`.stale_profiles`).
+    Every read is free: the source scope, table metadata (the call the schema axis
+    makes) and the dbt runs on disk. Any can be missing, and then that part is
+    reported ``unchecked`` rather than skipped silently (see :mod:`.stale_profiles`).
     """
 
-    check = stale_mod.ProfileCheck()
+    check = stale_mod.ProfileCheck(scope_status="unchecked")
     adapter = None
     if stale_mod.metadata_read_billed(engine, connector):
         # Pinning a cache opened no connection before, and a Serverless
@@ -642,6 +643,23 @@ def _check_pinned_profiles(
             check.schema_reason = "connection_unavailable"
         else:
             check.schema_status = "checked"
+
+    if adapter is None:
+        check.scope_reason = check.schema_reason
+    elif engine.scopes or engine.datasets or engine.project:
+        # The adapter answers for the narrowed scope, and the next plain check
+        # lists the committed one.
+        check.scope_reason = "connection_narrowed"
+    else:
+        warehouse.datasets = stale_mod.leave_out_of_scope(
+            warehouse.datasets, adapter=adapter, check=check
+        )
+        left_out = set(check.left_out)
+        warehouse.relationships = [
+            rel
+            for rel in warehouse.relationships
+            if left_out.isdisjoint((rel.from_dataset, rel.to_dataset))
+        ]
 
     builds = _last_builds(engine, connector, check)
     warehouse.datasets = stale_mod.check_pinned(
@@ -775,7 +793,10 @@ def snapshot(
             # whether each one still matches before pinning it.
             profile_check = _check_pinned_profiles(engine, warehouse, connector)
             warnings.extend(profile_check.warnings())
-        else:
+            # A cache with nothing in scope is no cache to pin.
+            usable = bool(warehouse.datasets)
+
+        if not usable:
             # No cache to pin: capture directly. Metadata is free on every
             # connector, so this path needs no confirm handshake.
             adapter = engine._adapter("maintain snapshot")
@@ -783,7 +804,7 @@ def snapshot(
             connector = adapter.name
             warehouse_from = "metadata"
             cache_updated_at = None
-            if cache is None or not cache.datasets:
+            if cache is None or not cache.datasets or profile_check is not None:
                 warnings.append(
                     "no exploration cache to pin, so this baseline is metadata-only "
                     "(schema and volume axes); run `explore map` and re-snapshot "
