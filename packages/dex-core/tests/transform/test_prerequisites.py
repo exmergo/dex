@@ -327,6 +327,29 @@ def test_a_nested_dispatching_macro_is_found_transitively():
     assert option["macros"] == ["pkg.dispatching"]
 
 
+def test_a_dispatching_macro_is_found_behind_a_project_macro():
+    """The project's own macro is walked through and never named itself."""
+    manifest = _manifest()
+    manifest["nodes"][PKG]["depends_on"]["macros"] = ["macro.proj.override"]
+    dispatching = "{{ return(adapter.dispatch('m', 'pkg')()) }}"
+    manifest["macros"] = {
+        "macro.proj.override": {
+            "name": "override",
+            "package_name": manifest["metadata"]["project_name"],
+            "macro_sql": dispatching,
+            "depends_on": {"macros": ["macro.pkg.dispatching"]},
+        },
+        "macro.pkg.dispatching": {
+            "name": "dispatching",
+            "package_name": "pkg",
+            "macro_sql": dispatching,
+        },
+    }
+    option = _option(_one(manifest), "macro_dispatch")
+    assert option["supported"] is True
+    assert option["macros"] == ["pkg.dispatching"]
+
+
 def test_a_macro_dependency_cycle_does_not_hang():
     """Cycle through depends_on.macros must terminate (#1063)."""
     manifest = _manifest()
