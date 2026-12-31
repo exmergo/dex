@@ -415,8 +415,8 @@ def leave_out_of_scope(
     does not resolve settles nothing, and every dataset is kept.
 
     An identifier does not quote its parts, so a table named ``orders.archive`` reads
-    like one schema more. No connector nests a table deeper than two namespaces, so a
-    longer name is in scope where its first two parts are.
+    like one schema more, and a database named ``wh.prod`` like two. A name with more
+    than two namespace parts is in scope where any shorter reading of it is.
     """
 
     reached: dict[str, bool] = {}
@@ -426,9 +426,10 @@ def leave_out_of_scope(
         namespace = dataset.identifier.rpartition(".")[0]
         if namespace and namespace not in reached:
             try:
-                reached[namespace] = adapter.in_scope(namespace) or (
-                    namespace.count(".") > 1
-                    and adapter.in_scope(".".join(namespace.split(".")[:2]))
+                parts = namespace.split(".")
+                reached[namespace] = adapter.in_scope(namespace) or any(
+                    adapter.in_scope(".".join(parts[:depth]))
+                    for depth in range(len(parts) - 1, 1, -1)
                 )
             except Exception:
                 logger.debug("source scope unreadable", exc_info=True)

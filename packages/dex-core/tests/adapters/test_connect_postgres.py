@@ -1281,6 +1281,16 @@ def test_postgres_in_scope_respects_schemas_and_database(fake_pg_connection):
     assert scoped.in_scope("dexdb.legacy") is False
 
 
+def test_in_scope_reads_a_database_name_with_a_dot_whole(
+    fake_pg_connection, monkeypatch
+):
+    monkeypatch.setattr(PostgresAdapter, "_current_database", lambda _self: "wh.prod")
+    scoped = make_adapter(fake_pg_connection, target=PostgresTarget(schemas=["shop"]))
+    assert scoped.in_scope("wh.prod.shop") is True
+    assert scoped.in_scope("wh.prod.legacy") is False
+    assert scoped.in_scope("wh.shop") is False
+
+
 def test_a_boolean_column_gets_no_min_or_max(fake_pg_connection):
     """Postgres has no MIN(boolean), so asking for one refused the whole profile
     of Elementary's dbt_invocations (its full_refresh column, #1470)."""

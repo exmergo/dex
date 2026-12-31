@@ -51,6 +51,7 @@ from .base import (
     QueryResult,
     ValueDomainSample,
     affordable_combinations,
+    below_database,
     blame,
     dev_target_entries,
     distinct_combination_parts,
@@ -478,9 +479,10 @@ class PostgresAdapter:
         """Whether a dotted namespace lies inside this Postgres scope (#984)."""
         token = namespace.strip().lower()
         if "." in token:
-            db, _, schema = token.partition(".")
-            if db != self._current_database().lower():
+            below = below_database(token, self._current_database())
+            if below is None:
                 return False
+            schema = below
         else:
             schema = token
         if not self.target.schemas:

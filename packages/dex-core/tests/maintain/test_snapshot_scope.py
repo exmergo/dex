@@ -139,6 +139,17 @@ def test_a_table_name_with_a_dot_is_no_deeper_schema():
     assert check.left_out == [names[1]]
 
 
+def test_a_dotted_table_in_a_dotted_database_is_still_in_scope():
+    names = ["wh.prod.main.orders.archive", "wh.prod.dbt_dev.orders.archive"]
+    adapter = SimpleNamespace(in_scope=lambda namespace: namespace == "wh.prod.main")
+    check = stale_profiles.ProfileCheck()
+    kept = stale_profiles.leave_out_of_scope(
+        [Dataset(identifier=name) for name in names], adapter=adapter, check=check
+    )
+    assert [d.identifier for d in kept] == [names[0]]
+    assert check.left_out == [names[1]]
+
+
 def test_a_relation_in_scope_that_cannot_be_read_is_still_pinned(
     maintain_repo, allowlist, monkeypatch
 ):

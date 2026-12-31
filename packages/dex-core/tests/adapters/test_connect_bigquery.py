@@ -2812,3 +2812,10 @@ def test_bigquery_in_scope_respects_datasets_and_project(fake_bq_client):
     scoped = make_adapter(fake_bq_client, target=BigQueryTarget(datasets=["shop"]))
     assert scoped.in_scope("test-proj.shop") is True
     assert scoped.in_scope("test-proj.legacy") is False
+
+
+def test_in_scope_reads_a_domain_scoped_project_whole(fake_bq_client):
+    adapter = make_adapter(fake_bq_client)
+    adapter.project = "example.com:proj"
+    assert adapter.in_scope("example.com:proj.shop") is True
+    assert adapter.in_scope("example.com:other.shop") is False

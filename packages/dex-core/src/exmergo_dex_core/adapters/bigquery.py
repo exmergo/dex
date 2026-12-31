@@ -44,6 +44,7 @@ from .base import (
     TableProbe,
     ValueDomainSample,
     affordable_combinations,
+    below_database,
     blame,
     dev_target_entries,
     distinct_combination_parts,
@@ -471,9 +472,8 @@ class BigQueryAdapter:
         qualified = namespace.strip().lower()
         if "." not in qualified:
             qualified = f"{self.project.lower()}.{qualified}"
-        project, _, _dataset = qualified.partition(".")
         if not self.target.datasets:
-            return project == self.project.lower()
+            return below_database(qualified, self.project) is not None
         return qualified in {d.lower() for d in self._dataset_ids()}
 
     def _resolve_datasets(self) -> list[str]:

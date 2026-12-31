@@ -1730,3 +1730,15 @@ def test_a_boolean_column_gets_no_min_or_max(fake_redshift_connection):
     sql = fake_redshift_connection.data_statements[0].sql
     assert 'MIN("full_refresh")' not in sql
     assert 'MIN("threads")' in sql
+
+
+def test_in_scope_reads_a_database_name_with_a_dot_whole(
+    fake_redshift_connection, monkeypatch
+):
+    monkeypatch.setattr(RedshiftAdapter, "_current_database", lambda _self: "wh.prod")
+    scoped = make_adapter(
+        fake_redshift_connection, target=RedshiftTarget(schemas=["shop"])
+    )
+    assert scoped.in_scope("wh.prod.shop") is True
+    assert scoped.in_scope("wh.prod.legacy") is False
+    assert scoped.in_scope("wh.shop") is False
