@@ -236,7 +236,7 @@ def reads_relation(
     wanted = _relation_parts(identifier, known)
     if wanted is None:
         return None
-    declared = {
+    declared: dict[tuple[str | None, ...], _SourceRelation] = {
         tuple(part.casefold() for part in name if part is not None): relation
         for name, relation in source_relations(view).items()
     }
