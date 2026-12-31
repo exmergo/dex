@@ -135,14 +135,20 @@ class DuckDBAdapter:
         return True
 
     def listing_covered(self, namespace: str) -> bool:
-        """Whether the attached database this file's listing read covered
-        ``namespace`` (#1661) — ``in_scope``'s boundary spelled the way the
-        catalog names it."""
+        """Whether this file's listing read covered ``namespace`` (#1661).
+
+        The listing enumerates what the connection's scope reaches, so a
+        namespace outside that scope was never read and its absence is missing
+        evidence, never a drop (#984's carry-forward, #2204's scope question).
+        With nothing narrowing the scope, the scope is the whole attached
+        file, so the answer is the database's own boundary, spelled the way the
+        catalog names it.
+        """
 
         token = namespace.strip()
-        if "." in token:
-            return token.split(".")[0] == self._current_database()
-        return True
+        if "." in token and token.split(".")[0] != self._current_database():
+            return False
+        return self.in_scope(namespace)
 
     def _connect(self):
         # Imported lazily so the base package import does not require the [duckdb]
