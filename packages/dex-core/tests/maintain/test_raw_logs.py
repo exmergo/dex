@@ -168,10 +168,122 @@ def test_a_log_with_no_recent_complete_load_is_reported_once(
     assert _fresh(result)["reason_code"] == reason
 
 
+@pytest.mark.parametrize(
+    ("hours", "reason", "ahead"),
+    [
+        ([-3], "load_ahead_of_clock", 1),
+        ([-3, -400], "load_ahead_of_clock", 2),
+        ([-3, 27], "older_than_limit", 1),
+    ],
+)
+def test_a_load_ahead_of_the_clock_keeps_no_log_fresh(
+    tmp_path: Path, hours, reason, ahead
+):
+    rows = [_run_row("orders", h) for h in hours]
+    result, sent = _verify(tmp_path, [_log("orders")], *rows)
+
+    [found] = result.findings
+    assert (found.code, found.data["reason"]) == ("raw_log_load_stale", reason)
+    assert found.data["complete_loads"] == len(hours)
+    assert found.data["complete_loads_ahead"] == ahead
+    record = _fresh(result)
+    assert (record["status"], record["reason_code"]) == ("contradicted", reason)
+    assert record["complete_loads_within"] == 0
+    assert record["complete_loads_ahead"] == ahead
+    # Still one statement, and no result says when any load started.
+    assert len([sql for sql in sent if "dex_loads_0" in sql]) == 1
+    assert "started_at" not in json.dumps([found.data, found.detail])
+
+
+def test_a_load_that_never_comes_due_keeps_no_log_fresh(tmp_path: Path):
+    never = (
+        "insert into ledger.runs values ('r', 'shop.orders', 'committed', "
+        "'9999-12-31 00:00:00+00', true, 'full', null)"
+    )
+    result, _ = _verify(tmp_path, [_log("orders")], never, _run_row("orders", 40))
+    [found] = result.findings
+    assert found.data["reason"] == "older_than_limit"
+    assert "9999" not in json.dumps([found.data, found.detail, result.records])
+
+
+def test_a_load_ahead_beside_a_recent_one_is_counted_and_the_log_is_fresh(
+    tmp_path: Path,
+):
+    result, _ = _verify(
+        tmp_path, [_log("orders")], _run_row("orders", -3), _run_row("orders", 1)
+    )
+    assert result.findings == []
+    record = _fresh(result)
+    assert record["status"] == "satisfied"
+    assert (record["complete_loads_within"], record["complete_loads_ahead"]) == (1, 1)
+
+
+def test_a_failed_load_ahead_of_the_clock_is_not_counted_as_one(tmp_path: Path):
+    result, _ = _verify(
+        tmp_path, [_log("orders")], _run_row("orders", -3, "failed", "null")
+    )
+    assert _fresh(result)["reason_code"] == "no_complete_load"
+    assert _fresh(result)["complete_loads_ahead"] == 0
+
+
+@pytest.mark.parametrize(
+    ("offset", "within", "ahead"),
+    [(0, 1, 0), (1, 0, 1), (-26 * 3600, 1, 0), (-26 * 3600 - 1, 0, 0)],
+)
+def test_the_limit_holds_from_the_clock_back_to_max_lag(
+    tmp_path: Path, monkeypatch, offset, within, ahead
+):
+    from exmergo_dex_core.maintain import freshness
+
+    clock = 1_800_000_000
+    monkeypatch.setattr(freshness, "now_sql", lambda _dialect: str(clock))
+    result, _ = _verify(
+        tmp_path,
+        [_log("orders")],
+        "insert into ledger.runs values ('r', 'shop.orders', 'committed', "  # noqa: S608
+        f"to_timestamp({clock + offset}), true, 'full', null)",
+    )
+    record = _fresh(result)
+    assert record["complete_loads_within"] == within
+    assert record["complete_loads_ahead"] == ahead
+
+
+@pytest.mark.parametrize(
+    "dialect",
+    [
+        "duckdb",
+        "bigquery",
+        "snowflake",
+        "databricks",
+        "clickhouse",
+        "trino",
+        "postgres",
+        "redshift",
+    ],
+)
+def test_loads_ahead_are_counted_in_the_one_statement_of_every_dialect(dialect):
+    loads = _log("orders").raw_log.loads
+    live = {
+        name: (name, "timestamp")
+        for name in ("run_id", "stream", "event", "started_at", "complete", "refresh")
+    }
+    reader = rl.LoadsReader("raw.orders", "a.b.runs", loads, live, "tz", 60)
+    [statement] = rl._loads_statements([reader], dialect, age=False)
+    assert statement.sql.count("dex_within_0") == 1
+    assert statement.sql.count("dex_ahead_0") == 1
+    [aged] = rl._loads_statements([reader], dialect, age=True)
+    assert "dex_ahead_0" not in aged.sql
+
+
 def test_the_finding_is_the_same_one_while_it_lasts(tmp_path: Path):
     ids = {
         _verify(tmp_path, [_log("orders")], *rows)[0].findings[0].finding_id
-        for rows in ([_run_row("orders", 30)], [_run_row("orders", 300)], [])
+        for rows in (
+            [_run_row("orders", 30)],
+            [_run_row("orders", 300)],
+            [_run_row("orders", -3)],
+            [],
+        )
     }
     assert len(ids) == 1
 
@@ -514,13 +626,47 @@ def test_verify_codes_judges_a_log_in_values_free_mode_and_keeps_its_spend(repo)
     assert alone.status.value == "failed"
     [found] = alone.findings
     assert (found.code, found.reason) == ("raw_log_load_stale", "older_than_limit")
-    assert found.counts == {"loads": 1, "complete_loads": 1}
+    assert found.counts == {
+        "loads": 1,
+        "complete_loads": 1,
+        "complete_loads_ahead": 0,
+    }
     assert alone.relation == "warehouse.raw.orders"
     # DuckDB bills nothing, and says so by saying nothing.
     assert engine.settled_spend() is None
 
     both = engine.verify_codes([contract, fresh], cadence=Cadence.SCHEDULED)
     assert [entry.status.value for entry in both] == ["passed", "failed"]
+
+
+@pytest.mark.parametrize(
+    ("hours", "reason", "complete"),
+    [([-3], "load_ahead_of_clock", 1), ([-3, 40], "older_than_limit", 2)],
+)
+def test_verify_codes_fails_a_log_whose_recent_load_is_ahead_of_the_clock(
+    repo, hours, reason, complete
+):
+    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.verify_claims import Cadence, raw_log_claims
+
+    conn = duckdb.connect(str(repo.root / "warehouse.duckdb"))
+    conn.execute("delete from ledger.runs")
+    for h in hours:
+        conn.execute(_run_row("orders", h))
+    conn.close()
+    manifest = json.loads((repo.root / "target" / "manifest.json").read_text())
+    _contract, fresh = raw_log_claims(manifest)
+    engine = DexEngine(repo_root=str(repo.root), result_mode="values_free")
+
+    [entry] = engine.verify_codes([fresh], cadence=Cadence.SCHEDULED)
+    assert entry.status.value == "failed"
+    [found] = entry.findings
+    assert (found.code, found.reason) == ("raw_log_load_stale", reason)
+    assert found.counts == {
+        "loads": complete,
+        "complete_loads": complete,
+        "complete_loads_ahead": 1,
+    }
 
 
 def test_a_key_with_any_part_missing_is_a_missing_key(tmp_path: Path):

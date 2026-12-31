@@ -67,6 +67,11 @@ NOT_CONFIRMED = "not_confirmed"
 BUDGET_EXHAUSTED = "budget_exhausted"
 PROBE_REFUSED = "probe_refused"
 
+#: Why a log's loading reads as stopped.
+OLDER_THAN_LIMIT = "older_than_limit"
+LOAD_AHEAD_OF_CLOCK = "load_ahead_of_clock"
+NO_COMPLETE_LOAD = "no_complete_load"
+
 
 def resolve(relation: str | None, live: Sequence[str]) -> str | None:
     """The one live identifier ``relation`` names, or ``None``.
@@ -180,8 +185,9 @@ class LoadsReader:
 
 def _loads_sql(readers: Sequence[LoadsReader], dialect: str, *, age: bool) -> str:
     """One statement over one loads relation: each log's loads, the complete ones,
-    and, by its limit, the complete ones that started within it. ``age`` asks for
-    the age of the latest complete one instead, which ``verify`` never does."""
+    and, by its limit, the complete ones that started within it and the ones that
+    start ahead of the warehouse's clock. ``age`` asks for the age of the latest
+    complete one instead, which ``verify`` never does."""
 
     from ..guards.sql_guard import assert_select_only
     from .freshness import epoch_sql, now_sql
@@ -207,8 +213,11 @@ def _loads_sql(readers: Sequence[LoadsReader], dialect: str, *, age: bool) -> st
         elif reader.max_lag_seconds is not None:
             lag = f"({now_sql(dialect)}) - ({epoch_sql(dialect, started, reader.kind)})"
             parts.append(
-                f"COUNT(CASE WHEN {done} AND {lag} <= {reader.max_lag_seconds} "
-                f"THEN 1 END) AS dex_within_{index}"
+                f"COUNT(CASE WHEN {done} AND {lag} BETWEEN 0 AND "
+                f"{reader.max_lag_seconds} THEN 1 END) AS dex_within_{index}"
+            )
+            parts.append(
+                f"COUNT(CASE WHEN {done} AND {lag} < 0 THEN 1 END) AS dex_ahead_{index}"
             )
     sql = f"SELECT {', '.join(parts)} FROM {_relation(dialect, readers[0].identifier)}"  # noqa: S608
     return assert_select_only(sql, dialect=dialect)
@@ -701,13 +710,23 @@ class RawLogCheck:
         loads = int(row.get(f"dex_loads_{index}") or 0)
         complete = int(row.get(f"dex_complete_{index}") or 0)
         within = int(row.get(f"dex_within_{index}") or 0)
+        ahead = int(row.get(f"dex_ahead_{index}") or 0)
+        started = complete - ahead
         record.update(
-            loads=loads, complete_loads=complete, complete_loads_within=within
+            loads=loads,
+            complete_loads=complete,
+            complete_loads_within=within,
+            complete_loads_ahead=ahead,
         )
         if within:
             record["status"] = "satisfied"
             return
-        reason = "older_than_limit" if complete else "no_complete_load"
+        if started:
+            reason = OLDER_THAN_LIMIT
+        elif ahead:
+            reason = LOAD_AHEAD_OF_CLOCK
+        else:
+            reason = NO_COMPLETE_LOAD
         record.update(
             status="contradicted",
             finding=DriftCode.RAW_LOG_LOAD_STALE.value,
@@ -715,10 +734,17 @@ class RawLogCheck:
         )
         limit = record["max_lag"]
         where = reader.loads.name
-        if complete:
+        if started:
             found = (
-                f"none of its {complete} complete load(s) in {where} started within "
+                f"none of its {started} complete load(s) in {where} started within "
                 "that, by the warehouse's clock"
+            )
+            if ahead:
+                found += f", and {ahead} more start ahead of it, which counts for none"
+        elif ahead:
+            found = (
+                f"its {ahead} complete load(s) in {where} all start ahead of the "
+                "warehouse's clock, so none shows when loading last ran"
             )
         elif loads:
             found = (
@@ -740,6 +766,7 @@ class RawLogCheck:
                     "max_lag_seconds": record["max_lag_seconds"],
                     "loads": loads,
                     "complete_loads": complete,
+                    "complete_loads_ahead": ahead,
                 },
             )
         )

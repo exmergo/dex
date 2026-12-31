@@ -117,6 +117,7 @@ COUNTS = frozenset(
         # raw logs
         "loads",
         "complete_loads",
+        "complete_loads_ahead",
         # temporal contracts
         "compared",
         "mismatched_entities",
