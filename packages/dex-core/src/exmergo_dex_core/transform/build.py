@@ -2708,26 +2708,35 @@ def _refuse_quieted_sql(artifacts: Path, quiet: Collection[str]) -> None:
     """Refuse a project whose own SQL reads a var the checked compile sets.
 
     The build does not set it, so the SQL that was checked need not be the SQL
-    that runs. A hook is left out: neither check reads what one renders to.
+    that runs, and a model that is disabled for the check may be enabled for it.
+    A hook is left out: neither check reads what one renders to.
     """
 
     from .elementary import PACKAGE
 
     try:
         manifest = json.loads(artifact_paths(artifacts).manifest.read_text("utf-8"))
-        for kind, field in (("nodes", "raw_code"), ("macros", "macro_sql")):
-            for uid, entry in manifest.get(kind, {}).items():
-                if (
-                    entry.get("package_name") == PACKAGE
-                    or entry.get("resource_type") == "operation"
-                ):
-                    continue
-                sql = entry.get(field) or ""
-                if read := next((name for name in quiet if name in sql), None):
-                    raise DbtRunError(
-                        f"cannot check the SQL of this build: {uid} reads the var "
-                        f"{read}, which dex sets for the check and not for the build"
-                    )
+        entries = [
+            *manifest.get("nodes", {}).items(),
+            *manifest.get("macros", {}).items(),
+            *(
+                (uid, entry)
+                for uid, versions in (manifest.get("disabled") or {}).items()
+                for entry in versions
+            ),
+        ]
+        for uid, entry in entries:
+            if (
+                entry.get("package_name") == PACKAGE
+                or entry.get("resource_type") == "operation"
+            ):
+                continue
+            sql = entry.get("raw_code") or entry.get("macro_sql") or ""
+            if read := next((name for name in quiet if name in sql), None):
+                raise DbtRunError(
+                    f"cannot check the SQL of this build: {uid} reads the var "
+                    f"{read}, which dex sets for the check and not for the build"
+                )
     except (OSError, ValueError, AttributeError, TypeError) as exc:
         raise DbtRunError(f"cannot check the SQL of this build: {exc}") from exc
 

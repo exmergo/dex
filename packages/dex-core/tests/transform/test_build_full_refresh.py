@@ -398,10 +398,12 @@ _QUIETED = (
         ("macros", {"macro_sql": _QUIETED}, True),
         ("macros", {"macro_sql": _QUIETED, "package_name": "elementary"}, False),
         ("nodes", {"resource_type": "operation", "raw_code": _QUIETED}, False),
+        ("disabled", [{"resource_type": "model", "raw_code": _QUIETED}], True),
+        ("disabled", [{"raw_code": _QUIETED, "package_name": "elementary"}], False),
     ],
 )
 def test_sql_that_reads_a_var_only_the_check_sets_is_refused(
-    dbt_project_dir: Path, kind: str, entry: dict, refused: bool
+    dbt_project_dir: Path, kind: str, entry: dict | list[dict], refused: bool
 ):
     """The check compiles with the vars and the build does not, so the SQL it
     approved would not be the SQL that runs."""
