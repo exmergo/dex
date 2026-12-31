@@ -1367,8 +1367,9 @@ def _refuse_unbuilt_model(
     warning and ignores what it holds.
 
     The view holds the project's own SQL. A Python file builds a model too, and so
-    does an installed package, whose models dbt reads a project's entry for. With a
-    declared package not installed there is no telling, so nothing is refused here.
+    does an installed package, whose models dbt reads a project's entry for, unless
+    the project's ``dbt_project.yml`` disables it (#2221). With a declared package
+    not installed there is no telling, so nothing is refused here.
     """
 
     from .build import has_package_shortfall, missing_packages
@@ -1378,14 +1379,24 @@ def _refuse_unbuilt_model(
         model_file(view, model)
     except RequestError as exc:
         root = Path(view.root)
+        project = view.files.get("dbt_project.yml")
+        packaged = package_models(
+            root, {model}, project.content if project is not None else None
+        )
         if (
             _python_models(root, view.model_paths, {model})
-            or package_models(root, {model}, None)
+            or any(found.enabled for found in packaged)
             or missing_packages(root)
             or has_package_shortfall(root)
         ):
             return
         label = f"{definition.kind} '{definition.name}'"
+        if packaged:
+            raise EditValidationError(
+                f"{label}: model '{model}' comes from package "
+                f"'{packaged[0].package}', and dbt_project.yml disables it, so dbt "
+                "would ignore what its entry holds; enable the model first"
+            ) from exc
         raise EditValidationError(f"{label}: {exc}") from exc
 
 
