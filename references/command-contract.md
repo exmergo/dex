@@ -2999,8 +2999,17 @@ a column the relation no longer has leaves the baseline too. A profile older
 than the relation's last successful build, with its columns unchanged, is
 `rebuilt_after_profile`: pinned with its row and byte counts refreshed, and
 reported, since its keys and distinct counts may describe the data before the
-build. Both are listed under `data.baseline.profile_check.stale` (25 at most, the
-rest counted in `elided`) and named in a warning. A connection that cannot be
+build. A profile whose columns still match, and which dbt did not rebuild, is
+still pinned with the row and byte counts the metadata holds. Where an exact
+row count differs from the profile's, or a catalog estimate is at least 10%
+off, the relation is `row_count_moved`: listed and named in a warning, since
+its keys and distinct counts may describe the earlier rows, and
+`explore profile <relation> --refresh` is what gives those a new baseline.
+A smaller estimate difference is pinned and not listed, the same fraction
+`maintain check` uses before it reports a volume change. A byte-size change
+alone is not listed. All three are listed
+under `data.baseline.profile_check.stale` (25 at most, the rest counted in
+`elided`) and named in a warning. A connection that cannot be
 opened, a catalog whose read bills (Redshift Serverless, where pinning a cache
 never woke the workgroup before), or a project with no manifest, leaves that half
 `unchecked` with a `reason`, and a profile only that half would have caught is

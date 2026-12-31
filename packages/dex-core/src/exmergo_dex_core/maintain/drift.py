@@ -1107,7 +1107,13 @@ def volume_drift(
                 severity=severity,
                 detail=detail,
                 # An unprofiled baseline row count is an inventory-time estimate.
-                exact=old_ds.profiled_at is not None,
+                # A profiled count stays exact unless a snapshot replaced it
+                # with a catalog estimate and recorded that.
+                exact=(
+                    old_ds.row_count_exact
+                    if old_ds.row_count_exact is not None
+                    else old_ds.profiled_at is not None
+                ),
                 data=data,
             )
         )
