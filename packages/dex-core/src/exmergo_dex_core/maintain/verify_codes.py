@@ -111,6 +111,7 @@ COUNTS = frozenset(
         # freshness
         "rows",
         "lag_seconds",
+        "max_lag_seconds",
         "stale",
         # not in the future
         "future_rows",

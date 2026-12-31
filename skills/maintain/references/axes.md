@@ -692,10 +692,13 @@ Needs no baseline. The classes of finding:
     warehouse rules it out for free, else `counted`.
   - `load_freshness`, where it declares `freshness.max_lag`: `raw_log_load_stale` when
     the latest complete load started longer ago, by the warehouse's clock
-    (`data.reason: older_than_limit`), or there is none (`no_complete_load`). A recent
-    load that failed or was incomplete does not count. Nor does one recorded as starting
-    ahead of the clock: `complete_loads_ahead` counts those, and where they are the only
-    complete ones the reason is `load_ahead_of_clock`. A quiet log with a recent load is
+    (`data.reason: older_than_limit`), or there is none (`no_complete_load`). The finding
+    and the freshness record carry `max_lag_seconds` and, where a complete load started at
+    or before the clock, `lag_seconds`, the age of the latest such one, which the sentence
+    says too. A recent load that failed or was incomplete does not count. Nor does one
+    recorded as starting ahead of the clock: `complete_loads_ahead` counts those, and where
+    they are the only complete ones the reason is `load_ahead_of_clock`. A quiet log with a
+    recent load is
     fresh, however old its newest row is.
 
   All three are high, and `impacted_models` names the models that read the log. The fix

@@ -113,6 +113,15 @@ def test_semantic_list_reads_the_native_documents(configured: Path, capsys):
     assert "commerce.orders" in [m["name"] for m in data["semantic_models"]]
 
 
+def test_a_dataset_name_is_not_counted_as_a_written_label(configured: Path, capsys):
+    listed = ("explore", "semantic", "list", "--undocumented")
+    counts = run(configured, *listed, capsys=capsys)["data"]["documentation"]
+
+    assert counts["semantic_models"]["unavailable"] == ["label"]
+    assert "label" not in counts["semantic_models"]
+    assert "label" in counts["dimensions"]
+
+
 def test_the_catalog_declares_what_ossie_structurally_cannot_supply(
     configured: Path, capsys
 ):

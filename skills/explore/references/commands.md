@@ -690,7 +690,8 @@ and says so in `unavailable`; use `--local` for the physical side.
 Narrowing composes: `--metric <m>` keeps those metrics and what they reach;
 `--for-dimension <d>` returns the metrics groupable by all the named tokens (also
 the cheapest way to find metrics that share one chart axis); `--search <t>`
-matches a word against every element's name, label, and description. Each names
+matches a word against every element's name, label, and description;
+`--undocumented` keeps only elements with no label or no description. Each names
 its scope in the payload (`scoped_to`, `for_dimensions`, `searched_for`). An
 unknown metric or dimension is refused by name; a search term that matched
 nothing comes back as a note. The catalog is capped, with every cut counted in

@@ -183,11 +183,14 @@ class LoadsReader:
     max_lag_seconds: int | None = None
 
 
-def _loads_sql(readers: Sequence[LoadsReader], dialect: str, *, age: bool) -> str:
+def _loads_sql(
+    readers: Sequence[LoadsReader], dialect: str, *, age: bool, within: bool = True
+) -> str:
     """One statement over one loads relation: each log's loads, the complete ones,
-    and, by its limit, the complete ones that started within it and the ones that
-    start ahead of the warehouse's clock. ``age`` asks for the age of the latest
-    complete one instead, which ``verify`` never does."""
+    with ``age`` the age of the latest complete one, and with ``within``, by its
+    limit, the complete ones that started within it and the ones that start ahead
+    of the warehouse's clock. ``verify`` asks for both in the one statement (#2220);
+    ``explore`` asks for the age alone."""
 
     from ..guards.sql_guard import assert_select_only
     from .freshness import epoch_sql, now_sql
@@ -204,14 +207,16 @@ def _loads_sql(readers: Sequence[LoadsReader], dialect: str, *, age: bool) -> st
             else f"COUNT(*) AS dex_loads_{index}"
         )
         parts.append(f"COUNT(CASE WHEN {done} THEN 1 END) AS dex_complete_{index}")
+        lag = f"({now_sql(dialect)}) - ({epoch_sql(dialect, started, reader.kind)})"
         if age:
-            latest = f"MAX(CASE WHEN {done} THEN {started} END)"
+            # ``verify``'s age is of the latest load at or before the clock (#2220).
+            past = f"{done} AND {lag} >= 0" if within else done
+            latest = f"MAX(CASE WHEN {past} THEN {started} END)"
             parts.append(
                 f"({now_sql(dialect)}) - ({epoch_sql(dialect, latest, reader.kind)}) "
                 f"AS dex_age_{index}"
             )
-        elif reader.max_lag_seconds is not None:
-            lag = f"({now_sql(dialect)}) - ({epoch_sql(dialect, started, reader.kind)})"
+        if within and reader.max_lag_seconds is not None:
             parts.append(
                 f"COUNT(CASE WHEN {done} AND {lag} BETWEEN 0 AND "
                 f"{reader.max_lag_seconds} THEN 1 END) AS dex_within_{index}"
@@ -233,7 +238,7 @@ class _Statement:
 
 
 def _loads_statements(
-    found: Iterable[LoadsReader], dialect: str, *, age: bool
+    found: Iterable[LoadsReader], dialect: str, *, age: bool, within: bool = True
 ) -> list[_Statement]:
     by_relation: dict[str, list[LoadsReader]] = {}
     for reader in found:
@@ -244,10 +249,12 @@ def _loads_statements(
             shared = group[start : start + LOGS_PER_STATEMENT]
             out.append(
                 _Statement(
-                    _loads_sql(shared, dialect, age=age),
+                    _loads_sql(shared, dialect, age=age, within=within),
                     shared,
                     [
-                        _Statement(_loads_sql([one], dialect, age=age), [one])
+                        _Statement(
+                            _loads_sql([one], dialect, age=age, within=within), [one]
+                        )
                         for one in shared
                     ]
                     if len(shared) > 1
@@ -501,7 +508,7 @@ class RawLogCheck:
                 reading.append(reader)
         self._statements, self._estimate = _price(
             adapter,
-            [*contracts, *_loads_statements(reading, dialect, age=False)],
+            [*contracts, *_loads_statements(reading, dialect, age=True)],
             self._refused,
         )
 
@@ -706,18 +713,25 @@ class RawLogCheck:
     def _judge_loads(
         self, log: DeclaredRawLog, reader: LoadsReader, index: int, row: dict[str, Any]
     ) -> None:
+        from .freshness import _lag_text
+
         record = self._records[log.label][FRESHNESS]
         loads = int(row.get(f"dex_loads_{index}") or 0)
         complete = int(row.get(f"dex_complete_{index}") or 0)
         within = int(row.get(f"dex_within_{index}") or 0)
         ahead = int(row.get(f"dex_ahead_{index}") or 0)
         started = complete - ahead
+        age = row.get(f"dex_age_{index}")
+        # Seconds since the latest complete load up to the clock; with none, no age.
+        lag = int(age) if complete and age is not None else None
         record.update(
             loads=loads,
             complete_loads=complete,
             complete_loads_within=within,
             complete_loads_ahead=ahead,
         )
+        if lag is not None:
+            record["lag_seconds"] = lag
         if within:
             record["status"] = "satisfied"
             return
@@ -735,12 +749,17 @@ class RawLogCheck:
         limit = record["max_lag"]
         where = reader.loads.name
         if started:
+            since = (
+                f": the latest started {_lag_text(lag)} ({lag} seconds) ago"
+                if lag is not None
+                else ""
+            )
             found = (
                 f"none of its {started} complete load(s) in {where} started within "
-                "that, by the warehouse's clock"
+                f"that, by the warehouse's clock{since}"
             )
             if ahead:
-                found += f", and {ahead} more start ahead of it, which counts for none"
+                found += f", and {ahead} more start ahead of that clock and don't count"
         elif ahead:
             found = (
                 f"its {ahead} complete load(s) in {where} all start ahead of the "
@@ -767,6 +786,7 @@ class RawLogCheck:
                     "loads": loads,
                     "complete_loads": complete,
                     "complete_loads_ahead": ahead,
+                    **({"lag_seconds": lag} if lag is not None else {}),
                 },
             )
         )
@@ -861,7 +881,7 @@ class LatestLoads:
                     reading.append(reader)
         from ..guards.cost_guard import CostGuardError
 
-        statements = _loads_statements(reading, adapter.dialect, age=True)
+        statements = _loads_statements(reading, adapter.dialect, age=True, within=False)
         self.statements: list[_Statement] = []
         self.estimate = 0.0
         try:
