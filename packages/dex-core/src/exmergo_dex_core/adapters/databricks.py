@@ -1534,6 +1534,9 @@ class DatabricksAdapter:
         cannot overrun the ceiling."""
 
         self._warehouse()  # refuses when config pins no warehouse
+        # Adopt a replacement gate before any statement records time on it, so
+        # its ledger and `_recorded_seconds` start together.
+        self._adopt_gate()
         remaining = self.cost_gate.statement_cap(unit="warehouse-second")
         bounds = [b for b in (remaining, cap_seconds) if b is not None]
         # Remember which bound won so a timeout kill is reported as the wall

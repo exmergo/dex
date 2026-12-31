@@ -524,6 +524,33 @@ def test_failed_connection_settles_no_startup_floor(fake_databricks):
     assert adapter._wake_started is None
 
 
+def test_describe_query_on_a_replacement_gate_is_not_settled_twice(fake_databricks):
+    # A held engine opens the adapter with a free command, then a replacement gate
+    # runs the schema probes before its first run_query: their time is billed once.
+    entries: list[dict] = []
+    fake_databricks.connection.startup_pending = False
+    fake_databricks.connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"col_name": "n", "data_type": "int"}],
+        seconds=13.0 if sql.startswith("DESCRIBE") else 1.0,
+    )
+    adapter = make_adapter(fake_databricks, record=entries.append)
+    adapter.cost_gate = CostGate(
+        paradigm=Paradigm.COMPUTE_TIME,
+        ceiling=600.0,
+        session_ceiling=None,
+        session_spent=0.0,
+        confirmed=True,
+        connector="databricks",
+        command="compare",
+        record=entries.append,
+    )
+    adapter.describe_query("SELECT 1 AS n")
+    adapter.run_query("SELECT 1 AS n", max_rows=10, timeout_seconds=200)
+    adapter.cost_gate.settle()
+    # 13 s of probe (the wake included) plus 1 s of statement: nothing left to add.
+    assert sum(e["billed_seconds"] for e in entries) == pytest.approx(14.0)
+
+
 def test_each_new_cost_gate_receives_the_wake_settlement(fake_databricks):
     adapter = make_adapter(fake_databricks)
     adapter._wake_started = 1.0
