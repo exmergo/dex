@@ -2134,7 +2134,9 @@ def test_anything_else_is_left_as_it_is(tmp_path):
     assert {p: p.read_text("utf-8") for p in before} == before
 
 
-def test_an_unset_or_true_install_deps_is_set_to_false_and_false_is_left(tmp_path):
+def test_an_unset_true_or_string_install_deps_is_set_to_false_and_false_is_left(
+    tmp_path,
+):
     location = tmp_path / "loc"
     paths = {
         name: _defs(
@@ -2151,6 +2153,7 @@ def test_an_unset_or_true_install_deps_is_set_to_false_and_false_is_left(tmp_pat
             ("absent", {}),
             ("null", {"install_deps": None}),
             ("true", {"install_deps": True}),
+            ("template", {"install_deps": "{{ env.DBT_INSTALL_DEPS }}"}),
             ("false", {"install_deps": False}),
         )
     }
@@ -2158,9 +2161,10 @@ def test_an_unset_or_true_install_deps_is_set_to_false_and_false_is_left(tmp_pat
     assert olc.skip_package_install(location) == [
         f"src/{ROOT_MODULE}/defs/absent/defs.yaml",
         f"src/{ROOT_MODULE}/defs/null/defs.yaml",
+        f"src/{ROOT_MODULE}/defs/template/defs.yaml",
         f"src/{ROOT_MODULE}/defs/true/defs.yaml",
     ]
-    for name in ("absent", "null", "true"):
+    for name in ("absent", "null", "template", "true"):
         (document,) = yaml.safe_load_all(paths[name].read_text("utf-8"))
         assert document["attributes"]["project"]["install_deps"] is False
     assert paths["false"].read_text("utf-8") == before

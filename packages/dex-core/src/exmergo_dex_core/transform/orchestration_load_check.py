@@ -1412,9 +1412,10 @@ def skip_package_install(location: Path) -> list[str]:
     ``project.install_deps: false``, so its load parses the packages
     ``dbt_packages/`` holds and fetches none. Returns the files changed,
     relative to ``location``. A null ``install_deps`` counts as unset, because
-    dagster-dbt passes no value on for it. A file that does not read, or an
-    ``install_deps`` that is neither null nor a boolean, is left as it is, for
-    the load to refuse."""
+    dagster-dbt passes no value on for it. A string is turned off too, because
+    dagster-dbt passes it on and any non-empty string counts as on. A file that
+    does not read, or an ``install_deps`` that is not null, a boolean or a
+    string, is left as it is, for the load to refuse."""
 
     changed: list[str] = []
     if not location.is_dir():
@@ -1438,12 +1439,13 @@ def skip_package_install(location: Path) -> list[str]:
                 attributes["project"] = {"project_dir": project, "install_deps": False}
                 touched = True
             elif isinstance(project, dict):
-                # Only an absent, null or ``true`` value is turned off. Any
+                # Only an absent, null, ``true`` or string value is turned
+                # off. A string can be a ``{{ env.DBT_* }}`` template. Any
                 # other value is left as written, so the load checks what apply
-                # will write and a non-boolean value fails with the load's own
+                # will write and an invalid value fails with the load's own
                 # reason.
                 value = project.get("install_deps")
-                if value is None or value is True:
+                if value is None or value is True or isinstance(value, str):
                     project["install_deps"] = False
                     touched = True
         if touched:
