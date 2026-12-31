@@ -344,8 +344,9 @@ is one, and the field:
 
 - `declaration_changed`: one field of a declaration present on both sides was
   changed, newly set, or cleared (`data.field`, `data.change` of `changed`,
-  `added` or `removed`). A changed population, grain, additivity, unit or
-  aggregation is `high`; a role, references, null rule, assumptions, or a
+  `added` or `removed`). Changes to population, history, grain, additivity, unit,
+  aggregation, range, date_format, freshness, continuity, not_future,
+  partitions or raw_log are `high`; a role, references, null rule, assumptions, or a
   `meta.dex` key Dex does not define is `medium`; a description is `low`. A
   cleared field ranks one step lower, capped at `medium`, and a newly set one is
   `low`.

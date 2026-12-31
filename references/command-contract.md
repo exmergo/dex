@@ -3015,8 +3015,9 @@ description or reordering a grain is not a change and no declared value lands
 in `.dex/`. `maintain semantic` and `maintain check` report
 `declaration_changed` (one field, with `data.change` of `changed`, `added` or
 `removed`), `declaration_added` and `declaration_removed` on the semantic axis.
-A change to the population, grain, additivity, unit or aggregation is `high`,
-a description `low`. The comparison reads the repository and the snapshot
+Changes to population, history, grain, additivity, unit, aggregation, range,
+date_format, freshness, continuity, not_future, partitions or raw_log are
+`high`; a description is `low`. The comparison reads the repository and the snapshot
 only, so it is free on every connector. `data.declaration_drift.checked` says
 whether it ran: a baseline pinned before declarations were fingerprinted, or a
 project format that does not read them, is `false` with a `reason` and a
