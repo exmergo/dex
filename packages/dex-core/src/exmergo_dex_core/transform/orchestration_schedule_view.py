@@ -173,7 +173,14 @@ def complete(
             schedule = None
     warnings: list[str] = []
     children = graph.children if run_children is None else run_children
-    found, said = orphans(graph, derivation, schedule, path=path, children=children)
+    found, said = orphans(
+        graph,
+        derivation,
+        schedule,
+        path=path,
+        children=children,
+        package_models=package_models,
+    )
     report["orphans"] = found
     warnings.extend(said)
     divergences = report.setdefault("divergences", [])
@@ -183,11 +190,7 @@ def complete(
     divergences.extend(late)
     warnings.extend(said)
     if schedule is not None:
-        scheduled = {
-            version_of(entry.name) or entry.name
-            for entry in schedule.models()
-            if entry.trigger == "on_cron"
-        }
+        triggers = _triggers(graph, schedule, version_of, package_models)
         omitted = sorted(
             entry.name
             for entry in schedule.models()
@@ -196,7 +199,7 @@ def complete(
                 entry.trigger == "on_cron"
                 or (
                     entry.trigger == "downstream"
-                    and od._descendants(entry.name, children) & scheduled
+                    and od._descendants(entry.name, children) & triggers.keys()
                 )
             )
         )
@@ -207,7 +210,7 @@ def complete(
             )
         price = engine.config.orchestration.dagster_credit_price_usd
         credits = estimate_credits(
-            _materialization_jobs(graph, schedule, version_of, children),
+            _materialization_jobs(graph, schedule, version_of, children, triggers),
             start=now,
             unit_price=Decimal(str(price)) if price is not None else None,
         )
@@ -401,10 +404,13 @@ def orphans(
     *,
     path: str,
     children: Mapping[str, frozenset[str]] | None = None,
+    package_models: frozenset[str] = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Each model of ``graph`` no trigger in ``schedule`` reaches, and a
     warning for each naming the declaration that would schedule it.
-    ``children`` is each node's children, by default ``graph``'s."""
+    ``children`` is each node's children, by default ``graph``'s, and
+    ``package_models`` the installed packages' models among them, whose own
+    schedules run what they read."""
 
     if schedule is None:
         return [], []
@@ -412,7 +418,11 @@ def orphans(
     entries = _model_entries(schedule, models)
     if children is None:
         children = graph.children
-    on_cron = {name for name, e in entries.items() if e.trigger == "on_cron"}
+    on_cron = {name for name, e in entries.items() if e.trigger == "on_cron"} | {
+        e.name
+        for e in schedule.models()
+        if e.trigger == "on_cron" and e.name in package_models
+    }
     derived = {e.name: e for e in derivation.entries if e.kind == "model"}
     found: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -459,13 +469,32 @@ def orphans(
     return found, warnings
 
 
+def _triggers(
+    graph: od.ProjectGraph,
+    schedule: Any,
+    version_of: Callable[[str], str | None],
+    package_models: frozenset[str],
+) -> dict[str, tuple[str, str]]:
+    """The cron and zone of each model with an on_cron entry, installed
+    packages' models included: the project models they read run on them too."""
+
+    return {
+        name: (entry.cron, entry.tz)
+        for entry in schedule.models()
+        if (name := version_of(entry.name) or entry.name) in graph.models
+        or name in package_models
+        if entry.trigger == "on_cron"
+    }
+
+
 def _materialization_jobs(
     graph: od.ProjectGraph,
     schedule: Any,
     version_of: Callable[[str], str | None],
     children: Mapping[str, frozenset[str]],
+    triggers: Mapping[str, tuple[str, str]],
 ) -> list[ScheduledJob]:
-    """Group model runs by cron and zone, excluding the file's check jobs.
+    """Group project model runs by cron and zone, excluding the file's check jobs.
 
     A downstream model follows the schedules of its consumers. Count it once
     per distinct schedule even when several paths reach the same consumer.
@@ -476,11 +505,6 @@ def _materialization_jobs(
         name = version_of(entry.name) or entry.name
         if name in graph.models:
             entries[name] = entry
-    triggers = {
-        name: (entry.cron, entry.tz)
-        for name, entry in entries.items()
-        if entry.trigger == "on_cron"
-    }
     groups: dict[tuple[str, str], set[str]] = {}
     for name, entry in entries.items():
         if entry.trigger == "on_cron":

@@ -1752,6 +1752,38 @@ entries:
     assert all("bridge" in w for w in warnings)
 
 
+@pytest.mark.parametrize("trigger", ["on_cron", "downstream"])
+def test_a_downstream_model_follows_an_installed_package_models_schedule(
+    tmp_path, monkeypatch, trigger
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"stg": "select 1 as id\n"})
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+    )
+    (package / "models/bridge.sql").write_text(
+        "select * from {{ ref('stg') }}", encoding="utf-8"
+    )
+    schedule = f"""version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: bridge
+    trigger: {trigger}
+"""
+    if trigger == "on_cron":
+        schedule += '    cron: "0 5 * * *"\n    tz: UTC\n'
+    result = plan(root, _schedule_edit(schedule))
+    report = result.data()["orchestration"]
+    scheduled = trigger == "on_cron"
+    assert report["credits"] == {"materializations_per_month": 30 if scheduled else 0}
+    assert [o["model"] for o in report["orphans"]] == ([] if scheduled else ["stg"])
+    partial = [w for w in result.warnings if "credit estimate is partial" in w]
+    assert len(partial) == scheduled
+
+
 def test_plan_counts_a_shared_downstream_model_once_and_ignores_checks(
     tmp_path, monkeypatch
 ):
