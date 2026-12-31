@@ -793,7 +793,10 @@ def snapshot(
             # whether each one still matches before pinning it.
             profile_check = _check_pinned_profiles(engine, warehouse, connector)
             warnings.extend(profile_check.warnings())
-        else:
+            # A cache with nothing in scope is no cache to pin.
+            usable = bool(warehouse.datasets)
+
+        if not usable:
             # No cache to pin: capture directly. Metadata is free on every
             # connector, so this path needs no confirm handshake.
             adapter = engine._adapter("maintain snapshot")
@@ -801,7 +804,7 @@ def snapshot(
             connector = adapter.name
             warehouse_from = "metadata"
             cache_updated_at = None
-            if cache is None or not cache.datasets:
+            if cache is None or not cache.datasets or profile_check is not None:
                 warnings.append(
                     "no exploration cache to pin, so this baseline is metadata-only "
                     "(schema and volume axes); run `explore map` and re-snapshot "

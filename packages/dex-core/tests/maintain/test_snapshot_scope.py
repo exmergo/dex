@@ -7,6 +7,7 @@ later check, and pinning again did not clear it.
 
 from __future__ import annotations
 
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -212,6 +213,26 @@ def test_a_snapshot_that_cannot_connect_says_the_scope_was_not_checked(
     assert check["scope"] == {
         "status": "unchecked",
         "reason": "connection_unavailable",
+    }
+
+
+def test_a_cache_with_nothing_in_scope_is_no_cache_to_pin(maintain_repo):
+    """The cache was mapped on another database, so the baseline is this one's."""
+
+    root = maintain_repo.root
+    shutil.copy(root / "warehouse.duckdb", root / "prod.duckdb")
+    config = root / ".dex" / "config.yml"
+    text = config.read_text(encoding="utf-8")
+    config.write_text(text.replace("warehouse.duckdb", "prod.duckdb"), encoding="utf-8")
+
+    payload = maintain_repo.snapshot()
+    baseline = payload["data"]["baseline"]
+    assert baseline["from"] == "metadata"
+    assert baseline["profile_check"]["scope"]["left_out_count"] == 3
+    assert {d.identifier for d in _pinned(maintain_repo).datasets} == {
+        "prod.main.customers",
+        "prod.main.orders",
+        "prod.main.stg_orders",
     }
 
 
