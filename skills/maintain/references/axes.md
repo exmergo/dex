@@ -908,14 +908,21 @@ one coverage number.
   - Refused in values-free mode, since `transform test --mutate` is not
     reviewed for it.
 - **Declarations.** `data.declarations.facts` holds one record per declared fact
-  on the selected models: `fact` (`grain`, `key`, `foreign_key`, `references`,
+  in scope, each naming its `resource` (`model`, `source` or `metric`):
+  `fact` (`grain`, `key`, `foreign_key`, `references`,
   `null_rule`, `population_filter`, `population_parent`, `population_rule`,
   `unit`, `additivity`, `history`, `freshness` (a lag and a deadline are two
-  records), `continuity`, `not_future`), `column`, and
+  records), `continuity`, `not_future`, a source table's `raw_log` and
+  `load_freshness`, a watched `payload` column, and a metric's
+  `metric_limit`), `column`, and
   `checked_by`: `dbt_test` (the generic `tests` that assert it run on every `dbt build`), `dex_verify` (the
   `verify` finding codes that can judge it on `maintain verify` or
-  `transform build --verify`; that verify *can* judge it, not that it ran), `both`, `none`,
+  `transform build --verify`; that verify *can* judge it, not that it ran),
+  `dex_shape` (`maintain shape` compares a watched payload column), `both`, `none`,
   or `prose` for a population stated only as a rule, which nothing can run.
+  A declaration that cannot be read is listed with its `reason_code`, checked
+  by `none`. The summary counts facts by kind, checker, source and resource;
+  a scope leaves out the sources and metrics outside it.
   Unchecked facts come first. `summary.facts.checked` leaves prose out of its
   denominator, and `models_undeclared` counts models with no declaration apart
   rather than as zero coverage. A `references` counts as `dex_verify` only where
