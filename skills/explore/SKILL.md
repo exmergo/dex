@@ -514,7 +514,10 @@ fetches the engine's dependencies from PyPI or your configured index.
    you answer: an `indeterminate` model may read the column. Pass `--full` when an
    `elided_*` count is not zero. The walk stops at a model that only filters on
    the column, so add what is below each reader, metrics included, with
-   `--select <model> --downstream`. Use
+   `--select <model> --downstream`. For "what reads this field of the payload" or
+   "which fields does nothing read", add `--json-paths` to a `--column` that holds
+   JSON, and never call a path unread while `json_paths.completeness` is
+   `incomplete`. Use
    `diagram` for joins and `transform references` for code sites.
 8. `explore query "<SELECT ...>" ["<SELECT ...>" ...]` answers questions the
    fixed commands do not. Read `${CLAUDE_SKILL_DIR}/references/probe-playbook.md`
@@ -536,7 +539,8 @@ fetches the engine's dependencies from PyPI or your configured index.
    number is. Narrow `list` with `--metric` or `--for-dimension`; use `--search`
    to find matching metrics and what they reach. To discover a measure, dimension
    or semantic model that no metric uses yet, list without `--search` rather than
-   assuming an empty search result means the element is absent. Run
+   assuming an empty search result means the element is absent (a layer with no
+   metrics at all returns the elements that match). Run
    `values <dimension>` before writing a `--where`
    filter. On a native Ossie layer, `values` and `query` refuse and name the
    physical route instead (`explore profile`, then `explore query` on the

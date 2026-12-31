@@ -306,6 +306,12 @@ class Dataset(BaseModel):
     #: `null_fraction`, never a replacement for either.
     findings: list[ProfileFinding] = Field(default_factory=list)
     profiled_at: str | None = None
+    #: Whether ``row_count`` is an exact count. ``None`` means the count was not
+    #: reclassified: a profiled dataset's count is the exact count the profile
+    #: stored, and an unprofiled one is whatever the catalog held. ``False``
+    #: where a snapshot replaced that count with a catalog estimate and left
+    #: ``profiled_at`` in place for the column statistics.
+    row_count_exact: bool | None = None
     #: The semantic models that sit on this relation, from the project's own
     #: semantic layer. This is the physical catalog's half of a link the semantic
     #: catalog carries in the other direction, and it is what makes "is this table

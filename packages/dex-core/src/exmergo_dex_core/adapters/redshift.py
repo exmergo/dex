@@ -595,9 +595,11 @@ class RedshiftAdapter:
         """Whether a dotted namespace lies inside this Redshift scope (#984)."""
         token = namespace.strip().lower()
         if "." in token:
-            db, _, schema = token.partition(".")
-            if db != self._current_database().lower():
+            # The database's own name can hold a dot.
+            database = f"{self._current_database().lower()}."
+            if not token.startswith(database):
                 return False
+            schema = token.removeprefix(database)
         else:
             schema = token
         if not self.target.schemas:

@@ -85,6 +85,8 @@ MEMBER_CAP = 12
 #: Names per list on one edge, and per node's ``no_input``, with ``--columns``.
 COLUMN_EDGE_CAP = 12
 INDETERMINATE_CAP = 200
+#: Paths of one JSON column, with ``--json-paths``.
+JSON_PATH_CAP = 200
 MEMBERS = (("entities", "type"), ("dimensions", "type"), ("measures", "agg"))
 
 #: dbt statuses that mean a node was built, and those that mean it was not run.
@@ -1245,6 +1247,7 @@ def lineage(
     feeds: bool = False,
     columns: bool = False,
     column: str | None = None,
+    json_paths: bool = False,
     full: bool = False,
     result_mode: ResultMode | None = None,
 ) -> LineageResult:
@@ -1264,6 +1267,7 @@ def lineage(
         raise select_mod.LineageSelectorError("--for-plan was given an empty plan id")
     # Read the request before the manifest, so a malformed one is refused
     # first and for free.
+    _json_paths_request(json_paths, column, upstream, downstream)
     _request(select, upstream, downstream, column=column)
     _compare_request(compare, feeds, select, upstream, downstream)
     _column_request(column, select, compare)
@@ -1299,6 +1303,7 @@ def lineage(
         feeds=feeds,
         columns=columns,
         column=column,
+        json_paths=json_paths,
         seed_columns=(
             _seed_headers(manifest, project_dir)
             if columns or column is not None
@@ -1412,6 +1417,7 @@ def cmd_lineage(args: Any, engine: DexEngine) -> Any:
             feeds=getattr(args, "feeds", False),
             columns=getattr(args, "columns", False),
             column=getattr(args, "column", None),
+            json_paths=getattr(args, "json_paths", False),
             full=getattr(args, "full", False),
         )
 
@@ -1455,6 +1461,25 @@ def _column_request(
         raise select_mod.LineageSelectorError(
             "--column follows one column by itself: pass it without --select or "
             "--compare"
+        )
+
+
+def _json_paths_request(
+    json_paths: bool,
+    column: str | None,
+    upstream: int | bool | str | None,
+    downstream: int | bool | str | None,
+) -> None:
+    if not json_paths:
+        return
+    if column is None:
+        raise select_mod.LineageSelectorError(
+            "--json-paths lists what reads one JSON column: name it with --column"
+        )
+    if _depth_value(upstream) is not None or _depth_value(downstream) not in (None, -1):
+        raise select_mod.LineageSelectorError(
+            "--json-paths follows the column to everything below it: pass it without "
+            "--upstream and without a depth"
         )
 
 
@@ -1571,6 +1596,7 @@ def compose(
     feeds: bool = False,
     columns: bool = False,
     column: str | None = None,
+    json_paths: bool = False,
     seed_columns: Mapping[str, Sequence[str]] | None = None,
     newer_files: int = 0,
     full: bool = False,
@@ -1589,6 +1615,9 @@ def compose(
     from .results import LineageResult
 
     mode = result_mode or Mode.FULL
+    _json_paths_request(json_paths, column, upstream, downstream)
+    if json_paths:
+        downstream = True
     selectors, terms, up, down = _request(select, upstream, downstream, column=column)
     sides = _compare_request(compare, feeds, select, upstream, downstream)
     _column_request(column, select, compare)
@@ -1610,6 +1639,8 @@ def compose(
     view: ColumnView | None = None
     tracer = None
     followed: dict[str, str] | None = None
+    paths_read: dict[str, Any] | None = None
+    elided_paths = 0
     if columns or column is not None:
         from ..guards.dialect import ensure_available
 
@@ -1632,6 +1663,14 @@ def compose(
         view = columns_mod.path(tracer, graph, begin, upstream=up, downstream=down)
         selected, unmatched = {begin.node}, []
         included = set(view.nodes)
+        if json_paths:
+            paths_read, elided_paths = columns_mod.describe(
+                tracer,
+                graph,
+                columns_mod.json_reads(tracer, graph, begin),
+                stale=bool(newer_files),
+                full=full,
+            )
         followed = {
             "node": begin.node,
             "name": tracer.spelled(begin.node, begin.column),
@@ -1897,6 +1936,7 @@ def compose(
             elided_column_edges,
             f"column name(s) or pair(s) past the cap of {COLUMN_EDGE_CAP} per list",
         ),
+        (elided_paths, "json_paths entries past the caps"),
         (elided_untraced, f"indeterminate entries past the cap of {INDETERMINATE_CAP}"),
     ):
         if count:
@@ -1958,6 +1998,8 @@ def compose(
         comparison=comparison,
         completeness=completeness if view is not None else None,
         indeterminate=untraced,
+        json_paths=paths_read,
+        elided_json_path_count=elided_paths,
         elided_column_edge_count=elided_column_edges,
         elided_indeterminate_count=elided_untraced,
         full=full,

@@ -36,6 +36,13 @@ on:
 permissions:
   contents: read
 
+# A new push supersedes the previous run for the same pull request, so cancel
+# it instead of holding runners for a head the pull request no longer shows.
+# The ref fallback keeps any other trigger this gains in a group of its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   versions:
     runs-on: ubuntu-latest

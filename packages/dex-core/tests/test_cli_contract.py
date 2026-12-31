@@ -791,6 +791,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "feeds": "feeds",
             "columns": "columns",
             "column": "column",
+            "json_paths": "json_paths",
             "full": "full",
         },
     },
@@ -835,6 +836,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
                 "metric",
                 "for_dimension",
                 "search",
+                "undocumented",
                 "full",
                 "deployed",
                 "group_by",
@@ -1173,6 +1175,9 @@ _CONNECTION_DESTS = {
     "project",
     "dataset",
     "repo_root",
+    # Where the configuration comes from (#2143): `config=` and `config_root=` on
+    # `DexEngine.from_repo`, an engine-construction concern like --repo-root.
+    "config_root",
     "confirm",
     "budget",
     "help",

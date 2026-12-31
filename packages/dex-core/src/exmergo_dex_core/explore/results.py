@@ -506,6 +506,10 @@ class LineageResult(Result):
     indeterminate: list[dict[str, Any]] = Field(default_factory=list)
     elided_column_edge_count: int = 0
     elided_indeterminate_count: int = 0
+    #: What reads each path of the column followed; ``None`` (and absent from the
+    #: payload) without ``--json-paths``.
+    json_paths: dict[str, Any] | None = None
+    elided_json_path_count: int = 0
     full: bool = False
 
     def data(self) -> dict[str, Any]:
@@ -539,6 +543,9 @@ class LineageResult(Result):
             payload["indeterminate"] = [dict(entry) for entry in self.indeterminate]
             payload["elided_column_edge_count"] = self.elided_column_edge_count
             payload["elided_indeterminate_count"] = self.elided_indeterminate_count
+        if self.json_paths is not None:
+            payload["json_paths"] = dict(self.json_paths)
+            payload["elided_json_path_count"] = self.elided_json_path_count
         return payload
 
 

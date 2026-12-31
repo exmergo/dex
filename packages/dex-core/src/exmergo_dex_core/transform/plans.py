@@ -158,6 +158,12 @@ class TransformPlan(BaseModel):
     # Bookkeeping outside the digest, like the fields above; None until applied
     # and on plans applied before the field.
     baseline_sources: dict[str, str] | None = None
+    # The models whose declared `partitions` this plan adds, changes or removes
+    # (#1903), which a `--for-plan` build owes an `incremental_replay` record
+    # though the plan may write no SQL for them. Bookkeeping outside the digest,
+    # like `change_scope`; None on plans made before the field, which a build
+    # works out from the plan's edits instead.
+    partitions_changed: list[str] | None = None
     # The retirement contract (#858): which flag value's behavior survives and
     # what each output must hold. Intent rather than bookkeeping, so unlike the
     # two above it travels in the plan document and, where present, its digest.
@@ -377,9 +383,12 @@ def admit_edit(
     if edit.kind is EditKind.ORCHESTRATION_YML:
         return []
 
-    from ..dbt_project import contained_path, path_family
+    from ..dbt_project import contained_path, path_family, refuse_linked_edit
 
     resolved = contained_path(project, edit.path, view).resolve()
+    # Refused again when the plan is written; here so nobody reviews a plan that
+    # could not be applied.
+    refuse_linked_edit(project, edit)
     assert_kind_placement(edit, path_family(project, edit.path, view), view)
 
     # The one root file each config kind may target. Both the kind and the path
@@ -945,6 +954,9 @@ def plan(
 
             warnings.extend(unresolved_key_warnings(edits, view, project))
 
+    partitions_changed = (
+        _partitions_changed(view, pinned, warnings) if dbt_shaped else None
+    )
     created_at = datetime.now(UTC).isoformat()
     try:
         rel_project = (
@@ -964,10 +976,39 @@ def plan(
         project_dir=rel_project,
         edit_target=edit_target,
         edits=pinned,
+        partitions_changed=partitions_changed,
         orchestration=orchestration_record,
     )
     store.save_plan(new_plan)
     return new_plan, diffs, warnings
+
+
+def _partitions_changed(
+    view: DbtProjectView, pinned: list[PlanEdit], warnings: list[str]
+) -> list[str] | None:
+    """The models whose declared ``partitions`` the plan adds, changes or
+    removes (#1903), read from the very content the edits are pinned to and
+    stored with the plan's first save: added by a later one, it could read an
+    apply's files as the state before it, or write over the apply's record.
+    ``None`` with a warning where it cannot be read, which a build works out
+    from the plan's edits instead."""
+
+    paths = [edit.path for edit in pinned if edit.kind is EditKind.SCHEMA_YML]
+    if not paths:
+        return []
+    # Late imports: both modules import from this one.
+    from .declarations import post_change_files
+    from .partition_window import partitions_changes
+
+    try:
+        before = {path: source.content for path, source in view.files.items()}
+        return partitions_changes(before, post_change_files(view, pinned), paths)
+    except Exception as exc:
+        warnings.append(
+            "could not read which models this plan gives or takes partitions "
+            f"({type(exc).__name__}); a build of it works them out from its edits"
+        )
+        return None
 
 
 def apply(

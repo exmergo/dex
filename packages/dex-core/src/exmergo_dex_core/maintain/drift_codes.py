@@ -501,7 +501,7 @@ class DriftCode(StrEnum):
         "raw_log_load_stale",
         "Declared facts and history",
         "A raw log's latest complete load is older than its declared limit, or it "
-        "has none.",
+        "has none. A load that starts ahead of the clock does not count.",
         ("identifier",),
     )
     TEMPORAL_TRANSITION_COUNT_MISMATCH = (

@@ -111,12 +111,14 @@ COUNTS = frozenset(
         # freshness
         "rows",
         "lag_seconds",
+        "max_lag_seconds",
         "stale",
         # not in the future
         "future_rows",
         # raw logs
         "loads",
         "complete_loads",
+        "complete_loads_ahead",
         # temporal contracts
         "compared",
         "mismatched_entities",

@@ -258,6 +258,28 @@ def test_a_failing_test_is_a_failure_too(project, edits):
     )
 
 
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ({"job_id": "3f1c-a", "bytes_billed": 10}, "3f1c-a"),
+        ({"query_id": "01b2-0000"}, "01b2-0000"),
+        ({"query_id": "N/A"}, None),
+        ({"job_id": None, "query_id": ""}, None),
+        ({"_message": "OK"}, None),
+        (None, None),
+    ],
+)
+def test_a_node_carries_the_warehouses_operation_id(project, edits, response, expected):
+    """#585: read from dbt's `adapter_response`, absent where there is none."""
+
+    write_run_results(project, [node("mart", adapter_response=response)])
+    evidence = build_evidence(project, target="dev", edits=edits)
+    assert evidence.nodes[0].provider_operation_id == expected
+    (row,) = evidence.data()["nodes"]
+    assert row.get("provider_operation_id") == expected
+    assert ("provider_operation_id" in row) is (expected is not None)
+
+
 def test_every_node_skipped_is_skipped_and_never_a_pass(project, edits):
     """dbt's own word for a node whose parent failed, and a caller must not read
     it as a build that succeeded."""

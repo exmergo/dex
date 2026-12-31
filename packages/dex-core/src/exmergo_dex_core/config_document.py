@@ -16,14 +16,11 @@ validator and the loader cannot disagree about whether a file is usable.
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import difflib
 import functools
 import itertools
 import re
-import shutil
-import stat
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -46,6 +43,7 @@ from .config import (
 from .diffs import file_diff
 from .envelope import redact, secret_like
 from .errors import ConfigurationError, RequestError
+from .file_writes import link_refusal, replace_file
 from .storage import DEX_DIR
 from .values_free import caller_only_message
 from .yaml_spans import (
@@ -304,21 +302,18 @@ def parse_value(key: str, text: str) -> Any:
     return parsed
 
 
-def remove_temporary(path: Path) -> None:
-    """Remove a sibling file a replace did not take, quietly. ``copymode`` may
-    have made it read-only, and Windows removes no read-only file, so it is
-    made writable first. Only a regular file is touched, read without
-    following a link: a folder or a link at that name is left as it was."""
+def refuse_linked_config(path: Path) -> None:
+    """Refuse to write ``path``, the config, where it is a symbolic link.
 
-    try:
-        if not stat.S_ISREG(path.lstat().st_mode):
-            return
-    except OSError:
-        return
-    with contextlib.suppress(OSError):
-        path.chmod(stat.S_IREAD | stat.S_IWRITE)
-    with contextlib.suppress(OSError):
-        path.unlink(missing_ok=True)
+    A linked config may be shared on purpose. Writing at its target would change
+    a file other repositories read, and replacing the link would quietly stop
+    sharing it, so which of the two is meant is the person's to say. Reading
+    through the link is unaffected.
+    """
+
+    refusal = link_refusal(path, CONFIG_RELPATH)
+    if refusal is not None:
+        raise ConfigurationError(refusal)
 
 
 class ConfigDocument:
@@ -379,18 +374,12 @@ class ConfigDocument:
         A config half-written by a crash would fail every command in the repo,
         so the new text goes to a sibling file first and is moved into place. A
         write that fails before the move removes that sibling, so the file is
-        left as it was and nothing else is left beside it.
+        left as it was and nothing else is left beside it. A config that is a
+        symbolic link is refused, with the link and its target unchanged.
         """
 
-        temporary = path.with_name(f".{path.name}.dex-edit")
-        try:
-            temporary.write_bytes(self.text.encode("utf-8"))
-            if path.exists():
-                shutil.copymode(path, temporary)
-            temporary.replace(path)
-        except BaseException:
-            remove_temporary(temporary)
-            raise
+        refuse_linked_config(path)
+        replace_file(path, self.text, newline="")
 
     # --- what the file says ---------------------------------------------------
 

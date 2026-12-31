@@ -414,6 +414,50 @@ def test_without_the_fix_a_mutation_run_leaves_rows_in_the_dev_elementary_schema
     assert now - was == result.counts["generated"] + 1
 
 
+@requires_elementary
+@pytest.mark.parametrize("version", VERSIONS)
+def test_pricing_a_build_leaves_no_trace_in_the_dev_warehouse(
+    tmp_path: Path, elementary_installs: Callable[[str], Path], version: str
+):
+    """The pricing compile runs in the real project, where the package's hooks
+    fire (#1651). It adds no row, even where the project scopes `edr_cli_run`
+    off for the package. Neither do the seed check's `ls` and the parse behind
+    `maintain coverage`, which run no hooks and so pass no vars. A plain compile
+    shows the census would see a row."""
+
+    from exmergo_dex_core.transform.build import compile_estimate
+
+    class Estimator:
+        dialect = "duckdb"
+
+        def query_estimate(self, sql: str) -> float:
+            return 1.0
+
+    project = elementary_project(tmp_path, "a", elementary_installs(version))
+    path = project / "dbt_project.yml"
+    parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+    parsed.setdefault("vars", {})["elementary"] = {"edr_cli_run": False}
+    path.write_text(yaml.safe_dump(parsed, sort_keys=False), encoding="utf-8")
+    warehouse = tmp_path / "dev.duckdb"
+    args = ("--project-dir", str(project), "--profiles-dir", str(project))
+    dbt("build", *args, cwd=project, check=False)
+    before = duckdb_census(warehouse)
+
+    priced = compile_estimate(project, Estimator(), target="dev")
+
+    assert priced.per_node
+    assert footprint(before, duckdb_census(warehouse)) == {}
+    assert _rows(warehouse, "command", "dbt_invocations") == [("build",)]
+
+    dbt("ls", *args, cwd=project)
+    dbt("parse", *args, cwd=project)
+    assert footprint(before, duckdb_census(warehouse)) == {}
+
+    dbt("compile", *args, cwd=project)
+    change = footprint(before, duckdb_census(warehouse))
+    assert change[(ELEMENTARY_SCHEMA, "dbt_invocations", "BASE TABLE")] == (1, 2)
+
+
 def _strip_sampling_switch(project: Path) -> None:
     """Strip the sampling switch from the grain's rendered ``unique`` test."""
 
@@ -815,8 +859,9 @@ def test_an_elementary_test_that_checked_nothing_asserts_no_model(
         **{name: (["fct"], code) for name in ELEMENTARY_FCT_TESTS},
         ONLY_VOLUME: (["only_volume"], code),
     }
-    # With the package enabled its own models crowd the capped build_only
-    # names, so only_volume is told apart by not being asserted.
+    # The project's own models lead the capped build_only names (#1500),
+    # so only_volume is named there and told apart by not being asserted.
+    assert assurance.build_only.names[:2] == ["stg_orders", "only_volume"]
     assert assurance.asserted.names == ["fct"]
     assert not FCT_TESTS - ELEMENTARY_FCT_TESTS & set(listed)
     assert any("unchecked_tests" in line for line in result.warnings)

@@ -241,7 +241,8 @@ selection (`--select metric:revenue --upstream`), and, with `--for-plan`, which
 nodes a plan edited and reached and whether each was compared or built.
 `--columns` adds the columns each edge carries, read from dbt's compiled SQL, and
 `--column fct_orders.total` follows one column to its sources (or `--downstream`
-to what reads it). What cannot be traced is listed with a reason. It is
+to what reads it). On a JSON column, `--json-paths` lists each path that is read and by
+what. What cannot be traced is listed with a reason. It is
 free and connectionless, and its payload validates against the JSON schema
 `exmergo_dex_core.explore.lineage.schema()` returns.
 

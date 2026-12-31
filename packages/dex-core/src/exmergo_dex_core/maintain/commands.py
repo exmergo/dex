@@ -61,7 +61,7 @@ from . import acknowledgements as ack_mod
 from . import advance as advance_mod
 from . import declared_facts as facts_mod
 from . import drift as drift_mod
-from . import finding_identity, orchestration_contract
+from . import finding_identity, orchestration_contract, shape_readers
 from . import foreign_keys as fk_mod
 from . import metric_limits as limits_mod
 from . import package_relations as package_mod
@@ -622,14 +622,15 @@ def _check_pinned_profiles(
     warehouse: snapshot_mod.WarehouseBaseline,
     connector: str | None,
 ) -> stale_mod.ProfileCheck:
-    """Replace or refresh each cached profile that no longer describes its relation.
+    """Leave out each cached relation a plain `maintain check` does not list, then
+    replace or refresh each profile that no longer describes its relation.
 
-    Both reads are free: table metadata (the call the schema axis makes) and the
-    dbt runs on disk. Either can be missing, and then that half is reported
-    ``unchecked`` rather than skipped silently (see :mod:`.stale_profiles`).
+    Every read is free: the source scope, table metadata (the call the schema axis
+    makes) and the dbt runs on disk. Any can be missing, and then that part is
+    reported ``unchecked`` rather than skipped silently (see :mod:`.stale_profiles`).
     """
 
-    check = stale_mod.ProfileCheck()
+    check = stale_mod.ProfileCheck(scope_status="unchecked")
     adapter = None
     if stale_mod.metadata_read_billed(engine, connector):
         # Pinning a cache opened no connection before, and a Serverless
@@ -642,6 +643,23 @@ def _check_pinned_profiles(
             check.schema_reason = "connection_unavailable"
         else:
             check.schema_status = "checked"
+
+    if adapter is None:
+        check.scope_reason = check.schema_reason
+    elif engine.scopes or engine.datasets or engine.project:
+        # The adapter answers for the narrowed scope, and the next plain check
+        # lists the committed one.
+        check.scope_reason = "connection_narrowed"
+    else:
+        warehouse.datasets = stale_mod.leave_out_of_scope(
+            warehouse.datasets, adapter=adapter, check=check
+        )
+        left_out = set(check.left_out)
+        warehouse.relationships = [
+            rel
+            for rel in warehouse.relationships
+            if left_out.isdisjoint((rel.from_dataset, rel.to_dataset))
+        ]
 
     builds = _last_builds(engine, connector, check)
     warehouse.datasets = stale_mod.check_pinned(
@@ -775,7 +793,10 @@ def snapshot(
             # whether each one still matches before pinning it.
             profile_check = _check_pinned_profiles(engine, warehouse, connector)
             warnings.extend(profile_check.warnings())
-        else:
+            # A cache with nothing in scope is no cache to pin.
+            usable = bool(warehouse.datasets)
+
+        if not usable:
             # No cache to pin: capture directly. Metadata is free on every
             # connector, so this path needs no confirm handshake.
             adapter = engine._adapter("maintain snapshot")
@@ -783,7 +804,7 @@ def snapshot(
             connector = adapter.name
             warehouse_from = "metadata"
             cache_updated_at = None
-            if cache is None or not cache.datasets:
+            if cache is None or not cache.datasets or profile_check is not None:
                 warnings.append(
                     "no exploration cache to pin, so this baseline is metadata-only "
                     "(schema and volume axes); run `explore map` and re-snapshot "
@@ -1991,7 +2012,7 @@ def shape_drift(
                 exc.request.data["shape_coverage"] = reads.records
             raise
         reads.run("maintain shape")
-    by_axis = _record_shapes(store, snap, adapter.name, reads, scope_names)
+    by_axis = _record_shapes(engine, store, snap, adapter.name, reads, scope_names)
     if no_project is not None:
         warnings.append(
             "no project could be read, so no JSON column is known to be watched"
@@ -2019,17 +2040,20 @@ def shape_drift(
 
 
 def _shape_findings(
-    reads: shape_mod.ShapeReads, snap: snapshot_mod.Snapshot
+    engine: DexEngine, reads: shape_mod.ShapeReads, snap: snapshot_mod.Snapshot
 ) -> list[drift_mod.DriftFinding]:
-    """The findings, each traced to the models that read its relation. They hold
+    """The findings, each traced to the models that read its relation, and to those
+    that read its path (#2129). They hold model and column names,
     paths, type names and counts, so values-free mode returns them as they are."""
 
     found = reads.findings()
     drift_mod.annotate_impacts(found, snap)
+    shape_readers.annotate(engine, found, reads.columns)
     return drift_mod.rank_findings(found)
 
 
 def _record_shapes(
+    engine: DexEngine,
     store: MaintainStore,
     snap: snapshot_mod.Snapshot,
     connector: str | None,
@@ -2039,7 +2063,7 @@ def _record_shapes(
     """The axis, recorded where at least one column was compared: an axis that
     compared nothing did not run, and an empty one would read as no drift."""
 
-    found = _shape_findings(reads, snap)
+    found = _shape_findings(engine, reads, snap)
     if not reads.compared():
         return {}
     return _record_axes(
@@ -4061,7 +4085,7 @@ def check(
 
     # The grain and cardinality scans below were admitted with these reads.
     reads.run("maintain check", reserved=grain_total + card_total)
-    shape_findings = _shape_findings(reads, snap)
+    shape_findings = _shape_findings(engine, reads, snap)
     warnings.extend(reads.say())
     probes = drift_mod.run_batched_probes(adapter, batched)
     planned_notes = len(plan.notes)

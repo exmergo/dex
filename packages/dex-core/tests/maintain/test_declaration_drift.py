@@ -753,6 +753,22 @@ def test_beside_a_project_both_halves_must_be_compared_to_read_checked():
     ]
 
 
+def test_a_loosened_range_is_high_drift_naming_the_field():
+    bounded = DECLARED_YML.replace(
+        "      - name: customer_id\n        tests: [not_null]\n",
+        "      - name: customer_id\n        tests: [not_null]\n"
+        "      - name: discount\n        config:\n          meta:\n            dex:\n"
+        "              range: {min: 0, max: 100}\n",
+    )
+    [finding] = _drift(bounded, bounded.replace("max: 100", "max: 1000"))
+    assert (finding.code, finding.column, finding.data["field"]) == (
+        "declaration_changed",
+        "discount",
+        "range",
+    )
+    assert finding.severity == "high"
+
+
 def test_a_loosened_freshness_is_high_drift_naming_the_field():
     # A longer lag silences an alert with the SQL untouched (#1460).
     fresh = DECLARED_YML.replace(

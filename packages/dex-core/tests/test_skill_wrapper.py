@@ -437,6 +437,31 @@ def test_extras_read_the_vendor_from_the_walked_up_config(
     assert wrapper._extras(["explore", "inventory"]) == ["snowflake"]
 
 
+def test_extras_read_the_config_root_when_one_is_named(wrapper, tmp_path, monkeypatch):
+    """`--config-root` names the configuration, as the engine reads it (#2143):
+    its connector and vendor pick the extras, not the project's own file, and
+    a directory without one falls back to nothing rather than to the project."""
+
+    project = tmp_path / "head"
+    (project / ".dex").mkdir(parents=True)
+    (project / ".dex" / "config.yml").write_text(
+        "connector: duckdb\n", encoding="utf-8"
+    )
+    base = tmp_path / "base"
+    (base / ".dex").mkdir(parents=True)
+    (base / ".dex" / "config.yml").write_text(
+        "connector: snowflake\nsemantic:\n  vendor: slayer\n"
+        "  slayer:\n    base_dir: s\n    models: [models/w/o.yaml]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    argv = ["--repo-root", "head", "--config-root", "base", "maintain", "check"]
+    assert wrapper._extras(argv) == ["snowflake", "ossie", "slayer"]
+    assert wrapper._extras(["--repo-root", "head", "maintain", "check"])[0] == "duckdb"
+    assert wrapper._config_for(["--config-root", "missing"], tmp_path) is None
+
+
 def test_the_semantic_views_vendor_and_the_connector_are_kept_apart(
     wrapper, tmp_path, monkeypatch
 ):
@@ -781,6 +806,17 @@ def test_the_child_env_withholds_unread_credentials_and_keeps_discovery(
     # A copy: the wrapper's own environment is left as it was found.
     assert os.environ["GITHUB_TOKEN"] == "ghp_not_real"  # noqa: S105 (a dummy)
     assert os.environ["VIRTUAL_ENV"] == "/somewhere/.venv"
+
+
+def test_the_child_env_names_the_skill_directory_of_this_wrapper(wrapper, monkeypatch):
+    """`dex init` reads this to report the skills as installed when a shell shim
+    called the wrapper and the host set none of its own variables. It comes from
+    the wrapper's path, not the environment, so it cannot be redirected."""
+
+    monkeypatch.setenv(wrapper.SKILL_DIR_ENV, "/elsewhere/skills")
+    env = wrapper._child_env()
+
+    assert env[wrapper.SKILL_DIR_ENV] == str((SKILLS / "explore").resolve())
 
 
 @pytest.mark.parametrize("argv", [["explore", "inventory"], ["--warm"]])

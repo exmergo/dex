@@ -481,9 +481,10 @@ def _dispatch_option(
         if not isinstance(macro, Mapping):
             continue
         package = macro.get("package_name")
-        if package == root or package in _INTERNAL_PACKAGES:
+        if package in _INTERNAL_PACKAGES:
             continue
-        if "adapter.dispatch" in str(macro.get("macro_sql") or ""):
+        # The project's own macro is edited directly, so it is only walked through.
+        if package != root and "adapter.dispatch" in str(macro.get("macro_sql") or ""):
             dispatching.append(f"{package}.{macro.get('name')}")
         stack.extend(
             nested

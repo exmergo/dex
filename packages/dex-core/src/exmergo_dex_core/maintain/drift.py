@@ -536,6 +536,8 @@ _DECLARATION_WEIGHT = {
     "additivity": "high",
     "unit": "high",
     "aggregation": "high",
+    # A wider range can silence a previously failing check (#2211).
+    "range": "high",
     # Which text counts as a date: DD/MM and MM/DD read one value two ways (#2052).
     "date_format": "high",
     # How old the newest row may be: a looser lag silences an alert (#1460).
@@ -1105,7 +1107,13 @@ def volume_drift(
                 severity=severity,
                 detail=detail,
                 # An unprofiled baseline row count is an inventory-time estimate.
-                exact=old_ds.profiled_at is not None,
+                # A profiled count stays exact unless a snapshot replaced it
+                # with a catalog estimate and recorded that.
+                exact=(
+                    old_ds.row_count_exact
+                    if old_ds.row_count_exact is not None
+                    else old_ds.profiled_at is not None
+                ),
                 data=data,
             )
         )
@@ -1548,6 +1556,9 @@ def _widening_combinations(
     """
 
     if not dataset.grain or dataset.row_count is None or dataset.row_count < 2:
+        return []
+    # A rebuilt table can retain old column profiles with a newer row count.
+    if not any((column.distinct_count or 0) > 1 for column in dataset.columns):
         return []
     constant = [
         column.name

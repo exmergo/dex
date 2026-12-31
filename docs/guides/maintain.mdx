@@ -99,6 +99,11 @@ stored or returned. `data.shape_coverage` says of each declared column whether i
 compared: a shape that was never pinned is reported as such, not as unchanged. Accept one
 change with `dex maintain snapshot --finding <finding_id>` and the rest stay outstanding.
 
+Each finding says who reads the path, under `data.readers`: `read` with the models and
+columns, `not_read`, or `not_determined` with the reason. A path nothing reads is rated
+`low`. The answer comes from the SQL dbt compiled, so run `dbt compile` after you change a
+model; with a manifest older than the project, no path is called unread.
+
 On a billed connector the read scans the column, so both price it first. The first
 `dex maintain snapshot` returns `ok` with the shape `not_pinned` and the price under
 `data.offer`. Review it and run `dex maintain snapshot --confirm --budget <n>` to pin

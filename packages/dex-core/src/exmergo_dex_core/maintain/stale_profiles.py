@@ -24,8 +24,22 @@ Two questions are asked of every pinned profile with column detail, both free:
   it is pinned as it was, with the row and byte counts refreshed from the
   metadata, and reported, since its distinct counts and keys may describe the
   data before the build.
+- **Did the catalog's row count move?** A source table dbt never rebuilds can
+  still grow, with its columns unchanged. The counts are pinned from the
+  metadata either way. An exact count that differs from the profile's, or a
+  catalog estimate at least 10% off, is ``row_count_moved``: the profile stays
+  and it is reported, since its keys and distinct counts may describe the
+  earlier rows. A smaller estimate difference is not listed, because an
+  estimate rarely equals the profiled count and ``maintain check`` does not
+  report that difference. A byte-size change alone is not that reason.
 
-Neither question can refuse a snapshot. A connection that cannot be opened, or
+A whole snapshot asks one more first, of every cached relation: **would a plain
+`maintain check` list it?** The cache also holds what `explore profile --target dev`
+read and what a since-narrowed allowlist reached. Pinned, each of those was
+``table_dropped`` on every later check (#2204), so it stays in the cache and out of
+the baseline.
+
+No question can refuse a snapshot. A connection that cannot be opened, or
 a project with no manifest, leaves that question ``unchecked`` with a reason, so
 a snapshot that could not look is never read as one that looked and found
 nothing.
@@ -43,11 +57,16 @@ from ..cache import ColumnProfile, Dataset
 
 logger = logging.getLogger(__name__)
 
-#: How many stale profiles an envelope lists; the rest are counted.
+#: How many stale profiles, and how many relations left out, an envelope lists; the
+#: rest are counted.
 STALE_LIST_CAP = 25
 
 #: The resource types whose build replaces a relation a profile may describe.
 _RELATION_TYPES = frozenset({"model", "seed", "snapshot"})
+
+#: Connectors whose ``table_metadata`` row count is a catalog estimate until a
+#: profiling scan in this process records an exact count.
+_ESTIMATED_CATALOG_COUNTS = frozenset({"postgres", "redshift", "motherduck"})
 
 
 @dataclass
@@ -55,7 +74,7 @@ class StaleProfile:
     """One pinned profile that no longer describes its relation."""
 
     identifier: str
-    reason: str  # "schema_changed" | "rebuilt_after_profile"
+    reason: str  # "schema_changed" | "rebuilt_after_profile" | "row_count_moved"
     profiled_at: str | None
     rebuilt_at: str | None = None
     columns_added: list[str] = field(default_factory=list)
@@ -89,9 +108,11 @@ class StaleProfile:
 class ProfileCheck:
     """What the snapshot checked about the profiles it pinned, and what it found.
 
-    Each half is ``checked`` or ``unchecked`` with a ``reason`` code:
-    ``schema`` (``connection_unavailable``, ``metadata_read_billed``) and
-    ``builds`` (``no_project``, ``not_dbt``, ``no_manifest``).
+    Each part is ``checked`` or ``unchecked`` with a ``reason`` code:
+    ``schema`` (``connection_unavailable``, ``metadata_read_billed``),
+    ``builds`` (``no_project``, ``not_dbt``, ``no_manifest``) and ``scope`` (the
+    reasons of ``schema``, ``connection_narrowed``, ``scope_unreadable``).
+    ``scope`` is None where only named relations were pinned, which never asks it.
     """
 
     schema_status: str = "unchecked"
@@ -105,6 +126,10 @@ class ProfileCheck:
     #: not write the manifest read: left out rather than guessed at.
     unattributed_builds: int = 0
     stale: list[StaleProfile] = field(default_factory=list)
+    scope_status: str | None = None
+    scope_reason: str | None = None
+    #: The cached relations a plain `maintain check` does not list, by identifier.
+    left_out: list[str] = field(default_factory=list)
 
     def data(self) -> dict[str, Any]:
         schema: dict[str, Any] = {"status": self.schema_status}
@@ -120,13 +145,27 @@ class ProfileCheck:
         else:
             builds["reason"] = self.builds_reason
         listed = self.stale[:STALE_LIST_CAP]
-        return {
+        payload: dict[str, Any] = {
             "schema": schema,
             "builds": builds,
             "stale_count": len(self.stale),
             "stale": [entry.data() for entry in listed],
             "elided": len(self.stale) - len(listed),
         }
+        if self.scope_status is None:
+            return payload
+        scope: dict[str, Any] = {"status": self.scope_status}
+        if self.scope_status == "checked":
+            named = self.left_out[:STALE_LIST_CAP]
+            scope["left_out_count"] = len(self.left_out)
+            scope["left_out"] = [
+                {"identifier": identifier, "reason": "outside_source_scope"}
+                for identifier in named
+            ]
+            scope["elided"] = len(self.left_out) - len(named)
+        else:
+            scope["reason"] = self.scope_reason
+        return {**payload, "scope": scope}
 
     def warnings(self, advancing: bool = False) -> list[str]:
         """What the check found, in words. ``advancing`` where only named relations
@@ -139,9 +178,17 @@ class ProfileCheck:
             return f"`maintain snapshot {flags}`"
 
         out: list[str] = []
+        if self.left_out:
+            out.append(
+                f"{len(self.left_out)} cached relation(s) are outside the source scope "
+                f"`maintain check` lists ({_names(self.left_out)}): left out of the "
+                "baseline, where each would be reported as dropped on every check, and "
+                "kept in the cache"
+            )
         changed = [s.identifier for s in self.stale if s.reason == "schema_changed"]
         rebuilt_entries = [s for s in self.stale if s.reason == "rebuilt_after_profile"]
         rebuilt = [s.identifier for s in rebuilt_entries]
+        moved = [s.identifier for s in self.stale if s.reason == "row_count_moved"]
         if changed:
             out.append(
                 f"{len(changed)} cached profile(s) no longer match the warehouse's "
@@ -173,6 +220,15 @@ class ProfileCheck:
                 "distinct counts may describe the data before that build; run "
                 f"`explore profile {' '.join(rebuilt[:5])} --refresh` and "
                 f"{again(rebuilt)} again to pin the data as it is now"
+            )
+        if moved:
+            out.append(
+                f"{len(moved)} cached profile(s) have a row count the warehouse "
+                f"no longer holds ({_names(moved)}): pinned with the row count "
+                "the warehouse just reported, but their keys and distinct counts "
+                "may describe the earlier rows; run `explore profile "
+                f"{' '.join(moved[:5])} --refresh` and {again(moved)} again "
+                "to give them one"
             )
         if self.schema_status != "checked":
             why = (
@@ -348,6 +404,47 @@ def _later(left: str, right: str) -> bool:
     return a > b
 
 
+def leave_out_of_scope(
+    datasets: list[Dataset], *, adapter: Any, check: ProfileCheck
+) -> list[Dataset]:
+    """The datasets a plain `maintain check` on ``adapter`` would list.
+
+    ``check`` receives the rest. The scope is the adapter's own answer, so a dev
+    schema the allowlist reaches is a source like any other, and a relation in scope
+    that cannot be read is kept: whether it is gone is another question. A scope that
+    does not resolve settles nothing, and every dataset is kept.
+
+    An identifier does not quote its parts, so a table named ``orders.archive`` reads
+    like one schema more, and a database named ``wh.prod`` like two. A name with more
+    than two namespace parts is in scope where any shorter reading of it is.
+    """
+
+    reached: dict[str, bool] = {}
+    kept: list[Dataset] = []
+    left_out: list[str] = []
+    for dataset in datasets:
+        namespace = dataset.identifier.rpartition(".")[0]
+        if namespace and namespace not in reached:
+            try:
+                parts = namespace.split(".")
+                reached[namespace] = adapter.in_scope(namespace) or any(
+                    adapter.in_scope(".".join(parts[:depth]))
+                    for depth in range(len(parts) - 1, 1, -1)
+                )
+            except Exception:
+                logger.debug("source scope unreadable", exc_info=True)
+                check.scope_status = "unchecked"
+                check.scope_reason = "scope_unreadable"
+                return datasets
+        if reached.get(namespace, True):
+            kept.append(dataset)
+        else:
+            left_out.append(dataset.identifier)
+    check.scope_status = "checked"
+    check.left_out = sorted(left_out)
+    return kept
+
+
 def check_pinned(
     datasets: list[Dataset],
     *,
@@ -391,6 +488,10 @@ def check_pinned(
             refreshed = dataset.model_copy(deep=True)
             if meta is not None and meta.row_count is not None:
                 refreshed.row_count = meta.row_count
+                if meta.row_count != dataset.row_count and not _metadata_count_is_exact(
+                    adapter, connector, dataset.identifier
+                ):
+                    refreshed.row_count_exact = False
             if meta is not None and meta.byte_size is not None:
                 refreshed.byte_size = meta.byte_size
             check.stale.append(
@@ -404,8 +505,74 @@ def check_pinned(
             )
             pinned.append(refreshed)
             continue
-        pinned.append(dataset)
+        # Columns still match and dbt did not rebuild the relation. A source
+        # table can still have grown. Pin the counts the warehouse just
+        # reported, wherever the metadata holds them. A moved row count keeps
+        # the profile, whose keys and distinct counts may describe earlier rows.
+        if meta is None:
+            pinned.append(dataset)
+            continue
+        refreshed = dataset
+        if meta.row_count is not None or meta.byte_size is not None:
+            refreshed = dataset.model_copy(deep=True)
+            if meta.row_count is not None:
+                refreshed.row_count = meta.row_count
+                # The profile's column statistics stay, dated by profiled_at.
+                # A catalog estimate is not that profiled count, so the volume
+                # finding must not call the new baseline exact.
+                if meta.row_count != dataset.row_count and not _metadata_count_is_exact(
+                    adapter, connector, dataset.identifier
+                ):
+                    refreshed.row_count_exact = False
+            if meta.byte_size is not None:
+                refreshed.byte_size = meta.byte_size
+        exact = _metadata_count_is_exact(adapter, connector, dataset.identifier)
+        if _count_moved(dataset.row_count, meta.row_count, exact):
+            check.stale.append(
+                StaleProfile(
+                    identifier=dataset.identifier,
+                    reason="row_count_moved",
+                    profiled_at=dataset.profiled_at,
+                    counts_refreshed=True,
+                )
+            )
+        pinned.append(refreshed)
     return pinned
+
+
+def _count_moved(profiled: int | None, reported: int | None, exact: bool) -> bool:
+    """Whether the warehouse's count says the rows changed since the profile.
+
+    An estimate rarely equals the profiled count, so it has moved only where
+    ``maintain check`` would report the difference.
+    """
+
+    from .drift import _VOLUME_REPORT_FRACTION
+
+    if reported is None or reported == profiled:
+        return False
+    if exact or not profiled:
+        return True
+    return abs(reported - profiled) / profiled >= _VOLUME_REPORT_FRACTION
+
+
+def _metadata_count_is_exact(
+    adapter: Any, connector: str | None, identifier: str
+) -> bool:
+    """Whether ``table_metadata`` just returned an exact row count.
+
+    A profiling scan in this process records the exact count, and every
+    connector that keeps one reports it from ``table_metadata`` afterwards.
+    Without that scan, Postgres, Redshift and MotherDuck report a catalog
+    estimate. The other connectors' metadata counts are the counts they store.
+    ``connector`` is the name to use: ``maintain snapshot --finding`` passes an
+    adapter that has no ``name``.
+    """
+
+    exact_rows = getattr(adapter, "_exact_rows", None)
+    if isinstance(exact_rows, dict) and identifier in exact_rows:
+        return True
+    return connector not in _ESTIMATED_CATALOG_COUNTS
 
 
 def _rebuilt_after(

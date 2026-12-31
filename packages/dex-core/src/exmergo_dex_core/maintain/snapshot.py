@@ -109,6 +109,7 @@ _KEPT_DATASET = frozenset(
         "object_type",
         "row_count",
         "byte_size",
+        "row_count_exact",
         "candidate_keys",
         "grain",
         "composite_keys",

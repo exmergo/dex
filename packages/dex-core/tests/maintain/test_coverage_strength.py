@@ -157,6 +157,86 @@ def test_a_downstream_test_that_ran_and_changed_makes_it_stale():
     assert _strength(manifest, {FCT: record})["fct"]["changed"] == ["downstream_tests"]
 
 
+def _with_macros(manifest: dict) -> dict:
+    """The manifest with the macros dbt records for its two tests."""
+
+    def macro(body, *calls):
+        return {"macro_sql": body, "depends_on": {"macros": list(calls)}}
+
+    manifest["macros"] = {
+        "macro.dbt.test_not_null": macro("call", "macro.dbt.default__test_not_null"),
+        "macro.dbt.default__test_not_null": macro("where x is null"),
+        "macro.dbt.test_unique": macro("having count(*) > 1"),
+        "macro.shop.unused": macro("select 1"),
+    }
+    for kind, node in (("not_null", "fct"), ("unique", "mart")):
+        test = manifest["nodes"][f"test.shop.{kind}_{node}_id"]
+        test["depends_on"]["macros"] = [f"macro.dbt.test_{kind}"]
+    return manifest
+
+
+def test_the_macro_digest_follows_the_macros_a_test_resolves_to():
+    manifest = _with_macros(_manifest())
+    test = manifest["nodes"]["test.shop.not_null_fct_id"]
+    before = dbt_tests.test_macro_digest(manifest, test)
+    definition = dbt_tests.test_digest(test)
+    assert before is not None
+
+    manifest["macros"]["macro.shop.unused"]["macro_sql"] = "select 2"
+    assert dbt_tests.test_macro_digest(manifest, test) == before
+
+    # Nor does what dbt adds to the test's node while it runs the test.
+    test["depends_on"]["macros"].append("macro.shop.unused")
+    assert dbt_tests.test_macro_digest(manifest, test) == before
+
+    # A macro the test's macro calls.
+    called = manifest["macros"]["macro.dbt.default__test_not_null"]
+    called["macro_sql"] = "where false"
+    edited = dbt_tests.test_macro_digest(manifest, test)
+    assert edited not in (before, None)
+    assert dbt_tests.test_digest(test) == definition
+
+    # A body the manifest does not carry is not known, whatever else was found.
+    del called["macro_sql"]
+    assert dbt_tests.test_macro_digest(manifest, test) is None
+    # Nor does a singular or a unit test resolve to a macro.
+    singular = {"resource_type": "test", "raw_code": "select 1"}
+    assert dbt_tests.test_macro_digest(manifest, singular) is None
+
+
+def test_a_macro_change_makes_the_record_stale():
+    manifest = _with_macros(_manifest())
+    node = {**manifest["nodes"][FCT], "unique_id": FCT}
+    downstream = manifest["nodes"]["test.shop.unique_mart_id"]
+    before_macros = _record(
+        manifest,
+        downstream_tests={
+            "test.shop.unique_mart_id": dbt_tests.test_digest(downstream)
+        },
+    )
+    record = {
+        **before_macros,
+        "tests_macro_digest": dbt_tests.own_tests_macro_digest(manifest, node),
+        "downstream_test_macros": {
+            "test.shop.unique_mart_id": dbt_tests.test_macro_digest(
+                manifest, downstream
+            )
+        },
+    }
+    assert _strength(manifest, {FCT: record})["fct"]["status"] == "fresh"
+
+    macros = manifest["macros"]
+    macros["macro.dbt.test_unique"]["macro_sql"] = "where false"
+    assert _strength(manifest, {FCT: record})["fct"]["changed"] == ["downstream_tests"]
+    macros["macro.dbt.default__test_not_null"]["macro_sql"] = "where false"
+    assert _strength(manifest, {FCT: record})["fct"]["changed"] == [
+        "own_tests",
+        "downstream_tests",
+    ]
+    # A record from before the macro digests stays fresh.
+    assert _strength(manifest, {FCT: before_macros})["fct"]["status"] == "fresh"
+
+
 def test_missing_untestable_and_partial_records():
     manifest = _manifest()
     record = _record(manifest, complete=False, not_run=3)
@@ -328,7 +408,12 @@ def test_inferred_branch_survivors_alone_record_nothing():
     store = MemoryStore()
     manifest = _manifest()
     node = {**manifest["nodes"][FCT], "unique_id": FCT}
-    fingerprint = {"sql_digest": "a", "tests_digest": "b", "manifest": manifest}
+    fingerprint = {
+        "sql_digest": "a",
+        "tests_digest": "b",
+        "tests_macro_digest": "c",
+        "manifest": manifest,
+    }
     cap = {"limit": 20, "generated": 4, "elided": {}}
     below = SimpleNamespace(enabled=False, tests=[])
 
@@ -374,7 +459,12 @@ def test_full_build_survivors_with_no_full_build_test_record_nothing():
     at, _ = _record_mutation_run(
         store,
         node,
-        {"sql_digest": "a", "tests_digest": "b", "manifest": manifest},
+        {
+            "sql_digest": "a",
+            "tests_digest": "b",
+            "tests_macro_digest": "c",
+            "manifest": manifest,
+        },
         _run_result(full={"survived": 3}, branch={"survived": 2}, branch_tests=[]),
         cap={"limit": 20, "generated": 5, "elided": {}},
         unsupported=0,

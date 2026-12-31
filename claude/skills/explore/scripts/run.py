@@ -93,7 +93,13 @@ from pathlib import Path
 # Rewritten by scripts/prepare_release.sh to the tagged version. The connector
 # extra is deliberately NOT part of this pin: it is chosen at runtime (see
 # _resolve_connector), so a release artifact is connector-neutral.
-DEX_CORE_VERSION = "1.20.4"
+DEX_CORE_VERSION = "1.20.5"
+
+#: Where this wrapper's skill lives, handed to the engine so `dex init` can see
+#: the skills even when a shell shim invoked the wrapper and the host set none of
+#: its own variables. Derived from this file rather than inherited, so nobody can
+#: point the engine at another skill tree through the environment.
+SKILL_DIR_ENV = "DEX_SKILL_DIR"
 
 # Connector id -> packaging extra. The engine's connector ids and the pyproject
 # extras share names, so this is the identity set today. An unknown or unset
@@ -237,24 +243,28 @@ def _resolve_connector(argv: list[str], cwd: Path) -> str:
     # and never consume or reorder the argv that is forwarded to the engine.
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--connector")
-    parser.add_argument("--repo-root", default=".")
     known, _ = parser.parse_known_args(argv)
 
     connector = known.connector
     if connector is None:
-        config_path = _find_config(cwd / known.repo_root)
+        config_path = _config_for(argv, cwd)
         if config_path is not None:
             connector = _connector_from_config(config_path)
     return connector if connector in _KNOWN_CONNECTORS else _DEFAULT_CONNECTOR
 
 
 def _config_for(argv: list[str], cwd: Path) -> Path | None:
-    """The walked-up .dex/config.yml the connector comes from, honouring
-    --repo-root, or None where there is none."""
+    """The .dex/config.yml the connector comes from, or None where there is none:
+    exactly the one in --config-root when it is given, as the engine reads it,
+    and otherwise the one walked up to from --repo-root."""
 
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--repo-root", default=".")
+    parser.add_argument("--config-root")
     known, _ = parser.parse_known_args(argv)
+    if known.config_root:
+        path = cwd / known.config_root / ".dex" / "config.yml"
+        return path if path.is_file() else None
     return _find_config(cwd / known.repo_root)
 
 
@@ -290,6 +300,7 @@ _VALUE_FLAGS = (
     "--project",
     "--dataset",
     "--repo-root",
+    "--config-root",
     "--budget",
     "--session-ceiling",
     "--metric",
@@ -617,7 +628,9 @@ def _child_env() -> dict[str, str]:
     """
 
     withheld = {*_WITHHELD_FROM_ENGINE, "VIRTUAL_ENV"}
-    return {key: value for key, value in os.environ.items() if key not in withheld}
+    env = {key: value for key, value in os.environ.items() if key not in withheld}
+    env[SKILL_DIR_ENV] = str(Path(__file__).resolve().parent.parent)
+    return env
 
 
 # The first uv release whose vendored CA roots exclude the emSign ones withdrawn
