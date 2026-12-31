@@ -10024,8 +10024,16 @@ def _semantic_plan(
         # Lowered to the whole-file unit before anything else looks at them, so
         # the validation, classification, parse gate, and plan store below stay
         # on one code path regardless of how the caller expressed the change.
+        # A removal can leave a model's own YAML with no semantics in it, which is
+        # then a properties file like any other.
         edits = [
-            PlanEdit(path=path, kind=EditKind.SEMANTIC_YML, new_content=content)
+            PlanEdit(
+                path=path,
+                kind=EditKind.SEMANTIC_YML
+                if _semantic().declares_semantics(content)
+                else EditKind.SCHEMA_YML,
+                new_content=content,
+            )
             for path, content in _semantic().splice_definitions(
                 definitions, view, notes=placement_notes
             )
@@ -10040,7 +10048,7 @@ def _semantic_plan(
             "individual definitions to write"
         )
     non_semantic = [e.path for e in edits if e.kind is not EditKind.SEMANTIC_YML]
-    if non_semantic:
+    if non_semantic and not definitions:
         raise ValueError(
             f"semantic {mode} takes only semantic_yml edits; got other kinds for: "
             + ", ".join(non_semantic)
@@ -10084,7 +10092,12 @@ def _semantic_plan(
     ) = _declare(engine, edits, declarations)
     # A derivation is parsed by dbt whatever `--no-parse` says: the flag is the
     # caller's call about their own YAML, not about YAML dex wrote for them.
-    derived = _derive_semantic(engine, view, edits)
+    derived = _derive_semantic(
+        engine,
+        view,
+        edits,
+        settled=_semantic().models_named(definitions or [], view),
+    )
     edits = derived.edits
 
     # The authoritative gate: a plan that dbt cannot parse is never stored.
@@ -10156,7 +10169,12 @@ def _semantic_plan(
 
 
 def _derive_semantic(
-    engine: DexEngine, view: Any, edits: list[PlanEdit], *, parse: bool = True
+    engine: DexEngine,
+    view: Any,
+    edits: list[PlanEdit],
+    *,
+    parse: bool = True,
+    settled: set[str] | None = None,
 ) -> Any:
     """The semantic definition each declared mart in ``edits`` implies (#499, #927).
 
@@ -10165,6 +10183,10 @@ def _derive_semantic(
     dbt's parse on a throwaway copy). Which layer answers is the configured
     vendor's :class:`~..semantic_source.SemanticDerivationSource`; see
     :mod:`.semantic_hook`.
+
+    ``settled`` names the models whose semantics the payload itself writes or
+    removes, in their own entries. That is the author's word on them, and deriving
+    one would put back what they took out, or a second beside what they wrote.
     """
 
     from ..adapters import get_dialect
@@ -10172,7 +10194,7 @@ def _derive_semantic(
     from . import declarations as declarations_mod
     from . import semantic_hook
 
-    models = declarations_mod.touched_models(edits)
+    models = declarations_mod.touched_models(edits) - (settled or set())
     if not models:
         return semantic_hook.Outcome(edits=edits)
     try:
@@ -10281,7 +10303,8 @@ def _definitions_from_payload(
     Shape: ``{"definitions": [{"kind": ..., "path": ..., "content": ...}, ...]}``.
     ``kind`` is ``semantic_model`` or ``metric``; ``content`` is that one
     definition's YAML body; ``path`` may be omitted for a definition the project
-    already declares, which is then rewritten where it already lives.
+    already declares, which is then rewritten where it already lives. ``model``
+    names the dbt model a definition in dbt's latest YAML spec goes under.
 
     An entry's ``op`` is ``upsert`` (the default, carrying ``content``) or
     ``delete``, which carries ``name`` instead and removes that one definition

@@ -1783,13 +1783,12 @@ def test_removing_a_definition_the_project_does_not_declare_is_refused(
     assert "nothing to remove" in envelope["errors"][0]
 
 
-def test_a_latest_spec_definition_is_read_but_not_edited_in_place(
+def test_an_older_body_does_not_replace_a_nested_metric(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):
-    """dbt's latest spec nests a metric under its model (#1790). The read sees
-    it, so a removal names the file that declares it rather than saying the
-    project has none; the editor writes the top-level spelling only, so it
-    refuses to lift the metric out instead of guessing."""
+    """dbt's latest spec nests a metric under its model (#1790) and has no
+    ``type_params`` there. A replacement in the older spelling is refused, with or
+    without the path, rather than appended as a top-level copy beside it."""
 
     (dbt_project_dir / "models" / "staging" / "semantic.yml").write_text(
         "models:\n"
@@ -1803,21 +1802,6 @@ def test_a_latest_spec_definition_is_read_but_not_edited_in_place(
         "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
         encoding="utf-8",
     )
-    rc, envelope = _plan_definitions(
-        tmp_path,
-        capsys,
-        [{"kind": "metric", "name": "revenue", "op": "delete"}],
-        "latest.json",
-    )
-    assert rc == 1
-    assert "nothing to remove" not in envelope["errors"][0]
-    assert "models/staging/semantic.yml" in envelope["errors"][0]
-    assert "written under a model" in envelope["errors"][0]
-    # Not `semantic plan`: this file would then declare no semantics (#2003).
-    assert "`transform plan --edits-file`, as kind schema_yml" in envelope["errors"][0]
-
-    # A replacement, with or without the path, is refused the same way rather
-    # than appending a top-level copy beside the nested one.
     for extra in ({}, {"path": "models/staging/semantic.yml"}):
         rc, envelope = _plan_definitions(
             tmp_path,
@@ -1834,15 +1818,15 @@ def test_a_latest_spec_definition_is_read_but_not_edited_in_place(
             mode="update",
         )
         assert rc == 1, envelope
-        assert "written under a model" in envelope["errors"][0]
-        assert "`semantic plan --edits-file`" in envelope["errors"][0]
+        assert "is written under model 'stg_orders'" in envelope["errors"][0]
+        assert "which has no type_params" in envelope["errors"][0]
 
 
-def test_a_nested_refusal_names_the_file_that_nests_it(
+def test_a_name_in_both_spellings_is_refused_naming_each_place(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):
-    """With a top-level copy of the name elsewhere, which the project's own
-    duplicate makes the read's winner, the refusal still names the nested file."""
+    """dbt refuses the project, and the read keeps only one of the two, so an
+    edit of the name has to say where both are rather than pick one."""
 
     staging = dbt_project_dir / "models" / "staging"
     (staging / "z_top.yml").write_text(
@@ -1866,10 +1850,10 @@ def test_a_nested_refusal_names_the_file_that_nests_it(
         "both.json",
     )
     assert rc == 1
-    assert (
-        "written under a model in 'models/staging/a_nested.yml'"
-        in (envelope["errors"][0])
-    )
+    (error,) = envelope["errors"]
+    assert "is declared more than once" in error
+    assert "under model 'stg_orders' in 'models/staging/a_nested.yml'" in error
+    assert "in a top-level block" in error
 
 
 def test_a_nested_simple_metric_does_not_read_a_removed_measure(
@@ -2432,7 +2416,7 @@ def test_an_older_definition_is_refused_in_a_latest_spec_file(
     extra: dict,
 ):
     """dbt parses a file in both spellings, so nothing after this would stop the
-    older block. With no path the file is picked for being the only one."""
+    older block. With no path that file is no candidate, and it says why."""
 
     _write_latest(dbt_project_dir, _LATEST_YAML + top_level)
     rc, envelope = _plan_definitions(
@@ -2441,7 +2425,7 @@ def test_an_older_definition_is_refused_in_a_latest_spec_file(
     assert rc == 1, envelope
     (error,) = envelope["errors"]
     assert f"{_LATEST_PATH} is written in dbt's latest YAML spec" in error
-    assert "`semantic plan --edits-file`" in error
+    assert "author it in that spec, with its `model` beside the content" in error
 
     # The other way out it names.
     rc, envelope = _plan_definitions(
@@ -2496,30 +2480,8 @@ def test_an_older_body_for_a_top_level_latest_metric_is_refused(
     assert rc == 1, envelope
     (error,) = envelope["errors"]
     assert "would rewrite it in the older spelling" in error
-    assert "`semantic plan --edits-file`" in error
+    assert "author it in that spec" in error
     assert "another file" not in error
-
-
-def test_a_definition_authored_in_the_latest_spec_is_refused(
-    dbt_project_dir: Path, tmp_path: Path, capsys
-):
-    """MetricFlow's schemas used to refuse it for "additional properties"; now
-    that a whole file may hold such an entry, the definition unit says why."""
-
-    _write_latest(dbt_project_dir)
-    for kind, body in (
-        ("metric", "name: max_order\ntype: simple\nagg: max\nexpr: amount\n"),
-        ("metric", "name: x\ntype: derived\nexpr: aov\ninput_metrics: [aov]\n"),
-        ("semantic_model", "name: customers\nsemantic_model: {enabled: true}\n"),
-    ):
-        rc, envelope = _plan_definitions(
-            tmp_path,
-            capsys,
-            [{"kind": kind, "content": body, "path": "models/staging/new.yml"}],
-            "latest-body.json",
-        )
-        assert rc == 1, envelope
-        assert "authored in dbt's latest YAML spec" in envelope["errors"][0]
 
 
 def test_a_file_in_both_spellings_is_edited_as_before(
