@@ -200,6 +200,19 @@ def test_a_path_mostly_null_needs_ten_values_expected():
     assert (change.severity, change.expected) == ("high", 10)
 
 
+def test_exactly_ten_values_expected_are_enough():
+    # 5 / 77 * 154 is 9.999999999999998 in floating point.
+    before = _typed(null=72, number=5)
+    change = _only(before, _typed(null=72 + 154, number=5))
+    assert (change.code, change.severity) == ("payload_path_retyped", "high")
+    assert round(change.expected or 0) == 10
+    assert _changes(before, _typed(null=72 + 153, number=5), append_only=True) == {}
+    # The same ten rows, for a path none of the added ones hold.
+    before = _typed(77, number=5)
+    after = _typed(77 + 154, number=5)
+    assert _changes(before, after, append_only=True) == {"$.a": "dropped"}
+
+
 def test_a_null_that_stopped_and_a_type_still_arriving_are_no_change():
     before = _typed(null=500, number=500)
     assert _changes(before, _typed(null=500, number=600), append_only=True) == {}
@@ -335,6 +348,53 @@ def test_a_field_back_with_another_type_does_not_expect_the_old_one():
     pinned = sd.accept(pinned, after, ["$.a"], append_only=True)
     later = _typed(1600, number=1000, string=400)
     assert _changes(pinned, later, append_only=True) == {}
+
+
+def test_an_accepted_stop_does_not_hide_the_stop_of_a_later_type():
+    pinned = _typed(1000, number=500)
+    for after in (_typed(1200, number=500), _typed(1300, number=500, string=3)):
+        assert _changes(pinned, after, append_only=True) != {}
+        pinned = sd.accept(pinned, after, ["$.a"], append_only=True)
+    entry = pinned.paths["$.a"]
+    assert (entry.rate, entry.stopped, entry.present) == (0.03, ["number"], 503)
+
+    after = _typed(1700, number=500, string=3, null=12)
+    change = _only(pinned, after)
+    assert (change.code, change.severity) == ("payload_path_retyped", "high")
+    assert change.added is not None and list(change.added.stopped) == ["string"]
+    assert round(change.expected or 0) == 12
+
+
+def _elements(rows: int, **types: int):
+    """``$.a`` is an array holding a value in every row, with the rows holding each
+    type of element."""
+
+    shape = _shape({"$.a": {"array": rows}, "$.a[]": types}, rows=rows)
+    shape.paths["$.a[]"].present = rows
+    return shape
+
+
+def test_live_types_that_share_a_row_keep_their_whole_share():
+    before = _elements(1000, number=1000, string=1000, boolean=1000)
+    before.paths["$.a[]"].rate = 1.0
+    before.paths["$.a[]"].stopped = ["number"]
+    after = _elements(1012, number=1000, string=1000, boolean=1012)
+    change = _only(before, after)
+    assert change.added is not None and change.added.stopped == {"string": 12}
+
+
+@pytest.mark.parametrize("strings", [100, 101])
+def test_rewritten_arrays_do_not_say_what_the_added_rows_hold(strings):
+    # The old arrays may have lost a type that the added ones hold: too few counts grew
+    # to account for the 100 added rows.
+    before = _elements(100, number=100, string=100)
+    assert _changes(before, _elements(200, number=100, string=strings)) == {}
+    # Null did grow with them here, so null is what they hold.
+    change = _only(
+        before, _elements(200, number=100, string=100, null=100), append_only=False
+    )
+    assert render_path(change.path) == "$.a[]"
+    assert (change.code, change.severity) == ("payload_path_retyped", "high")
 
 
 # --- maps ----------------------------------------------------------------------------

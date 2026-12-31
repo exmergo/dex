@@ -3831,7 +3831,7 @@ itself: `added_rows` below says when it has replaced another type.
 | `payload_path_dropped` | 10 or more were expected to hold the path and none does. It is the only finding of that path |
 | `payload_path_retyped` | Some hold the path, and 10 or more were expected to hold one of its types and none does. `high` where they hold only `null` there, `medium` where they hold another type. `data.types_stopped` maps each type that stopped to the rows expected to hold it |
 | `payload_path_presence_fell` | 50 or more were expected to hold the path and at most half do |
-| `payload_path_added` | The path's stop was accepted and any of them holds it again. `low` |
+| `payload_path_added` | The path's stop was accepted, any of them holds it again, and none holds a type there that the baseline did not. `low`. Where they bring a new type, the finding is `payload_path_retyped` |
 
 What the counts of added rows cannot say:
 

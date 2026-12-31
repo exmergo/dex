@@ -265,6 +265,22 @@ def _kinds(entry: PathShape) -> set[str]:
     return {name for name, rows in entry.types.items() if rows and name != "null"}
 
 
+def _enough(expected: float) -> bool:
+    """Whether ``expected`` reaches ``MIN_EXPECTED``. It is a share times a count, and
+    rounding can leave exactly ten a hair below."""
+
+    return expected >= MIN_EXPECTED or math.isclose(expected, MIN_EXPECTED)
+
+
+def _live_share(entry: PathShape, kind: str) -> float:
+    """The share of the rows still arriving that hold ``kind``, of those that hold the
+    path. The rows of a stopped type are all old and say nothing of the new ones."""
+
+    live = sum(n for name, n in entry.types.items() if name not in entry.stopped)
+    # One row can hold several types in an array, so their sum can exceed the rows.
+    return entry.types[kind] / max(min(live, entry.present), 1)
+
+
 def _gain(was: PathShape, now: PathShape, kind: str) -> int:
     """How many more rows hold ``kind`` now."""
 
@@ -473,21 +489,25 @@ def compare(
         if not in_map:
             out.returned = was.rate == 0 and held > 0
             if short(rate, held):
-                out.dropped = held == 0 and out.expected >= MIN_EXPECTED
+                out.dropped = held == 0 and _enough(out.expected)
                 out.fell = (
                     out.expected >= MIN_EXPECTED_FALL and held <= FALL * out.expected
                 )
-        if held > 0:
+        # Each added row that holds the path holds a type there. Where the types grew by
+        # fewer rows than the path did, old rows were rewritten, and the counts do not
+        # say which types the added ones hold.
+        grew = sum(max(_gain(was, now, kind), 0) for kind in now.types)
+        if 0 < held <= grew:
             for kind in sorted(_kinds(was) - set(was.stopped)):
                 share = (
                     was.types[kind] / max(rows_before, 1)
                     if was.rate is None
-                    else rate * was.types[kind] / max(was.present, 1)
+                    else rate * _live_share(was, kind)
                 )
                 share = min(share, 1.0)
                 if (
                     _gain(was, now, kind) == 0
-                    and share * rows >= MIN_EXPECTED
+                    and _enough(share * rows)
                     and short(share, 0)
                 ):
                     out.stopped[kind] = share * rows
