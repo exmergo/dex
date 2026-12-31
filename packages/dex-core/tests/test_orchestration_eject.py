@@ -250,7 +250,7 @@ def test_the_project_keys_pass_to_dbt_project_as_the_component_passes_them(
     assert f"    install_deps={install_deps!r},\n" in module
     assert not any("install_deps" in note for note in result.notes)
     # The header tells the reader to install packages only where nothing else does.
-    assert ("does not install dbt packages" in module) is not install_deps
+    assert ("installs no dbt packages" in module) is not install_deps
 
 
 @pytest.mark.parametrize(
@@ -267,7 +267,9 @@ def test_an_unset_install_deps_is_written_as_false_and_noted(tmp_path, project):
     module = _module(result)
     assert module.count("    install_deps=False,\n") == 1
     header = module.split('"""')[1]
-    assert "`dex transform deps` (or `dbt deps`) before `prepare-and-package`" in header
+    assert "project at DBT_PROJECT_DIR" in header
+    assert "`dbt deps` in that project" in header
+    assert "before `prepare-and-package` or `dbt parse`" in header
     (note,) = [note for note in result.notes if "install_deps" in note]
     assert "was unset and is written as False" in note
 

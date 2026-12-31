@@ -787,8 +787,9 @@ def render_module(
     )
     packages = (
         """
-This module does not install dbt packages. If the dbt project declares any, run
-`dex transform deps` (or `dbt deps`) before `prepare-and-package`, and before
+This module installs no dbt packages. If the project at DBT_PROJECT_DIR declares
+any, run `dex transform deps` (or `dbt deps` in that project, if Dex is
+configured for another) before `prepare-and-package` or `dbt parse`, and before
 `dg dev` on a fresh checkout or after changing packages.
 """
         if ("install_deps", "False") in rendering.project_kwargs

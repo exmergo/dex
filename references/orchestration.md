@@ -2403,9 +2403,9 @@ deployment builds it with
 `dagster-dbt project prepare-and-package --file <module>`, or with
 `dbt parse --target <target>` in the dbt project. `dg dev` prepares it on its
 own. With `install_deps=False`, none of these installs the packages the dbt
-project declares: run `dex transform deps` (or `dbt deps`) before
-`prepare-and-package`, and before `dg dev` on a fresh checkout or after changing
-packages.
+project declares: run `dex transform deps` (or `dbt deps` in the component's dbt
+project, if Dex is configured for another) before `prepare-and-package` or
+`dbt parse`, and before `dg dev` on a fresh checkout or after changing packages.
 
 ### Verify schema compatibility
 
