@@ -3608,6 +3608,9 @@ def coverage(
         )
     if semantic is not None:
         native_notes.extend(semantic.notes)
+    metric_limits, metric_notes = _metric_limit_facts(
+        engine, manifest, selector, vendor
+    )
     declared = coverage_declarations.declarations(
         manifest,
         selected=selected_models,
@@ -3616,8 +3619,10 @@ def coverage(
         semantic=semantic,
         native_models=native_models,
         selector=selector,
+        metric_limits=metric_limits,
     )
     notes.extend(native_notes)
+    notes.extend(metric_notes)
     elided = dict(inventory.elided)
     elided["declared_facts"] = declared["elided"]
     # Which models the schedule reaches (#1755): the repository alone.
@@ -3655,6 +3660,57 @@ def coverage(
         notes=[*inventory.notes, *notes, *declared["notes"]],
         warnings=[*warnings, *inventory.warnings],
     )
+
+
+def _metric_limit_facts(
+    engine: DexEngine,
+    manifest: dict[str, Any],
+    selector: list[str] | None,
+    vendor: str,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """The metric limits in scope, for the declarations section (#2212).
+
+    Read through ``maintain verify``'s own reader, scoped the way it scopes:
+    a metric's name, or a model it reads. Files only and free, as that
+    reader's ``declared`` is; never raises, since a layer that cannot be
+    read costs the section its metric records, said in a note, and nothing
+    else.
+    """
+
+    from .metric_limits import LimitCheck
+
+    if engine.repo_root is None:
+        return [], []
+    try:
+        check = LimitCheck(
+            engine,
+            scope={name.lower() for name in selector} if selector else None,
+        )
+        from ..node_ids import manifest_node_label
+
+        check.model_relations = {
+            manifest_node_label(uid, node): str(node.get("relation_name"))
+            for uid, node in (manifest.get("nodes") or {}).items()
+            if isinstance(node, dict)
+            and node.get("resource_type") == "model"
+            and node.get("relation_name")
+        }
+        facts = check.coverage_facts(vendor)
+        suppressed = check.result.suppressed or ""
+        notes = (
+            [
+                "the semantic layer's metric limits could not be read, so none "
+                "is listed in the declarations section"
+            ]
+            if "could not be read" in suppressed
+            else []
+        )
+        return facts, notes
+    except Exception:
+        return [], [
+            "the semantic layer's metric limits could not be read, so none "
+            "is listed in the declarations section"
+        ]
 
 
 def _singular_reads(

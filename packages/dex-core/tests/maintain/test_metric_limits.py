@@ -399,6 +399,32 @@ def test_a_dbt_limit_that_is_not_compiled_yet_is_unchecked(monkeypatch, tmp_path
     assert by_name.warnings == []
 
 
+def test_coverage_facts_name_each_limit_without_its_bound(monkeypatch):
+    check = _check(
+        monkeypatch,
+        Layer(),
+        _metric("kept", semantic_models=["filings"]),
+        _metric("broken", {"max": "SENTINEL", "period": "all"}),
+        scope={"fct_filings", "broken"},
+    )
+    facts = check.coverage_facts("slayer")
+    assert facts == [
+        {
+            "metric": "kept",
+            "source": "slayer",
+            "declared_by": "native_metadata",
+            "reason_code": None,
+        },
+        {
+            "metric": "broken",
+            "source": "slayer",
+            "declared_by": "native_metadata",
+            "reason_code": "invalid_limit",
+        },
+    ]
+    assert "0.05" not in json.dumps(facts)
+
+
 # --- the period, in each layer's dialect ----------------------------------------
 
 MONTH = {

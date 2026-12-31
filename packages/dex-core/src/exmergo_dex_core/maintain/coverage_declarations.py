@@ -83,6 +83,26 @@ How each fact kind is judged (dbt test; maintain verify codes):
   the declared grain and ``by``; nothing in verify.
 - not_future (#2053): ``future_values``, and dbt's ``dex_not_future`` where the
   column carries one at the declared time zone and tolerance.
+
+Facts declared off a model are listed in the same section (#2212), each record
+naming its ``resource`` (``model``, ``source`` or ``metric``):
+
+- a source table's ``raw_log``: ``raw_log_column_missing`` and
+  ``raw_log_key_null`` in verify; a limit on its load's age is a second fact,
+  ``load_freshness``: ``raw_log_load_stale``.
+- a watched ``payload`` column, on a source table or a model (a raw log's own
+  payload column included): ``maintain shape``'s ``payload_path_*`` codes, so
+  its checker is ``dex_shape`` rather than ``dex_verify``.
+- a metric's ``limit`` (``metric_limit``), in its own metadata or a companion
+  file: ``metric_out_of_bounds`` in verify. The caller reads those from the
+  semantic layer's files and passes them in; no bound reaches a record.
+
+A declaration that cannot be read (a ``raw_log``, ``payload`` or metric
+``limit``) is listed with its ``reason_code`` and checked by ``none``: verify
+or shape reports it ``unchecked``, which is not a check of the fact. A scope
+narrows sources the way it narrows models: a source is in scope where the
+selector names it or a selected model reads it, and with no selector every
+project source is. Metric limits arrive already scoped by the caller.
 """
 
 from __future__ import annotations
@@ -104,7 +124,9 @@ if TYPE_CHECKING:
 #: Fact records listed before the cut; the summary counts every one.
 FACT_CAP = 50
 
-CHECKERS = ("dbt_test", "dex_verify", "both", "none", "prose")
+CHECKERS = ("dbt_test", "dex_verify", "dex_shape", "both", "none", "prose")
+
+RESOURCES = ("model", "source", "metric")
 
 KINDS = (
     "grain",
@@ -123,7 +145,18 @@ KINDS = (
     "freshness",
     "continuity",
     "not_future",
+    "raw_log",
+    "load_freshness",
+    "payload",
+    "metric_limit",
 )
+
+_PAYLOAD_CODES = [
+    "payload_path_added",
+    "payload_path_dropped",
+    "payload_path_retyped",
+    "payload_path_presence_fell",
+]
 
 _CHECKED_UNITS = frozenset({"fraction", "percent"})
 _TEMPORAL_CODES = [
@@ -455,16 +488,21 @@ def declarations(
     semantic: SemanticLayer | None = None,
     native_models: dict[str, ModelDeclaration] | None = None,
     selector: list[str] | None = None,
+    metric_limits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Per declared fact on the ``selected`` models, what checks it.
+    """Per declared fact in scope, what checks it.
 
     ``selected`` holds manifest unique ids of in-scope enabled project models.
     ``values_free`` changes nothing today: the section carries no value in
     either mode. It is taken so the caller states the mode it runs under.
     ``semantic`` is a native semantic vendor's fingerprint and ``native_models``
     its declared models, ``None`` for a project whose semantic layer is dbt's.
-    ``selector`` is the model names a scope gave, which narrows the native
-    records by model name the way ``selected`` narrows the manifest's.
+    ``selector`` is the names a scope gave, which narrows the native records
+    by model name and the source records to the sources it names or a
+    selected model reads. ``metric_limits`` is one entry per metric in scope
+    that declares a limit (``metric``, ``source``, ``declared_by`` and a
+    ``reason_code`` where the limit cannot be read), read by the caller from
+    the semantic layer's files, already scoped, with no bound in it.
     """
 
     del values_free  # the section is values-free in every mode
@@ -477,13 +515,18 @@ def declarations(
     tests = _Tests(manifest, labels)
 
     records: list[dict[str, Any]] = []
-    declared_models = 0
     in_scope = [uid for uid in selected if uid in labels]
+    off_model, payload_models = _source_and_payload_facts(
+        manifest, nodes, labels, in_scope, selector
+    )
+    declared_models = 0
     for uid in sorted(in_scope, key=lambda u: labels[u]):
         model_facts = _model_facts(uid, nodes[uid], labels[uid], tests, nodes)
-        if model_facts:
+        if model_facts or uid in payload_models:
             declared_models += 1
-            records.extend(model_facts)
+        records.extend(model_facts)
+    records.extend(off_model)
+    records.extend(_metric_limit_facts(metric_limits or []))
     # A test whose claim names a fact no declaration states any more (#1498):
     # a stale render, or a test of a renamed model or column, which keeps its
     # claim. Listed apart; it still counts where kind and column match.
@@ -549,14 +592,28 @@ def declarations(
             for fact in group:
                 fact["also_declared_by"] = [s for s in sources if s != fact["source"]]
     by_source: dict[str, int] = {}
+    by_resource = dict.fromkeys(RESOURCES, 0)
     for fact in facts:
         by_source[fact["source"]] = by_source.get(fact["source"], 0) + 1
+        by_resource[fact["resource"]] += 1
         for internal in _INTERNAL:
             fact.pop(internal, None)
-    checked = by_checker["dbt_test"] + by_checker["dex_verify"] + by_checker["both"]
+    checked = (
+        by_checker["dbt_test"]
+        + by_checker["dex_verify"]
+        + by_checker["dex_shape"]
+        + by_checker["both"]
+    )
     checkable = len(groups) - by_checker["prose"]
 
-    order = {"none": 0, "dex_verify": 1, "dbt_test": 2, "both": 3, "prose": 4}
+    order = {
+        "none": 0,
+        "dex_verify": 1,
+        "dex_shape": 2,
+        "dbt_test": 3,
+        "both": 4,
+        "prose": 5,
+    }
     facts.sort(
         key=lambda f: (
             order[f["checked_by"]],
@@ -600,6 +657,20 @@ def declarations(
             "layer's keys and joins; this section reads no warehouse and says "
             "nothing about the last result"
         )
+    if by_checker["dex_shape"]:
+        notes.append(
+            "`dex_shape` means `maintain shape` compares the watched payload "
+            "column's shape with the snapshot's; this section reads no "
+            "warehouse and says nothing about the last result"
+        )
+    unreadable = [f for f in facts if f.get("reason_code")]
+    if unreadable:
+        notes.append(
+            f"{len(unreadable)} declared fact(s) cannot be read, each listed "
+            "with its `reason_code` and checked by `none`: the command that "
+            "would judge one reports it `unchecked` until the declaration is "
+            "fixed"
+        )
     if native:
         vendors = ", ".join(sorted({f["source"] for f in native}))
         notes.append(
@@ -632,13 +703,19 @@ def declarations(
                 "checked": _ratio(
                     checked,
                     checkable,
-                    "checkable declared facts on selected enabled project models "
-                    + ("and the native semantic layer " if native else "")
-                    + "(prose facts excluded)",
+                    "checkable declared facts on selected enabled project models"
+                    + (
+                        ", the sources and metrics in scope"
+                        if by_resource["source"] or by_resource["metric"]
+                        else ""
+                    )
+                    + (" and the native semantic layer" if native else "")
+                    + " (prose facts excluded)",
                 ),
                 "by_kind": {k: by_kind[k] for k in KINDS if k in by_kind},
                 "by_checker": by_checker,
                 "by_source": by_source,
+                "by_resource": by_resource,
             },
             "stale_claims": stale_count,
         },
@@ -745,6 +822,10 @@ def _record(
     pairs: list[tuple[str, str | None]] | None = None,
     cardinality: str | None = None,
     what: Any = None,
+    resource: str = "model",
+    checker: str | None = None,
+    reason_code: str | None = None,
+    declared_by: str | None = None,
 ) -> dict[str, Any]:
     """One fact record; ``verify`` ``None`` marks a ``prose`` fact.
 
@@ -758,16 +839,20 @@ def _record(
     value ever leaves through them.
     """
 
-    record: dict[str, Any] = {"model": model, "fact": kind}
+    record: dict[str, Any] = {"model": model, "resource": resource, "fact": kind}
     if column is not None:
         record["column"] = column
     record["source"] = source
+    if declared_by is not None:
+        record["declared_by"] = declared_by
     if verify is None:
         record.update(checked_by="prose", tests=[], verify=[])
     else:
-        record["checked_by"] = _checked_by(tests, verify)
+        record["checked_by"] = checker or _checked_by(tests, verify)
         record["tests"] = tests
         record["verify"] = verify
+    if reason_code is not None:
+        record["reason_code"] = reason_code
     record["_rel"] = _parts(relation)
     record["_target"] = target
     if pairs is not None:
@@ -837,20 +922,210 @@ def _one_per_source(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 *first[field],
                 *[x for x in record[field] if x not in first[field]],
             ]
-        if first["checked_by"] == "prose" and record["checked_by"] != "prose":
-            first["checked_by"] = record["checked_by"]
-        elif first["checked_by"] != "prose":
-            first["checked_by"] = _checked_by(first["tests"], first["verify"])
+        first["checked_by"] = _merge_checker(first, record)
+        # A readable statement of the fact beside an unreadable one is the
+        # fact checked; the reason it could not be read no longer stands.
+        if first["checked_by"] != "none":
+            first.pop("reason_code", None)
     return list(kept.values())
+
+
+def _merge_checker(first: dict[str, Any], record: dict[str, Any]) -> str:
+    checkers = {first["checked_by"], record["checked_by"]} - {"none", "prose"}
+    if not checkers:
+        return (
+            "prose"
+            if "prose" in (first["checked_by"], record["checked_by"])
+            else "none"
+        )
+    if checkers == {"dex_shape"}:
+        return "dex_shape"
+    if "dex_shape" in checkers or checkers == {"both"}:
+        return "both"
+    return _checked_by(first["tests"], first["verify"])
 
 
 def _group_checker(group: list[dict[str, Any]]) -> str:
     if all(fact["checked_by"] == "prose" for fact in group):
         return "prose"
+    checkers = {fact["checked_by"] for fact in group} - {"none", "prose"}
+    if checkers == {"dex_shape"}:
+        return "dex_shape"
+    if "dex_shape" in checkers:
+        return "both"
     return _checked_by(
         [t for fact in group for t in fact["tests"]],
         [v for fact in group for v in fact["verify"]],
     )
+
+
+def _source_and_payload_facts(
+    manifest: dict[str, Any],
+    nodes: dict[str, dict],
+    labels: dict[str, str],
+    in_scope: list[str],
+    selector: list[str] | None,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """A source table's ``raw_log`` and load-age limit, and every watched
+    ``payload`` column on a source in scope or a selected model (#2212).
+
+    Also the selected models that declare a payload, so the caller counts
+    them as declared models. Read from the manifest alone: a raw log's
+    ``match`` and a payload's limits never reach a record.
+    """
+
+    from ..payload_columns import node_payloads, with_raw_logs
+    from ..raw_log import declare
+
+    project = (manifest.get("metadata") or {}).get("project_name")
+    wanted = {name.lower() for name in selector} if selector else None
+    reads = {
+        parent
+        for uid in in_scope
+        for parent in (nodes[uid].get("depends_on") or {}).get("nodes") or []
+    }
+    facts: list[dict[str, Any]] = []
+    raw_logs = []
+    payloads = []
+    for uid, node in sorted((manifest.get("sources") or {}).items()):
+        if not isinstance(node, dict):
+            continue
+        if project and node.get("package_name") not in (None, project):
+            continue
+        if (node.get("config") or {}).get("enabled") is False:
+            continue
+        source_name, table = node.get("source_name"), node.get("name")
+        if not (isinstance(source_name, str) and isinstance(table, str)):
+            continue
+        label = f"{source_name}.{table}"
+        names = {
+            label.lower(),
+            table.lower(),
+            str(node.get("identifier") or "").lower(),
+        }
+        if wanted is not None and not (names & wanted) and uid not in reads:
+            continue
+        relation = node.get("relation_name")
+        log = declare(node, source_name, table, source="manifest")
+        if log is not None:
+            log.relation = relation if isinstance(relation, str) else None
+            raw_logs.append(log)
+            if log.raw_log is None:
+                facts.append(
+                    _record(
+                        "dbt",
+                        label,
+                        "raw_log",
+                        None,
+                        relation,
+                        [],
+                        [],
+                        resource="source",
+                        reason_code=log.reason_code,
+                        what=object(),
+                    )
+                )
+            else:
+                facts.append(
+                    _record(
+                        "dbt",
+                        label,
+                        "raw_log",
+                        None,
+                        relation,
+                        [],
+                        ["raw_log_column_missing", "raw_log_key_null"],
+                        resource="source",
+                    )
+                )
+                if log.raw_log.freshness is not None:
+                    facts.append(
+                        _record(
+                            "dbt",
+                            label,
+                            "load_freshness",
+                            None,
+                            relation,
+                            [],
+                            ["raw_log_load_stale"],
+                            resource="source",
+                        )
+                    )
+        payloads.extend(node_payloads(node, label, relation, "source"))
+    payload_models: set[str] = set()
+    for uid in in_scope:
+        found = list(
+            node_payloads(
+                nodes[uid], labels[uid], nodes[uid].get("relation_name"), "model"
+            )
+        )
+        if found:
+            payload_models.add(uid)
+            payloads.extend(found)
+    for entry in with_raw_logs(payloads, raw_logs):
+        if entry.problem is not None:
+            facts.append(
+                _record(
+                    "dbt",
+                    entry.declared_on,
+                    "payload",
+                    entry.column,
+                    entry.relation,
+                    [],
+                    [],
+                    resource=entry.kind,
+                    reason_code="invalid_declaration",
+                    declared_by=entry.declared_by,
+                    what=object(),
+                )
+            )
+        else:
+            facts.append(
+                _record(
+                    "dbt",
+                    entry.declared_on,
+                    "payload",
+                    entry.column,
+                    entry.relation,
+                    [],
+                    list(_PAYLOAD_CODES),
+                    resource=entry.kind,
+                    checker="dex_shape",
+                    declared_by=entry.declared_by,
+                )
+            )
+    return facts, payload_models
+
+
+def _metric_limit_facts(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One record per metric that declares a limit (#2212), from the caller's
+    entries: a limit that cannot be read is listed with its reason code and
+    checked by nothing, as an unreadable ``raw_log`` is."""
+
+    facts: list[dict[str, Any]] = []
+    for entry in entries:
+        name = entry.get("metric")
+        if not isinstance(name, str) or not name:
+            continue
+        reason = entry.get("reason_code")
+        facts.append(
+            _record(
+                str(entry.get("source") or "dbt"),
+                name,
+                "metric_limit",
+                None,
+                None,
+                [],
+                [] if reason else ["metric_out_of_bounds"],
+                resource="metric",
+                reason_code=str(reason) if reason else None,
+                declared_by=(
+                    str(entry["declared_by"]) if entry.get("declared_by") else None
+                ),
+                what=object() if reason else None,
+            )
+        )
+    return facts
 
 
 def _native_facts(

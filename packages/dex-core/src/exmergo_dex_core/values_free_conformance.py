@@ -551,8 +551,13 @@ _FACT_KINDS = (
     "freshness",
     "continuity",
     "not_future",
+    "raw_log",
+    "load_freshness",
+    "payload",
+    "metric_limit",
 )
-_CHECKERS = ("dbt_test", "dex_verify", "both", "none", "prose")
+_CHECKERS = ("dbt_test", "dex_verify", "dex_shape", "both", "none", "prose")
+_RESOURCES = ("model", "source", "metric")
 
 
 def _coverage_fields() -> frozenset[str]:
@@ -696,6 +701,10 @@ def _coverage_fields() -> frozenset[str]:
     }
     paths |= {f"declarations.summary.facts.by_checker.{c}" for c in _CHECKERS}
     # A record's source is `dbt` or a semantic vendor's name (#1346), never a value.
+    paths.add("declarations.summary.facts.by_resource")
+    paths |= {
+        f"declarations.summary.facts.by_resource.{resource}" for resource in _RESOURCES
+    }
     paths.add("declarations.summary.facts.by_source")
     paths |= {
         f"declarations.summary.facts.by_source.{source}"
@@ -711,9 +720,12 @@ def _coverage_fields() -> frozenset[str]:
         "declarations.facts",
         "[]",
         "[].model",
+        "[].resource",
         "[].fact",
         "[].column",
         "[].source",
+        "[].declared_by",
+        "[].reason_code",
         "[].checked_by",
         "[].tests",
         "[].tests[]",
@@ -2947,7 +2959,44 @@ class ValuesFreeContract:
                     "depends_on": {"nodes": [model]},
                 },
             },
-            "sources": {},
+            "sources": {
+                "source.shop.shop_raw.orders": {
+                    "unique_id": "source.shop.shop_raw.orders",
+                    "resource_type": "source",
+                    "source_name": "shop_raw",
+                    "name": "orders",
+                    "package_name": "shop",
+                    "relation_name": '"db"."raw"."orders"',
+                    "config": {
+                        "meta": {
+                            "dex": {
+                                "raw_log": {
+                                    "key": "_dex_key",
+                                    "payload": "_dex_payload",
+                                    "order": ["_dex_observed_at"],
+                                    "observed_at": "_dex_observed_at",
+                                    "load": "_dex_run_id",
+                                    "loads": {
+                                        "relation": "source('shop_raw_ledger', 'runs')",
+                                        "id": "run_id",
+                                        "match": {"stream": value},
+                                        "started_at": "started_at",
+                                        "complete": {"event": value},
+                                    },
+                                    "deletes": "none",
+                                    "freshness": {"max_lag": "26h"},
+                                }
+                            }
+                        }
+                    },
+                    "columns": {
+                        "body": {
+                            "name": "body",
+                            "meta": {"dex": {"payload": True}},
+                        }
+                    },
+                }
+            },
             "unit_tests": {
                 "unit_test.shop.orders.ut": {
                     "name": "ut_orders",
@@ -2979,6 +3028,10 @@ class ValuesFreeContract:
         manifest["nodes"][model]["columns"]["day"] = {
             "name": "day",
             "meta": {"dex": {"date_format": "YYYY-MM-DD"}},
+        }
+        manifest["nodes"][model]["columns"]["body"] = {
+            "name": "body",
+            "meta": {"dex": {"payload": {"depth": 4}}},
         }
         from . import dbt_tests
         from .maintain.coverage_declarations import declarations
@@ -3020,8 +3073,38 @@ class ValuesFreeContract:
             records={model: record},
             referenced=reads,
         )
-        declared = declarations(manifest, selected={model}, values_free=True)
-        assert {"range", "date_format"} <= set(declared["summary"]["facts"]["by_kind"])
+        declared = declarations(
+            manifest,
+            selected={model},
+            values_free=True,
+            metric_limits=[
+                {
+                    "metric": "revenue",
+                    "source": "dbt",
+                    "declared_by": "native_metadata",
+                    "reason_code": None,
+                },
+                {
+                    "metric": "margin",
+                    "source": "dbt",
+                    "declared_by": "companion_file",
+                    "reason_code": "invalid_limit",
+                },
+            ],
+        )
+        assert {
+            "range",
+            "date_format",
+            "raw_log",
+            "load_freshness",
+            "payload",
+            "metric_limit",
+        } <= set(declared["summary"]["facts"]["by_kind"])
+        assert declared["summary"]["facts"]["by_resource"] == {
+            "model": declared["summary"]["facts"]["by_resource"]["model"],
+            "source": 4,
+            "metric": 2,
+        }
         result = CoverageResult(
             summary=found.summary,
             scope=found.scope,

@@ -1013,6 +1013,7 @@ def test_two_joins_on_one_column_stay_two_facts() -> None:
         "count": 2,
         "dbt_test": 0,
         "dex_verify": 1,
+        "dex_shape": 0,
         "both": 0,
         "none": 1,
         "prose": 0,
@@ -1597,3 +1598,204 @@ def test_wrapper_reaching_history_test_still_reports_stale_claims() -> None:
     assert out["stale_claims"] == [
         {"model": "orders", "test": "unique", "column": "order_id", "claim": stale}
     ]
+
+
+# --- Facts declared off a model (#2212) --------------------------------------
+
+
+def _source(table: str, *, dex=None, columns=None, source_name="shop_raw") -> dict:
+    cols: dict[str, Any] = {}
+    for column, col_dex in (columns or {}).items():
+        entry: dict[str, Any] = {"name": column}
+        if col_dex is not None:
+            entry["config"] = {"meta": {"dex": col_dex}}
+        cols[column] = entry
+    node: dict[str, Any] = {
+        "resource_type": "source",
+        "source_name": source_name,
+        "name": table,
+        "package_name": PROJECT,
+        "relation_name": f'"db"."raw"."{table}"',
+        "columns": cols,
+    }
+    if dex is not None:
+        node["config"] = {"meta": {"dex": dex}}
+    return node
+
+
+def _with_sources(manifest: dict, sources: list[dict]) -> dict:
+    manifest["sources"] = {
+        f"source.{PROJECT}.{s['source_name']}.{s['name']}": s for s in sources
+    }
+    return manifest
+
+
+_RAW_LOG = {
+    "key": "_dex_key",
+    "payload": "_dex_payload",
+    "order": ["_dex_observed_at"],
+    "observed_at": "_dex_observed_at",
+    "load": "_dex_run_id",
+    "loads": {
+        "relation": "source('shop_raw_ledger', 'runs')",
+        "id": "run_id",
+        "match": {"stream": "SENTINEL_VALUE_1"},
+        "started_at": "started_at",
+        "complete": {"event": "SENTINEL_VALUE_2"},
+    },
+    "deletes": "none",
+    "freshness": {"max_lag": "26h"},
+}
+
+
+def test_a_raw_log_and_its_load_limit_are_source_facts() -> None:
+    manifest = _with_sources(
+        _manifest([_model("plain")]),
+        [_source("orders", dex={"raw_log": _RAW_LOG})],
+    )
+    out = _run(manifest)
+    raw = _fact(out, "raw_log", model="shop_raw.orders")
+    assert raw["resource"] == "source"
+    assert raw["checked_by"] == "dex_verify"
+    assert raw["verify"] == ["raw_log_column_missing", "raw_log_key_null"]
+    load = _fact(out, "load_freshness", model="shop_raw.orders")
+    assert load["resource"] == "source"
+    assert load["verify"] == ["raw_log_load_stale"]
+    # The raw log's payload column is watched, with no second statement.
+    payload = _fact(out, "payload", "_dex_payload", model="shop_raw.orders")
+    assert payload["checked_by"] == "dex_shape"
+    assert payload["declared_by"] == "raw_log"
+    facts = out["summary"]["facts"]
+    assert facts["by_resource"] == {"model": 0, "source": 3, "metric": 0}
+    assert facts["by_checker"]["dex_verify"] == 2
+    assert facts["by_checker"]["dex_shape"] == 1
+    assert facts["checked"]["numerator"] == 3
+    # A source declaration is not a declared model.
+    assert out["summary"]["models_declared"]["numerator"] == 0
+    assert "SENTINEL_VALUE" not in json.dumps(out)
+
+
+def test_a_watched_payload_column_on_a_source_and_a_model() -> None:
+    manifest = _with_sources(
+        _manifest([_model("orders", columns={"body": {"payload": True}})]),
+        [_source("events", columns={"body": {"payload": {"depth": 4}}})],
+    )
+    out = _run(manifest)
+    for model, resource in (("orders", "model"), ("shop_raw.events", "source")):
+        fact = _fact(out, "payload", "body", model=model)
+        assert fact["resource"] == resource
+        assert fact["checked_by"] == "dex_shape"
+        assert fact["verify"] == [
+            "payload_path_added",
+            "payload_path_dropped",
+            "payload_path_retyped",
+            "payload_path_presence_fell",
+        ]
+    # A model declaring only a payload is a declared model.
+    assert out["summary"]["models_declared"]["numerator"] == 1
+    assert any("dex_shape" in note for note in out["notes"])
+
+
+def test_a_metric_limit_in_metadata_or_a_companion_file() -> None:
+    out = _run(
+        _manifest([_model("orders")]),
+        metric_limits=[
+            {
+                "metric": "revenue",
+                "source": "dbt",
+                "declared_by": "native_metadata",
+                "reason_code": None,
+            },
+            {
+                "metric": "margin",
+                "source": "databricks",
+                "declared_by": "companion_file",
+                "reason_code": None,
+            },
+            {
+                "metric": "broken",
+                "source": "dbt",
+                "declared_by": "native_metadata",
+                "reason_code": "invalid_limit",
+            },
+        ],
+    )
+    revenue = _fact(out, "metric_limit", model="revenue")
+    assert revenue["resource"] == "metric"
+    assert revenue["checked_by"] == "dex_verify"
+    assert revenue["verify"] == ["metric_out_of_bounds"]
+    assert revenue["declared_by"] == "native_metadata"
+    assert _fact(out, "metric_limit", model="margin")["declared_by"] == (
+        "companion_file"
+    )
+    broken = _fact(out, "metric_limit", model="broken")
+    assert broken["checked_by"] == "none"
+    assert broken["reason_code"] == "invalid_limit"
+    facts = out["summary"]["facts"]
+    assert facts["by_resource"]["metric"] == 3
+    assert facts["by_kind"]["metric_limit"]["count"] == 3
+    # The unreadable limit is listed, and not counted as checked.
+    assert facts["checked"]["numerator"] == 2
+    assert facts["checked"]["denominator"] == 3
+
+
+def test_an_unreadable_raw_log_is_listed_with_its_reason_code() -> None:
+    manifest = _with_sources(
+        _manifest([_model("plain")]),
+        [
+            _source(
+                "orders",
+                dex={
+                    "raw_log": {
+                        "key": "id",
+                        "order": ["at"],
+                        "deletes": "none",
+                        "bogus": "SENTINEL_VALUE_1",
+                    }
+                },
+            )
+        ],
+    )
+    out = _run(manifest)
+    raw = _fact(out, "raw_log", model="shop_raw.orders")
+    assert raw["checked_by"] == "none"
+    assert raw["verify"] == []
+    assert raw["reason_code"] == "unknown_key"
+    assert out["summary"]["facts"]["checked"]["numerator"] == 0
+    assert any("cannot be read" in note for note in out["notes"])
+    assert "SENTINEL_VALUE" not in json.dumps(out)
+
+
+def test_an_unreadable_payload_is_listed_with_its_reason_code() -> None:
+    manifest = _manifest(
+        [_model("orders", columns={"body": {"payload": {"bogus": 1}}})]
+    )
+    fact = _fact(_run(manifest), "payload", "body", model="orders")
+    assert fact["checked_by"] == "none"
+    assert fact["reason_code"] == "invalid_declaration"
+
+
+def test_a_scope_leaves_out_sources_outside_it() -> None:
+    reader = _model("reader")
+    reader["depends_on"] = {"nodes": [f"source.{PROJECT}.shop_raw.orders"]}
+    manifest = _with_sources(
+        _manifest([reader, _model("other")]),
+        [
+            _source("orders", dex={"raw_log": _RAW_LOG}),
+            _source("events", dex={"raw_log": _RAW_LOG}),
+        ],
+    )
+    scoped = declarations(manifest, selected={_uid("reader")}, selector=["reader"])
+    assert {f["model"] for f in scoped["facts"]} == {"shop_raw.orders"}
+    elsewhere = declarations(manifest, selected={_uid("other")}, selector=["other"])
+    assert elsewhere["facts"] == []
+    named = declarations(manifest, selected=set(), selector=["shop_raw.events"])
+    assert {f["model"] for f in named["facts"]} == {"shop_raw.events"}
+
+
+def test_a_project_with_none_of_these_keeps_its_records_with_the_new_field() -> None:
+    out = _run(_manifest([_model("a", dex={"grain": ["x"]})]))
+    assert _fact(out, "grain", "x", "a")["resource"] == "model"
+    facts = out["summary"]["facts"]
+    assert facts["by_resource"] == {"model": 1, "source": 0, "metric": 0}
+    assert facts["by_checker"]["dex_shape"] == 0

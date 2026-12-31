@@ -190,6 +190,29 @@ class LimitCheck:
                 )
         return bool(self._checks)
 
+    def coverage_facts(self, source: str) -> list[dict[str, Any]]:
+        """Each declared limit in scope as a ``maintain coverage`` entry
+        (#2212): the metric, where its limit was written, and a reason code
+        where it cannot be judged as declared (unreadable, or changed since
+        the layer was compiled). No bound reaches an entry. Files only, as
+        :meth:`declared` is."""
+
+        if self._checks is None:
+            self.declared()
+        return [
+            {
+                "metric": check.metric.name,
+                "source": source,
+                "declared_by": (check.record.get("source") or {}).get("kind"),
+                "reason_code": (
+                    check.record.get("reason_code") or LimitReason.INVALID_LIMIT.value
+                    if check.limit is None
+                    else None
+                ),
+            }
+            for check in self._checks or []
+        ]
+
     def _catalog(self) -> Any:
         """The repository's catalog: the definitions a limit is written beside,
         whatever deployment answers queries."""
