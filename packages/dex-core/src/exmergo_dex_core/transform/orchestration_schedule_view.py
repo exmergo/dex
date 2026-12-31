@@ -183,10 +183,22 @@ def complete(
     divergences.extend(late)
     warnings.extend(said)
     if schedule is not None:
+        scheduled = {
+            version_of(entry.name) or entry.name
+            for entry in schedule.models()
+            if entry.trigger == "on_cron"
+        }
         omitted = sorted(
             entry.name
             for entry in schedule.models()
-            if entry.trigger == "on_cron" and entry.name in package_models
+            if entry.name in package_models
+            and (
+                entry.trigger == "on_cron"
+                or (
+                    entry.trigger == "downstream"
+                    and od._descendants(entry.name, children) & scheduled
+                )
+            )
         )
         if omitted:
             warnings.append(

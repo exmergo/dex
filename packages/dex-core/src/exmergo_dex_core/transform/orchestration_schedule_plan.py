@@ -496,6 +496,9 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
         for key, (_id, kind, _scope) in side.nodes.items()
         if kind in ("seed", "snapshot")
     }
+    # Read before the contraction: a package's model can read a project's
+    # snapshot, which the contraction takes out with the edges into it.
+    reads = [(p, c) for p, c, kind in side.edges if kind in ("ref", "source")]
     graph_check.contract_ephemeral(side, through, keep=set())
 
     disabled = _configured(index, nodes, files, manifest, "disabled", superseded)
@@ -529,9 +532,16 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
         if child in models and (parent in models or parent in sources):
             children.setdefault(parent, set()).add(child)
     run_children: dict[str, set[str]] = {}
-    for edge in index.graph().edges:
-        if edge.child.lower() not in disabled:
-            run_children.setdefault(edge.parent, set()).add(edge.child)
+    # The index's own graph names a snapshot by its file, not its block, so it
+    # is read only for the edges into a package's nodes, which `side` lacks.
+    reads += [
+        (edge.parent, edge.child)
+        for edge in index.graph().edges
+        if index.package_node_kind(edge.child) is not None
+    ]
+    for parent, child in reads:
+        if child.lower() not in disabled:
+            run_children.setdefault(parent, set()).add(child)
     return _Read(
         graph=od.ProjectGraph(
             models=models,

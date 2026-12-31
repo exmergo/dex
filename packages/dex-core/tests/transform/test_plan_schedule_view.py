@@ -1675,6 +1675,83 @@ entries:
     assert [o["model"] for o in report["orphans"]] == ["alone"]
 
 
+@pytest.mark.parametrize("packaged", [False, True])
+@pytest.mark.parametrize("file", ["snap", "history"])
+def test_a_downstream_model_is_reached_through_a_snapshot_by_its_block_name(
+    tmp_path, monkeypatch, file, packaged
+):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {
+            "stg": "select 1 as id\n",
+            "mart": "select * from {{ ref('bridge') }}\n"
+            if packaged
+            else "select * from {{ ref('snap') }}\n",
+        },
+    )
+    snapshots = root / "analytics/snapshots"
+    snapshots.mkdir()
+    (snapshots / f"{file}.sql").write_text(
+        "{% snapshot snap %}\nselect * from {{ ref('stg') }}\n{% endsnapshot %}\n",
+        encoding="utf-8",
+    )
+    if packaged:
+        package = root / "analytics/dbt_packages/inbox"
+        (package / "models").mkdir(parents=True)
+        (package / "dbt_project.yml").write_text(
+            "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+        )
+        (package / "models/bridge.sql").write_text(
+            "select * from {{ ref('snap') }}", encoding="utf-8"
+        )
+    schedule = """version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: mart
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": 60}
+    assert report["orphans"] == []
+
+
+@pytest.mark.parametrize("reached", [True, False])
+def test_credit_estimate_warns_for_a_downstream_package_model_a_schedule_reaches(
+    tmp_path, monkeypatch, reached
+):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {"mart": "select * from {{ ref('bridge') }}\n" if reached else "select 1\n"},
+    )
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+    )
+    (package / "models/bridge.sql").write_text("select 1 as id", encoding="utf-8")
+    schedule = """version: 1
+entries:
+  - model: bridge
+    trigger: downstream
+  - model: mart
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    result = plan(root, _schedule_edit(schedule))
+    assert result.data()["orchestration"]["credits"] == {
+        "materializations_per_month": 30
+    }
+    warnings = [w for w in result.warnings if "credit estimate is partial" in w]
+    assert len(warnings) == reached
+    assert all("bridge" in w for w in warnings)
+
+
 def test_plan_counts_a_shared_downstream_model_once_and_ignores_checks(
     tmp_path, monkeypatch
 ):
