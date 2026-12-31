@@ -504,7 +504,8 @@ def test_empty_macro_paths_with_a_defined_copy_change_nothing(tmp_path, monkeypa
 
     assert SCHEDULE in result.paths
     assert _macro_paths(result) == []
-    assert not [w for w in result.warnings if MACRO in w]
+    warning = _withheld(result)
+    assert "`macro-paths` is empty" in warning
 
 
 def test_a_plan_moving_macro_paths_withholds_the_macro(tmp_path, monkeypatch):
@@ -700,3 +701,21 @@ def test_a_plan_already_global_keeps_the_macro(tmp_path, monkeypatch):
     )
 
     assert f"macros/{MACRO}.sql" in result.paths
+
+
+def test_a_macro_edit_under_a_path_the_plan_leaves_defines_nothing(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    root = _repo(tmp_path, monkeypatch)
+    own = PlanEdit(
+        path=f"macros/{MACRO}.sql", kind=EditKind.MACRO_SQL, new_content=_shipped()
+    )
+    result = plan(
+        root,
+        own,
+        _macro_paths_edit(root, '["custom_macros"]'),
+        declarations=[_declaration()],
+    )
+    assert "custom_macros" in _withheld(result)

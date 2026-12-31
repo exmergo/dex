@@ -25,11 +25,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from ..cache import Dataset
+from ..cache import Dataset, DexCache
 from ..dbt_project import DbtProjectError, DbtProjectView
 from ..dbt_project import load as load_dbt_project
 from ..edits import EditOp
@@ -39,6 +39,10 @@ from ..storage import ExploreStore, readable_cache
 from ..yaml_spans import uses_anchors_or_aliases
 from .plans import EditKind, PlanEdit, _proposed_path_families
 from .rewrite import _unsampled
+
+if TYPE_CHECKING:
+    from ..raw_log import DeclaredRawLog
+    from .raw_log_declare import Declared
 
 _SOURCES_FILE = "models/staging/_dex_sources.yml"
 
@@ -237,7 +241,8 @@ def scaffold(
     A table whose source declares it an append-only raw log gets the model its
     delete rule calls for (:mod:`.raw_log_recipes`) and the macros it calls, written
     where the project defines none. ``authored`` are the plan's other edits, so a
-    declaration written in the same plan is read.
+    declaration written in the same plan is read. A table recognized as one by its
+    column names is declared first, in this same plan (:mod:`.raw_log_declare`).
 
     ``project_dir``, when given, lets the shared sources file be merged with
     whatever it already declares (see `_sources_edit`) rather than reprinted
@@ -265,13 +270,21 @@ def scaffold(
     view = _project_view(project_dir)
     from . import raw_log_recipes as recipes_mod
 
-    logs = recipes_mod.declared_logs(view, authored)
     live = [d.identifier for d in cache.datasets]
-    declared = {
-        dataset.identifier: log
-        for dataset in datasets
-        if (log := recipes_mod.log_of(dataset, logs, live)) is not None
-    }
+    logs, declared = _declared_among(datasets, view, authored, live)
+    written, landed_notes = _declare_recognized(
+        [d for d in datasets if d.identifier not in declared],
+        cache,
+        view,
+        authored,
+        connector,
+    )
+    if written.edits:
+        # The declarations just written are read back as any other is, so the model
+        # follows from what the project will say and not from what was recognized.
+        logs, declared = _declared_among(
+            datasets, view, [*authored, *written.edits], live
+        )
     _refuse_model_collisions(
         datasets,
         view,
@@ -281,14 +294,16 @@ def scaffold(
     # A declared log's source is where it is declared, so it is not added again.
     plain = [d for d in datasets if d.identifier not in declared]
     existing = view.files.get(_SOURCES_FILE) if view is not None else None
-    sources_edit = (
-        _sources_edit(
-            plain, existing.content if existing is not None else None, connector
-        )
-        if plain
-        else None
-    )
-    out = Scaffolded([sources_edit] if sources_edit is not None else [])
+    current = existing.content if existing is not None else None
+    for edit in written.edits:
+        if edit.path == _SOURCES_FILE:
+            current = edit.new_content
+    sources_edit = _sources_edit(plain, current, connector) if plain else None
+    sources = {edit.path: edit for edit in written.edits}
+    if sources_edit is not None:
+        sources[_SOURCES_FILE] = sources_edit
+    out = Scaffolded(list(sources.values()), notes=landed_notes)
+    before_recipes = [*authored, *out.edits]
     macros: list[str] = []
     for dataset in datasets:
         log = declared.get(dataset.identifier)
@@ -301,11 +316,13 @@ def scaffold(
             logs=logs,
             datasets=cache.datasets,
             view=view,
-            edits=authored,
+            edits=before_recipes,
             store=store,
             connector=connector,
         )
         out.edits.extend(recipe.edits)
+        if dataset.identifier in written.paths:
+            recipe.report["declaration_written"] = written.paths[dataset.identifier]
         out.recipes.append(recipe.report)
         out.declarations.append(recipe.declaration)
         out.beside_entry[f"models/staging/{recipe.report['model']}.yml"] = (
@@ -317,7 +334,12 @@ def scaffold(
         # Judged with the authored edits beside them, and those handed back as given.
         given = [*authored, *out.edits]
         for name in macros:
-            given = with_shipped_test(view, given, name)
+            given, withheld = with_shipped_test(view, given, name)
+            if withheld is not None:
+                raise ScaffoldError(
+                    f"cannot write the shipped macro `{name}`: {withheld}; "
+                    "settle `macro-paths` first, then scaffold again"
+                )
         out.edits = given[len(authored) :]
         if given[: len(authored)] != list(authored):
             raise ScaffoldError(
@@ -325,6 +347,56 @@ def scaffold(
                 "needs a definition the file lacks; plan the macro file first"
             )
     return out
+
+
+def _declared_among(
+    datasets: list[Dataset],
+    view: DbtProjectView | None,
+    edits: Sequence[PlanEdit],
+    live: list[str],
+) -> tuple[list[DeclaredRawLog], dict[str, DeclaredRawLog]]:
+    """Every raw log the project declares as ``edits`` leave it, and those among
+    ``datasets`` by identifier."""
+
+    from . import raw_log_recipes as recipes_mod
+
+    logs = recipes_mod.declared_logs(view, edits)
+    return logs, {
+        dataset.identifier: log
+        for dataset in datasets
+        if (log := recipes_mod.log_of(dataset, logs, live)) is not None
+    }
+
+
+def _declare_recognized(
+    datasets: list[Dataset],
+    cache: DexCache,
+    view: DbtProjectView | None,
+    authored: Sequence[PlanEdit],
+    connector: str | None,
+) -> tuple[Declared, list[str]]:
+    """The declarations of the raw logs among ``datasets`` that only their column
+    names say are one (#2114), and a note on each that cannot be declared."""
+
+    from .raw_log_declare import Declared, declare_logs, recognized
+
+    if view is None:
+        return Declared(), []
+    known, notes = [], []
+    for dataset in datasets:
+        log = recognized(dataset, cache)
+        if log is None:
+            continue
+        if log.known:
+            known.append(log)
+            continue
+        notes.append(
+            f"{dataset.identifier} is a raw log by its column names and its contract "
+            f"is unknown ({log.reason_code}), so stg_{_table_name(dataset.identifier)} "
+            "selects every version of every record. Declare the table a raw log in "
+            "its source and scaffold it again for one row per record"
+        )
+    return declare_logs(known, view, authored, connector), notes
 
 
 def _macro_asset(name: str) -> str:
@@ -410,7 +482,7 @@ def _definition_roots(
     families = dict(_proposed_path_families(view, edits))
     macro_paths = [root for path in families.get("macro", []) if (root := _root(path))]
     roots = macro_paths + [
-        root for path in families.get("test", []) if (root := _root(path))
+        f"{root}/generic" for path in families.get("test", []) if (root := _root(path))
     ]
     return macro_paths, roots
 
@@ -507,7 +579,13 @@ def with_shipped_test(
     missing = [
         match.group(0)
         for match in blocks
-        if not _defined(view, edits, match.group(1), match.group(2), roots)
+        if not _defined(
+            view,
+            edits,
+            match.group(1),
+            match.group(2),
+            macro_paths if match.group(1) == "macro" else roots,
+        )
     ]
     if not missing:
         return list(edits), None

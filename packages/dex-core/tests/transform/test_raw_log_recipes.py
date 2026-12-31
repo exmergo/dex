@@ -999,3 +999,16 @@ def test_every_recipe_is_one_statement_on_every_dialect(dialect: str):
         "held", "log", **common, **loads, window="part", complete="done"
     )
     assert len(sqlglot.parse(dropped, dialect=dialect)) == 1
+
+
+def test_empty_macro_paths_refuse_the_scaffold_by_name(project: Project):
+    _start(project, "orders")
+    project.declare(h.sources("shop_raw", logs=["orders"]))
+    settings = project.dbt / "dbt_project.yml"
+    settings.write_text(settings.read_text() + "macro-paths: []\n")
+    project.profile()
+    refused = project.plan("orders", ok=False)
+    assert refused["status"] == "error"
+    assert refused["reason"] == "request"
+    assert "`macro-paths` is empty" in refused["errors"][0]
+    assert project.dex("transform", "plans")["data"]["plans"] == []
