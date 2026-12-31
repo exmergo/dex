@@ -1238,7 +1238,11 @@ builds:
   the moment Dagster created the run, so a run queued past a partition
   boundary keeps the range it was launched over. A narrower range with the flag fails before any dbt
   runs, naming the range it selected and the range to select
-  (`2026-01-01...2026-12-13`). The unpartitioned assets take no such run config,
+  (`2026-01-01...2026-12-13`). For a selected already-built model whose
+  manifest config sets `full_refresh: false`, the run proceeds as written and
+  logs a warning naming the model, since dbt ignores `--full-refresh` and runs
+  it incrementally over the range instead of rebuilding it from scratch (a
+  never-built model still builds from scratch). The unpartitioned assets take no such run config,
   and the rest of the project is not changed.
 - **A never-built model.** The run reads whether each of its selected models'
   relations exists with one
@@ -1257,18 +1261,18 @@ builds:
   resolves as the build's does, and it runs at info log level whatever
   `DBT_LOG_LEVEL` or `DBT_QUIET` the deployment sets. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST
   <JSON object>`, holds a boolean for each model asked about and nothing else;
-  any other answer fails the run, and the failure message repeats none of the
-  macro's text (dagster-dbt still writes each dbt event of the read, the
-  macro's log lines included, to the step's stdout, as it does for a build). A
+  the read collects dbt's JSON log from the process directly without echoing
+  dbt's events or unparsed lines to the step's stdout (#1913). Any other answer
+  fails the run, and neither the failure message nor the step's stdout repeats
+  the macro's text. A
   missing relation without the flag fails the run before dbt builds, naming
   the flag and the whole range; with the flag over the whole range the run
   goes on; a present relation runs as before. It costs one more dbt invocation
   per partitioned run.
 - **dbt failing inside the read** (an adapter's approximate match on a relation
   written in another case, say) fails the run before dbt builds, naming the
-  `dbt run-operation` command that shows dbt's error. dbt's own words are not
-  carried into the failure message, though the step's stdout holds them, as
-  dagster-dbt writes every dbt event there.
+  `dbt run-operation` command that shows dbt's error. dbt's own words are
+  carried into neither the failure message nor the step's stdout.
 - **The macro.** The plan that writes a `partitions` entry into
   `dex_schedule.yml` writes `dex_relations_exist` into the dbt project's macro
   paths where the project defines none, as a plan writes a generated test's
