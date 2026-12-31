@@ -437,6 +437,155 @@ def test_the_period_bucket_is_no_group(monkeypatch):
     assert "groups_checked" not in record
 
 
+# --- the value a cumulative metric reports for a period (#2217) ------------------
+
+
+def _running(name="late", *, period_agg=None, grain="month", **fields) -> MetricInfo:
+    fields.setdefault("queryable_granularities", ["day", "week", "month"])
+    params = {"requires_metric_time": True}
+    return _metric(
+        name,
+        limit={"min": 1000, "period": {"grain": grain}},
+        type="cumulative",
+        vendor_params=params | ({"period_agg": period_agg} if period_agg else {}),
+        **fields,
+    )
+
+
+def _bucket(grain="month", value=100) -> Layer:
+    return Layer((f"metric_time__{grain}", "late"), [["2026-11-01", value]])
+
+
+@pytest.mark.parametrize("period_agg", [None, "first"])
+def test_a_cumulative_limit_held_to_the_first_day_says_so(monkeypatch, period_agg):
+    result = _run(_check(monkeypatch, _bucket(), _running(period_agg=period_agg)))
+    (record,) = result.records
+    assert (record["period_agg"], record["value_day"]) == ("first", "2026-11-01")
+    assert (record["status"], record["value"]) == ("contradicted", 100)
+    (warning,) = result.warnings
+    assert warning.startswith("late is cumulative with period_agg: first")
+    assert "2026-11-01" in warning
+    assert "period_agg: last on late" in warning
+    assert result.findings[0].data["value_day"] == "2026-11-01"
+
+
+def test_a_limit_the_first_day_satisfies_is_warned_about_too(monkeypatch):
+    result = _run(_check(monkeypatch, _bucket(value=2000), _running()))
+    assert result.records[0]["status"] == "satisfied"
+    assert "2026-11-01" in result.warnings[0]
+
+
+@pytest.mark.parametrize("period_agg", ["last", "average"])
+def test_a_stated_period_agg_is_recorded_without_a_warning(monkeypatch, period_agg):
+    result = _run(_check(monkeypatch, _bucket(), _running(period_agg=period_agg)))
+    assert result.records[0]["period_agg"] == period_agg
+    assert "value_day" not in result.records[0]
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("grain", "finest"), [("day", "day"), ("day", "hour"), ("month", "month")]
+)
+def test_a_period_with_one_value_has_nothing_to_say(monkeypatch, grain, finest):
+    """MetricFlow applies ``period_agg`` to a grain coarser than the metric's own."""
+
+    metric = _running(grain=grain, queryable_granularities=[finest])
+    result = _run(_check(monkeypatch, _bucket(grain), metric))
+    assert "period_agg" not in result.records[0]
+    assert result.warnings == []
+
+
+def test_a_weekly_metric_is_taken_on_the_first_week_inside_the_period(monkeypatch):
+    metric = _running(queryable_granularities=["week", "month"])
+    record = _run(_check(monkeypatch, _bucket(), metric)).records[0]
+    assert record["value_day"] == "2026-11-02"
+
+
+def test_a_metric_that_is_not_cumulative_has_the_record_it_had(monkeypatch):
+    result = _run(_check(monkeypatch, Layer()))
+    assert set(result.records[0]) == {
+        "metric",
+        "source",
+        "limit",
+        "period",
+        "execution",
+        "value",
+        "status",
+    }
+    assert result.warnings == []
+
+
+def _over(*inputs: str, **vendor_params: Any) -> MetricInfo:
+    return _metric(
+        type="derived",
+        composition=MetricComposition(expr="a / b", input_metrics=list(inputs)),
+        vendor_params=vendor_params or None,
+    )
+
+
+def test_a_derived_metric_names_its_cumulative_input(monkeypatch):
+    metrics = [
+        _over("to_date", "closing"),
+        MetricInfo("to_date", "cumulative"),
+        MetricInfo("closing", "cumulative", vendor_params={"period_agg": "last"}),
+    ]
+    result = _run(_check(monkeypatch, _bucket(value=0.01), *metrics))
+    assert "period_agg" not in result.records[0]
+    (warning,) = result.warnings
+    assert warning.startswith("late reads the cumulative metric to_date with")
+    assert "2026-11-01" in warning
+    assert "period_agg: last on to_date" in warning
+
+
+def test_an_offset_input_is_named_without_a_day(monkeypatch):
+    """Its value comes from another period, so the limit's first day is not its."""
+
+    metrics = [
+        _over("to_date", requires_metric_time=True),
+        MetricInfo("to_date", "cumulative"),
+    ]
+    (warning,) = _run(_check(monkeypatch, _bucket(), *metrics)).warnings
+    assert "to_date" in warning
+    assert "2026-" not in warning
+
+
+def test_a_limit_only_the_vendor_can_run_says_it_beside_the_command(monkeypatch):
+    result = _run(_check(monkeypatch, None, _running()))
+    assert result.records[0]["reason_code"] == "cost_not_boundable"
+    assert result.records[0]["period_agg"] == "first"
+    assert len(result.warnings) == 1
+
+
+def test_a_period_the_layer_refuses_has_no_value_to_describe(monkeypatch):
+    metric = _running()
+    metric.annotations = native_annotations(
+        {"dex": {"limit": {"max": 1, "period": {"grain": "month", "last": 3}}}}
+    )
+    result = _run(_check(monkeypatch, _bucket(), metric))
+    assert result.records[0]["reason_code"] == "period_unsupported"
+    assert "period_agg" not in result.records[0]
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ({"type_params": {"cumulative_type_params": {"period_agg": "last"}}}, "last"),
+        ({"type_params": {}, "period_agg": "LAST"}, "last"),
+        ({"type_params": {"cumulative_type_params": {"period_agg": None}}}, None),
+        ({"type_params": {}}, None),
+    ],
+)
+def test_both_spellings_of_period_agg_are_read(entry, expected):
+    from exmergo_dex_core.dbt_project import _metricflow_params
+
+    params = entry["type_params"]
+    vendor = _metricflow_params({"type": "cumulative", **entry}, params)
+    assert vendor.get("period_agg") == expected
+    simple = _metricflow_params({"type": "simple", **entry}, params)
+    assert simple is None
+
+
 def test_a_derived_metric_over_a_windowed_one_is_windowed():
     inner = _metric("orders.running", type="cumulative")
     outer = _metric(
