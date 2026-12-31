@@ -316,7 +316,8 @@ dex explore semantic list         -> the semantic layer as the object graph it i
                                      the metrics groupable by all the named tokens, which is also the cheapest
                                      way to find the metrics that share an axis; --search matches a word
                                      against every element's name and the project's own words about it, and
-                                     resolves to the metrics it touches. A search term that matches nothing is
+                                     resolves to the metrics it touches, or in a layer with no metrics to the
+                                     elements that match. A search term that matches nothing is
                                      named in a note rather than refusing, unlike an unknown metric name.
                                      Budgeted like `explore map`: 50 semantic models, 60 metrics, 150
                                      dimension rows, 50 entities, 60 measures, 40 groupable tokens per metric.
@@ -2999,8 +3000,17 @@ a column the relation no longer has leaves the baseline too. A profile older
 than the relation's last successful build, with its columns unchanged, is
 `rebuilt_after_profile`: pinned with its row and byte counts refreshed, and
 reported, since its keys and distinct counts may describe the data before the
-build. Both are listed under `data.baseline.profile_check.stale` (25 at most, the
-rest counted in `elided`) and named in a warning. A connection that cannot be
+build. A profile whose columns still match, and which dbt did not rebuild, is
+still pinned with the row and byte counts the metadata holds. Where an exact
+row count differs from the profile's, or a catalog estimate is at least 10%
+off, the relation is `row_count_moved`: listed and named in a warning, since
+its keys and distinct counts may describe the earlier rows, and
+`explore profile <relation> --refresh` is what gives those a new baseline.
+A smaller estimate difference is pinned and not listed, the same fraction
+`maintain check` uses before it reports a volume change. A byte-size change
+alone is not listed. All three are listed
+under `data.baseline.profile_check.stale` (25 at most, the rest counted in
+`elided`) and named in a warning. A connection that cannot be
 opened, a catalog whose read bills (Redshift Serverless, where pinning a cache
 never woke the workgroup before), or a project with no manifest, leaves that half
 `unchecked` with a `reason`, and a profile only that half would have caught is
@@ -3016,8 +3026,9 @@ description or reordering a grain is not a change and no declared value lands
 in `.dex/`. `maintain semantic` and `maintain check` report
 `declaration_changed` (one field, with `data.change` of `changed`, `added` or
 `removed`), `declaration_added` and `declaration_removed` on the semantic axis.
-A change to the population, grain, additivity, unit or aggregation is `high`,
-a description `low`. The comparison reads the repository and the snapshot
+Changes to population, history, grain, additivity, unit, aggregation, range,
+date_format, freshness, continuity, not_future, partitions or raw_log are
+`high`; a description is `low`. The comparison reads the repository and the snapshot
 only, so it is free on every connector. `data.declaration_drift.checked` says
 whether it ran: a baseline pinned before declarations were fingerprinted, or a
 project format that does not read them, is `false` with a `reason` and a

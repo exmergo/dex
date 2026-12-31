@@ -454,6 +454,55 @@ def test_a_packages_model_holds_semantics(project: Path, capsys, state: str):
         assert "no model named 'ghost' found" in error
 
 
+def _install_shop_customers(project: Path) -> None:
+    """An installed package ``shop`` that builds ``customers``, in place of the
+    project's own model."""
+
+    (project / "models" / "customers.sql").unlink()
+    (project / "packages.yml").write_text(
+        "packages:\n  - {package: acme/shop, version: 1.0.0}\n", encoding="utf-8"
+    )
+    models = project / "dbt_packages" / "shop" / "models"
+    models.mkdir(parents=True)
+    (models.parent / "dbt_project.yml").write_text("name: shop\n", encoding="utf-8")
+    (models / "customers.sql").write_text("select 1 as id\n", encoding="utf-8")
+
+
+def _disable_shop_customers(project: Path) -> None:
+    with (project / "dbt_project.yml").open("a", encoding="utf-8") as handle:
+        handle.write("models:\n  shop:\n    customers:\n      +enabled: false\n")
+
+
+@pytest.mark.parametrize("mode", ["define", "plan"])
+def test_a_package_model_the_project_disables_is_refused(
+    project: Path, capsys, mode: str
+):
+    """dbt ignores an entry for it, as it does for a model nothing builds (#2221)."""
+
+    _install_shop_customers(project)
+    _disable_shop_customers(project)
+    error = _refused(project, capsys, _model(_CUSTOMERS, "customers"), mode=mode)
+    assert "model 'customers' comes from package 'shop'" in error
+    assert "dbt_project.yml disables it" in error
+
+    metric = _metric("name: customer_count\nagg: count\nexpr: customer_id\n")
+    error = _refused(project, capsys, {**metric, "model": "customers"}, mode=mode)
+    assert "dbt_project.yml disables it" in error
+
+
+def test_a_disabled_package_models_entry_still_takes_a_removal(project: Path, capsys):
+    """Taking a definition out is what the refusal asks for, so it goes through."""
+
+    _install_shop_customers(project)
+    _apply(project, capsys, _model(_CUSTOMERS, "customers"))
+    _disable_shop_customers(project)
+
+    envelope = _apply(project, capsys, _delete("semantic_model", "customers"))
+    assert envelope["data"]["removed"] == ["customers"]
+    entry = yaml.safe_load(_read(project))["models"][1]
+    assert "semantic_model" not in entry
+
+
 def test_a_named_semantic_model_is_found_by_its_own_name(project: Path, capsys):
     named = _changed(_ORDERS, "      enabled: true\n", "      name: orders_sm\n")
     (project / _PATH).write_text(named, encoding="utf-8")
