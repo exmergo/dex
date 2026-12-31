@@ -155,17 +155,24 @@ def derive(
 
     built: list[DerivedDefinition] = []
     changed: list[str] = []
-    for declaration in _order_declarations(request.declarations):
+    declarations = _order_declarations(request.declarations)
+    groups = _related_groups(declarations, _views(texts))
+    #: Where each group's first proposed view went, for the rest of the group.
+    group_paths: dict[int, str] = {}
+    for declaration, group in zip(declarations, groups, strict=True):
         definition = _build(
             declaration,
             texts,
             proposed_texts,
+            shared=group_paths.get(group),
             layer=layer,
             prefix=prefix,
             directory=directory,
             suffix=suffix,
         )
         built.append(definition)
+        if definition.status == "proposed" and definition.path:
+            group_paths.setdefault(group, definition.path)
         if definition.status == "included" and definition.path not in changed:
             changed.append(definition.path or "")
 
@@ -190,30 +197,65 @@ def derive(
     )
 
 
+def _declared_parents(
+    declarations: Sequence[SemanticDeclaration],
+) -> list[set[int]]:
+    """For each declaration, the other declarations its foreign keys reference.
+
+    The model a reference names wins. A table name is a fallback, used only
+    where one declaration has it: two marts can share one in different schemas."""
+
+    by_model: dict[str, int] = {}
+    by_identifier: dict[str, set[int]] = {}
+    for index, declaration in enumerate(declarations):
+        by_model.setdefault(declaration.model.lower(), index)
+        identifier = (declaration.identifier or declaration.model).lower()
+        by_identifier.setdefault(identifier, set()).add(index)
+
+    parents: list[set[int]] = []
+    for index, declaration in enumerate(declarations):
+        found: set[int] = set()
+        for reference in declaration.references:
+            parent = by_model.get(reference.parent_model.lower())
+            if parent is None and reference.parent_identifier:
+                named = by_identifier.get(reference.parent_identifier.lower(), set())
+                parent = next(iter(named)) if len(named) == 1 else None
+            if parent is not None and parent != index:
+                found.add(parent)
+        parents.append(found)
+    return parents
+
+
+def _related_groups(
+    declarations: Sequence[SemanticDeclaration],
+    views: list[tuple[str, dict[str, Any]]],
+) -> list[int]:
+    """A group number per declaration, shared by the marts one view should hold.
+
+    A declaration and its declared parents share a group, so a fact finds all of
+    its new dimensions in one proposed view. One that also references a table an
+    existing view holds groups nothing: its parents are in different files
+    whatever the new ones do."""
+
+    groups = list(range(len(declarations)))
+    for index, parents in enumerate(_declared_parents(declarations)):
+        if any(
+            _parent_table(views, reference) is not None
+            for reference in declarations[index].references
+        ):
+            continue
+        joined = {groups[i] for i in (index, *parents)}
+        groups = [min(joined) if group in joined else group for group in groups]
+    return groups
+
+
 def _order_declarations(
     declarations: Sequence[SemanticDeclaration],
 ) -> list[SemanticDeclaration]:
     """Order declarations so a parent mart is derived before any child that
     references it, keeping the original order where nothing depends on another."""
 
-    by_name: dict[str, int] = {}
-    for index, declaration in enumerate(declarations):
-        by_name.setdefault(declaration.model.lower(), index)
-        by_name.setdefault((declaration.identifier or declaration.model).lower(), index)
-
-    parents: list[set[int]] = []
-    for index, declaration in enumerate(declarations):
-        deps: set[int] = set()
-        for reference in declaration.references:
-            for name in (reference.parent_identifier, reference.parent_model):
-                if not name:
-                    continue
-                parent = by_name.get(name.lower())
-                if parent is not None and parent != index:
-                    deps.add(parent)
-                    break
-        parents.append(deps)
-
+    parents = _declared_parents(declarations)
     ordered: list[SemanticDeclaration] = []
     placed: set[int] = set()
     while len(placed) < len(declarations):
@@ -240,13 +282,15 @@ def _build(
     texts: dict[str, str],
     proposed_texts: dict[str, str],
     *,
+    shared: str | None,
     layer: SemanticViewSemanticLayer,
     prefix: str | None,
     directory: str,
     suffix: str,
 ) -> DerivedDefinition:
     """Build one logical table and place it: spliced into ``texts`` when
-    included."""
+    included. ``shared`` is the proposed file already holding a mart of its
+    group, if any."""
 
     from ..semantic_source import DerivedDefinition
 
@@ -318,6 +362,14 @@ def _build(
             f"({', '.join(homes)}), and a relationship joins the tables of one view "
             "only, so it is derived as a view of its own with no relationship"
         )
+    elif shared is not None:
+        target = shared
+        if declaration.references:
+            notes.append(
+                "no Semantic View holds a logical table its foreign keys reference, "
+                f"so it is added to {shared}, beside the marts related to it, "
+                "without a relationship of its own"
+            )
     elif declaration.references:
         if new_configured is not None:
             notes.append(
@@ -497,6 +549,13 @@ def _build(
         if new_configured is not None:
             definition.path = new_configured
             view_name = PurePosixPath(new_configured).stem or model
+            if not _IDENTIFIER.match(view_name):
+                return finish(
+                    "failed",
+                    f"'{view_name}' is not a plain identifier, so dex does not name a "
+                    f"Semantic View after {new_configured}; rename the file in "
+                    "semantic.snowflake.files",
+                )
         else:
             definition.path = f"{directory}/{model}{suffix}"
             view_name = model
