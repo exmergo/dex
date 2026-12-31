@@ -2973,10 +2973,12 @@ class ValuesFreeContract:
             "dex": {"role": "dimension", "null_rule": "never"}
         }
         manifest["nodes"][model]["columns"]["amount"] = {
-            "name": "amount", "meta": {"dex": {"range": {"min": 0, "max": 100}}}
+            "name": "amount",
+            "meta": {"dex": {"range": {"min": 0, "max": 100}}},
         }
         manifest["nodes"][model]["columns"]["day"] = {
-            "name": "day", "meta": {"dex": {"date_format": "YYYY-MM-DD"}}
+            "name": "day",
+            "meta": {"dex": {"date_format": "YYYY-MM-DD"}},
         }
         from . import dbt_tests
         from .maintain.coverage_declarations import declarations

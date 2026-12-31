@@ -762,7 +762,9 @@ def test_a_loosened_range_is_high_drift_naming_the_field():
     )
     [finding] = _drift(bounded, bounded.replace("max: 100", "max: 1000"))
     assert (finding.code, finding.column, finding.data["field"]) == (
-        "declaration_changed", "discount", "range"
+        "declaration_changed",
+        "discount",
+        "range",
     )
     assert finding.severity == "high"
 
