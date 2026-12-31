@@ -346,6 +346,29 @@ def test_the_pricing_compile_tells_elementary_to_record_nothing(
     assert seen[-1][1] == "build"
 
 
+def test_the_pricing_compile_keeps_a_parse_cache_of_its_own(dbt_project_dir: Path):
+    """dbt parses afresh when its vars change, so the compile that passes them and
+    the build after it each find the cache they left last time."""
+
+    _install_package(dbt_project_dir, "elementary")
+    found: list[tuple[str, str | None]] = []
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        cache = Path(argv[argv.index("--target-path") + 1]) / "partial_parse.msgpack"
+        kind = "pricing" if "--vars" in argv else "build"
+        found.append((kind, cache.read_text("utf-8") if cache.exists() else None))
+        cache.write_text(kind, encoding="utf-8")
+        return _dbt([])(argv)
+
+    for _ in range(2):
+        compile_estimate(dbt_project_dir, _Estimator(), target="dev", runner=runner)
+        build(dbt_project_dir, target="dev", confirmed=True, runner=runner)
+
+    assert found[0] == ("pricing", None)
+    assert all(left in (None, kind) for kind, left in found)
+    assert {("pricing", "pricing"), ("build", "build")} <= set(found)
+
+
 @pytest.mark.parametrize("package", [None, "dbt_utils"])
 def test_the_pricing_compile_passes_no_vars_without_elementary(
     dbt_project_dir: Path, package: str | None

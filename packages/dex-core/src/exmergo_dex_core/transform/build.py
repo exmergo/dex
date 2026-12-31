@@ -2598,6 +2598,27 @@ def compiled_model_ids(
     }
 
 
+@contextlib.contextmanager
+def _own_parse_cache(artifacts: Path) -> Iterator[None]:
+    """dbt parses a project afresh when its vars change, so a compile that passes
+    vars keeps a parse cache of its own and leaves the build's as it was."""
+
+    cache = artifacts / "partial_parse.msgpack"
+    own, build = (cache.with_suffix(f".{who}") for who in ("pricing", "build"))
+
+    def move(source: Path, target: Path) -> None:
+        with contextlib.suppress(OSError):
+            source.replace(target)
+
+    move(cache, build)
+    move(own, cache)
+    try:
+        yield
+    finally:
+        move(cache, own)
+        move(build, cache)
+
+
 def _compile_project(
     project: Path,
     *,
@@ -2638,7 +2659,8 @@ def _compile_project(
         argv.append("--full-refresh")
     if quiet := quiet_vars(project):
         argv += ["--vars", json.dumps(quiet)]
-    completed = runner(argv)
+    with _own_parse_cache(artifacts) if quiet else contextlib.nullcontext():
+        completed = runner(argv)
     if completed.returncode != 0:
         messages = _collect_messages(completed, log_hint=project / "logs" / "dbt.log")
         raise DbtRunError(messages[0] if messages else "dbt compile failed")
