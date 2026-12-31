@@ -2793,11 +2793,13 @@ default, or a filter or operator after it is refused. A key naming a location
   file that declares every existing definition of that kind or, when none of
   that kind exists yet, the project's only semantic file, with a warning naming
   the file, and is required when there is no such file or more than one.
-  A definition in dbt's latest YAML spec, which nests it in a model's own entry,
-  names that model in `model` beside its content and goes to the file holding the
-  entry. A semantic model there is the entry's semantic keys and those of its
-  columns, replaced as a set; the entry's other keys are compared before and after
-  and must not move. A removal is refused while metrics would be left under a
+  dbt's latest YAML spec nests a definition in a model's own entry. A new one that
+  goes there names that model in `model` beside its content and goes to the file
+  holding the entry; a metric in the top-level `metrics:` is sent without `model`,
+  and with one its update is refused as a move. A model that no file builds is
+  refused, since dbt ignores its entry. A semantic model in an entry is the entry's
+  semantic keys and those of its columns, replaced as a set; the entry's other keys
+  are compared before and after and must not move. A removal is refused while metrics would be left under a
   model with no semantic model, which dbt ignores without a warning. Only files in
   a definition's own spelling are its defaults, and neither spelling is started in
   a file written wholly in the other, unless the model's entry is already there.

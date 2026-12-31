@@ -54,7 +54,9 @@ from the older spelling:
 
 - **A simple metric needs `model`.** Any other type can leave it out, and then goes
   in the top-level `metrics:`, which suits one that reads metrics of several
-  models. An update or a removal finds a metric by name and needs no `model`.
+  models. An update or a removal finds a metric by name and needs no `model`; for
+  one in the top-level `metrics:`, leave it out, since naming a model there is
+  refused as a move.
 - **A `semantic_model` holds only its own keys:** `semantic_model`,
   `agg_time_dimension`, `primary_entity`, `derived_semantics`, and on a column
   `entity`, `dimension` and `granularity`. An update replaces that whole set, so a
@@ -68,7 +70,8 @@ from the older spelling:
   `dimension: time`, dbt drops the `granularity`; the plan warns.
 - With `model`, `path` can be left out: the definition goes where that model's
   entry is. A model with no entry needs a `path`, and gets one there. A versioned
-  model is refused, since dbt ignores semantics written on one.
+  model is refused, and so is one that no `.sql` or `.py` file builds in the project
+  or an installed package, since dbt ignores semantics written on either.
 
 Each key that changes is written in the lines you sent, with the comments on and
 above it; one that does not change keeps the file's own.
