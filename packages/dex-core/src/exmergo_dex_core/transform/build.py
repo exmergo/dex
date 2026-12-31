@@ -1614,7 +1614,6 @@ def installed_packages(
     for child in root.iterdir():
         if not child.is_dir():
             continue
-        installed.add(child.name)
         manifest = child / "dbt_project.yml"
         if not manifest.is_file():
             continue
@@ -1622,7 +1621,21 @@ def installed_packages(
             parsed = yaml.safe_load(manifest.read_text(encoding="utf-8"))
         except yaml.YAMLError:
             continue
-        if isinstance(parsed, dict) and isinstance(parsed.get("name"), str):
+        if not isinstance(parsed, dict):
+            continue
+        paths: list[str] = []
+        for key, default in (("macro-paths", "macros"), ("model-paths", "models")):
+            configured = parsed.get(key, [default])
+            if isinstance(configured, list):
+                paths.extend(path for path in configured if isinstance(path, str))
+        if not any(
+            (child / path).is_dir()
+            and any(entry.is_file() for entry in (child / path).rglob("*"))
+            for path in paths
+        ):
+            continue
+        installed.add(child.name)
+        if isinstance(parsed.get("name"), str):
             installed.add(parsed["name"])
     return installed
 
@@ -1871,23 +1884,28 @@ def has_package_shortfall(
     root = package_install_dir(project, overlay=overlay)
     if not root.is_dir():
         return False
-    installed = sum(1 for child in root.iterdir() if child.is_dir())
+    installed_names = installed_packages(project, overlay=overlay)
+    installed = sum(
+        child.is_dir() and child.name in installed_names for child in root.iterdir()
+    )
     return installed < len(declared)
 
 
 def needs_deps(
     project_dir: Path | str, *, overlay: PackageOverlay | None = None
 ) -> bool:
-    """True when declared packages are not installed yet (install path missing
-    or empty). Lockfile staleness is not tracked; `transform deps` is the
-    explicit refresh. Honours ``packages-install-path`` via
+    """True when declared packages are missing or their install is incomplete.
+
+    Lockfile staleness is not tracked; `transform deps` is the explicit refresh.
+    Honours ``packages-install-path`` via
     :func:`package_install_dir`."""
 
     project = Path(project_dir)
     if not has_package_spec(project, overlay=overlay):
         return False
-    install_dir = package_install_dir(project, overlay=overlay)
-    return not install_dir.is_dir() or not any(install_dir.iterdir())
+    return bool(missing_packages(project, overlay=overlay)) or has_package_shortfall(
+        project, overlay=overlay
+    )
 
 
 def deps(

@@ -1,0 +1,1 @@
+**Incomplete dbt package installs trigger dependency installation or a clear refusal.** A package directory with only a project manifest no longer counts as installed, so builds can recover from partial installs.

@@ -13,6 +13,14 @@ import pytest
 from exmergo_dex_core.cli import main
 
 
+def _installed_package(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "dbt_project.yml").write_text(f"name: {path.name}\n", encoding="utf-8")
+    models = path / "models"
+    models.mkdir(exist_ok=True)
+    (models / "model.sql").write_text("select 1 as id\n", encoding="utf-8")
+
+
 def _run(argv: list[str], capsys) -> tuple[int, dict]:
     rc = main(argv)
     out = capsys.readouterr().out
@@ -73,8 +81,7 @@ def test_build_skips_deps_when_dbt_packages_present(
 ):
     _declare_packages(dbt_project_dir)
     installed = dbt_project_dir / "dbt_packages" / "pkg"
-    installed.mkdir(parents=True)
-    (installed / "dbt_project.yml").write_text("name: pkg\n", encoding="utf-8")
+    _installed_package(installed)
     calls = _fake_runner(monkeypatch, returncode=0)
     rc, envelope = _run(
         [
@@ -226,7 +233,7 @@ def test_the_readers_see_the_overlay_in_place_of_the_disk(tmp_path: Path):
     (tmp_path / "packages.yml").write_text(
         "packages:\n  - local: ../a\n", encoding="utf-8"
     )
-    (tmp_path / "dbt_packages" / "a").mkdir(parents=True)
+    _installed_package(tmp_path / "dbt_packages" / "a")
     overlay = {
         "packages.yml": "packages:\n  - local: ../a\n  - git: https://x/y.git\n",
         "dbt_project.yml": "name: p\npackages-install-path: vendor\n",
@@ -261,7 +268,7 @@ def test_a_plan_adding_a_git_package_is_refused_on_the_count(tmp_path: Path):
     (tmp_path / "packages.yml").write_text(
         "packages:\n  - local: ../a\n", encoding="utf-8"
     )
-    (tmp_path / "dbt_packages" / "a").mkdir(parents=True)
+    _installed_package(tmp_path / "dbt_packages" / "a")
     assert_plan_packages_installed(tmp_path, [])
     with pytest.raises(PlanDeclaresMissingPackagesError) as caught:
         assert_plan_packages_installed(
@@ -321,7 +328,7 @@ def test_an_unverifiable_addition_is_not_blamed_for_an_existing_absence(
     (tmp_path / "packages.yml").write_text(
         "packages:\n  - local: ../a\n  - local: ../b\n", encoding="utf-8"
     )
-    (tmp_path / "dbt_packages" / "a").mkdir(parents=True)
+    _installed_package(tmp_path / "dbt_packages" / "a")
     with pytest.raises(MissingPackagesError) as caught:
         assert_plan_packages_installed(
             tmp_path,
