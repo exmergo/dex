@@ -48,6 +48,7 @@ as it stands judged as a hand edit.
 from __future__ import annotations
 
 import bisect
+import heapq
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -790,12 +791,18 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
     ``cron`` in ``tz``, in order and once each.
 
     It walks one local day at a time, so a reader that stops early stops
-    early. A day's instants are sorted before they are yielded, since a
-    repeated hour places the second pass of a minute after the first pass of
-    the next; and an instant already yielded is not yielded again, since a
-    time the clocks skip is placed where the gap ends, which another skipped
-    time, or the time the gap ends on, can share. Dagster fires that instant
-    once."""
+    early. The instants of a day a clock change touches are held in a min-heap
+    until the next matching day's earliest has passed. That keeps distinct ticks in
+    order even when a repeated hour crosses local midnight (where one day's
+    second pass falls after the next day's first pass), while dropping equal
+    instants only: a time the clocks skip is placed where the gap ends, which
+    another skipped time, or the time the gap ends on (including across a
+    whole skipped day), can share, and each distinct instant fires once.
+
+    A repeated local time on a fixed-hour cron is placed on its second pass
+    (``fold=1``) uniformly, matching Dagster's documented rule and its general
+    croniter path rather than its fast-path ``DAYLIGHT_SAVINGS_HOURS = {1, 2, 3}``
+    shortcut."""
 
     (
         minutes_sorted,
@@ -815,11 +822,12 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
     first = start.astimezone(zone).date() - one_day
     last = end.astimezone(zone).date() + one_day
     day = first
-    # The last instant yielded: the days are walked in order and each is
-    # sorted, so an instant at or before it has been yielded already. This
-    # holds while every instant of one local day comes before the next day's,
-    # as it does wherever a change of the clocks starts or ends within a day
-    # or at midnight; a fold crossing midnight off the hour would break it.
+    # Hold a clock-change day's instants in a min-heap until the next matching
+    # day's earliest instant passes them, then drop equal instants only (#1935).
+    # A fold crossing local midnight places one day's second pass after the next
+    # day's first pass, and a whole skipped day shares its gap-end instant with
+    # the day after.
+    pending: list[datetime] = []
     yielded: datetime | None = None
     while day <= last:
         if day.month in months and _day_matches(
@@ -827,36 +835,40 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
         ):
             s_utc = _constant_day_utc(day, zone)
             if s_utc is not None:
-                if s_utc + offsets[0] <= end and s_utc + offsets[-1] >= start:
-                    if s_utc + offsets[0] >= start and s_utc + offsets[-1] <= end:
-                        for offset in offsets:
-                            instant = s_utc + offset
-                            if yielded is not None and instant <= yielded:
-                                continue
-                            yielded = instant
-                            yield instant
-                    else:
-                        for offset in offsets:
-                            instant = s_utc + offset
-                            if start <= instant <= end and (
-                                yielded is None or instant > yielded
-                            ):
-                                yielded = instant
-                                yield instant
+                # No clock change touches this day: its instants come after
+                # everything held and before the next day's.
+                while pending:
+                    instant = heapq.heappop(pending)
+                    if instant != yielded:
+                        yielded = instant
+                        yield instant
+                for offset in offsets:
+                    instant = s_utc + offset
+                    if start <= instant <= end and instant != yielded:
+                        yielded = instant
+                        yield instant
             else:
-                held = [
+                placed = [
                     instant
                     for hour in hours_sorted
                     for minute in minutes_sorted
                     for instant in _placed(day, hour, minute, tz, zone, both_passes)
-                    if start <= instant <= end
                 ]
-                for instant in sorted(held):
-                    if yielded is not None and instant <= yielded:
-                        continue
-                    yielded = instant
-                    yield instant
+                earliest = min(placed)
+                while pending and pending[0] < earliest:
+                    instant = heapq.heappop(pending)
+                    if instant != yielded:
+                        yielded = instant
+                        yield instant
+                for instant in placed:
+                    if start <= instant <= end:
+                        heapq.heappush(pending, instant)
         day += one_day
+    while pending:
+        instant = heapq.heappop(pending)
+        if instant != yielded:
+            yielded = instant
+            yield instant
 
 
 def _placed(
