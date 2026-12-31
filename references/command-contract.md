@@ -2324,7 +2324,8 @@ default, or a filter or operator after it is refused. A key naming a location
   `needs_confirmation` estimate. Where the Elementary package is installed, that
   compile passes `edr_cli_run` and `disable_dbt_invocation_autoupload`, so it
   adds no row to the package's tables. With `guards.approved_functions`, a project
-  whose own SQL reads one of the two is refused, since the build runs without them.
+  whose own SQL or YAML reads one of the two is refused, since the build runs
+  without them.
   It is a partial floor when a cold dev target has
   not built a node's inputs yet, and degrades to no estimate (with a note) when
   dex cannot open its own connection; the ceiling and the server-side

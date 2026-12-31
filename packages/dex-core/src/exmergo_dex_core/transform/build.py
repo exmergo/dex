@@ -2691,7 +2691,7 @@ def _compile_checked(
     try:
         _compile_project(project, artifacts=artifacts, **kwargs)
         if quiet := quiet_vars(project):
-            _refuse_quieted_sql(artifacts, quiet)
+            _refuse_quieted_sql(project, artifacts, quiet)
     except (DbtRunError, OSError) as exc:
         if not guarded_subset:
             raise
@@ -2704,7 +2704,61 @@ def _compile_checked(
         )
 
 
-def _refuse_quieted_sql(artifacts: Path, quiet: Collection[str]) -> None:
+def _templated_strings(value: Any) -> Iterator[str]:
+    """Every string in parsed YAML that dbt renders, at any depth."""
+
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _templated_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _templated_strings(item)
+    elif _is_templated(value):
+        yield value
+
+
+def _properties_reader(project: Path, root_name: Any) -> Callable[[Any], str]:
+    """A function that gives the templated text of a manifest entry's YAML file.
+
+    Before dbt 1.12 ``unrendered_config`` holds what a properties file rendered
+    to, so the expression is only in the file. A file that cannot be read raises
+    ``OSError``: what it says decides which SQL the build runs.
+    """
+
+    from ..manifest_paths import patch_file, posix
+    from .package_overrides import _installed
+
+    roots = {name: directory for name, directory, _ in _installed(project)}
+    read: dict[Path, str] = {}
+
+    def text(entry: Mapping[str, Any]) -> str:
+        patch = entry.get("patch_path")
+        # A source or a test has no patch: the file that declares it is its own.
+        file = patch_file(patch) or posix(entry.get("original_file_path") or "")
+        if not file.endswith((".yml", ".yaml")):
+            return ""
+        package = entry.get("package_name")
+        if isinstance(patch, str) and "://" in patch:
+            package = patch.split("://", 1)[0]
+        if package in (None, root_name):
+            root = project
+        elif package in roots:
+            root = roots[package]
+        else:
+            raise OSError(f"the directory of the package {package} is not known")
+        path = root / file
+        if path not in read:
+            try:
+                parsed = yaml.safe_load(path.read_text("utf-8"))
+            except yaml.YAMLError as exc:
+                raise ValueError(f"{file} is not readable YAML") from exc
+            read[path] = " ".join(_templated_strings(parsed))
+        return read[path]
+
+    return text
+
+
+def _refuse_quieted_sql(project: Path, artifacts: Path, quiet: Collection[str]) -> None:
     """Refuse a project whose own SQL reads a var the checked compile sets.
 
     The build does not set it, so the SQL that was checked need not be the SQL
@@ -2719,12 +2773,17 @@ def _refuse_quieted_sql(artifacts: Path, quiet: Collection[str]) -> None:
         entries = [
             *manifest.get("nodes", {}).items(),
             *manifest.get("macros", {}).items(),
+            *manifest.get("sources", {}).items(),
+            *manifest.get("unit_tests", {}).items(),
             *(
                 (uid, entry)
                 for uid, versions in (manifest.get("disabled") or {}).items()
                 for entry in versions
             ),
         ]
+        properties = _properties_reader(
+            project, (manifest.get("metadata") or {}).get("project_name")
+        )
         for uid, entry in entries:
             if (
                 entry.get("package_name") == PACKAGE
@@ -2734,6 +2793,9 @@ def _refuse_quieted_sql(artifacts: Path, quiet: Collection[str]) -> None:
             sql = entry.get("raw_code") or entry.get("macro_sql") or ""
             # Config from YAML, such as `enabled`, is not part of the SQL.
             text = f"{sql} {entry.get('unrendered_config') or ''}"
+            # A macro's own YAML only documents it.
+            if "macro_sql" not in entry:
+                text += f" {properties(entry)}"
             if read := next((name for name in quiet if name in text), None):
                 raise DbtRunError(
                     f"cannot check the SQL of this build: {uid} reads the var "

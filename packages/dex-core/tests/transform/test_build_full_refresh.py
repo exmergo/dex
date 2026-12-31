@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from tests.transform.test_build import (
     _fake_runner_factory,
     _install_fake_pricing,
@@ -437,6 +438,63 @@ def test_sql_that_reads_a_var_only_the_check_sets_is_refused(
     else:
         run()
     assert ("build" in [argv[1] for argv in seen]) is not refused
+
+
+@pytest.mark.parametrize("where", ["properties", "project", "vars"])
+def test_dbt_itself_shows_the_check_a_var_that_enables_a_model(
+    tmp_path: Path, where: str
+):
+    """dbt 1.11, and 1.12 with the flag off, keeps only what a properties file
+    rendered to, so the file is read. A plain ``vars:`` entry reads nothing."""
+
+    pytest.importorskip("dbt.cli.main")
+    pytest.importorskip("dbt.adapters.duckdb")
+    config: dict = {
+        "name": "shop",
+        "version": "1.0",
+        "profile": "shop",
+        "flags": {"state_modified_compare_more_unrendered_values": False},
+    }
+    if where == "project":
+        config["models"] = {"shop": {"off": {"+enabled": _ENABLED["enabled"]}}}
+    if where == "vars":
+        config["vars"] = {"edr_cli_run": False}
+    target = {"type": "duckdb", "path": str(tmp_path / "dev.duckdb")}
+    profile = {"shop": {"target": "dev", "outputs": {"dev": target}}}
+    models = tmp_path / "models"
+    models.mkdir()
+    for path, content in (
+        (tmp_path / "dbt_project.yml", config),
+        (tmp_path / "profiles.yml", profile),
+        (tmp_path / "packages.yml", {"packages": [{"local": "elementary"}]}),
+    ):
+        path.write_text(yaml.safe_dump(content), encoding="utf-8")
+    for name in ("on", "off"):
+        (models / f"{name}.sql").write_text("select 1 as id", encoding="utf-8")
+    if where == "properties":
+        (models / "off.yml").write_text(
+            yaml.safe_dump({"models": [{"name": "off", "config": _ENABLED}]}),
+            encoding="utf-8",
+        )
+    package = tmp_path / "dbt_packages" / "elementary"
+    package.mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: elementary\nversion: '1.0'\n", encoding="utf-8"
+    )
+
+    def run():
+        return build(
+            tmp_path,
+            target="dev",
+            confirmed=True,
+            approved_functions=frozenset({"approved_udf"}),
+        )
+
+    if where == "vars":
+        run()
+    else:
+        with pytest.raises(DbtRunError, match=r"model\.shop\.off reads the var"):
+            run()
 
 
 @pytest.mark.parametrize("package", [None, "dbt_utils"])
