@@ -8520,12 +8520,12 @@ def _operation_ids(summary: dict) -> tuple[list[str] | None, list[str]]:
     one that lacks an identifier.
     """
 
-    # dbt reports nothing for a hook, whatever it ran, and an exposure is a no-op.
+    # dbt reports no id for a hook or a seed, whatever it ran; an exposure is a no-op.
     ran = [
         n
         for n in summary.get("nodes") or []
         if n.get("status") not in ("skipped", "no-op")
-        and not str(n.get("unique_id")).startswith("operation.")
+        and not str(n.get("unique_id")).startswith(("operation.", "seed."))
     ]
     found = [
         node["provider_operation_id"] for node in ran if "provider_operation_id" in node
