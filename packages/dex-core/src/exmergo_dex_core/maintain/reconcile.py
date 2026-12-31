@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 from ..adapters.project import PlacingProject
 from ..cache import ColumnProfile, DexCache
 from ..config import PIIOverrideMatcher
-from ..dbt_project import DbtProjectView, ProjectDefinitions, jinja_calls, node_name
+from ..dbt_project import DbtProjectView, ProjectDefinitions, node_name
 from ..explore.profile import detect_pii
 from ..references import ReferenceIndex
 from ..transform.plans import EditKind, PlanEdit
@@ -48,6 +48,7 @@ from .covered import (
     PlanHistory,
     builds,
     model_reflects,
+    reads_relation,
     reflects,
     sole_reader,
     splice,
@@ -379,16 +380,21 @@ def build(
                 for finding in written
             )
             continue
-        if not any(
-            call.callee == "source"
-            and len(call.args) >= 2
-            and call.args[1] is not None
-            and call.args[1].casefold() == table.casefold()
-            for call in jinja_calls(view.files[model_path].content)
-        ):
+        reads = reads_relation(
+            view,
+            view.files[model_path].content,
+            identifier,
+            [dataset.identifier for dataset in snap.warehouse.datasets],
+        )
+        if reads is not True:
+            # A same-named table in another source is not this one (#2213): a
+            # source() counts only where its declaration resolves to the relation.
             reason = (
-                f"stg_{table} does not read source(..., '{table}'), "
-                "so dex did not edit it"
+                f"stg_{table} does not read source(..., '{table}') declared as "
+                f"{identifier}, so dex did not edit it"
+                if reads is False
+                else f"stg_{table} reads a source() whose declaration does not say "
+                f"whether it is {identifier}, so dex did not edit it"
             )
             written = _covered_elsewhere(
                 declarations,

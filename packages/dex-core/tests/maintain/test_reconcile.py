@@ -1219,10 +1219,12 @@ def test_reconcile_does_not_edit_a_staging_model_reading_another_source(maintain
 
 
 def test_reconcile_accepts_case_insensitive_qualified_source_name(maintain_repo):
+    # The declared source in another case: a source() resolves through its
+    # declaration now (#2213), so an undeclared name no longer counts.
     _edit_sql(
         maintain_repo,
         "source('main', 'orders')",
-        "source('RAW', 'ORDERS')",
+        "source('MAIN', 'ORDERS')",
     )
     payload = _reconcile_after(
         maintain_repo, "ALTER TABLE orders ADD COLUMN discount DOUBLE"
@@ -1770,3 +1772,97 @@ def test_two_added_columns_reconcile_emits_both_files_in_matching_order(maintain
         cols[-2:] == [c for c in cols if c in {"device", "country"}]
         and len({c for c in cols if c in {"device", "country"}}) == 2
     )
+
+
+# --- #2213: a staging model counts only where its source() is the relation ------
+
+_DDL = {
+    "column_dropped": "ALTER TABLE {table} DROP status",
+    "column_added": "ALTER TABLE {table} ADD COLUMN discount DOUBLE",
+}
+
+
+def _declare_source(repo, name: str, schema: str, table: str, **fields: str) -> None:
+    path = repo.root / "models" / "staging" / "_dex_sources.yml"
+    extra = "".join(f"        {key}: {value}\n" for key, value in fields.items())
+    path.write_text(
+        path.read_text(encoding="utf-8")
+        + f'  - name: {name}\n    schema: "{schema}"\n    tables:\n'
+        + f"      - name: {table}\n{extra}",
+        encoding="utf-8",
+    )
+
+
+def _with_legacy_orders(repo, schema: str = "legacy") -> None:
+    """A second `orders` in schema `legacy`, which stg_orders reads instead."""
+
+    repo.sql(
+        "CREATE SCHEMA legacy", "CREATE TABLE legacy.orders AS SELECT * FROM orders"
+    )
+    _declare_source(repo, "legacy", schema, "orders")
+    _edit_sql(repo, "source('main', 'orders')", "source('legacy', 'orders')")
+
+
+def _schema_proposals(payload: dict, code: str) -> list[dict]:
+    return [p for p in payload["data"]["proposals"] if p["finding_code"] == code]
+
+
+@pytest.mark.parametrize("code", sorted(_DDL))
+def test_a_same_named_table_in_another_source_leaves_the_model_alone(
+    maintain_repo, code
+):
+    _with_legacy_orders(maintain_repo)
+
+    payload = _reconcile_after(maintain_repo, _DDL[code].format(table="main.orders"))
+
+    assert [d["path"] for d in payload["diffs"]] == []
+    (proposal,) = _schema_proposals(payload, code)
+    assert proposal["kind"] == "advisory"
+    assert proposal["reason_code"] == "model_not_found"
+    assert proposal["identifier"].endswith("main.orders")
+
+
+@pytest.mark.parametrize("code", sorted(_DDL))
+def test_the_source_the_model_reads_still_gets_its_plan(maintain_repo, code):
+    _with_legacy_orders(maintain_repo)
+
+    payload = _reconcile_after(maintain_repo, _DDL[code].format(table="legacy.orders"))
+
+    assert payload["data"]["mechanical_count"] >= 1
+    assert _STG_SQL in {d["path"] for d in payload["diffs"]}
+
+
+def test_a_source_whose_identifier_differs_from_its_name_gets_its_plan(
+    maintain_repo,
+):
+    """stg_orders_v2 reads source('shop', 'orders'), declared as `orders_v2`."""
+
+    maintain_repo.sql("CREATE TABLE orders_v2 AS SELECT * FROM orders")
+    _declare_source(maintain_repo, "shop", "main", "orders", identifier="orders_v2")
+    staged = maintain_repo.root / _STG_SQL
+    v2 = maintain_repo.root / "models" / "staging" / "stg_orders_v2.sql"
+    v2.write_text(
+        staged.read_text(encoding="utf-8").replace(
+            "source('main', 'orders')", "source('shop', 'orders')"
+        ),
+        encoding="utf-8",
+    )
+
+    payload = _reconcile_after(maintain_repo, "ALTER TABLE orders_v2 DROP status")
+
+    assert "models/staging/stg_orders_v2.sql" in {d["path"] for d in payload["diffs"]}
+    assert (
+        "-        status,"
+        in _diff(payload, "models/staging/stg_orders_v2.sql")["unified"]
+    )
+
+
+def test_a_source_schema_written_in_jinja_is_advisory(maintain_repo):
+    _with_legacy_orders(maintain_repo, schema="{{ var('legacy_schema', 'legacy') }}")
+
+    payload = _reconcile_after(maintain_repo, "ALTER TABLE legacy.orders DROP status")
+
+    assert _STG_SQL not in {d["path"] for d in payload["diffs"]}
+    (proposal,) = _schema_proposals(payload, "column_dropped")
+    assert proposal["kind"] == "advisory"
+    assert proposal["reason_code"] == "model_not_found"
