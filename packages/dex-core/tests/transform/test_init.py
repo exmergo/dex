@@ -1655,3 +1655,47 @@ def test_init_trino_refuses_galaxy_before_rendering(
     assert rc == 1
     assert "Starburst Galaxy" in envelope["errors"][0]
     assert not (tmp_path / "analytics").exists()
+
+
+@pytest.mark.parametrize("name", ["dbt", "DBT", "dbt!"])
+def test_reserved_dbt_directory_name_is_refused(tmp_path: Path, capsys, name: str):
+    rc, envelope = _run(
+        _init_argv(tmp_path, "--connector", "duckdb", name=name), capsys
+    )
+    assert rc == 1
+    assert "reserved" in envelope["errors"][0]
+    assert "dbt" in envelope["errors"][0]
+    assert not (tmp_path / "dbt").exists()
+    assert not (tmp_path / ".dex").exists()
+
+
+def test_installed_adapter_project_names_are_reserved(tmp_path: Path, monkeypatch):
+    from importlib import resources
+
+    from exmergo_dex_core.transform.init import InitError, sanitize_project_name
+
+    for adapter in ("duckdb", "postgres"):
+        directory = tmp_path / adapter
+        directory.mkdir()
+        (directory / "dbt_project.yml").write_text(
+            f"name: dbt_{adapter}\nversion: '1.0'\n", encoding="utf-8"
+        )
+    monkeypatch.setattr(resources, "files", lambda package: tmp_path)
+    for name in ("dbt_duckdb", "dbt_postgres"):
+        with pytest.raises(InitError, match=f"reserved.*{name}"):
+            sanitize_project_name(name)
+    assert sanitize_project_name("My Analytics!") == "my_analytics"
+
+
+def test_project_names_without_dbt_installed(monkeypatch):
+    from importlib import resources
+
+    from exmergo_dex_core.transform.init import InitError, sanitize_project_name
+
+    def missing(package):
+        raise ModuleNotFoundError("dbt is not installed")
+
+    monkeypatch.setattr(resources, "files", missing)
+    assert sanitize_project_name("analytics") == "analytics"
+    with pytest.raises(InitError, match=r"reserved.*dbt"):
+        sanitize_project_name("dbt")
