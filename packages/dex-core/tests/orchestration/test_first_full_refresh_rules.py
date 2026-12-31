@@ -9,6 +9,7 @@ the same rule on real Dagster and real dbt.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -26,6 +27,7 @@ from exmergo_dex_core.dagster.ejected import (  # noqa: E402
     PartitionedRunConfig,
     PartitionedRunRefusedError,
     PartitionGroup,
+    _read_invocation,
     check_first_build,
     full_range,
     full_refresh_refusal,
@@ -799,13 +801,25 @@ def test_only_built_models_with_full_refresh_false_are_named_by_label() -> None:
     assert "fct_orders" not in warning
 
 
+def test_a_built_model_that_leaves_full_refresh_unset_does_not_warn() -> None:
+    from .partition_runs import frozen_clock
+
+    manifest = {
+        **MANIFEST,
+        "nodes": {MODEL: {"name": "fct_events", "config": {"full_refresh": None}}},
+    }
+    dbt = _Dbt([_answer({MODEL: True})])
+    with frozen_clock():
+        context = _context(full_range(DAILY))
+        _check(context, dbt, full_refresh=True, manifest=manifest)
+    assert context.log.warnings == []
+
+
 # --- keeping dbt run-operation output off stdout (#1913) ---------------------------
 
 
 class _FakeProcess:
     def __init__(self, raw_lines: list[bytes], returncode: int = 0) -> None:
-        import io
-
         self.stdout = io.BytesIO(b"".join(raw_lines))
         self.returncode = returncode
 
@@ -906,3 +920,24 @@ def test_a_dbt_error_event_refuses_without_echoing_to_stdout(
 
     assert "secret database error detail" not in str(err.value)
     assert capsys.readouterr().out == ""
+
+
+def test_dbt_exiting_nonzero_refuses_the_run() -> None:
+    dbt = _ProcessDbt([_json_event(_answer({MODEL: True}))], returncode=1)
+    with pytest.raises(PartitionedRunRefusedError, match="dbt failed inside"):
+        _check(_context(("2026-03-05", "2026-03-05")), dbt)
+
+
+def test_a_cancelled_read_stops_dbt() -> None:
+    class _Cancelled(io.BytesIO):
+        def __iter__(self):
+            raise KeyboardInterrupt
+
+    stopped = []
+    invocation = _ProcessInvocation([])
+    invocation.process.stdout = _Cancelled()
+    invocation.process.poll = lambda: None
+    invocation.process.terminate = lambda: stopped.append(True)
+    with pytest.raises(KeyboardInterrupt):
+        _read_invocation(invocation)
+    assert stopped == [True]
