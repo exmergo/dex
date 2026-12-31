@@ -3000,6 +3000,13 @@ def _reconcile_fixtures(dbt_project_dir: Path) -> tuple[FilesystemStore, str]:
         "version: 2\nmodels:\n  - name: stg_orders\n    columns:\n      - name: id\n",
         encoding="utf-8",
     )
+    # A scaffolded project declares the source its staging model reads, and
+    # reconcile edits the model only through that declaration (#2213).
+    (staging / "_dex_sources.yml").write_text(
+        "version: 2\nsources:\n  - name: main\n    schema: main\n"
+        "    tables:\n      - name: orders\n",
+        encoding="utf-8",
+    )
 
     created_at = datetime.now(UTC).isoformat()
     store = FilesystemStore(dbt_project_dir.parent)
