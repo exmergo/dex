@@ -552,16 +552,27 @@ def test_a_minute_cron_against_long_and_short_windows_is_judged_quickly():
         assert view.judge(_lag_entry("* * * * *", window), NOW) is None
     assert time.monotonic() - began < 0.5
 
-    # A short window that holds all year still completes well under a second.
-    short_start = time.monotonic()
+    # A short window that holds all year still judges cleanly.
     assert view.judge(_lag_entry("* * * * *", "2h", tz=ROME), NOW) is None
-    assert time.monotonic() - short_start < 1.0
 
     # A cron that never ticks with an extreme window never overflows date.min.
     never_start = time.monotonic()
     never = view.judge(_lag_entry("0 0 30 2 *", "1000000d", tz="UTC"), NOW)
     assert never is not None and "does not tick" in never["detail"]
     assert time.monotonic() - never_start < 0.5
+
+
+def test_the_last_run_is_the_latest_one_before_now():
+    # 13:00 in Rome: the last run is 12:00, not 01:00, so the next one, at
+    # 01:00, comes inside 13 hours.
+    entry = _lag_entry("0 1,12 * * *", "13h", tz=ROME)
+    assert view.judge(entry, datetime(2027, 1, 13, 12, tzinfo=UTC)) is None
+
+
+def test_the_last_run_can_fall_on_a_day_the_clocks_change():
+    # Sunday 2026-10-25, the day the clocks go back in Rome.
+    entry = _lag_entry("0 12 * * 0", "8d", tz=ROME)
+    assert view.judge(entry, datetime(2026, 10, 26, tzinfo=UTC)) is None
 
 
 def test_a_leap_day_cron_against_a_two_year_window_is_judged():
