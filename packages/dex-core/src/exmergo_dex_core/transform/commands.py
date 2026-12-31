@@ -8535,7 +8535,7 @@ def _operation_ids(summary: dict) -> tuple[list[str] | None, list[str]]:
     missing = (
         "any node in this run"
         if not found
-        else f"{len(ran) - len(found)} of the {len(ran)} nodes that ran"
+        else f"{len(ran) - len(found)} of the {len(ran)} nodes that can have one"
     )
     return found or None, [
         f"dbt reported no warehouse operation id for {missing}, so "
