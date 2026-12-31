@@ -59,6 +59,12 @@ fingerprints of the dbt project and of the semantic layer.
   three are listed under `data.baseline.profile_check.stale`, with `schema`
   and `builds` each `checked` or `unchecked` and a `reason`, and named in a
   warning.
+- A cached relation the source allowlist does not reach is left out of the baseline
+  and kept in the cache: a dev build profiled with `--target dev`, or a schema that
+  has since left the allowlist. `check` never lists one, so pinned it would be
+  `table_dropped` every time. A warning names each, and
+  `data.baseline.profile_check.scope.left_out` lists them. With `--scope` the
+  question is not asked (`scope` is `unchecked`) and the whole cache is pinned.
 - The baseline records the engine release that wrote it (`tool_version`). Every
   axis that reads it warns when that release is not the running one, because
   drift measured across an engine change can reflect the engine as well as the

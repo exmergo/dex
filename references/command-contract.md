@@ -917,7 +917,9 @@ dex maintain snapshot [--project-only] [--finding <id>...] [--relation <name>...
                                      --project-only re-fingerprints only project layers and carries the
                                      existing warehouse baseline and its timestamps forward without opening
                                      a warehouse connection, reporting data.baseline.carried_forward: true;
-                                     a cache-pinned snapshot first checks each cached profile against the
+                                     a cache-pinned snapshot first leaves out each cached relation the
+                                     source scope does not reach, which maintain check never lists, then
+                                     checks each cached profile against the
                                      relation's free table metadata and its last successful dbt build:
                                      a changed schema is pinned from metadata, a profile older than the
                                      build is pinned with refreshed counts, both reported under
@@ -3015,6 +3017,19 @@ never woke the workgroup before), or a project with no manifest, leaves that hal
 `unchecked` with a `reason`, and a profile only that half would have caught is
 pinned as it was: a snapshot that could not look never reads as one that found
 nothing.
+
+**A cached relation `maintain check` does not list is not pinned**
+([#2204](https://github.com/exmergo/dex/issues/2204)). The cache can hold a relation
+the source allowlist does not reach: a dev build profiled with `--target dev`, or a
+schema that has since left the allowlist. A whole snapshot leaves it, and any join
+measured on it, out of the baseline, where it would be reported as `table_dropped`
+on every check. The cache keeps it. `data.baseline.profile_check.scope` lists each
+one under `left_out` (25 at most, the rest counted in `elided`) with `reason`
+`outside_source_scope`, and a warning names them. `scope` is `unchecked`, and the
+whole cache is pinned, where the catalog was not read (`connection_unavailable`,
+`metadata_read_billed`), where `--scope`, `--project` or `--dataset` narrowed the
+connection (`connection_narrowed`), and where the allowlist does not resolve
+(`scope_unreadable`). `--finding` and `--relation` do not ask, and carry no `scope`.
 
 **A changed declaration is drift, even with the SQL untouched.** A model's
 declaration ([#491](https://github.com/exmergo/dex/issues/491)) records which
