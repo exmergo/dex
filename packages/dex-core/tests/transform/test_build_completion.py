@@ -69,7 +69,10 @@ def _evidence(
             undetermined=undetermined,
         )
     draft = BuildEvidence.model_construct(
-        invocation={"invocation_id": "inv-1", "artifact_producer": {"project": "dex_test"}},
+        invocation={
+            "invocation_id": "inv-1",
+            "artifact_producer": {"project": "dex_test"},
+        },
         nodes=nodes,
         selection=BuildSelection(matched=[n.name for n in nodes], empty=not nodes),
         coverage=coverage,
@@ -78,7 +81,10 @@ def _evidence(
     )
     return BuildEvidence(
         outcome=recompute_outcome(draft),
-        invocation={"invocation_id": "inv-1", "artifact_producer": {"project": "dex_test"}},
+        invocation={
+            "invocation_id": "inv-1",
+            "artifact_producer": {"project": "dex_test"},
+        },
         nodes=nodes,
         selection=draft.selection,
         coverage=coverage,
