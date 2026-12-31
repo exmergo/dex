@@ -27,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -2686,9 +2686,12 @@ def _compile_checked(
     **kwargs: Any,
 ) -> None:
     from ..guards.sql_guard import GuardedBuildError
+    from .elementary import quiet_vars
 
     try:
         _compile_project(project, artifacts=artifacts, **kwargs)
+        if quiet := quiet_vars(project):
+            _refuse_quieted_sql(artifacts, quiet)
     except (DbtRunError, OSError) as exc:
         if not guarded_subset:
             raise
@@ -2699,6 +2702,34 @@ def _compile_checked(
         _assert_compiled_functions(
             artifacts, dialect=dialect, approved_functions=approved_functions
         )
+
+
+def _refuse_quieted_sql(artifacts: Path, quiet: Collection[str]) -> None:
+    """Refuse a project whose own SQL reads a var the checked compile sets.
+
+    The build does not set it, so the SQL that was checked need not be the SQL
+    that runs. A hook is left out: neither check reads what one renders to.
+    """
+
+    from .elementary import PACKAGE
+
+    try:
+        manifest = json.loads(artifact_paths(artifacts).manifest.read_text("utf-8"))
+        for kind, field in (("nodes", "raw_code"), ("macros", "macro_sql")):
+            for uid, entry in manifest.get(kind, {}).items():
+                if (
+                    entry.get("package_name") == PACKAGE
+                    or entry.get("resource_type") == "operation"
+                ):
+                    continue
+                sql = entry.get(field) or ""
+                if read := next((name for name in quiet if name in sql), None):
+                    raise DbtRunError(
+                        f"cannot check the SQL of this build: {uid} reads the var "
+                        f"{read}, which dex sets for the check and not for the build"
+                    )
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        raise DbtRunError(f"cannot check the SQL of this build: {exc}") from exc
 
 
 def _check_subset(artifacts: Path, dialect: str, approved: frozenset[str]) -> None:

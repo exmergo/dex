@@ -23,6 +23,7 @@ from tests.transform.test_build import (
 )
 
 from exmergo_dex_core.transform.build import (
+    DbtRunError,
     ProdTargetRefusedError,
     build,
     compile_estimate,
@@ -367,6 +368,80 @@ def test_the_pricing_compile_keeps_a_parse_cache_of_its_own(dbt_project_dir: Pat
     assert found[0] == ("pricing", None)
     assert all(left in (None, kind) for kind, left in found)
     assert {("pricing", "pricing"), ("build", "build")} <= set(found)
+
+
+@pytest.mark.parametrize(
+    ("declared", "quiet"),
+    [
+        ("packages:\n  - package: elementary-data/elementary\n", True),
+        ("packages:\n  - package: dbt-labs/dbt_utils\n", False),
+    ],
+)
+def test_a_templated_install_path_goes_by_the_declared_packages(
+    dbt_project_dir: Path, declared: str, quiet: bool
+):
+    """Only dbt renders the path, so the directory cannot be looked into."""
+
+    path = dbt_project_dir / "dbt_project.yml"
+    path.write_text(
+        path.read_text("utf-8")
+        + "\npackages-install-path: \"{{ env_var('DBT_PKGS', 'x') }}\"\n",
+        encoding="utf-8",
+    )
+    (dbt_project_dir / "packages.yml").write_text(declared, encoding="utf-8")
+    seen: list[list[str]] = []
+
+    compile_estimate(dbt_project_dir, _Estimator(), target="dev", runner=_dbt(seen))
+
+    assert any("--vars" in argv for argv in seen) is quiet
+
+
+_QUIETED = (
+    "{% if var('edr_cli_run', false) %} select 1 {% else %} select f() {% endif %}"
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "entry", "refused"),
+    [
+        ("nodes", {"resource_type": "model", "raw_code": _QUIETED}, True),
+        ("macros", {"macro_sql": _QUIETED}, True),
+        ("macros", {"macro_sql": _QUIETED, "package_name": "elementary"}, False),
+        ("nodes", {"resource_type": "operation", "raw_code": _QUIETED}, False),
+    ],
+)
+def test_sql_that_reads_a_var_only_the_check_sets_is_refused(
+    dbt_project_dir: Path, kind: str, entry: dict, refused: bool
+):
+    """The check compiles with the vars and the build does not, so the SQL it
+    approved would not be the SQL that runs."""
+
+    _install_package(dbt_project_dir, "elementary")
+    seen: list[list[str]] = []
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        done = _dbt(seen)(argv)
+        path = Path(argv[argv.index("--target-path") + 1]) / "manifest.json"
+        manifest = json.loads(path.read_text("utf-8"))
+        manifest.setdefault(kind, {})["x.dex_test.reads"] = entry
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return done
+
+    def run() -> None:
+        build(
+            dbt_project_dir,
+            target="dev",
+            confirmed=True,
+            runner=runner,
+            approved_functions=frozenset({"approved_udf"}),
+        )
+
+    if refused:
+        with pytest.raises(DbtRunError, match=r"x\.dex_test\.reads reads the var"):
+            run()
+    else:
+        run()
+    assert ("build" in [argv[1] for argv in seen]) is not refused
 
 
 @pytest.mark.parametrize("package", [None, "dbt_utils"])
