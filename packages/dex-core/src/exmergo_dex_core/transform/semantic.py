@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
@@ -56,6 +57,7 @@ from ..dbt_project import (
 from ..errors import RequestError
 from ..metric_annotations import annotation_problems
 from ..yaml_spans import uses_anchors_or_aliases
+from .declarations import _python_models
 from .nested_semantics import (
     check_semantic_model,
     drop_metric,
@@ -1152,14 +1154,20 @@ def splice_definitions(
         applied = [t for t in targets if t.path == path]
         nested = [t for t in applied if t.model is not None]
         top_level = [t.definition for t in applied if t.model is None]
+        # Read before any edit: a file that holds both spellings takes either, also
+        # where this payload removes the last of one before it adds another.
+        mixed = _spellings(_loaded(text)) == {True, False}
         if nested:
             _reject_unspannable(path, text)
         for target in nested:
             text = _write_nested(path, text, target.definition, str(target.model))
+            if target.definition.op is not EditOp.DELETE:
+                _refuse_unbuilt_model(target.definition, str(target.model), view)
         for model in dict.fromkeys(str(t.model) for t in nested):
             refuse_ignored_metrics(path, text, model)
         for definition in top_level:
-            _refuse_mixing(path, text, definition)
+            if not mixed:
+                _refuse_mixing(path, text, definition)
             text = (
                 _remove_entry(path, text, definition)
                 if definition.op is EditOp.DELETE
@@ -1325,10 +1333,7 @@ def _place_under_model(
     homes = _entry_homes(view, model)
     _one_entry(model, homes, label)
     if not homes:
-        try:
-            model_file(view, model)
-        except RequestError as exc:
-            raise EditValidationError(f"{label}: {exc}") from exc
+        _refuse_unbuilt_model(definition, model, view)
         if definition.path is None:
             raise EditValidationError(
                 f"model '{model}' has no YAML entry to write {label} in: give it a "
@@ -1353,6 +1358,35 @@ def _place_under_model(
             f"semantic_model enabled, which dbt ignored: {', '.join(replaced)}"
         )
     return _Target(home, definition, model)
+
+
+def _refuse_unbuilt_model(
+    definition: DefinitionEdit, model: str, view: DbtProjectView
+) -> None:
+    """Refuse a model that no file builds. dbt parses an entry for one with a
+    warning and ignores what it holds.
+
+    The view holds the project's own SQL. A Python file builds a model too, and so
+    does an installed package, whose models dbt reads a project's entry for. With a
+    declared package not installed there is no telling, so nothing is refused here.
+    """
+
+    from .build import has_package_shortfall, missing_packages
+    from .package_overrides import package_models
+
+    try:
+        model_file(view, model)
+    except RequestError as exc:
+        root = Path(view.root)
+        if (
+            _python_models(root, view.model_paths, {model})
+            or package_models(root, {model}, None)
+            or missing_packages(root)
+            or has_package_shortfall(root)
+        ):
+            return
+        label = f"{definition.kind} '{definition.name}'"
+        raise EditValidationError(f"{label}: {exc}") from exc
 
 
 def _entry_homes(view: DbtProjectView, model: str) -> list[str]:

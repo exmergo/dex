@@ -295,6 +295,7 @@ def test_that_metric_goes_under_a_model_that_is_named(project: Path, capsys):
             _metric(_MAX_ORDER, model="ordrs", path="models/new.yml"),
             "no model named 'ordrs' found",
         ),
+        (_metric(_MAX_ORDER, model="ordrs"), "no model named 'ordrs' found"),
         (_metric(_MAX_ORDER, model="returns"), "'returns' has no YAML entry"),
         (
             _metric(_MAX_ORDER, model="orders", path="models/else.yml"),
@@ -319,6 +320,7 @@ def test_that_metric_goes_under_a_model_that_is_named(project: Path, capsys):
         "older body for a nested metric",
         "model with no semantic model",
         "unknown model",
+        "unknown model with no path",
         "model with no entry",
         "path away from the entry",
         "update under another model",
@@ -395,6 +397,61 @@ def test_a_model_with_no_entry_gets_one_where_the_path_says(project: Path, capsy
             }
         ],
     }
+
+
+def test_a_model_that_no_file_builds_holds_no_semantics(project: Path, capsys):
+    """dbt warns about the entry and ignores what it holds."""
+
+    (project / "models" / "customers.sql").unlink()
+    error = _refused(project, capsys, _model(_CUSTOMERS, "customers"))
+    assert "semantic_model 'customers': no model named 'customers' found" in error
+
+    # Nor is what it already holds worth an update, but it can be taken out.
+    (project / "models" / "orders.sql").unlink()
+    update = _metric("name: revenue\nagg: max\nexpr: amount\n")
+    assert "no model named 'orders' found" in _refused(project, capsys, update)
+    _apply(project, capsys, _delete("metric", "aov"))
+    assert "aov" not in _read(project)
+
+
+@pytest.mark.parametrize("path", [None, "models/new.yml"], ids=["entry", "no entry"])
+def test_a_python_model_holds_semantics(project: Path, capsys, path: str | None):
+    name = "customers" if path is None else "py_customers"
+    (project / "models" / "customers.sql").unlink()
+    (project / "models" / f"{name}.py").write_text(
+        "def model(dbt, session):\n    return session.sql('select 1 as customer_id')\n",
+        encoding="utf-8",
+    )
+    _apply(project, capsys, _model(_CUSTOMERS, name, path=path))
+    models = yaml.safe_load(_read(project, path or _PATH))["models"]
+    (entry,) = (m for m in models if m["name"] == name)
+    assert entry["semantic_model"] == {"enabled": True}
+
+
+@pytest.mark.parametrize("state", ["installed", "not installed", "one of two"])
+def test_a_packages_model_holds_semantics(project: Path, capsys, state: str):
+    """dbt reads a project's entry for one. Until every package is installed nothing
+    says which models there are, so that is no reason to refuse."""
+
+    (project / "models" / "customers.sql").unlink()
+    declared = "packages:\n  - {package: acme/shop, version: 1.0.0}\n"
+    if state == "one of two":
+        # A git package has no name to look for, so only the count tells.
+        declared += "  - {git: 'https://example.com/other.git', revision: v1}\n"
+    (project / "packages.yml").write_text(declared, encoding="utf-8")
+    if state != "not installed":
+        models = project / "dbt_packages" / "shop" / "models"
+        models.mkdir(parents=True)
+        (models.parent / "dbt_project.yml").write_text("name: shop\n", encoding="utf-8")
+        built = "customers" if state == "installed" else "carts"
+        (models / f"{built}.sql").write_text("select 1 as id\n", encoding="utf-8")
+    _apply(project, capsys, _model(_CUSTOMERS, "customers"))
+    entry = yaml.safe_load(_read(project))["models"][1]
+    assert entry["semantic_model"] == {"enabled": True}
+
+    if state == "installed":
+        error = _refused(project, capsys, _model(_CUSTOMERS, "ghost", path=_PATH))
+        assert "no model named 'ghost' found" in error
 
 
 def test_a_named_semantic_model_is_found_by_its_own_name(project: Path, capsys):
@@ -667,6 +724,24 @@ def test_a_file_in_both_takes_either(project: Path, capsys):
     )
     parsed = yaml.safe_load(_read(project))
     assert [m["name"] for m in parsed["metrics"]] == ["returned", "doubled", "xs"]
+
+
+@pytest.mark.parametrize("path", [None, _PATH], ids=["no path", "path"])
+@pytest.mark.parametrize("removal_first", [True, False], ids=["first", "last"])
+def test_a_file_in_both_takes_either_whatever_the_payload_removes(
+    project: Path, capsys, path: str | None, removal_first: bool
+):
+    """One removal can take the last older entry before another arrives, and the
+    order of a payload means nothing."""
+
+    older = f"{_ORDERS}\nmetrics:\n  - " + _OLDER_DOUBLED.replace("\n", "\n    ")
+    (project / _PATH).write_text(older.rstrip() + "\n", encoding="utf-8")
+    renamed = _OLDER_DOUBLED.replace("doubled", "xs")
+    payload = [_metric(renamed, path=path), _delete("metric", "doubled")]
+    _apply(project, capsys, *(reversed(payload) if removal_first else payload))
+    parsed = yaml.safe_load(_read(project))
+    assert parsed["metrics"] == [yaml.safe_load(renamed)]
+    assert parsed["models"] == yaml.safe_load(_ORDERS)["models"]
 
 
 def test_a_definition_goes_under_a_model_whatever_else_its_file_holds(
