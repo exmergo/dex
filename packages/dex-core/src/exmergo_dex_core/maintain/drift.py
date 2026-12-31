@@ -538,6 +538,8 @@ _DECLARATION_WEIGHT = {
     "aggregation": "high",
     # A wider range can silence a previously failing check (#2211).
     "range": "high",
+    # A raised metric limit can silence a failing check the same way (#2216).
+    "limit": "high",
     # Which text counts as a date: DD/MM and MM/DD read one value two ways (#2052).
     "date_format": "high",
     # How old the newest row may be: a looser lag silences an alert (#1460).
@@ -3073,6 +3075,21 @@ def _matched_identifier(sm: SemanticModelDef, dataset_ids: list[str]) -> list[st
     return match_identifier(target, dataset_ids) if target else []
 
 
+#: A metric limit that could not be read, as against none declared: the two
+#: must never compare as a removal (#2216).
+_LIMIT_UNREADABLE = object()
+
+
+def _metric_limit(metric: Any) -> Any:
+    """The limit recorded beside a metric, ``None`` where it declares none, or
+    :data:`_LIMIT_UNREADABLE` where its annotation could not be read."""
+
+    annotations = metric.annotations or {}
+    if "problem" in annotations:
+        return _LIMIT_UNREADABLE
+    return annotations.get("limit")
+
+
 def semantic_free_drift(
     current_transform: TransformLayer | None,
     current_semantic: SemanticLayer | None,
@@ -3156,8 +3173,70 @@ def semantic_free_drift(
     for key in sorted(base_defs.keys() & cur_defs.keys()):
         if not hashes_comparable:
             break
-        if base_defs[key].content_sha256 != cur_defs[key].content_sha256:
-            kind, name = key
+        kind, name = key
+        hash_changed = base_defs[key].content_sha256 != cur_defs[key].content_sha256
+        # A metric's declared limit is a declaration of its own (#2216): where
+        # it moved, it is named as one, at the weight a changed rule carries,
+        # rather than arriving as a low definition_changed that reads the same
+        # as a new label. The definition hash recorded beside it (the entry
+        # hashed with the limit left out) says whether anything else moved: a
+        # limit alone gives the one finding, a limit and an expression give
+        # both. A baseline pinned before that hash existed cannot separate
+        # them, so the limit is taken to explain its moved content hash. A
+        # limit that differs while the content hash stands still is no
+        # finding at all: whichever version took the baseline, the state it
+        # pinned is the state there is.
+        limit_finding = None
+        definition_moved = hash_changed
+        if kind == "metric":
+            limit_before = _metric_limit(base_defs[key])
+            limit_after = _metric_limit(cur_defs[key])
+            limit_changed = (
+                limit_before is not _LIMIT_UNREADABLE
+                and limit_after is not _LIMIT_UNREADABLE
+                and limit_before != limit_after
+            )
+            before_def = base_defs[key].definition_sha256
+            after_def = cur_defs[key].definition_sha256
+            if before_def is not None and after_def is not None:
+                definition_moved = before_def != after_def
+            elif limit_changed:
+                definition_moved = False
+            if limit_changed and hash_changed:
+                if limit_before is None:
+                    change, severity = "added", "low"
+                    detail = (
+                        f"metric '{name}' now declares a limit, where the "
+                        "baseline declared none"
+                    )
+                elif limit_after is None:
+                    change, severity = "removed", "medium"
+                    detail = f"metric '{name}' no longer declares a limit"
+                else:
+                    change, severity = "changed", "high"
+                    detail = (
+                        f"metric '{name}' changed its declared limit since the baseline"
+                    )
+                limit_finding = DriftFinding.builtin(
+                    axis="semantic",
+                    code=DriftCode.DECLARATION_CHANGED,
+                    identifier=name,
+                    severity=severity,
+                    detail=detail,
+                    data={
+                        "kind": kind,
+                        "name": name,
+                        "field": "limit",
+                        "change": change,
+                        "limit_before": limit_before,
+                        "limit_after": limit_after,
+                    }
+                    | ({"path": cur_defs[key].path} if cur_defs[key].path else {}),
+                    impacted_metrics=_metrics_from_metric(current, name),
+                )
+        if limit_finding is not None:
+            findings.append(limit_finding)
+        if definition_moved:
             if kind == "compiled_only":
                 findings.append(
                     DriftFinding.builtin(

@@ -225,4 +225,4 @@ def _metric_def(metric: dict[str, Any], path: str) -> MetricDef:
         name=str(metric["name"]),
         path=path,
         content_sha256=_definition_hash(metric),
-    ).annotate(native_annotations(metric.get("ai_context")))
+    ).annotate(native_annotations(metric.get("ai_context")), definition=metric)

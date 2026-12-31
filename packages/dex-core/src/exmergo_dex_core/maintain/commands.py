@@ -1182,7 +1182,7 @@ def _advance(
         what
         for what, wanted, layer in (
             ("the dbt project", parts.models | parts.sources, transform),
-            ("the semantic layer", parts.definitions, semantic),
+            ("the semantic layer", parts.definitions | parts.metric_limits, semantic),
             ("the orchestration project", parts.files, orchestration),
         )
         if wanted and layer is None
@@ -1467,7 +1467,7 @@ def _advanced_snapshot(
             parts.sources,
         ),
         "semantic_layer": advance_mod.advance_definitions(
-            previous.semantic_layer, semantic, parts.definitions
+            previous.semantic_layer, semantic, parts.definitions, parts.metric_limits
         ),
         "orchestration_layer": advance_mod.advance_files(
             previous.orchestration_layer, orchestration, parts.files
@@ -1609,6 +1609,10 @@ def _advanced_parts(
         *(
             part("definition", n, (kind, n) in definitions, at)
             for kind, n in sorted(parts.definitions)
+        ),
+        *(
+            part("metric_limit", n, ("metric", n) in definitions, at)
+            for n in sorted(parts.metric_limits)
         ),
         *(
             part("orchestration_definition", n, n in files, at)
