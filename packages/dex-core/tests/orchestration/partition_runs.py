@@ -10,6 +10,9 @@ Dex's objects.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -105,11 +108,29 @@ def assets_def(definitions: Any, name: str) -> Any:
     return found
 
 
+@contextmanager
+def frozen_clock(at: datetime | None = None) -> Iterator[datetime]:
+    """Hold Dagster's clock to one instant so ``whole_range``, ``run`` and
+    ``partition_count`` all read the same partition boundary (#1913)."""
+
+    from dagster._core.test_utils import freeze_time
+    from dagster._time import get_current_datetime
+
+    instant = get_current_datetime() if at is None else at
+    with freeze_time(instant):
+        yield instant
+
+
 def whole_range(definitions: Any, name: str) -> tuple[str, str]:
-    """The partitions definition's first and latest partition, read now."""
+    """The partitions definition's first and latest partition, read at one
+    instant."""
+
+    import dagster as dg
+    from dagster._time import get_current_datetime
 
     definition = assets_def(definitions, name).partitions_def
-    return definition.get_first_partition_key(), definition.get_last_partition_key()
+    with dg.partition_loading_context(effective_dt=get_current_datetime()):
+        return definition.get_first_partition_key(), definition.get_last_partition_key()
 
 
 def partition_count(definitions: Any, name: str, first: str, last: str) -> int:

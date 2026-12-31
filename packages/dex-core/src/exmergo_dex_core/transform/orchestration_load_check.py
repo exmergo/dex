@@ -1655,8 +1655,11 @@ def skip_package_install(location: Path) -> list[str]:
     """Give each dbt project component under ``location`` (in the copy)
     ``project.install_deps: false``, so its load parses the packages
     ``dbt_packages/`` holds and fetches none. Returns the files changed,
-    relative to ``location``. A file that does not read is left as it is,
-    for the load to refuse."""
+    relative to ``location``. A null ``install_deps`` counts as unset, because
+    dagster-dbt passes no value on for it. A string is turned off too, because
+    dagster-dbt passes it on and any non-empty string counts as on. A file that
+    does not read, or an ``install_deps`` that is not null, a boolean or a
+    string, is left as it is, for the load to refuse."""
 
     changed: list[str] = []
     if not location.is_dir():
@@ -1679,9 +1682,16 @@ def skip_package_install(location: Path) -> list[str]:
             if isinstance(project, str):
                 attributes["project"] = {"project_dir": project, "install_deps": False}
                 touched = True
-            elif isinstance(project, dict) and project.get("install_deps") is not False:
-                project["install_deps"] = False
-                touched = True
+            elif isinstance(project, dict):
+                # Only an absent, null, ``true`` or string value is turned
+                # off. A string can be a ``{{ env.DBT_* }}`` template. Any
+                # other value is left as written, so the load checks what apply
+                # will write and an invalid value fails with the load's own
+                # reason.
+                value = project.get("install_deps")
+                if value is None or value is True or isinstance(value, str):
+                    project["install_deps"] = False
+                    touched = True
         if touched:
             path.write_text(
                 yaml.safe_dump_all(documents, sort_keys=False),

@@ -378,6 +378,7 @@ def test_columns_asserted_against_documented_and_undocumented_listed_apart():
     assert {
         "kind": "generic",
         "severity": "error",
+        "macro_digest": None,
         "test": ("dbt_utils.unique_combination_of_columns"),
     } in _without_ids(tests)
 

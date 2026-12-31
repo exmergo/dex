@@ -26,6 +26,7 @@ from exmergo_dex_core.orchestration_templates import (
     component_file_problems,
     credential_name,
     expansion_problem,
+    load_documents,
     without_allowed_templates,
 )
 
@@ -407,3 +408,73 @@ def test_a_chain_within_the_depth_bound_is_read_as_any_value():
     assert expansion_problem(document) is None
     assert attribute_problems(attributes) == []
     assert without_allowed_templates(attributes) == attributes
+
+
+# --- load_documents: MAX_EXPANDED_VALUES applies only when aliases are used (#2133) ---
+
+
+def _schedule_entries(count: int) -> str:
+    entries = "".join(
+        f"  - model: m_{i}\n"
+        "    trigger: on_cron\n"
+        '    cron: "0 5 * * *"\n'
+        "    tz: Europe/Rome\n"
+        for i in range(count)
+    )
+    return f"version: 1\nentries:\n{entries}"
+
+
+def test_load_documents_admits_a_large_schedule_without_aliases():
+    [(document, problem)] = load_documents(_schedule_entries(2_000))
+    assert problem is None
+    assert len(document["entries"]) == 2_000
+
+
+def test_load_documents_refuses_an_alias_after_a_large_plain_section():
+    text = _schedule_entries(2_000) + "shared: &s [x, x]\ncopy: *s\n"
+    [(document, problem)] = load_documents(text)
+    assert problem == TemplateProblem("", "too_large")
+    assert document["entries"] is None
+
+
+def test_load_documents_refuses_alias_free_nesting_past_the_depth_bound():
+    depth = MAX_NESTING_DEPTH + 10
+    text = "a: " + "[" * depth + "]" * depth + "\n"
+    [(document, problem)] = _quick(lambda: load_documents(text))
+    assert problem == TemplateProblem("", "too_deep")
+    assert document == {"a": None}
+
+
+def _doubled_flow(depth: int) -> str:
+    """A flow list that doubles at each of ``depth`` levels of YAML aliases."""
+
+    anchors = ["&l0 [x, x]"] + [
+        f"&l{i} [*l{i - 1}, *l{i - 1}]" for i in range(1, depth)
+    ]
+    return f"[{', '.join(anchors)}]"
+
+
+#: A list built as a mapping key, which only `!!pairs` and `!!omap` allow, and
+#: the problem that stops it.
+KEYS = [
+    pytest.param("&a [*a]", "alias_cycle", id="contains-itself"),
+    pytest.param(_doubled_flow(22), "too_large", id="doubled-aliases"),
+    pytest.param("[" * 150 + "]" * 150, "too_deep", id="deep-without-an-alias"),
+]
+
+
+@pytest.mark.parametrize("tag", ["!!pairs", "!!omap"])
+@pytest.mark.parametrize(("key", "code"), KEYS)
+def test_load_documents_checks_a_list_built_as_a_key(tag, key, code):
+    text = f"a: {tag}\n  - ? {key}\n    : x\n"
+    [(document, problem)] = _quick(lambda: load_documents(text))
+    assert problem == TemplateProblem("", code)
+    assert document == {"a": None}
+
+
+@pytest.mark.parametrize("tag", ["!!pairs", "!!omap"])
+def test_load_documents_builds_a_short_list_as_a_key(tag):
+    text = f"a: {tag}\n  - ? [b, c]\n    : x\n"
+    [(document, problem)] = load_documents(text)
+    assert problem is None
+    assert document == {"a": [(["b", "c"], "x")]}

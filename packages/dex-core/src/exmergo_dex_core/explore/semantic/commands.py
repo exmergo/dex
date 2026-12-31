@@ -188,11 +188,20 @@ def semantic_list(
                 f"{', '.join(unmatched)}"
                 + (f"; {', '.join(answered)} still answered" if answered else "")
             )
-        if not catalog.metrics:
+        if not total and (
+            catalog.semantic_models or catalog.measures or catalog.dimensions
+        ):
+            # "This read", because a role that cannot see the metrics gets the same
+            # empty list as a layer that has none.
+            notes.append(
+                "this read returned no metrics, so these are the elements that "
+                f"matched {', '.join(terms)} and the semantic models that declare them"
+            )
+        elif not catalog.metrics:
             notes.append(
                 f"no metric matched {', '.join(terms)}, so this catalog is empty. "
                 "A search resolves to the metrics it touches, so a term matching "
-                "only an element no metric reads answers nothing queryable; list "
+                "only an element no metric reads is left out; list "
                 "without --search for the whole layer"
             )
         elif len(catalog.metrics) < total:

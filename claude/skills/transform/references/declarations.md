@@ -2351,6 +2351,27 @@ the path of the key, with `data.reason_code`: `unknown_key`, `invalid_value`,
 stops nothing: `explore` reports it `unreadable` and `maintain verify` leaves it
 `unchecked`, each with the same code.
 
+### A log nothing declares yet
+
+`explore inventory`, `profile` and `map` recognize one layout by its seven column names
+(the ones above, with `_dex_stream`) and read each log's contract from the ledger beside
+it. `transform plan "<intent>" --scaffold <table>` then writes the declaration for you,
+with the ledger's `runs` as a source, and the staging model that follows from it, in one
+plan. `data.staging_recipes[].declaration_written` names the file.
+
+- **Read the declaration in the diff.** It says what the ledger says. No `freshness` is
+  written, since the ledger states no limit: add `max_lag` where the log has one.
+- **A source the project already lists is extended where it stands**, comments and all.
+  A shape that cannot be extended in place (flow style, anchors) is refused with the
+  block to paste.
+- **The scaffold reads the `.dex/` cache.** Where the ledger was not read, it is refused
+  and names the `explore profile` to run.
+- **With no contract to be found**, the table is scaffolded as any other and a warning
+  says the model keeps every version. Declare the log by hand, then scaffold again.
+
+Once written, the declaration is what every command reads, and the ledger's word no
+longer counts: change the declaration when the log's contract changes.
+
 ### What reads it
 
 - `explore profile` and `explore map` with `--use-project` add a `raw_log` block with

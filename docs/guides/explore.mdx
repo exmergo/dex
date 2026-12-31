@@ -39,6 +39,14 @@ them, and `dex explore diagram` draws none of them. They stay readable with
 `dex explore profile` and `dex explore query`, and `--include-elementary` on any
 of the four commands brings them back.
 
+Some raw tables are append-only logs, where every version of a record is a row. Dex
+recognizes one such layout by its column names and reports each table's record key,
+order, delete rule and latest complete load, before any project exists. On a warehouse
+that bills, the inventory stays free and offers that read with its price. The
+[command contract](/dex/reference/command-contract#recognized-raw-logs)
+has the fields. A declaration in the project always wins, and it is the way to describe
+a log of any other shape.
+
 Then profile the relations your question actually reads. On the demo:
 
 ```bash
@@ -118,6 +126,36 @@ metric upstream to the `orders` semantic model. Its `dimensions` include
 primary order and foreign customer, and its `measures` include `order_revenue`
 with aggregation `sum`. Use `--full` for more than 12 entries in any of these
 lists.
+
+To follow one column, name it:
+
+```bash
+dex explore lineage --column stg_orders.order_total
+dex explore lineage --column shop.orders.status --downstream
+```
+
+The first returns every column `order_total` is computed from, back to the sources. The
+second returns every model that reads `status`, and keeps apart the ones that
+compute something from it (`columns`) and the ones that only filter, join or group
+by it (`row_columns`). `--columns` adds the same to every edge that ends at a
+model or a snapshot. Semantic models and metrics carry no column detail.
+
+Dex reads this from the SQL dbt compiled, so run `dbt compile` first. Where it
+cannot trace a column it never guesses: `completeness` reads `incomplete` and
+`indeterminate` says which column and why. A model that selects `*` from a source
+needs `dex explore profile` on that source, which is how Dex learns its columns.
+
+When the column holds JSON, ask which parts of it are read:
+
+```bash
+dex explore lineage --column shop.orders.payload --json-paths
+```
+
+`json_paths.paths` lists each path once, such as `$.customer.id` or `$.items[].sku`,
+with every model and column that reads it, whichever way the SQL spells it. A payload
+parsed in one CTE, or handed on whole to another model, is followed. Read
+`json_paths.completeness` before you call a path unused: a path built at run time cannot
+be told, and is listed under `indeterminate`.
 
 On sources, seeds, snapshots and models, `columns` shows what the project
 declares. For example, `{"count": 2, "items": ["order_id", "amount"]}` means

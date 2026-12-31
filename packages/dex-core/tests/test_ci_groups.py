@@ -286,7 +286,7 @@ def test_every_group_writes_a_report_and_a_gate_verifies_them(jobs):
         and "check_test_groups.py verify" in json.dumps(gate.get("steps", []))
     ]
     assert gates, "a job that needs every grouped job runs check_test_groups.py verify"
-    assert all(gate.get("if") == "always()" for gate in gates)
+    assert all(gate.get("if") == "${{ !cancelled() }}" for gate in gates)
     for gate in gates:
         failed = json.dumps([s.get("if", "") for s in gate["steps"]])
         assert all(f"needs.{name}.result" in failed for name in names)

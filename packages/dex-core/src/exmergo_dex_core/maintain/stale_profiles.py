@@ -24,6 +24,14 @@ Two questions are asked of every pinned profile with column detail, both free:
   it is pinned as it was, with the row and byte counts refreshed from the
   metadata, and reported, since its distinct counts and keys may describe the
   data before the build.
+- **Did the catalog's row count move?** A source table dbt never rebuilds can
+  still grow, with its columns unchanged. The counts are pinned from the
+  metadata either way. An exact count that differs from the profile's, or a
+  catalog estimate at least 10% off, is ``row_count_moved``: the profile stays
+  and it is reported, since its keys and distinct counts may describe the
+  earlier rows. A smaller estimate difference is not listed, because an
+  estimate rarely equals the profiled count and ``maintain check`` does not
+  report that difference. A byte-size change alone is not that reason.
 
 Neither question can refuse a snapshot. A connection that cannot be opened, or
 a project with no manifest, leaves that question ``unchecked`` with a reason, so
@@ -49,13 +57,17 @@ STALE_LIST_CAP = 25
 #: The resource types whose build replaces a relation a profile may describe.
 _RELATION_TYPES = frozenset({"model", "seed", "snapshot"})
 
+#: Connectors whose ``table_metadata`` row count is a catalog estimate until a
+#: profiling scan in this process records an exact count.
+_ESTIMATED_CATALOG_COUNTS = frozenset({"postgres", "redshift", "motherduck"})
+
 
 @dataclass
 class StaleProfile:
     """One pinned profile that no longer describes its relation."""
 
     identifier: str
-    reason: str  # "schema_changed" | "rebuilt_after_profile"
+    reason: str  # "schema_changed" | "rebuilt_after_profile" | "row_count_moved"
     profiled_at: str | None
     rebuilt_at: str | None = None
     columns_added: list[str] = field(default_factory=list)
@@ -142,6 +154,7 @@ class ProfileCheck:
         changed = [s.identifier for s in self.stale if s.reason == "schema_changed"]
         rebuilt_entries = [s for s in self.stale if s.reason == "rebuilt_after_profile"]
         rebuilt = [s.identifier for s in rebuilt_entries]
+        moved = [s.identifier for s in self.stale if s.reason == "row_count_moved"]
         if changed:
             out.append(
                 f"{len(changed)} cached profile(s) no longer match the warehouse's "
@@ -173,6 +186,15 @@ class ProfileCheck:
                 "distinct counts may describe the data before that build; run "
                 f"`explore profile {' '.join(rebuilt[:5])} --refresh` and "
                 f"{again(rebuilt)} again to pin the data as it is now"
+            )
+        if moved:
+            out.append(
+                f"{len(moved)} cached profile(s) have a row count the warehouse "
+                f"no longer holds ({_names(moved)}): pinned with the row count "
+                "the warehouse just reported, but their keys and distinct counts "
+                "may describe the earlier rows; run `explore profile "
+                f"{' '.join(moved[:5])} --refresh` and {again(moved)} again "
+                "to give them one"
             )
         if self.schema_status != "checked":
             why = (
@@ -391,6 +413,10 @@ def check_pinned(
             refreshed = dataset.model_copy(deep=True)
             if meta is not None and meta.row_count is not None:
                 refreshed.row_count = meta.row_count
+                if meta.row_count != dataset.row_count and not _metadata_count_is_exact(
+                    adapter, connector, dataset.identifier
+                ):
+                    refreshed.row_count_exact = False
             if meta is not None and meta.byte_size is not None:
                 refreshed.byte_size = meta.byte_size
             check.stale.append(
@@ -404,8 +430,74 @@ def check_pinned(
             )
             pinned.append(refreshed)
             continue
-        pinned.append(dataset)
+        # Columns still match and dbt did not rebuild the relation. A source
+        # table can still have grown. Pin the counts the warehouse just
+        # reported, wherever the metadata holds them. A moved row count keeps
+        # the profile, whose keys and distinct counts may describe earlier rows.
+        if meta is None:
+            pinned.append(dataset)
+            continue
+        refreshed = dataset
+        if meta.row_count is not None or meta.byte_size is not None:
+            refreshed = dataset.model_copy(deep=True)
+            if meta.row_count is not None:
+                refreshed.row_count = meta.row_count
+                # The profile's column statistics stay, dated by profiled_at.
+                # A catalog estimate is not that profiled count, so the volume
+                # finding must not call the new baseline exact.
+                if meta.row_count != dataset.row_count and not _metadata_count_is_exact(
+                    adapter, connector, dataset.identifier
+                ):
+                    refreshed.row_count_exact = False
+            if meta.byte_size is not None:
+                refreshed.byte_size = meta.byte_size
+        exact = _metadata_count_is_exact(adapter, connector, dataset.identifier)
+        if _count_moved(dataset.row_count, meta.row_count, exact):
+            check.stale.append(
+                StaleProfile(
+                    identifier=dataset.identifier,
+                    reason="row_count_moved",
+                    profiled_at=dataset.profiled_at,
+                    counts_refreshed=True,
+                )
+            )
+        pinned.append(refreshed)
     return pinned
+
+
+def _count_moved(profiled: int | None, reported: int | None, exact: bool) -> bool:
+    """Whether the warehouse's count says the rows changed since the profile.
+
+    An estimate rarely equals the profiled count, so it has moved only where
+    ``maintain check`` would report the difference.
+    """
+
+    from .drift import _VOLUME_REPORT_FRACTION
+
+    if reported is None or reported == profiled:
+        return False
+    if exact or not profiled:
+        return True
+    return abs(reported - profiled) / profiled >= _VOLUME_REPORT_FRACTION
+
+
+def _metadata_count_is_exact(
+    adapter: Any, connector: str | None, identifier: str
+) -> bool:
+    """Whether ``table_metadata`` just returned an exact row count.
+
+    A profiling scan in this process records the exact count, and every
+    connector that keeps one reports it from ``table_metadata`` afterwards.
+    Without that scan, Postgres, Redshift and MotherDuck report a catalog
+    estimate. The other connectors' metadata counts are the counts they store.
+    ``connector`` is the name to use: ``maintain snapshot --finding`` passes an
+    adapter that has no ``name``.
+    """
+
+    exact_rows = getattr(adapter, "_exact_rows", None)
+    if isinstance(exact_rows, dict) and identifier in exact_rows:
+        return True
+    return connector not in _ESTIMATED_CATALOG_COUNTS
 
 
 def _rebuilt_after(
