@@ -18,7 +18,7 @@ from pydantic import Field
 
 from . import envelope as env
 from .config import DexConfig, load_config
-from .config_document import ConfigDocument
+from .config_document import ConfigDocument, refuse_linked_config
 from .dbt_project import (
     discover_projects,
     resolve_target,
@@ -618,6 +618,10 @@ def initialize(
     elif "elementary" in state:
         state_data["elementary"] = state["elementary"]
     files[STATE] = json.dumps(state_data, indent=2) + "\n"
+    if before is None or _text(before) != _text(files[".dex/config.yml"]):
+        # Before the diff is proposed and before any other file is written. A
+        # linked config this run leaves as it is stays usable.
+        refuse_linked_config(root / ".dex/config.yml")
     if (
         before is not None
         and _text(before) != _text(files[".dex/config.yml"])

@@ -46,6 +46,7 @@ from .dbt_semantic import (
 from .diffs import file_diff
 from .edits import ApplyResult, Conflict, Edit, EditOp, content_hash
 from .errors import ProjectError, RequestError
+from .file_writes import link_refusal, replace_file
 from .metric_annotations import native_annotations
 from .metricflow_dialect import METRIC_TIME
 from .node_ids import NodeIds, label_of, manifest_node_label, strip_relation_quoting
@@ -724,6 +725,10 @@ def write_project_file(path: Path, content: str, *, newline: str | None = None) 
 
     ``newline`` is :func:`open`'s: ``""`` writes ``content``'s line endings as
     they are, for a caller that read the file as bytes and splices into it.
+
+    A symbolic link at ``path`` is written through and stays a link, which is
+    what onboarding needs where ``CLAUDE.md`` links to ``AGENTS.md``. A caller
+    that must not follow one checks first, as :func:`write_edits` does.
     """
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -753,6 +758,9 @@ def write_edits(
     divergence as diffs of current content against the plan's proposal. With
     ``confirmed=True`` the conflicts are overridden explicitly.
 
+    An edit whose own path is a symbolic link is refused before anything is
+    written, confirmed or not (:func:`refuse_linked_edit`).
+
     A create and a delete whose paths differ only by case (#981) are one rename
     on a case-insensitive filesystem: the create would otherwise read as already
     applied against the file the delete then removes. Those two edits are kept
@@ -769,6 +777,7 @@ def write_edits(
     diffs: list[dict[str, Any]] = []
     for edit in edits:
         target_path = contained_path(root, edit.path, view)
+        refuse_linked_edit(root, edit)
         current = (
             target_path.read_text(encoding="utf-8") if target_path.is_file() else None
         )
@@ -893,22 +902,28 @@ def _case_only_renames(edits: list[Edit]) -> dict[str, tuple[Edit, Edit]]:
 def _apply_case_only_rename(
     delete_path: Path, create_path: Path, new_content: str
 ) -> None:
-    """Rename through a temporary sibling so a case-only change sticks (#981)."""
+    """Rename through a temporary sibling so a case-only change sticks (#981).
 
-    parent = delete_path.parent
-    tmp_path = parent / (delete_path.name + ".__dex_case_rename__")
-    if tmp_path.exists():
-        tmp_path.unlink()
-    # Move the existing inode aside first. On a case-insensitive filesystem
-    # delete_path and create_path name the same file; replace through a temp so
-    # the final spelling is the create's.
-    source = delete_path if delete_path.exists() else create_path
-    if source.exists():
-        source.replace(tmp_path)
-    write_project_file(tmp_path, new_content)
-    if create_path.exists() and create_path.resolve() != tmp_path.resolve():
-        create_path.unlink()
-    tmp_path.replace(create_path)
+    On a case-insensitive filesystem both paths name the same file, so the old
+    spelling is removed before the new content is moved in under the new one."""
+
+    replace_file(create_path, new_content, supersedes=delete_path)
+
+
+def refuse_linked_edit(root: Path, edit: Edit) -> None:
+    """Refuse an edit that writes to a path that is itself a symbolic link.
+
+    Written through, the file that changes is another one than the edit, its
+    diff and its result name. A delete is admitted: it removes the link and
+    leaves the file it points to. A folder on the way that is a link is
+    :func:`contained_path`'s to judge.
+    """
+
+    if edit.op is EditOp.DELETE:
+        return
+    refusal = link_refusal(root / edit.path, edit.path)
+    if refusal is not None:
+        raise DbtProjectError(refusal)
 
 
 def contained_path(root: Path, rel_path: str, view: DbtProjectView) -> Path:

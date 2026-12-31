@@ -677,6 +677,76 @@ def test_discovery_resolves_a_symlinked_root(tmp_path, symlinks):
     assert discover(linked)["projects"] == ["."]
 
 
+@pytest.mark.parametrize(
+    ("link", "target"), [("CLAUDE.md", "AGENTS.md"), ("AGENTS.md", "CLAUDE.md")]
+)
+def test_setup_keeps_agent_files_that_link_to_each_other(
+    tmp_path, capsys, symlinks, link, target
+):
+    """One instruction file under two names is a common layout: the section goes
+    into the file, once, the link stays a link, and a repeat changes nothing."""
+
+    (tmp_path / target).write_text("# Our rules\n", encoding="utf-8")
+    (tmp_path / link).symlink_to(target)
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    assert (tmp_path / link).is_symlink()
+    written = (tmp_path / target).read_text(encoding="utf-8")
+    assert written.startswith("# Our rules\n")
+    assert written.count(procedure.BEGIN) == 1
+    code, result = run(tmp_path, capsys)
+    assert code == 0, result
+    assert (tmp_path / link).is_symlink()
+    assert (tmp_path / target).read_text(encoding="utf-8") == written
+
+
+def test_setup_keeps_a_readme_that_is_a_link(tmp_path, capsys, symlinks):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/README.md").write_text("# Ours\n", encoding="utf-8")
+    (tmp_path / "README.md").symlink_to("docs/README.md")
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    assert (tmp_path / "README.md").is_symlink()
+    written = (tmp_path / "docs/README.md").read_text(encoding="utf-8")
+    assert written.startswith("# Ours\n")
+    assert README_BEGIN in written
+
+
+@pytest.mark.parametrize("confirm", [["--confirm"], []], ids=["confirmed", "proposed"])
+@pytest.mark.parametrize("dangling", [False, True], ids=["live", "dangling"])
+def test_setup_refuses_a_linked_config_before_any_write(
+    tmp_path, capsys, symlinks, dangling, confirm
+):
+    (tmp_path / ".dex").mkdir()
+    shared = tmp_path / "shared.yml"
+    if not dangling:
+        shared.write_text("query:\n  max_rows: 7\n", encoding="utf-8")
+    link = tmp_path / ".dex/config.yml"
+    link.symlink_to(shared)
+    before = sorted(str(p) for p in tmp_path.rglob("*"))
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo", *confirm)
+    assert code == 1
+    assert result["reason"] == "configuration"
+    assert "'.dex/config.yml' is a symbolic link" in result["errors"][0]
+    assert sorted(str(p) for p in tmp_path.rglob("*")) == before
+    assert link.is_symlink()
+    if not dangling:
+        assert shared.read_text(encoding="utf-8") == "query:\n  max_rows: 7\n"
+
+
+def test_setup_runs_over_a_linked_config_it_has_nothing_to_change_in(
+    tmp_path, capsys, symlinks
+):
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    path = tmp_path / ".dex/config.yml"
+    path.replace(tmp_path / "shared.yml")
+    path.symlink_to(tmp_path / "shared.yml")
+    code, result = run(tmp_path, capsys)
+    assert code == 0, result
+    assert path.is_symlink()
+
+
 def test_tty_configuration_review_prints_unified_diff(tmp_path, capsys, monkeypatch):
     import sys
 

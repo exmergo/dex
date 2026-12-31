@@ -34,6 +34,7 @@ from .config_document import (
     ConfigProblem,
     InvalidConfigError,
     parse_value,
+    refuse_linked_config,
 )
 from .envelope import redact
 from .errors import ConfigurationError, RequestError
@@ -381,8 +382,12 @@ def _propose(
     confirmation. Confirmed, it is written; the caller made ``after`` from the
     file as this command read it, so an edit made between the proposal and the
     confirmation survives.
+
+    A config that is a symbolic link is refused here, before it is proposed: a
+    confirmation could never write it.
     """
 
+    refuse_linked_config(path)
     already = {problem.identity for problem in before.problems()}
     introduced = [
         problem

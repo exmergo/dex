@@ -1619,3 +1619,196 @@ def test_write_edits_case_only_rename_keeps_the_model(
     remaining = sorted(p.name for p in staging.glob("stg_*rders.sql"))
     assert remaining == ["stg_orders.sql"]
     assert (staging / "stg_orders.sql").read_text(encoding="utf-8") == content
+
+
+# --- symbolic links at an edit's own path ------------------------------------------
+
+
+def _upsert(path: str, old: str | None, new: str = "select 2 as id\n") -> Edit:
+    return Edit(
+        path=path,
+        new_content=new,
+        old_content_hash=None if old is None else content_hash(old),
+    )
+
+
+_ONE = "select 1 as id\n"
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize("target", ["models/b.sql", "models/gone.sql"])
+def test_an_edit_of_a_linked_path_is_refused_before_anything_is_written(
+    dbt_project_dir: Path, symlinks, target, confirmed
+):
+    """The link is the second of three edits: the first is not written either,
+    and no confirmation settles it."""
+
+    models = dbt_project_dir / "models"
+    for name in ("a", "b", "c"):
+        (models / f"{name}.sql").write_text(_ONE, encoding="utf-8")
+    link = models / "linked.sql"
+    link.symlink_to(dbt_project_dir / target)
+    old = _ONE if link.exists() else None
+    before = {p: p.read_bytes() for p in models.rglob("*") if p.is_file()}
+    with pytest.raises(DbtProjectError, match=r"'models/linked\.sql' is a symbolic"):
+        write_edits(
+            [
+                _upsert("models/a.sql", _ONE),
+                _upsert("models/linked.sql", old),
+                _upsert("models/c.sql", _ONE),
+            ],
+            dbt_project_dir,
+            confirmed=confirmed,
+        )
+    assert link.is_symlink()
+    assert {p: p.read_bytes() for p in models.rglob("*") if p.is_file()} == before
+
+
+def test_a_linked_path_is_refused_when_the_plan_is_made(
+    dbt_project_dir: Path, symlinks
+):
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit, admit_edit
+
+    models = dbt_project_dir / "models"
+    (models / "b.sql").write_text(_ONE, encoding="utf-8")
+    (models / "a.sql").symlink_to("b.sql")
+    view = load(dbt_project_dir)
+    upsert = PlanEdit(
+        path="models/a.sql", kind=EditKind.MODEL_SQL, new_content="select 2 as id\n"
+    )
+    with pytest.raises(DbtProjectError, match="is a symbolic link"):
+        admit_edit(upsert, view, dbt_project_dir)
+    admit_edit(
+        upsert.model_copy(update={"path": "models/b.sql"}), view, dbt_project_dir
+    )
+    delete = upsert.model_copy(update={"op": EditOp.DELETE, "new_content": None})
+    admit_edit(delete, view, dbt_project_dir)
+
+
+def test_a_delete_of_a_linked_path_removes_the_link_alone(
+    dbt_project_dir: Path, symlinks
+):
+    models = dbt_project_dir / "models"
+    (models / "b.sql").write_text(_ONE, encoding="utf-8")
+    (models / "a.sql").symlink_to("b.sql")
+    delete = Edit(
+        path="models/a.sql",
+        new_content=None,
+        old_content_hash=content_hash(_ONE),
+        op=EditOp.DELETE,
+    )
+    assert write_edits([delete], dbt_project_dir).written == ["models/a.sql"]
+    assert not os.path.lexists(models / "a.sql")
+    assert (models / "b.sql").read_text(encoding="utf-8") == _ONE
+
+
+def _link_folder(link: Path, target: Path) -> None:
+    """A folder link, or a junction where this Windows account makes no links."""
+
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        if os.name != "nt":
+            pytest.skip("this platform refuses symlinks")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+
+
+def test_a_project_whose_models_folder_is_a_link_is_still_edited(
+    dbt_project_dir: Path, tmp_path: Path
+):
+    models = dbt_project_dir / "models"
+    models.rename(tmp_path / "elsewhere")
+    _link_folder(models, tmp_path / "elsewhere")
+    result = write_edits([_upsert("models/new.sql", None)], dbt_project_dir)
+    assert result.written == ["models/new.sql"]
+    assert (tmp_path / "elsewhere/new.sql").is_file()
+
+
+def _case_rename(old: str, *, new: str = "select 2 as id\n") -> list[Edit]:
+    return [
+        Edit(
+            path="models/stg_ORDERS.sql",
+            new_content=None,
+            old_content_hash=content_hash(old),
+            op=EditOp.DELETE,
+        ),
+        _upsert("models/stg_orders.sql", None, new),
+    ]
+
+
+def _models_named(folder: Path) -> list[str]:
+    return sorted(p.name for p in folder.iterdir() if "rders" in p.name.casefold())
+
+
+def test_a_case_only_rename_takes_no_file_it_did_not_make(dbt_project_dir: Path):
+    """A file at the fixed name this used before is left as it is, and the
+    renamed model keeps the permissions it had."""
+
+    models = dbt_project_dir / "models"
+    old = models / "stg_ORDERS.sql"
+    old.write_text(_ONE, encoding="utf-8")
+    old.chmod(0o640)
+    mode = old.stat().st_mode
+    theirs = models / "stg_ORDERS.sql.__dex_case_rename__"
+    theirs.write_text("theirs", encoding="utf-8")
+    result = write_edits(_case_rename(_ONE), dbt_project_dir)
+    assert result.written == ["models/stg_orders.sql"]
+    assert theirs.read_text(encoding="utf-8") == "theirs"
+    new = models / "stg_orders.sql"
+    assert new.read_text(encoding="utf-8") == "select 2 as id\n"
+    assert new.stat().st_mode == mode
+    assert _models_named(models) == [theirs.name, "stg_orders.sql"]
+
+
+def test_a_case_only_rename_of_a_link_does_not_write_its_target(
+    dbt_project_dir: Path, symlinks
+):
+    models = dbt_project_dir / "models"
+    (models / "b.sql").write_text(_ONE, encoding="utf-8")
+    (models / "b.sql").chmod(0o600)
+    (models / "stg_ORDERS.sql").symlink_to("b.sql")
+    if (models / "stg_orders.sql").exists():
+        pytest.skip("this disk ignores case, so the created path is the link")
+    previous = os.umask(0o022)
+    try:
+        write_edits(_case_rename(_ONE), dbt_project_dir)
+    finally:
+        os.umask(previous)
+    assert (models / "b.sql").read_text(encoding="utf-8") == _ONE
+    new = models / "stg_orders.sql"
+    assert not new.is_symlink()
+    if os.name == "posix":
+        # A new file: the link's target lends it no permissions either.
+        assert new.stat().st_mode & 0o777 == 0o644
+    assert _models_named(models) == ["stg_orders.sql"]
+
+
+@pytest.mark.parametrize("fails", ["unlink", "replace"])
+def test_a_case_only_rename_that_fails_never_loses_the_model(
+    dbt_project_dir: Path, monkeypatch, fails
+):
+    """Until the old spelling is gone the temporary file is a copy and is
+    removed. After it, it is the only one, and stays."""
+
+    models = dbt_project_dir / "models"
+    (models / "stg_ORDERS.sql").write_text(_ONE, encoding="utf-8")
+    real = getattr(Path, fails)
+
+    def refuse(self, *args, **kwargs):
+        if self.parent == models and (fails == "replace" or "ORDERS" in self.name):
+            raise PermissionError(self.name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, fails, refuse)
+    with pytest.raises(PermissionError):
+        write_edits(_case_rename(_ONE), dbt_project_dir)
+    monkeypatch.undo()
+    (left,) = _models_named(models)
+    if fails == "unlink":
+        assert left == "stg_ORDERS.sql"
+        assert (models / left).read_text(encoding="utf-8") == _ONE
+    else:
+        assert left.endswith(".dex-edit")
+        assert (models / left).read_text(encoding="utf-8") == "select 2 as id\n"
