@@ -258,7 +258,7 @@ def quiet_vars(project_dir: Path | str) -> dict[str, bool]:
 
     dbt parses a project afresh whenever its vars change, so a project without
     the package keeps its partial parse. Where ``packages-install-path`` is
-    templated, only dbt knows the directory, so naming the package is enough.
+    templated, only dbt knows the directory, so the package may be there.
     """
 
     from .build import _configured_install_path, _is_templated
@@ -268,10 +268,7 @@ def quiet_vars(project_dir: Path | str) -> dict[str, bool]:
     if any(name == PACKAGE for name, _, _ in _installed(project)):
         return dict(QUIET_VARS)
     if _is_templated(_configured_install_path(project)):
-        for name in ("packages.yml", "dependencies.yml", "package-lock.yml"):
-            with contextlib.suppress(OSError, UnicodeError):
-                if PACKAGE in (project / name).read_text(encoding="utf-8"):
-                    return dict(QUIET_VARS)
+        return dict(QUIET_VARS)
     return {}
 
 

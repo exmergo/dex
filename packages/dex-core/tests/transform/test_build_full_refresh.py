@@ -370,16 +370,7 @@ def test_the_pricing_compile_keeps_a_parse_cache_of_its_own(dbt_project_dir: Pat
     assert {("pricing", "pricing"), ("build", "build")} <= set(found)
 
 
-@pytest.mark.parametrize(
-    ("declared", "quiet"),
-    [
-        ("packages:\n  - package: elementary-data/elementary\n", True),
-        ("packages:\n  - package: dbt-labs/dbt_utils\n", False),
-    ],
-)
-def test_a_templated_install_path_goes_by_the_declared_packages(
-    dbt_project_dir: Path, declared: str, quiet: bool
-):
+def test_a_templated_install_path_counts_as_installed(dbt_project_dir: Path):
     """Only dbt renders the path, so the directory cannot be looked into."""
 
     path = dbt_project_dir / "dbt_project.yml"
@@ -388,12 +379,11 @@ def test_a_templated_install_path_goes_by_the_declared_packages(
         + "\npackages-install-path: \"{{ env_var('DBT_PKGS', 'x') }}\"\n",
         encoding="utf-8",
     )
-    (dbt_project_dir / "packages.yml").write_text(declared, encoding="utf-8")
     seen: list[list[str]] = []
 
     compile_estimate(dbt_project_dir, _Estimator(), target="dev", runner=_dbt(seen))
 
-    assert any("--vars" in argv for argv in seen) is quiet
+    assert any("--vars" in argv for argv in seen)
 
 
 _QUIETED = (
