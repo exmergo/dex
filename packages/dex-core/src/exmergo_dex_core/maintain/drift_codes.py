@@ -76,7 +76,8 @@ class DriftCode(StrEnum):
     PAYLOAD_PATH_ADDED = (
         "payload_path_added",
         "Schema and volume",
-        "A path appeared in a watched JSON column.",
+        "A path appeared in a watched JSON column, or came back after its stop was "
+        "accepted.",
         ("identifier", "column", "data.path"),
     )
     PAYLOAD_PATH_DROPPED = (
@@ -89,7 +90,8 @@ class DriftCode(StrEnum):
     PAYLOAD_PATH_RETYPED = (
         "payload_path_retyped",
         "Schema and volume",
-        "The JSON types at a path of a watched column changed.",
+        "The JSON types at a path of a watched column changed, or none of the rows "
+        "added since the baseline hold one of them.",
         ("identifier", "column", "data.path"),
     )
     PAYLOAD_PATH_PRESENCE_FELL = (

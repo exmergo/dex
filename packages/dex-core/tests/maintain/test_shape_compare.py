@@ -144,6 +144,199 @@ def test_rows_that_stopped_parsing_are_a_change_of_the_root():
     assert _changes(_shape({}), _shape({}, counts=bad)) == {"$": "dropped"}
 
 
+# --- the types the added rows hold ---------------------------------------------------
+
+
+def _typed(rows: int | None = None, **types: int):
+    """``$.a`` in every row of ``rows``, with the rows holding each type."""
+
+    return _shape({"$.a": types}, rows=rows or sum(types.values()))
+
+
+def _only(before, after, **kwargs):
+    kwargs.setdefault("append_only", True)
+    [change] = sd.compare(before, after, **kwargs).changes
+    return change
+
+
+@pytest.mark.parametrize("append_only", [True, False])
+def test_a_field_whose_added_rows_hold_only_null_is_a_type_that_stopped(append_only):
+    before = _typed(number=1000)
+    change = _only(before, _typed(number=1000, null=20), append_only=append_only)
+    assert render_path(change.path) == "$.a"
+    assert (change.code, change.severity) == ("payload_path_retyped", "high")
+    assert change.basis == "added_rows" and change.expected == 20
+    few = _typed(number=1000, null=5)
+    assert _changes(before, few, append_only=append_only) == {}
+
+
+def test_one_of_two_types_that_stopped_ranks_medium():
+    before = _typed(string=500, number=500)
+    change = _only(before, _typed(string=540, number=500))
+    assert (change.code, change.severity) == ("payload_path_retyped", "medium")
+    assert change.basis == "added_rows" and change.expected == 20
+    after = _typed(string=540, number=500)
+    # Not declared a log, 20 short is within what chance explains.
+    assert _changes(before, after) == {}
+    comparison = sd.compare(before, after, append_only=True)
+    [finding] = sd.findings(comparison, after, sampled=False)
+    assert finding.data["types_stopped"] == {"number": 20} and not finding.exact
+    assert "none of the 40 row(s) added" in finding.detail
+    assert "hold number there, where about 20 would have" in finding.detail
+
+
+def test_a_table_that_may_be_rewritten_needs_the_margin_for_a_type_too():
+    before = _typed(string=500, number=500)
+    assert _changes(before, _typed(string=600, number=500)) == {}
+    assert _changes(before, _typed(string=900, number=500)) == {"$.a": "retyped"}
+    # Fewer rows hold it than did, so rows were rewritten and nothing says none is new.
+    assert _changes(before, _typed(string=900, number=490), append_only=True) == {}
+
+
+def test_a_path_mostly_null_needs_ten_values_expected():
+    before = _typed(null=900, number=100)
+    assert _changes(before, _typed(null=999, number=100), append_only=True) == {}
+    change = _only(before, _typed(null=1000, number=100))
+    assert (change.severity, change.expected) == ("high", 10)
+
+
+def test_a_null_that_stopped_and_a_type_still_arriving_are_no_change():
+    before = _typed(null=500, number=500)
+    assert _changes(before, _typed(null=500, number=600), append_only=True) == {}
+    assert _changes(before, _typed(null=599, number=501), append_only=True) == {}
+
+
+def test_every_type_that_stopped_is_one_change():
+    before = _typed(string=500, number=500)
+    change = _only(before, _typed(string=500, number=500, null=40))
+    assert (change.severity, change.expected) == ("high", 40)
+
+
+def test_a_field_no_longer_sent_is_dropped_and_not_retyped():
+    before = _typed(string=500, number=500)
+    after = _typed(1100, string=500, number=500)
+    assert _changes(before, after, append_only=True) == {"$.a": "dropped"}
+
+
+def test_an_object_that_turned_null_is_one_change_at_the_object():
+    before = _shape({"$.geo": {"object": 1000}, "$.geo.lat": {"number": 1000}})
+    after = _shape(
+        {"$.geo": {"object": 1000, "null": 20}, "$.geo.lat": {"number": 1000}},
+        rows=1020,
+    )
+    assert _changes(before, after, append_only=True) == {"$.geo": "retyped"}
+
+
+def test_the_values_of_a_map_are_judged_over_the_rows_that_hold_one():
+    def by(rows: int, **types: int):
+        return _shape({"$.by": {"object": rows}, "$.by.*": types}, rows=rows)
+
+    before = by(1000, number=1000)
+    assert _only(before, by(1020, number=1000, null=20)).severity == "high"
+    # Maps that are empty hold no value of any type, which is no type that stopped.
+    assert _changes(before, by(1100, number=1000), append_only=True) == {}
+    assert _changes(before, by(1100, number=1000, null=5), append_only=True) == {}
+
+
+@pytest.mark.parametrize("side", ["pinned", "current"])
+def test_a_sampled_read_says_nothing_of_the_added_rows(side):
+    before, after = _typed(number=1000), _typed(number=1000, null=200)
+    stopped = _typed(1200, number=1000)
+    returned = _typed(1300, number=1100)
+    accepted = sd.accept(before, stopped, ["$.a"], append_only=True)
+    for one, two in ((before, after), (before, stopped), (accepted, returned)):
+        assert _changes(one, two, append_only=True) != {}
+        one, two = one.model_copy(), two.model_copy()
+        (one if side == "pinned" else two).sample_percent = 10.0
+        assert _changes(one, two, append_only=True) == {}
+
+
+def test_a_baseline_with_no_word_of_stopped_types_is_judged_the_same():
+    document = _typed(number=1000).model_dump()
+    for entry in document["paths"].values():
+        entry.pop("stopped", None)
+    pinned = PayloadShape.model_validate(document)
+    assert _only(pinned, _typed(number=1000, null=20)).severity == "high"
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_an_accepted_type_that_stopped_is_not_reported_again(whole):
+    def move(before, after):
+        if whole:
+            return sd.repinned(before, after, append_only=True)
+        return sd.accept(before, after, ["$.a"], append_only=True)
+
+    after = _typed(string=540, number=500)
+    pinned = move(_typed(string=500, number=500), after)
+    assert _changes(pinned, after, append_only=True) == {}
+    assert _changes(pinned, _typed(string=5000, number=500), append_only=True) == {}
+
+    # The other type stopping is a change of its own, and accepting it forgets neither.
+    after = _typed(string=540, number=500, null=40)
+    change = _only(pinned, after)
+    assert (change.code, change.severity) == ("payload_path_retyped", "high")
+    pinned = move(pinned, after)
+    later = _typed(string=540, number=500, null=4000)
+    assert _changes(pinned, later, append_only=True) == {}
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_accepting_a_type_replaced_by_another_accepts_that_it_stopped(whole):
+    before, after = _typed(number=1000), _typed(number=1000, string=20)
+    change = _only(before, after)
+    assert (change.basis, change.severity) == ("column", "high")
+    pinned = (
+        sd.repinned(before, after, append_only=True)
+        if whole
+        else sd.accept(before, after, ["$.a"], append_only=True)
+    )
+    later = _typed(number=1000, string=900)
+    assert _changes(pinned, later, append_only=True) == {}
+
+
+def test_a_type_that_came_back_is_watched_again_once_pinned():
+    pinned = sd.repinned(
+        _typed(number=1000), _typed(number=1000, null=20), append_only=True
+    )
+    back = _typed(number=1100, null=20)
+    assert _changes(pinned, back, append_only=True) == {}
+    pinned = sd.repinned(pinned, back, append_only=True)
+    again = _typed(number=1100, null=60)
+    assert _changes(pinned, again, append_only=True) == {"$.a": "retyped"}
+
+
+def test_a_field_back_after_its_stop_was_accepted_is_added():
+    before, stopped = _log(1000, 500), _log(1200, 500)
+    pinned = sd.accept(before, stopped, ["$.coupon"], append_only=True)
+    assert _changes(pinned, _log(1300, 500), append_only=True) == {}
+    after = _log(1300, 503)
+    change = _only(pinned, after)
+    assert render_path(change.path) == "$.coupon"
+    assert (change.code, change.severity) == ("payload_path_added", "low")
+    assert change.basis == "added_rows"
+    [finding] = sd.findings(sd.compare(pinned, after), after, sampled=False)
+    assert "3 of the 100 row(s) added since the baseline hold it" in finding.detail
+
+    # Accepted, it is expected as often as it came back, and its next stop is a change.
+    pinned = sd.accept(pinned, after, ["$.coupon"], append_only=True)
+    assert _changes(pinned, after, append_only=True) == {}
+    assert _changes(pinned, _log(1500, 509), append_only=True) == {}
+    assert _changes(pinned, _log(1700, 503), append_only=True) == {
+        "$.coupon": "dropped"
+    }
+
+
+def test_a_field_back_with_another_type_does_not_expect_the_old_one():
+    pinned = sd.accept(
+        _typed(number=1000), _typed(1200, number=1000), ["$.a"], append_only=True
+    )
+    after = _typed(1300, number=1000, string=100)
+    assert _changes(pinned, after, append_only=True) == {"$.a": "retyped"}
+    pinned = sd.accept(pinned, after, ["$.a"], append_only=True)
+    later = _typed(1600, number=1000, string=400)
+    assert _changes(pinned, later, append_only=True) == {}
+
+
 # --- maps ----------------------------------------------------------------------------
 
 

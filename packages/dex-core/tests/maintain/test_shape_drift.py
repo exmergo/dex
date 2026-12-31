@@ -244,6 +244,74 @@ def test_a_log_whose_source_stopped_sending_a_field(events):
     assert events.found() == {}
 
 
+def _as_log(events) -> None:
+    events.repo.edit(
+        _SOURCES, _yaml("false", _RAW_LOG).replace("payload: false", "role: attribute")
+    )
+
+
+def test_a_field_that_turned_null_is_reported_and_accepted(events):
+    events.snapshot()
+    # As 1.20.5 wrote it.
+    path = events.repo.root / ".dex" / "snapshot.json"
+    document = json.loads(path.read_text())
+    for entry in document["warehouse"]["shapes"][0]["paths"].values():
+        entry.pop("stopped", None)
+    path.write_text(json.dumps(document))
+
+    events.land(_document(i, amount=None) for i in range(5))
+    assert events.found() == {}
+    events.land(_document(i, amount=None) for i in range(15))
+    [finding] = events.shape()["findings"]
+    assert (finding["code"], finding["severity"]) == ("payload_path_retyped", "high")
+    data = finding["data"]
+    assert data["path"] == "$.amount" and data["basis"] == "added_rows"
+    assert data["expected"] == 20 and data["types_stopped"] == {"number": 20}
+    assert data["types_after"] == {"number": 40, "null": 20}
+
+    advance = events.snapshot("--finding", finding["finding_id"])["advance"]
+    assert advance["accepted_findings"] == [finding["finding_id"]]
+    assert events.found() == {}
+    events.land(_document(i, amount=None) for i in range(60))
+    assert events.found() == {}
+    events.snapshot()
+    events.land(_document(i, amount=None) for i in range(60))
+    assert events.found() == {}
+
+
+def test_one_of_two_types_that_stopped_is_reported_and_accepted(events):
+    _as_log(events)
+    events.replace(_document(i, amount=i if i % 2 else str(i)) for i in range(40))
+    events.snapshot()
+    events.land(_document(i, amount=str(i)) for i in range(40))
+    [finding] = events.shape()["findings"]
+    assert (finding["code"], finding["severity"]) == ("payload_path_retyped", "medium")
+    assert finding["data"]["expected"] == 20
+    events.snapshot("--finding", finding["finding_id"])
+    events.land(_document(i, amount=str(i)) for i in range(80))
+    assert events.found() == {}
+
+
+def test_a_field_that_returns_after_its_stop_was_accepted(events):
+    _as_log(events)
+    events.snapshot()
+    without = [_document(i) for i in range(20)]
+    for document in without:
+        del document["plan"]
+    events.land(without)
+    [finding] = events.shape()["findings"]
+    assert finding["code"] == "payload_path_dropped"
+    events.snapshot("--finding", finding["finding_id"])
+
+    events.land(_document(i) for i in range(3))
+    [finding] = events.shape()["findings"]
+    assert (finding["code"], finding["severity"]) == ("payload_path_added", "low")
+    assert finding["data"]["path"] == "$.plan"
+    assert finding["data"]["basis"] == "added_rows"
+    events.snapshot("--finding", finding["finding_id"])
+    assert events.found() == {}
+
+
 # --- around it --------------------------------------------------------------------
 
 

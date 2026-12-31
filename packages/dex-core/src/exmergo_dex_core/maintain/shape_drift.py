@@ -10,8 +10,9 @@ rows whose parent could have: an object for a field, an array for its elements. 
 change is reported where it happened and not again on every path below.
 
 **The rows added since the baseline are judged too.** An append-only table keeps every
-old row, so a field its source stopped sending never leaves the column. The pinned
-counts taken from the current ones say what the added rows hold. A table that is not
+old row, so a field its source stopped sending never leaves the column, and neither does
+a type it stopped sending there. The pinned counts taken from the current ones say what
+the added rows hold, of each path and of each type at it. A table that is not
 declared a raw log may have been rewritten instead, where the same subtraction is
 noise, so there the shortfall also has to be larger than sampling explains.
 
@@ -114,6 +115,9 @@ class PathShape(BaseModel):
     #: from ``present`` over ``of``: a field accepted as stopped is still in every old
     #: row.
     rate: float | None = None
+    #: The types accepted as no longer sent. Every old row still holds them, and no new
+    #: row is expected to.
+    stopped: list[str] = Field(default_factory=list)
 
 
 class PayloadShape(BaseModel):
@@ -225,6 +229,27 @@ class Change:
     below: list[Path] = field(default_factory=list)
     basis: Literal["column", "added_rows"] = "column"
     expected: float | None = None
+    #: What the rows added since show, whatever the finding rests on.
+    added: _Added | None = None
+
+
+@dataclass
+class _Added:
+    """What the rows added since the baseline hold at one path."""
+
+    #: How many were added, of those that could hold the path.
+    rows: int
+    #: How many of them hold it, and how many would have at its earlier share.
+    held: int
+    expected: float
+    dropped: bool = False
+    fell: bool = False
+    #: Its stop was accepted, and some of the added rows hold it.
+    returned: bool = False
+    #: Each type none of them hold, and how many would have.
+    stopped: dict[str, float] = field(default_factory=dict)
+    #: None of them hold anything but ``null`` there.
+    only_null: bool = False
 
 
 @dataclass
@@ -238,6 +263,12 @@ class Comparison:
 
 def _kinds(entry: PathShape) -> set[str]:
     return {name for name, rows in entry.types.items() if rows and name != "null"}
+
+
+def _gain(was: PathShape, now: PathShape, kind: str) -> int:
+    """How many more rows hold ``kind`` now."""
+
+    return now.types.get(kind, 0) - was.types.get(kind, 0)
 
 
 def _container(child: Path) -> str:
@@ -392,9 +423,10 @@ def compare(
                 if not _kinds(was)
                 else ("high" if gained or not _kinds(now) else "medium"),
                 below=sorted(settled),
+                added=since(path, was, now),
             )
-        elif not (path and path[-1] == MAP_VALUES):
-            presence(path, was, now)
+        else:
+            counts(path, was, now)
         children = {
             p[: len(path) + 1]
             for tree in (before, after)
@@ -410,40 +442,97 @@ def compare(
         holders = _holders(pinned, tree, path)
         return min(was.present / holders, 1.0) if holders else 0.0
 
-    def presence(path: Path, was: PathShape, now: PathShape) -> None:
+    def since(path: Path, was: PathShape, now: PathShape) -> _Added | None:
+        """What the rows added since show, or ``None`` where the counts cannot say."""
+
+        if sampled:
+            return None
         rate = _rate(was, before, path)
         rows_before = _holders(pinned, before, path)
-        rows_after = _holders(current, after, path)
-        added = rows_after - rows_before
-        if not sampled and added > 0:
-            expected, held = rate * added, now.present - was.present
+        rows = _holders(current, after, path) - rows_before
+        held = now.present - was.present
+        in_map = bool(path) and path[-1] == MAP_VALUES
+        if in_map:
+            # An empty map holds no value, and which keys a map has is not compared,
+            # so its types are judged over the rows that hold a value.
+            rate, rows_before, rows = 1.0, was.present, held
+        if rows <= 0:
+            return None
+
+        def short(share: float, found: int) -> bool:
+            """Whether ``found`` is further below ``share`` than chance explains."""
+
             noise = (
                 0.0
                 if append_only
-                else _NOISE * math.sqrt(2 * rows_before * rate * (1 - rate))
+                else _NOISE * math.sqrt(2 * rows_before * share * (1 - share))
             )
-            if held >= 0 and expected - held >= noise:
-                if held == 0 and expected >= MIN_EXPECTED:
-                    change(
-                        DriftCode.PAYLOAD_PATH_DROPPED,
-                        path,
-                        "high",
-                        basis="added_rows",
-                        expected=expected,
-                    )
-                    return
-                if expected >= MIN_EXPECTED_FALL and held <= FALL * expected:
-                    change(
-                        DriftCode.PAYLOAD_PATH_PRESENCE_FELL,
-                        path,
-                        "medium",
-                        basis="added_rows",
-                        expected=expected,
-                    )
-                    return
-            whole = was.present + expected
-        else:
-            whole = rate * rows_after
+            return found >= 0 and share * rows - found >= noise
+
+        out = _Added(rows, held, rate * rows)
+        if not in_map:
+            out.returned = was.rate == 0 and held > 0
+            if short(rate, held):
+                out.dropped = held == 0 and out.expected >= MIN_EXPECTED
+                out.fell = (
+                    out.expected >= MIN_EXPECTED_FALL and held <= FALL * out.expected
+                )
+        if held > 0:
+            for kind in sorted(_kinds(was) - set(was.stopped)):
+                share = (
+                    was.types[kind] / max(rows_before, 1)
+                    if was.rate is None
+                    else rate * was.types[kind] / max(was.present, 1)
+                )
+                share = min(share, 1.0)
+                if (
+                    _gain(was, now, kind) == 0
+                    and share * rows >= MIN_EXPECTED
+                    and short(share, 0)
+                ):
+                    out.stopped[kind] = share * rows
+            out.only_null = all(
+                _gain(was, now, kind) <= 0 for kind in _kinds(was) | _kinds(now)
+            )
+        return out
+
+    def counts(path: Path, was: PathShape, now: PathShape) -> None:
+        """A path whose types are the same over the whole column."""
+
+        added = since(path, was, now)
+        if added is not None:
+            found: tuple[DriftCode, str, float | None] | None = None
+            if added.dropped:
+                found = DriftCode.PAYLOAD_PATH_DROPPED, "high", added.expected
+            elif added.returned:
+                found = DriftCode.PAYLOAD_PATH_ADDED, "low", None
+            elif added.stopped:
+                found = (
+                    DriftCode.PAYLOAD_PATH_RETYPED,
+                    "high" if added.only_null else "medium",
+                    # An array can hold two types in one row, which is one row.
+                    min(sum(added.stopped.values()), added.expected),
+                )
+            elif added.fell:
+                found = DriftCode.PAYLOAD_PATH_PRESENCE_FELL, "medium", added.expected
+            if found is not None:
+                code, severity, expected = found
+                change(
+                    code,
+                    path,
+                    severity,
+                    basis="added_rows",
+                    expected=expected,
+                    added=added,
+                )
+                return
+        if path and path[-1] == MAP_VALUES:
+            return
+        whole = (
+            _rate(was, before, path) * _holders(current, after, path)
+            if added is None
+            else was.present + added.expected
+        )
         if whole >= MIN_EXPECTED_FALL and now.present <= FALL * whole:
             change(DriftCode.PAYLOAD_PATH_PRESENCE_FELL, path, "medium", expected=whole)
 
@@ -476,6 +565,13 @@ def findings(
         }
         if change.expected is not None:
             data["expected"] = round(change.expected)
+        if change.basis == "added_rows" and change.code is (
+            DriftCode.PAYLOAD_PATH_RETYPED
+        ):
+            data["types_stopped"] = {
+                kind: round(rows)
+                for kind, rows in (change.added.stopped if change.added else {}).items()
+            }
         if change.below:
             data["paths_below"] = [render_path(p) for p in change.below[:PATHS_LISTED]]
             data["paths_below_count"] = len(change.below)
@@ -500,22 +596,28 @@ def _detail(change: Change, path: str, where: str) -> str:
     def kinds(entry: PathShape | None) -> str:
         return " and ".join(sorted(_kinds(entry) if entry else ())) or "null only"
 
+    if change.basis == "added_rows" and change.added is not None:
+        added = change.added
+        rows = f"of the {added.rows} row(s) added since the baseline"
+        if change.code is DriftCode.PAYLOAD_PATH_ADDED:
+            return (
+                f"{path} in {where} is back after its stop was accepted: {added.held} "
+                f"{rows} hold it"
+            )
+        about = f"where about {round(change.expected or 0)} would have"
+        if change.code is DriftCode.PAYLOAD_PATH_RETYPED:
+            only = ", and those that hold the path hold only null"
+            return (
+                f"{path} in {where}: none {rows} hold {' or '.join(added.stopped)} "
+                f"there, {about}{only if added.only_null else ''}"
+            )
+        return f"{path} in {where}: {added.held or 'none'} {rows} hold it, {about}"
     if change.code is DriftCode.PAYLOAD_PATH_ADDED:
         return f"{path} is new in {where} ({kinds(change.after)}{more})"
     if change.code is DriftCode.PAYLOAD_PATH_RETYPED:
         return (
             f"{path} in {where} was {kinds(change.before)} and is now "
             f"{kinds(change.after)}"
-        )
-    added = change.rows_after - change.rows_before
-    if change.basis == "added_rows":
-        held = (change.after.present if change.after else 0) - (
-            change.before.present if change.before else 0
-        )
-        said = "none" if held == 0 else f"{held}"
-        return (
-            f"{path} in {where}: {said} of the {added} row(s) added since the baseline "
-            f"hold it, where about {round(change.expected or 0)} would have"
         )
     if change.code is DriftCode.PAYLOAD_PATH_DROPPED:
         if not change.path:
@@ -530,11 +632,37 @@ def _detail(change: Change, path: str, where: str) -> str:
 # --- moving a baseline ----------------------------------------------------------------
 
 
-def _new_rate(change: Change) -> float:
-    held = (change.after.present if change.after else 0) - (
-        change.before.present if change.before else 0
+def _carry(
+    kept: PathShape,
+    was: PathShape,
+    now: PathShape,
+    rows: tuple[int, int],
+    added: _Added | None,
+) -> None:
+    """Put on ``kept``, the new entry of one path, what the earlier baseline and the
+    rows added since say of the rows to come. Its counts alone would say that what
+    stopped stopped again as soon as the table grew. ``rows`` is how many could hold
+    the path, then and now."""
+
+    more, held = rows[1] - rows[0], now.present - was.present
+    if added is not None and (added.dropped or added.fell):
+        kept.rate = held / more
+    elif added is not None and added.returned:
+        # The rows since say how often it comes now, unless that is above its share of
+        # the whole column, which a few rows are too few to show.
+        rate = held / more
+        kept.rate = rate if rate < now.present / rows[1] else None
+    elif was.rate is not None and (more <= 0 or 0 <= held <= 2 * was.rate * more):
+        # Kept until the rows added since say the field came back.
+        kept.rate = was.rate
+    stopped = {*was.stopped, *(added.stopped if added is not None else ())}
+    if was.rate == 0:
+        stopped |= _kinds(was)
+    kept.stopped = sorted(
+        kind
+        for kind in stopped & _kinds(now)
+        if _gain(was, now, kind) <= 0 and kept.rate != 0
     )
-    return held / max(change.rows_after - change.rows_before, 1)
 
 
 def repinned(
@@ -542,9 +670,9 @@ def repinned(
 ) -> PayloadShape:
     """``current`` as the new baseline of its column.
 
-    A field its source stopped sending is still in every old row, so its counts alone
-    would say it stopped again as soon as the table grew. What the earlier baseline
-    shows about the rows since is kept with it.
+    A field its source stopped sending is still in every old row, and so is a type it
+    stopped sending there. What the earlier baseline shows about the rows since is kept
+    with it.
     """
 
     new = capped(current).model_copy(deep=True)
@@ -552,24 +680,21 @@ def repinned(
         return new
     before = pinned.tree()
     now = current.tree()
-    rates = {
-        c.path: _new_rate(c)
-        for c in compare(pinned, current, append_only=append_only).changes
-        if c.basis == "added_rows"
+    changes = {
+        c.path: c for c in compare(pinned, current, append_only=append_only).changes
     }
-    for path, entry in before.items():
-        after = now.get(path)
-        if entry.rate is None or path in rates or after is None:
+    for path, was in before.items():
+        kept, after = new.paths.get(render_path(path)), now.get(path)
+        if kept is None or after is None:
             continue
-        added = _holders(current, now, path) - _holders(pinned, before, path)
-        held = after.present - entry.present
-        # Kept until the rows added since say the field came back.
-        if added <= 0 or (0 <= held <= 2 * entry.rate * added):
-            rates[path] = entry.rate
-    for path, rate in rates.items():
-        kept = new.paths.get(render_path(path))
-        if kept is not None:
-            kept.rate = rate
+        change = changes.get(path)
+        _carry(
+            kept,
+            was,
+            after,
+            (_holders(pinned, before, path), _holders(current, now, path)),
+            change.added if change is not None else None,
+        )
     return new
 
 
@@ -623,8 +748,14 @@ def accept(
                 tree.pop(moved, None)
         if path in now:
             tree[path].of = _holders(current, now, path)
-            if change.basis == "added_rows":
-                tree[path].rate = _new_rate(change)
+            if change.before is not None:
+                _carry(
+                    tree[path],
+                    change.before,
+                    now[path],
+                    (change.rows_before, change.rows_after),
+                    change.added,
+                )
     new.maps = sorted({*pinned.maps, *maps})
     new.paths = {render_path(p): tree[p] for p in sorted(tree)}
     return new

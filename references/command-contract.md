@@ -966,6 +966,8 @@ dex maintain grain [<objects>]    -> cardinality/identity drift: lost key unique
                                      (aggregates; gated by --confirm --budget on billed connectors)
 dex maintain shape [<objects>]    -> shape drift of a JSON column: a path added, dropped, retyped, or held by
                                      far fewer rows (payload_path_*), against the shape a snapshot pinned;
+                                     the rows added since are judged too, per path and per type,
+                                     except on a sampled read;
                                      for each column declared meta.dex.payload or a raw log's payload;
                                      data.shape_coverage says which were compared, not_pinned or
                                      unchecked; data.readers on a finding names the models that
@@ -3810,18 +3812,40 @@ spells it, and is made at the outermost path that explains the change:
 `data.paths_below_count` counts them all. `types_before` and `types_after` map each JSON
 type to its rows, `present_before` and `present_after` count the rows holding the path,
 and `rows_before` and `rows_after` the rows that could: those where its parent is an
-object, or an array for elements. `null` alone joining a path's types is no finding.
+object, or an array for elements. `null` joining a path's types is no finding in
+itself: `added_rows` below says when it has replaced another type.
 
 `data.basis` says what the finding rests on:
 
 - **`column`**: every row now, against every row then.
 - **`added_rows`**: the pinned counts taken from the current ones. An append-only table
-  keeps its old rows, so a field its source stopped sending never leaves the column, and
-  this is what shows it. `data.expected` is how many of the added rows would have held
-  the path at its earlier share. `payload_path_dropped` needs 10 expected and none found,
-  and `payload_path_presence_fell` 50 expected and at most half found. These carry
-  `exact: false`. A table not declared a raw log may have been rewritten instead, so
-  there the shortfall also has to exceed what two samples would differ by.
+  keeps its old rows, so a field its source stopped sending never leaves the column, nor
+  does a type it stopped sending there, and this is what shows either. `data.expected` is
+  how many of the added rows would have held the path, or the types that stopped, at the
+  earlier share. These carry `exact: false`. A table not declared a raw log may have been
+  rewritten instead, so there a shortfall also has to exceed what two samples would
+  differ by.
+
+| Code | Reported on `added_rows` where |
+|---|---|
+| `payload_path_dropped` | 10 or more were expected to hold the path and none does. It is the only finding of that path |
+| `payload_path_retyped` | Some hold the path, and 10 or more were expected to hold one of its types and none does. `high` where they hold only `null` there, `medium` where they hold another type. `data.types_stopped` maps each type that stopped to the rows expected to hold it |
+| `payload_path_presence_fell` | 50 or more were expected to hold the path and at most half do |
+| `payload_path_added` | The path's stop was accepted and any of them holds it again. `low` |
+
+What the counts of added rows cannot say:
+
+- **A sampled read turns the added-rows rule off.** Where the baseline or the current
+  read was a sample (`scan.mode: sample`), none of these findings is made, and only
+  `basis: column` is judged.
+- **A whole snapshot starts the count of added rows again.** `maintain snapshot` pins the
+  counts as they are now, so rows added before it, too few to be reported then, are not
+  added to those after it. A stop the snapshot accepts, whole or with `--finding`, is
+  not reported again as more rows arrive. A type that comes back after its stop was
+  accepted is no finding.
+- **A stop from before the first pin is reported as one since it.** The first baseline
+  holds counts and no dates, so the finding comes once enough rows are added after the
+  pin.
 
 `data.readers` says which models read the path, from the SQL dbt compiled into the
 manifest and with no query:
@@ -4116,9 +4140,9 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Schema and volume | `column_dropped` | A relation lost a column. | `identifier`, `column` |
 | Schema and volume | `possible_rename` | A dropped column has a plausible replacement. | `identifier`, `data.renamed_from` |
 | Schema and volume | `column_retyped` | A column's reported type changed. | `identifier`, `column` |
-| Schema and volume | `payload_path_added` | A path appeared in a watched JSON column. | `identifier`, `column`, `data.path` |
+| Schema and volume | `payload_path_added` | A path appeared in a watched JSON column, or came back after its stop was accepted. | `identifier`, `column`, `data.path` |
 | Schema and volume | `payload_path_dropped` | A path of a watched JSON column is gone, or none of the rows added since the baseline hold it. | `identifier`, `column`, `data.path` |
-| Schema and volume | `payload_path_retyped` | The JSON types at a path of a watched column changed. | `identifier`, `column`, `data.path` |
+| Schema and volume | `payload_path_retyped` | The JSON types at a path of a watched column changed, or none of the rows added since the baseline hold one of them. | `identifier`, `column`, `data.path` |
 | Schema and volume | `payload_path_presence_fell` | A path of a watched JSON column is held by half the rows expected, or fewer. | `identifier`, `column`, `data.path` |
 | Schema and volume | `nullability_changed` | A column's nullability changed. | `identifier`, `column` |
 | Schema and volume | `dangling_source` | A dbt source no longer resolves in the warehouse. | `identifier` |
