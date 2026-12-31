@@ -1639,6 +1639,42 @@ entries:
         assert not warnings
 
 
+def test_a_downstream_model_is_reached_through_an_installed_package_model(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {
+            "stg": "select 1 as id\n",
+            "mart": "select * from {{ ref('inbox', 'bridge') }}\n",
+            "alone": "select 1 as id\n",
+        },
+    )
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+    )
+    (package / "models/bridge.sql").write_text(
+        "select * from {{ ref('stg') }}", encoding="utf-8"
+    )
+    schedule = """version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: alone
+    trigger: downstream
+  - model: mart
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": 60}
+    assert [o["model"] for o in report["orphans"]] == ["alone"]
+
+
 def test_plan_counts_a_shared_downstream_model_once_and_ignores_checks(
     tmp_path, monkeypatch
 ):

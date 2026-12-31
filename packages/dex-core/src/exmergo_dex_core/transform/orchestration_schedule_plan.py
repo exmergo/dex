@@ -295,6 +295,7 @@ def derive_schedule(
             now=settings.now,
             version_of=after.version_of,
             package_models=after.package_models,
+            run_children=after.run_children,
         )
     )
     # The job's next ticks and its per-day price (#1725).
@@ -457,6 +458,10 @@ class _Read:
     #: package models included: what an entry may name and still exist.
     known_models: frozenset[str] = frozenset()
     package_models: frozenset[str] = frozenset()
+    #: Every node's children, installed packages' models included, which the
+    #: derivation's own graph leaves out: a ``downstream`` entry's condition
+    #: reaches a project model below a package's model too.
+    run_children: Mapping[str, frozenset[str]] = field(default_factory=dict)
     #: The version label an entry's model name builds once the plan lands
     #: (a versioned model's bare name, its default version), or ``None``.
     version_of: Callable[[str], str | None] = lambda _name: None
@@ -523,6 +528,10 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     for parent, child, _kind in side.edges:
         if child in models and (parent in models or parent in sources):
             children.setdefault(parent, set()).add(child)
+    run_children: dict[str, set[str]] = {}
+    for edge in index.graph().edges:
+        if edge.child.lower() not in disabled:
+            run_children.setdefault(edge.parent, set()).add(edge.child)
     return _Read(
         graph=od.ProjectGraph(
             models=models,
@@ -537,6 +546,7 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
             for name in index.defined_nodes()
             if (node := index.package_node_kind(name)) and node[0] == "model"
         ),
+        run_children={k: frozenset(v) for k, v in run_children.items()},
         version_of=_version_of(files),
     )
 

@@ -13,7 +13,8 @@ what a reviewer of the plan needs beside the entries:
   which only a hand edit can leave, since the derivation gives every model an
   entry. A model is reached by an ``on_cron`` entry of its own, or by a
   ``downstream`` entry with a model below it, at any depth, that has an
-  ``on_cron`` entry, since ``AutomationCondition.any_downstream_conditions()``
+  ``on_cron`` entry, an installed package's model between the two included,
+  since ``AutomationCondition.any_downstream_conditions()``
   runs it when such a model's condition does. A model with no entry, an entry
   whose trigger is ``none``, or a ``downstream`` entry with no ``on_cron``
   entry below it is an orphan, with a warning naming the declaration that
@@ -147,13 +148,16 @@ def complete(
     now: datetime,
     version_of: Callable[[str], str | None] = lambda _name: None,
     package_models: frozenset[str] = frozenset(),
+    run_children: Mapping[str, frozenset[str]] | None = None,
     hand_kept: set[tuple[str, str]] | None = None,
 ) -> list[str]:
     """Order ``report``'s rows, and add its orphans, its outside-window
     divergences and its probe price, read from ``text``, the schedule file as
     the plan leaves it (``None`` where there is none). ``hand_kept`` names the
     entries judged against their windows, by default those ``report``'s
-    divergences keep as hand edits. Returns the warnings."""
+    divergences keep as hand edits. ``run_children`` is each node's children
+    as a ``downstream`` entry's condition reaches them, installed packages'
+    models included, by default ``graph``'s. Returns the warnings."""
 
     from ..orchestration_schedule import ScheduleFileError, load_schedule
     from . import probe_cost
@@ -168,7 +172,8 @@ def complete(
             # refuses it, naming why; nothing here reads it.
             schedule = None
     warnings: list[str] = []
-    found, said = orphans(graph, derivation, schedule, path=path)
+    children = graph.children if run_children is None else run_children
+    found, said = orphans(graph, derivation, schedule, path=path, children=children)
     report["orphans"] = found
     warnings.extend(said)
     divergences = report.setdefault("divergences", [])
@@ -190,7 +195,7 @@ def complete(
             )
         price = engine.config.orchestration.dagster_credit_price_usd
         credits = estimate_credits(
-            _materialization_jobs(graph, schedule, version_of),
+            _materialization_jobs(graph, schedule, version_of, children),
             start=now,
             unit_price=Decimal(str(price)) if price is not None else None,
         )
@@ -319,6 +324,7 @@ def written_by_payload(
         now=settings.now,
         version_of=after.version_of,
         package_models=after.package_models,
+        run_children=after.run_children,
         hand_kept=hand_kept,
     )
     # Not derived over, so the file's job stands as written: one the settings
@@ -382,18 +388,18 @@ def orphans(
     schedule: Any,
     *,
     path: str,
+    children: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Each model of ``graph`` no trigger in ``schedule`` reaches, and a
-    warning for each naming the declaration that would schedule it."""
+    warning for each naming the declaration that would schedule it.
+    ``children`` is each node's children, by default ``graph``'s."""
 
     if schedule is None:
         return [], []
     models = set(graph.models)
     entries = _model_entries(schedule, models)
-    children = {
-        name: frozenset(c for c in graph.children.get(name, ()) if c in models)
-        for name in models
-    }
+    if children is None:
+        children = graph.children
     on_cron = {name for name, e in entries.items() if e.trigger == "on_cron"}
     derived = {e.name: e for e in derivation.entries if e.kind == "model"}
     found: list[dict[str, Any]] = []
@@ -442,7 +448,10 @@ def orphans(
 
 
 def _materialization_jobs(
-    graph: od.ProjectGraph, schedule: Any, version_of: Callable[[str], str | None]
+    graph: od.ProjectGraph,
+    schedule: Any,
+    version_of: Callable[[str], str | None],
+    children: Mapping[str, frozenset[str]],
 ) -> list[ScheduledJob]:
     """Group model runs by cron and zone, excluding the file's check jobs.
 
@@ -465,7 +474,7 @@ def _materialization_jobs(
         if entry.trigger == "on_cron":
             groups.setdefault(triggers[name], set()).add(name)
         elif entry.trigger == "downstream":
-            for child in od._descendants(name, graph.children):
+            for child in od._descendants(name, children):
                 if child in triggers:
                     groups.setdefault(triggers[child], set()).add(name)
     return [
