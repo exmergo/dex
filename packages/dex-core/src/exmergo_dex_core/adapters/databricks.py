@@ -260,6 +260,7 @@ class DatabricksAdapter:
         self._wake_floor = 0.0
         self._wake_started: float | None = None
         self._recorded_seconds = 0.0
+        self._last_activity: float | None = None
         self._overhead_settled = False
         self._cap_was_wall = False
         self._settle_gate: Any = None
@@ -1552,6 +1553,7 @@ class DatabricksAdapter:
     def _record_elapsed(self, started: float, cursor: Any, sql: str) -> None:
         elapsed = max(self._clock() - started, 0.0)
         self._recorded_seconds += elapsed
+        self._last_activity = self._clock()
         self.cost_gate.record_billed(
             elapsed,
             job_id=getattr(cursor, "query_id", None),
@@ -1578,6 +1580,7 @@ class DatabricksAdapter:
         self._wake_floor = 0.0
         self._wake_started = None
         self._recorded_seconds = 0.0
+        self._last_activity = None
         self._overhead_settled = False
         self.cost_gate.settle_overhead = self._settle_wake
 
@@ -1597,7 +1600,14 @@ class DatabricksAdapter:
         if self._overhead_settled or self._wake_started is None:
             return 0.0, []
         self._overhead_settled = True
-        uptime = max(self._clock() - self._wake_started, self._wake_floor)
+        # The interval ends at the last billed statement, not at settlement: the
+        # gate can settle on the next command or at shutdown, after auto-stop.
+        end = (
+            self._last_activity
+            if self._last_activity is not None
+            else self._wake_started
+        )
+        uptime = max(end - self._wake_started, self._wake_floor)
         overhead = max(uptime - self._recorded_seconds, 0.0)
         if overhead <= 0:
             return 0.0, []

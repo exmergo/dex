@@ -468,6 +468,26 @@ def test_startup_floor_is_settled_when_statement_time_excludes_the_wake(
     assert adapter.cost_gate.settlement_notes
 
 
+def test_delayed_settlement_does_not_bill_the_idle_gap(fake_databricks):
+    # The command's gate may settle on the next command or at shutdown, long
+    # after the warehouse auto-stopped: the gap is not warehouse uptime.
+    entries: list[dict] = []
+    fake_databricks.connection.startup_pending = False
+    fake_databricks.connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n": 1}], seconds=1.0
+    )
+    adapter = make_adapter(fake_databricks, record=entries.append)
+    adapter.run_query(
+        "SELECT COUNT(*) AS n FROM `shop`.`core`.`customers`",
+        max_rows=10,
+        timeout_seconds=200,
+    )
+    fake_databricks.clock.now += 3600.0
+    adapter.cost_gate.settle()
+    billed = sum(e["billed_seconds"] for e in entries)
+    assert billed == pytest.approx(_STARTUP_SERVERLESS_SECONDS)
+
+
 def test_ceiling_refusal_on_a_stopped_warehouse_settles_nothing(fake_databricks):
     # The refused statement never ran, so the wake it would have carried must
     # not be marked and settled as spend.
