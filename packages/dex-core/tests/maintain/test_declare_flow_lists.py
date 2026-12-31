@@ -42,6 +42,24 @@ def test_two_neighbours_can_claim_one_comma(order: tuple[str, str]):
     assert _dropped(listed, *order) == "[{name: id}, ]"
 
 
+@pytest.mark.parametrize(
+    ("listed", "kept"),
+    [
+        (
+            "[\n      {name: a}\n      ,\n      {name: b}\n      ,\n      {name: id}]",
+            "[\n      {name: id}]",
+        ),
+        (
+            "[\n      {name: a}\n      , {name: b},\n      {name: id}]",
+            "[\n      \n      {name: id}]",
+        ),
+    ],
+    ids=["commas-on-their-own-lines", "a-comma-on-both-sides"],
+)
+def test_two_neighbours_dropped_from_an_uneven_list(listed: str, kept: str):
+    assert _dropped(listed, "a", "b") == kept
+
+
 def test_only_removals_that_overlap_are_joined():
     # An insertion inside a removal, and one entry removed twice, stay as they
     # are for `splice` to refuse.

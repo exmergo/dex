@@ -780,6 +780,10 @@ class TestFlowStyleEntries:
                 "[\n  # both\n  {name: c}\n]",
             ),
             (
+                "[\n# both\n{name: b}, {name: c}\n]",
+                "[\n# both\n{name: c}\n]",
+            ),
+            (
                 "[\n  {name: a}, # on a\n  # on b\n  {name: b}, # b, too\n\n"
                 "  # on c\n  {name: c}\n]",
                 "[\n  {name: a}, # on a\n  # on c\n  {name: c}\n]",
@@ -800,6 +804,10 @@ class TestFlowStyleEntries:
                 "[\n    {name: a}\n  # on c\n  , {name: c}\n]",
             ),
             (
+                "[\n  {name: a}\n  , {name: b},\n  {name: c}\n]",
+                "[\n  {name: a}\n  ,\n  {name: c}\n]",
+            ),
+            (
                 "[\n  {name: b} # x, y\n  , {name: c}\n]",
                 "[\n  {name: c}\n]",
             ),
@@ -809,6 +817,7 @@ class TestFlowStyleEntries:
             "trailing-comma",
             "two-a-line",
             "comment-on-a-shared-line",
+            "comment-on-a-shared-line-not-indented",
             "one-a-line",
             "one-a-line-last-commented",
             "one-a-line-last",
@@ -816,6 +825,7 @@ class TestFlowStyleEntries:
             "a-comment-before-the-last",
             "closed-on-its-line",
             "comma-first",
+            "a-comma-on-both-sides",
             "comma-on-the-next-line",
         ],
     )
@@ -838,6 +848,11 @@ class TestFlowStyleEntries:
         content = "models:\n  - {name: a}\n  # on b\n  - {name: b}\n  - {name: c}\n"
 
         assert _without(content, "b") == "models:\n  - {name: a}\n  - {name: c}\n"
+
+    def test_the_last_line_of_a_file_takes_its_comment_without_a_line_break(self):
+        content = "models:\n  - name: a\n  # on b\n  - name: b"
+
+        assert _without(content, "b") == "models:\n  - name: a\n"
 
 
 class TestJinja:

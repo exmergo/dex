@@ -1938,8 +1938,8 @@ def _flow_entry_span(
 
     ``comma`` is the one after the entry and ``before`` the one ahead of it. An
     entry with its lines to itself goes as whole lines, as a block entry does;
-    the comma that then trails the entry above is valid YAML. A comment between an
-    entry and its comma on the next line goes with the entry.
+    the comma that then trails the entry above is valid YAML. One that opens its
+    line takes the comments between it and a comma on a later line.
     """
 
     def opens_line(at: int) -> bool:
@@ -1948,8 +1948,13 @@ def _flow_entry_span(
     stop = end if comma is None else comma + 1
     if before is not None and not content[before + 1 : start].strip():
         # Nothing but space is in between, so no comment goes with the comma.
-        whole_lines = opens_line(start) and _LINE_DONE.match(content, stop)
-        if opens_line(before) or (comma is None and not whole_lines):
+        if comma is None:
+            whole_lines = opens_line(start) and _LINE_DONE.match(content, stop)
+            take_before = not whole_lines
+        else:
+            # `, {name: b}` on its line: the comma on the next line is the next's.
+            take_before = not opens_line(start) and "\n" in content[end:comma]
+        if take_before:
             start, stop = before, end
     done = _LINE_DONE.match(content, stop)
     if done and opens_line(start):
@@ -1967,8 +1972,8 @@ def removal_start(content: str, block: YamlBlock) -> int:
     about the list that opens on it, so it stays.
     """
 
-    start = block.span[0]
-    if start and content[start - 1] != "\n":
+    start, end = block.span
+    if end < len(content) and content[end - 1] != "\n":
         return start
     return with_leading_comments(content, start)
 
