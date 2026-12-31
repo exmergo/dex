@@ -262,7 +262,8 @@ class DatabricksAdapter:
         self._recorded_seconds = 0.0
         self._overhead_settled = False
         self._cap_was_wall = False
-        self.cost_gate.settle_overhead = self._settle_wake
+        self._settle_gate: Any = None
+        self._adopt_gate()
 
     # --- capabilities (free) ---------------------------------------------------
 
@@ -1480,9 +1481,7 @@ class DatabricksAdapter:
         per-query wall limit."""
 
         assert_select_only(sql, dialect=self.dialect)
-        self.cost_gate.charge(
-            self._statement_estimate(sql) + self._consume_startup_floor()
-        )
+        self._charge_with_floor(self._statement_estimate(sql))
         cursor = self._billed_cursor(cap_seconds=timeout_seconds)
         started = self._clock()
         try:
@@ -1505,7 +1504,7 @@ class DatabricksAdapter:
         """SELECT-only guard, floor/refined charge, then the timeout-capped run."""
 
         assert_select_only(sql, dialect=self.dialect)
-        self.cost_gate.charge(estimate + self._consume_startup_floor())
+        self._charge_with_floor(estimate)
         return self._run(sql)
 
     def _run(self, sql: str) -> tuple[list, list[str]]:
@@ -1559,18 +1558,34 @@ class DatabricksAdapter:
             statement=sql,
         )
 
-    def _consume_startup_floor(self) -> float:
-        """The first billed statement of a command carries the warehouse wake
-        charge when it was not running; later ones do not."""
+    def _charge_with_floor(self, estimate: float) -> None:
+        """Charge the estimate plus the pending wake charge. The wake is marked
+        only once the gate accepted the charge: a refused statement leaves the
+        warehouse stopped and nothing to settle."""
 
         floor = self._startup_floor()
+        self.cost_gate.charge(estimate + floor)
         self._mark_wake(floor)
-        return floor
+
+    def _adopt_gate(self) -> None:
+        """Install the wake settlement on the current cost gate. The engine
+        replaces ``cost_gate`` for each command, so a new gate gets the hook
+        and a clean per-command ledger (the Snowflake `_uptime_gate` model)."""
+
+        if self._settle_gate is self.cost_gate:
+            return
+        self._settle_gate = self.cost_gate
+        self._wake_floor = 0.0
+        self._wake_started = None
+        self._recorded_seconds = 0.0
+        self._overhead_settled = False
+        self.cost_gate.settle_overhead = self._settle_wake
 
     def _mark_wake(self, floor: float) -> None:
         """Note that this command's first billed statement carries the wake."""
 
         self._startup_floor_pending = False
+        self._adopt_gate()
         if floor > 0 and self._wake_started is None:
             self._wake_floor = floor
             self._wake_started = self._clock()

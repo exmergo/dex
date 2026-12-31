@@ -468,6 +468,42 @@ def test_startup_floor_is_settled_when_statement_time_excludes_the_wake(
     assert adapter.cost_gate.settlement_notes
 
 
+def test_ceiling_refusal_on_a_stopped_warehouse_settles_nothing(fake_databricks):
+    # The refused statement never ran, so the wake it would have carried must
+    # not be marked and settled as spend.
+    entries: list[dict] = []
+    adapter = make_adapter(fake_databricks, ceiling=1.0, record=entries.append)
+    with pytest.raises(OverCeilingError):
+        adapter.run_query(
+            "SELECT COUNT(*) AS n FROM `shop`.`core`.`customers`",
+            max_rows=10,
+            timeout_seconds=200,
+        )
+    adapter.cost_gate.settle()
+    assert sum(e["billed_seconds"] for e in entries) == 0
+    assert not adapter.cost_gate.settlement_notes
+
+
+def test_each_new_cost_gate_receives_the_wake_settlement(fake_databricks):
+    adapter = make_adapter(fake_databricks)
+    adapter._wake_started = 1.0
+    adapter._overhead_settled = True
+    fresh = CostGate(
+        paradigm=Paradigm.COMPUTE_TIME,
+        ceiling=600.0,
+        session_ceiling=None,
+        session_spent=0.0,
+        confirmed=True,
+        connector="databricks",
+        command="explore profile",
+    )
+    adapter.cost_gate = fresh
+    adapter._mark_wake(0.0)
+    assert fresh.settle_overhead == adapter._settle_wake
+    assert adapter._wake_started is None
+    assert not adapter._overhead_settled
+
+
 def test_no_overhead_is_settled_on_a_running_warehouse(fake_databricks):
     entries: list[dict] = []
     warm(fake_databricks)
