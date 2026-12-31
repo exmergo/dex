@@ -804,3 +804,56 @@ def test_row_count_changed_advice_names_the_finding_to_accept(maintain_repo):
     assert finding["finding_id"] not in {
         f["finding_id"] for f in payload["data"]["findings"]
     }
+
+
+def _held_to_an_estimate(reported, *, builds=None):
+    """A profile of 290,000 rows, held to MotherDuck's catalog count."""
+
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.adapters.base import ColumnMeta, ObjectMeta
+    from exmergo_dex_core.cache import ColumnProfile, Dataset
+    from exmergo_dex_core.maintain.stale_profiles import ProfileCheck, check_pinned
+
+    name = "shop.main.orders"
+    dataset = Dataset(
+        identifier=name,
+        row_count=290_000,
+        columns=[ColumnProfile(name="order_id", data_type="BIGINT", nullable=False)],
+        profiled_at="2026-01-01T00:00:00Z",
+    )
+    meta = ObjectMeta(
+        identifier=name,
+        object_type="table",
+        schema="main",
+        name="orders",
+        row_count=reported,
+        byte_size=None,
+        column_count=1,
+    )
+    columns = [
+        ColumnMeta(name="order_id", data_type="BIGINT", nullable=False, ordinal=1)
+    ]
+    # `maintain snapshot --finding` passes an adapter with no name, like this one.
+    adapter = SimpleNamespace(table_metadata=lambda _identifier: (meta, columns))
+    check = ProfileCheck()
+    [pinned] = check_pinned(
+        [dataset], adapter=adapter, builds=builds, connector="motherduck", check=check
+    )
+    return pinned, [entry.reason for entry in check.stale]
+
+
+@pytest.mark.parametrize(
+    ("reported", "listed"), [(300_000, []), (400_000, ["row_count_moved"])]
+)
+def test_an_estimate_is_listed_only_where_a_check_would_report_it(reported, listed):
+    pinned, reasons = _held_to_an_estimate(reported)
+    assert (pinned.row_count, pinned.row_count_exact) == (reported, False)
+    assert reasons == listed
+
+
+def test_a_rebuilt_relation_pinned_with_an_estimate_is_not_exact():
+    builds = {"shop.main.orders": "2026-01-02T00:00:00Z"}
+    pinned, reasons = _held_to_an_estimate(300_000, builds=builds)
+    assert (pinned.row_count, pinned.row_count_exact) == (300_000, False)
+    assert reasons == ["rebuilt_after_profile"]

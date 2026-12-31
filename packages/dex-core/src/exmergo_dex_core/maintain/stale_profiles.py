@@ -25,11 +25,13 @@ Two questions are asked of every pinned profile with column detail, both free:
   metadata, and reported, since its distinct counts and keys may describe the
   data before the build.
 - **Did the catalog's row count move?** A source table dbt never rebuilds can
-  still grow, with its columns unchanged. Where the metadata holds a row count
-  that differs from the profile's, the profile is ``row_count_moved``: the
-  counts are pinned from the metadata, the profile stays, and it is reported,
-  since its keys and distinct counts may describe the earlier rows. A byte-size
-  change alone is not that reason.
+  still grow, with its columns unchanged. The counts are pinned from the
+  metadata either way. An exact count that differs from the profile's, or a
+  catalog estimate at least 10% off, is ``row_count_moved``: the profile stays
+  and it is reported, since its keys and distinct counts may describe the
+  earlier rows. A smaller estimate difference is not listed, because an
+  estimate rarely equals the profiled count and ``maintain check`` does not
+  report that difference. A byte-size change alone is not that reason.
 
 Neither question can refuse a snapshot. A connection that cannot be opened, or
 a project with no manifest, leaves that question ``unchecked`` with a reason, so
@@ -411,6 +413,10 @@ def check_pinned(
             refreshed = dataset.model_copy(deep=True)
             if meta is not None and meta.row_count is not None:
                 refreshed.row_count = meta.row_count
+                if meta.row_count != dataset.row_count and not _metadata_count_is_exact(
+                    adapter, connector, dataset.identifier
+                ):
+                    refreshed.row_count_exact = False
             if meta is not None and meta.byte_size is not None:
                 refreshed.byte_size = meta.byte_size
             check.stale.append(
@@ -440,12 +446,13 @@ def check_pinned(
                 # A catalog estimate is not that profiled count, so the volume
                 # finding must not call the new baseline exact.
                 if meta.row_count != dataset.row_count and not _metadata_count_is_exact(
-                    adapter, dataset.identifier
+                    adapter, connector, dataset.identifier
                 ):
                     refreshed.row_count_exact = False
             if meta.byte_size is not None:
                 refreshed.byte_size = meta.byte_size
-        if meta.row_count is not None and meta.row_count != dataset.row_count:
+        exact = _metadata_count_is_exact(adapter, connector, dataset.identifier)
+        if _count_moved(dataset.row_count, meta.row_count, exact):
             check.stale.append(
                 StaleProfile(
                     identifier=dataset.identifier,
@@ -458,19 +465,39 @@ def check_pinned(
     return pinned
 
 
-def _metadata_count_is_exact(adapter: Any, identifier: str) -> bool:
+def _count_moved(profiled: int | None, reported: int | None, exact: bool) -> bool:
+    """Whether the warehouse's count says the rows changed since the profile.
+
+    An estimate rarely equals the profiled count, so it has moved only where
+    ``maintain check`` would report the difference.
+    """
+
+    from .drift import _VOLUME_REPORT_FRACTION
+
+    if reported is None or reported == profiled:
+        return False
+    if exact or not profiled:
+        return True
+    return abs(reported - profiled) / profiled >= _VOLUME_REPORT_FRACTION
+
+
+def _metadata_count_is_exact(
+    adapter: Any, connector: str | None, identifier: str
+) -> bool:
     """Whether ``table_metadata`` just returned an exact row count.
 
     A profiling scan in this process records the exact count, and every
     connector that keeps one reports it from ``table_metadata`` afterwards.
     Without that scan, Postgres, Redshift and MotherDuck report a catalog
     estimate. The other connectors' metadata counts are the counts they store.
+    ``connector`` is the name to use: ``maintain snapshot --finding`` passes an
+    adapter that has no ``name``.
     """
 
     exact_rows = getattr(adapter, "_exact_rows", None)
     if isinstance(exact_rows, dict) and identifier in exact_rows:
         return True
-    return getattr(adapter, "name", None) not in _ESTIMATED_CATALOG_COUNTS
+    return connector not in _ESTIMATED_CATALOG_COUNTS
 
 
 def _rebuilt_after(

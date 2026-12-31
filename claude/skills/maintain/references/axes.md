@@ -51,9 +51,11 @@ fingerprints of the dbt project and of the semantic layer.
   it until `explore profile <relation> --refresh` and another snapshot. A profile
   older than the relation's last successful build is `rebuilt_after_profile`:
   pinned with row and byte counts refreshed. A profile whose columns still
-  match is pinned with the row and byte counts the metadata holds; where that
-  row count differs from the profile's, the relation is `row_count_moved`,
-  because its keys and distinct counts may describe the earlier rows. All
+  match is pinned with the row and byte counts the metadata holds; where an
+  exact row count differs from the profile's, or a catalog estimate is at
+  least 10% off, the relation is `row_count_moved`, because its keys and
+  distinct counts may describe the earlier rows. A smaller estimate
+  difference is pinned and not listed. All
   three are listed under `data.baseline.profile_check.stale`, with `schema`
   and `builds` each `checked` or `unchecked` and a `reason`, and named in a
   warning.
