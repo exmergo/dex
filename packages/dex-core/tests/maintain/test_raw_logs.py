@@ -202,6 +202,17 @@ def test_a_stale_load_says_how_old_it_is_in_one_statement(tmp_path: Path):
     assert not stamp.search(found.detail)
 
 
+@pytest.mark.parametrize(("hours", "lag"), [([50, -1], 180000), ([-1], None)])
+def test_the_age_is_of_the_latest_load_at_or_before_the_clock(
+    tmp_path: Path, hours, lag
+):
+    rows = [_run_row("orders", hour) for hour in hours]
+    result, _ = _verify(tmp_path, [_log("orders")], *rows)
+
+    found = _fresh(result).get("lag_seconds")
+    assert found is None if lag is None else abs(found - lag) < 60
+
+
 def test_the_finding_is_the_same_one_while_it_lasts(tmp_path: Path):
     ids = {
         _verify(tmp_path, [_log("orders")], *rows)[0].findings[0].finding_id

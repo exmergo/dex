@@ -201,14 +201,16 @@ def _loads_sql(
             else f"COUNT(*) AS dex_loads_{index}"
         )
         parts.append(f"COUNT(CASE WHEN {done} THEN 1 END) AS dex_complete_{index}")
+        lag = f"({now_sql(dialect)}) - ({epoch_sql(dialect, started, reader.kind)})"
         if age:
-            latest = f"MAX(CASE WHEN {done} THEN {started} END)"
+            # ``verify``'s age is of the latest load at or before the clock (#2220).
+            past = f"{done} AND {lag} >= 0" if within else done
+            latest = f"MAX(CASE WHEN {past} THEN {started} END)"
             parts.append(
                 f"({now_sql(dialect)}) - ({epoch_sql(dialect, latest, reader.kind)}) "
                 f"AS dex_age_{index}"
             )
         if within and reader.max_lag_seconds is not None:
-            lag = f"({now_sql(dialect)}) - ({epoch_sql(dialect, started, reader.kind)})"
             parts.append(
                 f"COUNT(CASE WHEN {done} AND {lag} <= {reader.max_lag_seconds} "
                 f"THEN 1 END) AS dex_within_{index}"
