@@ -278,7 +278,7 @@ and those are checked and warned about when populated.
 ## Capabilities probe
 
 ```bash
-uv run python -m exmergo_dex_core --path ./warehouse.duckdb connect test
+uv run python -P -m exmergo_dex_core --path ./warehouse.duckdb connect test
 ```
 
 returns an envelope whose `data` reports `connector`, `dialect`, `read_only:

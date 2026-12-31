@@ -1394,12 +1394,19 @@ class CostGate:
         cache), so no earlier handshake ran. Admitting the phase there only
         moved the ask to the first statement, whose bare refusal carried no
         hint and one statement's unfloored bytes (#892 dogfood).
+
+        What the command has used so far is what its statements billed where that
+        is more than they were charged. BigQuery bills 10 MB for a statement whose
+        dry run reads less, and a phase added to the smaller figure booked less
+        than its own statement can be capped at, and quoted a budget the re-run
+        could not finish on (#2109 dogfood).
         """
 
         self.session_ratio()  # the history read, outside the lock
         with self._admission():
             ceiling = self.admission_ceiling()
-            needed = self._estimated + estimate
+            used = max(self._estimated, self._billed + self._external)
+            needed = used + estimate
             cost = self._cost(needed)
             if self.paradigm is not Paradigm.FREE_LOCAL and (
                 not self.confirmed or (ceiling is not None and needed > ceiling)

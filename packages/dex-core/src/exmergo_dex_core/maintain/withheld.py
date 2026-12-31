@@ -52,6 +52,20 @@ SAFE_KEYS = frozenset(
         "declared_column",
         "declared_member",
         "member_kind",
+        # A payload's paths, JSON type names and counts: `explore shape` withholds a
+        # map's keys before anything reaches a finding.
+        "basis",
+        "expected",
+        "paths_below",
+        "paths_below_count",
+        "present_before",
+        "present_after",
+        "rows_before",
+        "rows_after",
+        "types_before",
+        "types_after",
+        # Names of the project's models and columns, paths, and reason codes.
+        "readers",
     }
 )
 

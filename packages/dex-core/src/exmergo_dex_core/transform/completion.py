@@ -196,7 +196,9 @@ class UncheckedTest(BaseModel):
     ``reason_code`` is ``package_disabled`` (an Elementary test that compiled
     to the package's no-results query because its models are disabled for the
     target), ``compiled_to_no_results`` (the same query with the package
-    enabled), ``history_unmeasured`` (an Elementary test that judges this
+    enabled), ``before_deadline`` (a freshness SLA still in its grace period),
+    ``sla_timing_unavailable`` (the SLA execution time is inconclusive),
+    ``history_unmeasured`` (an Elementary test that judges this
     run against history earlier runs stored, which dex does not measure), or
     ``elementary_release_untested`` and ``elementary_release_unknown`` (an
     Elementary test run by a release outside the ones dex was run against, or
@@ -658,10 +660,7 @@ def _deliverables(
     ]
     if project_package:
         built_nodes.sort(
-            key=lambda n: (
-                n.unique_id.split(".")[1:2] != [project_package],
-                n.name,
-            )
+            key=lambda n: n.unique_id.split(".")[1:2] != [project_package]
         )
     built_models = [n.name for n in built_nodes]
     coverage = evidence.coverage
@@ -1385,7 +1384,10 @@ def _replay_obligations(
     out = []
     for model, facts in sorted(recorded.items()):
         answers = set(facts.get("answers") or ()) | {model}
-        if required and not answers & required:
+        # A model whose `partitions` the plan changed owes the replay whatever
+        # else the plan requires: a removal deletes the YAML that would have
+        # named it, and a deletion requires no node (#1903).
+        if required and not answers & required and not facts.get("declared"):
             continue
         ran = [statuses[uid] for uid in facts.get("tests") or () if uid in statuses]
         if facts.get("partitioned"):

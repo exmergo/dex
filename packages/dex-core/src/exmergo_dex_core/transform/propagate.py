@@ -63,6 +63,7 @@ from .rewrite import (
     jinja_names,
     narrow_quotes,
     rename_column_in_sql,
+    sole_column_removal,
     splice,
     stop_inheriting_column,
     unproject_column_in_sql,
@@ -775,6 +776,9 @@ class _Builder:
             for label in model.labels
             if index.version_nodes([label]) & self.scope.carriers
         }
+        #: Nested semantic definitions a column rename cannot rewrite, by
+        #: ``path:line``, collected across the walk so one refusal names each.
+        self._nested_refusals: list[str] = []
 
     # --- the walk ------------------------------------------------------------
 
@@ -790,6 +794,14 @@ class _Builder:
                 self._yaml_file(path, content)
             elif path.endswith(".csv"):
                 self._seed_file(path, content)
+        if self._nested_refusals:
+            raise PropagationRefusedError(
+                f"'{self.column}' is read by a nested semantic definition dex "
+                f"does not rewrite at {', '.join(self._nested_refusals)}. "
+                "Update each computed `expr` by hand together with the rename, "
+                "and give a metric with no `expr` an explicit one, through "
+                "`transform plan`, then re-run"
+            )
         if self.kind in _FILE_NODES:
             self._node_file()
         if allow_nothing:
@@ -855,6 +867,49 @@ class _Builder:
                 "does not rewrite. Update it by hand together with the rename, "
                 "through `transform plan`"
             )
+
+    def _nested_refusal(self, path: str, content: str, name: Any) -> None:
+        """Record a nested semantic ``expr`` this rename cannot rewrite (#2101).
+
+        A computed ``expr`` naming the column, and a simple metric with no
+        ``expr`` whose name is the column, would both be left reading the old
+        name by a rename that reported success. They are collected, with their
+        lines, and refused together at the end of the walk. One on a model the
+        column does not reach names some other model's column, so it is left
+        alone, as a bare ``expr`` there is.
+        """
+
+        if self.kind != "column" or self.column is None:
+            return
+        scope = self._version_scope(name.versions)
+        if scope == "none":
+            return
+        if scope is None and not self._owned(name.owner):
+            return
+        if name.form == "semantic_expr_implicit":
+            if not self._matches(name.name, "column"):
+                return
+            note = (
+                f" (metric '{name.name}' has no expr, so it reads the column by name)"
+            )
+        elif name.form == "semantic_member_shared":
+            if not re.search(
+                rf"\b{re.escape(self.column)}\b", name.name, re.IGNORECASE
+            ):
+                return
+            note = (
+                " (a semantic definition there is shared through a YAML"
+                " anchor, or written in a form dex cannot state a name in, so"
+                " editing it would rename it wherever it is reused; give that"
+                " member an explicit name where it has one, or unshare it,"
+                " then re-run)"
+            )
+        elif not re.search(rf"\b{re.escape(self.column)}\b", name.name, re.IGNORECASE):
+            return
+        else:
+            note = ""
+        line = content.count("\n", 0, name.span[0]) + 1
+        self._nested_refusals.append(f"{path}:{line}{note}")
 
     def _refuse_declared_twice(self, path: str, content: str, found: Any) -> None:
         if found.form != "yaml_column":
@@ -933,6 +988,13 @@ class _Builder:
             self._yaml_removal(path, content)
             return
         for name in yaml_names(content, self.index.versions):
+            if name.form in (
+                "semantic_expr_computed",
+                "semantic_expr_implicit",
+                "semantic_member_shared",
+            ):
+                self._nested_refusal(path, content, name)
+                continue
             if not self._matches(name.name, name.kind):
                 continue
             if name.kind == "column":
@@ -961,6 +1023,7 @@ class _Builder:
                     self._spans[path].append(span)
 
     def _yaml_removal(self, path: str, content: str) -> None:
+        sole: list[tuple[tuple[int, int, str], tuple[int, int, str]]] = []
         for block in yaml_blocks(content, versions=True):
             if not self._matches(block.name, block.kind):
                 continue
@@ -986,7 +1049,23 @@ class _Builder:
                     continue
             self.sites[block.form] += 1
             start = with_leading_comments(content, block.span[0])
-            self._spans[path].append((start, block.span[1], ""))
+            emptied = None
+            if block.kind == "column":
+                try:
+                    emptied = sole_column_removal(content, block.span, start)
+                except RewriteError as exc:
+                    raise PropagationRefusedError(f"{path}: {exc}") from exc
+            removal = (start, block.span[1], "")
+            self._spans[path].append(removal)
+            if emptied:
+                sole.append((removal, emptied))
+        # Only now is it known whether something else lands in such a list: a
+        # version that stops inheriting a column can add an `include` to it.
+        spans = self._spans.get(path, [])
+        for removal, emptied in sole:
+            start, end = emptied[:2]
+            if not any(s != removal and start <= s[0] <= end for s in spans):
+                spans[spans.index(removal)] = emptied
 
     def _version_scope(self, versions: list[str] | None) -> str | None:
         """How much of a versioned model's YAML entry the change reaches.
@@ -1020,8 +1099,10 @@ class _Builder:
         others = sorted(set(found.versions) - self.in_scope)
         line = content.count("\n", 0, found.span[0]) + 1
         if found.form != "yaml_column" or found.version is not None:
-            declared = found.form == "yaml_declaration_column"
-            what = "declaration" if declared else "test"
+            what = {
+                "yaml_declaration_column": "declaration",
+                "semantic_expr": "semantic definition",
+            }.get(found.form, "test")
             raise PropagationRefusedError(
                 f"{path}:{line} names '{found.name}' for {', '.join(found.versions)}, "
                 f"and this change reaches only {', '.join(reached)}. dex will not "
@@ -1064,8 +1145,10 @@ class _Builder:
         """Refuse a rename that would give version ``label`` a copy of the shared
         entry beside an entry it already has under the old or the new name.
 
-        The new name is judged only where no other version takes the shared entry
-        as its own, which is where the entry would otherwise be renamed in place.
+        An entry the version writes itself under the new name always refuses, since
+        dbt keeps one of the two (#2119). A new name it only inherits is judged
+        where no other version takes the shared entry as its own, which is where
+        the entry would otherwise be renamed in place.
         """
 
         model = self.index.versions[found.owner]
@@ -1079,9 +1162,12 @@ class _Builder:
                 "tests it needs in its own entry, and re-run"
             )
         if set(others) & set(takers):
-            return
+            item = dict(mv.version_items(model.entry))[label]
+            declared = [str(own["name"]) for own in mv.own_columns(item)]
+        else:
+            declared = _declared_columns(model, label)
         new = self._respelled(found.name).casefold()
-        if any(name.casefold() == new for name in _declared_columns(model, label)):
+        if any(name.casefold() == new for name in declared):
             raise PropagationRefusedError(
                 f"{where}: '{label}' already declares a column '{self.new}' beside "
                 f"'{found.name}', so renaming one would declare it twice. Take "
@@ -1239,6 +1325,11 @@ class _Builder:
             span = narrow_quotes(content, span)
         replacement = self.new
         if self.kind == "column":
+            if getattr(name, "keep", None):
+                # A column's entity or dimension with no name of its own keeps
+                # the column's old name explicitly, so what names the member,
+                # such as `agg_time_dimension`, still names it (#2101).
+                return name.keep
             replacement = self._respelled(name.name)
             if getattr(name, "implicit", None):
                 # A semantic member named after its column keeps its name, which

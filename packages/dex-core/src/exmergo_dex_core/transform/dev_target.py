@@ -133,6 +133,7 @@ def check(
     connection: ConnectionSource | None = None,
     env: dict | os._Environ | None = None,
     writes: bool = True,
+    config_root: Path | str | None = None,
 ) -> list[str]:
     """Refuse a dev target that has drifted or does not exist. Returns warnings.
 
@@ -146,6 +147,8 @@ def check(
     each matters; omitting either degrades the whole preflight to a note rather
     than running it. ``writes`` is false for a dbt run that only reads (a
     plan's compile), where a token that cannot write still serves.
+    ``config_root`` is what a relative path in ``config`` resolves against, as
+    on the engine; ``repo_root`` when it is not given (#2143).
     """
 
     from ..connect import assert_deployment_supported
@@ -161,7 +164,12 @@ def check(
     project = Path(project_dir)
     profile = target_identifiers(project, target)
     drift_warnings = _assert_no_drift(
-        project, target, config, profile, repo_root, env=env
+        project,
+        target,
+        config,
+        profile,
+        repo_root if config_root is None else config_root,
+        env=env,
     )
     if config.connector == "motherduck":
         _assert_build_token(project, target, env, writes=writes)
@@ -369,8 +377,9 @@ def _assert_no_drift(
     warnings: list[str] = []
     from ..config import DEV_ALIASES
 
-    # Config paths resolve against the repo root (committed target); profile
-    # paths resolve against the dbt project dir (dbt's cwd).
+    # Config paths resolve against the configuration's root (the repo root unless
+    # the caller pinned another, #2143); profile paths resolve against the dbt
+    # project dir (dbt's cwd).
     config_base = Path(repo_root)
     profile_base = project
     alias_fields = set(DEV_ALIASES.get(config.connector, ()))

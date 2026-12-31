@@ -1156,3 +1156,131 @@ def test_refusal_says_why_a_refined_name_flag_still_blocks(cache: DexCache):
 def test_refusal_without_a_refinement_adds_no_verdict(cache: DexCache):
     message = _refusal("SELECT NAME FROM RAW_HOSTS", cache)
     assert "value-shape evidence" not in message
+
+
+# --- a flagged column under another name, or under none ----------------------------
+
+# Each shape is written over a table: RAW_HOSTS, whose NAME is flagged, must be
+# refused, and CLEAR, the same two columns with no flag, must still run. The
+# second half is what keeps the rule from refusing the syntax itself.
+RENAMING_SHAPES = {
+    "subquery column list": (
+        "SELECT s.a FROM (SELECT ID AS a, NAME AS b FROM {t}) AS s(b, a)"
+    ),
+    "subquery list of another length": (
+        "SELECT s.x FROM (SELECT NAME AS a, ID AS b FROM {t}) AS s(x)"
+    ),
+    "subquery list over a star": "SELECT s.a FROM (SELECT * FROM {t}) AS s(a, b)",
+    "cte column list": (
+        "WITH c(b, a) AS (SELECT ID AS a, NAME AS b FROM {t}) SELECT a FROM c"
+    ),
+    "list on a cte reference": (
+        "WITH c AS (SELECT ID AS a, NAME AS b FROM {t}) SELECT r.a FROM c AS r(b, a)"
+    ),
+    "list over a union": (
+        "SELECT s.a FROM (SELECT ID AS a, NAME AS b FROM {t} "
+        "UNION ALL SELECT ID, NAME FROM {t}) AS s(b, a)"
+    ),
+    "table column list": "SELECT r.ID FROM {t} AS r(NAME, ID)",
+    "table column list, new names": "SELECT r.x FROM {t} AS r(w, x)",
+}
+
+DUCKDB_SHAPES = {
+    "union by name": (
+        "SELECT a FROM (SELECT 0 AS b, 'x' AS a "
+        "UNION ALL BY NAME SELECT NAME AS a, ID AS b FROM {t})"
+    ),
+    "union by name, column on one side": (
+        "SELECT NAME FROM (SELECT 0 AS n UNION ALL BY NAME SELECT NAME FROM {t})"
+    ),
+    "star replace": "SELECT ID FROM (SELECT * REPLACE (NAME AS ID) FROM {t})",
+    "qualified star replace": (
+        "SELECT ID FROM (SELECT r.* REPLACE (r.NAME AS ID) FROM {t} AS r)"
+    ),
+    "star rename": "SELECT x FROM (SELECT * RENAME (NAME AS x) FROM {t})",
+    "star exclude under a union": (
+        "SELECT p FROM (SELECT * EXCLUDE (r) FROM (SELECT 1 AS p, 2 AS q, 3 AS r) "
+        "UNION ALL SELECT * EXCLUDE (ID) FROM (SELECT ID, NAME, 1 AS z FROM {t}))"
+    ),
+    "columns by pattern": "SELECT COLUMNS('N.*') FROM {t}",
+    "columns by lambda": "SELECT COLUMNS(c -> c LIKE 'N%') FROM {t}",
+    "columns inside a function": "SELECT upper(COLUMNS('N.*')) FROM {t}",
+    "column by position": "SELECT #2 FROM {t}",
+    "column by position, inside an expression": "SELECT #2 || '' AS x FROM {t}",
+}
+
+
+@pytest.fixture
+def clear_twin_cache(cache: DexCache) -> DexCache:
+    cache.datasets.append(
+        Dataset(
+            identifier="db.main.CLEAR",
+            columns=[
+                ColumnProfile(name="ID", data_type="INTEGER"),
+                ColumnProfile(name="NAME", data_type="VARCHAR"),
+            ],
+        )
+    )
+    return cache
+
+
+def _assert_only_the_flag_decides(sql: str, cache: DexCache, dialect: str) -> None:
+    with pytest.raises(QueryRefusedError, match="PII-flagged"):
+        inspect_query(sql.format(t="RAW_HOSTS"), cache, LIMITS, dialect=dialect)
+    assert inspect_query(sql.format(t="CLEAR"), cache, LIMITS, dialect=dialect)
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "postgres", "redshift", "snowflake"])
+@pytest.mark.parametrize("sql", RENAMING_SHAPES.values(), ids=RENAMING_SHAPES)
+def test_a_column_list_does_not_hide_a_flag(
+    sql: str, dialect: str, clear_twin_cache: DexCache
+):
+    _assert_only_the_flag_decides(sql, clear_twin_cache, dialect)
+
+
+@pytest.mark.parametrize("sql", DUCKDB_SHAPES.values(), ids=DUCKDB_SHAPES)
+def test_a_column_chosen_another_way_keeps_its_flag(
+    sql: str, clear_twin_cache: DexCache
+):
+    _assert_only_the_flag_decides(sql, clear_twin_cache, "duckdb")
+
+
+def test_a_snowflake_positional_reference_keeps_every_flag(clear_twin_cache: DexCache):
+    _assert_only_the_flag_decides("SELECT $2 FROM {t}", clear_twin_cache, "snowflake")
+
+
+def test_a_column_list_that_moves_no_flag_still_runs(cache: DexCache):
+    """An exact list is followed by position, so the clean column stays clean."""
+
+    sql = "SELECT s.x FROM (SELECT ID, NAME FROM RAW_HOSTS) AS s(x, y)"
+    assert inspect_query(sql, cache, LIMITS)
+
+
+def test_a_column_chosen_by_position_can_still_be_counted(cache: DexCache):
+    assert inspect_query("SELECT COUNT(#2) FROM RAW_HOSTS", cache, LIMITS)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH \"raw_Hosts\" AS (SELECT 'x' AS NAME) SELECT NAME FROM RAW_HOSTS",
+        "WITH \"RAW_HOSTS\" AS (SELECT 'x' AS NAME) SELECT NAME FROM RAW_HOSTS",
+        "WITH raw_hosts AS (SELECT 'x' AS NAME) SELECT NAME FROM \"RAW_HOSTS\"",
+    ],
+)
+def test_a_quoted_cte_that_may_not_shadow_the_table_is_refused(sql, cache: DexCache):
+    for dialect in ("duckdb", "postgres", "snowflake"):
+        with pytest.raises(QueryRefusedError, match="may name the CTE"):
+            inspect_query(sql, cache, LIMITS, dialect=dialect)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH raw_hosts AS (SELECT 'x' AS NAME) SELECT NAME FROM RAW_HOSTS",
+        'WITH "raw_hosts" AS (SELECT 1 AS n) SELECT n FROM "raw_hosts"',
+        'WITH "Recent" AS (SELECT ID FROM RAW_HOSTS) SELECT ID FROM recent',
+    ],
+)
+def test_a_cte_whose_name_is_not_in_doubt_is_read(sql: str, cache: DexCache):
+    assert inspect_query(sql, cache, LIMITS, dialect="postgres")

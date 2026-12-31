@@ -953,6 +953,26 @@ class TestAVersionWithItsOwnEntry:
 
         assert "'dim.v1' already declares a column 'code2'" in str(exc.value)
 
+    @pytest.mark.parametrize("declared", ["code2", "Code2"])
+    @pytest.mark.parametrize("more", ["", "      - name: code2\n"])
+    def test_a_name_in_the_versions_own_entry_is_refused(self, dim, declared, more):
+        """v2 takes the shared `code`, so v1 gets a copy of it, which would sit
+        beside v1's own `code2` and replace its description (#2119)."""
+
+        versions = (
+            "      - v: 1\n        columns:\n          - include: all\n"
+            f"          - name: {declared}\n            description: v1's own\n"
+            "      - v: 2\n"
+        )
+        _write(dim / "models/schema.yml", _dim(versions, more=more))
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _rename(dim, "dim.v1.code", "code2")
+
+        assert str(exc.value).startswith(
+            "models/schema.yml:7: 'dim.v1' already declares a column 'code2'"
+        )
+
     def test_a_name_only_the_other_version_declares_is_not_refused(self, dim):
         more = "      - name: code2\n        description: other\n"
         versions = (
@@ -971,15 +991,13 @@ class TestAVersionWithItsOwnEntry:
         """v2 selects `code2`, which the top-level entry describes for it."""
 
         more = "      - name: code2\n        description: other\n"
-        _write(
-            dim / "models/schema.yml",
-            _dim("      - v: 1\n      - v: 2\n", more=more),
-        )
+        before = _dim("      - v: 1\n      - v: 2\n", more=more)
+        _write(dim / "models/schema.yml", before)
 
         after = _entries(self._change(dim, "dim.v1.code", "code2"))
 
         assert after["dim.v1"]["code2"]["description"] == "shared"
-        assert after["dim.v2"]["code2"]["description"] == "other"
+        assert after["dim.v2"] == _entries(before)["dim.v2"]
 
     def test_the_copy_follows_the_column_a_relationship_test_reads(self, dim):
         """v1's parent renames `code` with it, so the copy cannot name the old

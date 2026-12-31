@@ -652,6 +652,10 @@ order:
 | dotted path | `mypkg.stores:my_store` | a factory reachable by import, with no packaging work |
 | entry point | `acme` | a name an installed distribution registered under `exmergo_dex_core.stores` |
 
+A dotted path names a module installed beside dex, or one in a directory the user
+put on `PYTHONPATH`. The repository dex runs in is not searched, so its committed
+configuration cannot by itself have dex import a file from it.
+
 The entry point is what makes a published backend feel like a shipped one:
 
 ```toml

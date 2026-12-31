@@ -410,27 +410,29 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
     """
 
     temporaries: list[tuple[Path, Path, PlanEdit]] = []
+    written: list[str] = []
     try:
         for target, edit in staged:
             target.parent.mkdir(parents=True, exist_ok=True)
             handle, name = tempfile.mkstemp(
                 dir=target.parent, prefix=f".{target.name}.", suffix=".dex"
             )
+            # Listed before anything can fail, so the cleanup below reaches it.
+            temporaries.append((Path(name), target, edit))
             # mkstemp creates the file owner-only; the written file keeps the
             # target's mode, or a new file's usual mode under the umask.
-            os.fchmod(handle, _mode_for(target))
+            if hasattr(os, "fchmod"):  # absent on Windows before Python 3.13
+                os.fchmod(handle, _mode_for(target))
             with os.fdopen(handle, "wb") as out:
                 out.write((edit.new_content or "").encode("utf-8"))
-            temporaries.append((Path(name), target, edit))
+        for temporary, target, edit in temporaries:
+            temporary.replace(target)
+            written.append(edit.path)
     except OSError:
         for temporary, _, _ in temporaries:
             with contextlib.suppress(OSError):
                 temporary.unlink()
         raise
-    written: list[str] = []
-    for temporary, target, edit in temporaries:
-        temporary.replace(target)
-        written.append(edit.path)
     return written
 
 
