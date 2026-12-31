@@ -667,7 +667,16 @@ def _render_attributes(
                 "eject cannot write as the same Python",
                 "unsupported_attribute",
             )
-        project_kwargs.append(("install_deps", repr(install_deps)))
+    else:
+        # dagster-dbt's default installs packages at load, which the plan's
+        # load check refuses in a module (#1845).
+        install_deps = False
+        notes.append(
+            "`project.install_deps` was unset and is written as False: the component "
+            "installed dbt packages at load, and the module does not; install them "
+            "with `dex transform deps`"
+        )
+    project_kwargs.append(("install_deps", repr(install_deps)))
     executable = attributes.get("dbt_executable")
     executable_expression = None
     if executable is not None:
@@ -776,6 +785,16 @@ def render_module(
         if rendering.reads
         else ""
     )
+    packages = (
+        """
+This module installs no dbt packages. If the project at DBT_PROJECT_DIR declares
+any, run `dex transform deps` (or `dbt deps` in that project, if Dex is
+configured for another) before `prepare-and-package` or `dbt parse`, and before
+`dg dev` on a fresh checkout or after changing packages.
+"""
+        if ("install_deps", "False") in rendering.project_kwargs
+        else ""
+    )
     header = f'''"""The dbt assets of {component}, with dex_schedule.yml applied.
 
 Ejected from {DEX_COMPONENT_TYPE} by `dex transform
@@ -790,7 +809,7 @@ template rule.
 
 A deployment needs the manifest: run `dagster-dbt project prepare-and-package`
 (or `dbt parse --target <target>`) where it is built. `dg dev` prepares it.
-"""
+{packages}"""
 
 '''
     grouping = (", group_by_folder=True" if rendering.group_by_folder else "") + (
