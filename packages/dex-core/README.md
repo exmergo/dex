@@ -238,7 +238,11 @@ and cardinality appears only where measured.
 `explore lineage` (`engine.lineage()`) reads the dbt manifest instead: sources,
 models, seeds, snapshots, semantic models and metrics with typed edges, dbt
 selection (`--select metric:revenue --upstream`), and, with `--for-plan`, which
-nodes a plan edited and reached and whether each was compared or built. It is
+nodes a plan edited and reached and whether each was compared or built.
+`--columns` adds the columns each edge carries, read from dbt's compiled SQL, and
+`--column fct_orders.total` follows one column to its sources (or `--downstream`
+to what reads it). On a JSON column, `--json-paths` lists each path that is read and by
+what. What cannot be traced is listed with a reason. It is
 free and connectionless, and its payload validates against the JSON schema
 `exmergo_dex_core.explore.lineage.schema()` returns.
 

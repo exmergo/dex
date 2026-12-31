@@ -14,6 +14,7 @@ flags compose in is the command's decision rather than a backend's.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -258,6 +259,94 @@ def test_a_search_that_matches_nothing_at_all_says_the_catalog_is_empty(listed):
     # And the note does not claim anything else answered, because nothing did.
     named = next(note for note in payload["notes"] if "revnue" in note)
     assert "still answered" not in named
+    assert any("this catalog is empty" in note for note in payload["notes"])
+    # Some backends can query an element without a metric.
+    assert not any("queryable" in note for note in payload["notes"])
+
+
+def _keep_metrics(backend, monkeypatch, *names: str) -> None:
+    catalog = backend.list_definitions()
+    kept = [m for m in catalog.metrics if m.name in names]
+    catalog = replace(catalog, view=replace(catalog.view, metrics=kept))
+    monkeypatch.setattr(backend, "list_definitions", lambda: catalog)
+
+
+@pytest.fixture
+def without_metrics(backend, monkeypatch):
+    """The reference layer before anybody wrote a metric over it (#587)."""
+
+    _keep_metrics(backend, monkeypatch)
+
+
+def _names(payload: dict, *kinds: str) -> list[set[str]]:
+    return [{element["name"] for element in payload[kind]} for kind in kinds]
+
+
+@pytest.mark.usefixtures("without_metrics")
+@pytest.mark.parametrize(
+    ("term", "models", "measures", "dimensions"),
+    [
+        ("paying_user_count", {"users_sm"}, {"paying_user_count"}, set()),
+        ("CHANNEL", {"sessions_sm"}, set(), {"session__channel"}),
+        ("metric_time", set(), set(), {"metric_time"}),
+        (
+            "sessions_sm",
+            {"sessions_sm"},
+            {"session_count", "session_seconds"},
+            {"session__channel", "session__started_at"},
+        ),
+        (
+            "paying_user_count,channel",
+            {"users_sm", "sessions_sm"},
+            {"paying_user_count"},
+            {"session__channel"},
+        ),
+    ],
+    ids=["measure", "dimension", "no_model", "semantic_model", "two_terms"],
+)
+def test_a_layer_with_no_metrics_answers_with_what_matched(
+    listed, term, models, measures, dimensions
+):
+    """What an author searches before writing the first metric (#587)."""
+
+    payload = listed(search=[term]).data
+
+    kinds = ("semantic_models", "measures", "dimensions", "metrics")
+    assert _names(payload, *kinds) == [models, measures, dimensions, set()]
+    assert bool(payload["entities"]) == (term == "sessions_sm")
+    assert any("this read returned no metrics" in n for n in payload["notes"])
+    assert not any("this catalog is empty" in n for n in payload["notes"])
+
+
+@pytest.mark.usefixtures("without_metrics")
+def test_an_entity_search_with_no_metrics_reaches_every_model_declaring_it(listed):
+    """`user` is declared in both models, and only there by this description."""
+
+    payload = listed(search=["keyed on user_id"]).data
+
+    assert _names(payload, "semantic_models", "entities") == [
+        {"users_sm", "sessions_sm"},
+        {"user", "session"},
+    ]
+
+
+@pytest.mark.usefixtures("without_metrics")
+def test_a_word_nothing_carries_is_still_empty_with_no_metrics(listed):
+    payload = listed(search=["revnue"]).data
+
+    kinds = ("semantic_models", "measures", "dimensions", "entities")
+    assert _names(payload, *kinds) == [set()] * 4
+    assert any("this catalog is empty" in note for note in payload["notes"])
+
+
+def test_an_element_no_metric_reads_stays_out_of_a_layer_with_metrics(
+    backend, listed, monkeypatch
+):
+    _keep_metrics(backend, monkeypatch, "sessions")
+
+    payload = listed(search=["paying_user_count"]).data
+
+    assert _names(payload, "semantic_models", "measures") == [set(), set()]
     assert any("this catalog is empty" in note for note in payload["notes"])
 
 

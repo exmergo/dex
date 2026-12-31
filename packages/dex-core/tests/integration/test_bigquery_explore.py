@@ -718,6 +718,67 @@ def test_a_declared_raw_log_is_judged_by_its_own_loads(
     assert spend is not None and spend["bytes_billed"] > 0
 
 
+def test_a_raw_log_is_recognized_by_its_names_and_read_from_its_ledger(
+    tmp_path: Path, bq_project: str, bq_scratch_dataset: str
+):
+    """The ledger's statement, its clock and its price against the real thing (#2114):
+    what the offer quotes is what the read bills, and the log itself is never read."""
+
+    import landed_layout as layout
+    from google.cloud import bigquery
+
+    from exmergo_dex_core.config import BigQueryTarget, Budget, DexConfig
+    from exmergo_dex_core.engine import DexEngine
+    from exmergo_dex_core.storage import FilesystemStore
+
+    dataset = f"{bq_project}.{bq_scratch_dataset}"
+    types = {"text": "STRING", "timestamp": "TIMESTAMP"}
+    types |= {"integer": "INT64", "boolean": "BOOL"}
+    logs, ledger = layout.tables("shop", lambda table: f"{dataset}.dex_it_{table}")
+    held = {"dex_it_deals": logs["deals"], **ledger}
+
+    def inventory(*, confirmed: bool):
+        engine = DexEngine(
+            connector="bigquery",
+            repo_root=str(tmp_path),
+            config=DexConfig(
+                connector="bigquery",
+                bigquery=BigQueryTarget(project=bq_project, datasets=[dataset]),
+                budget=Budget(ceiling=MAX_BYTES, session_ceiling_declined=True),
+            ),
+            store=FilesystemStore(tmp_path),
+            confirmed=confirmed,
+        )
+        result = engine.inventory()
+        [block] = [
+            o.raw_log for o in result.objects if o.identifier.endswith(".dex_it_deals")
+        ]
+        return result, block
+
+    client = bigquery.Client(project=bq_project)
+    try:
+        for name, (columns, rows) in held.items():
+            client.delete_table(f"{dataset}.{name}", not_found_ok=True)
+            for sql in layout.statements(
+                f"`{dataset}.{name}`", columns, rows, types, "`"
+            ):
+                client.query(sql).result()
+        offered, unread = inventory(confirmed=False)
+        paid, block = inventory(confirmed=True)
+    finally:
+        for name in held:
+            client.delete_table(f"{dataset}.{name}", not_found_ok=True)
+        client.close()
+
+    assert unread["reason_code"] == "not_confirmed"
+    assert offered.pending_offer is not None and paid.spend is not None
+    quoted = offered.pending_offer.data["estimated_bytes"]
+    assert paid.spend["bytes_billed"] == quoted
+    assert block["stream"] == "shop.deals" and block["deletes"] == "absent_from_full"
+    assert block["latest_complete_load"]["complete_loads"] == 2
+    assert block["latest_complete_load"]["age_seconds"] > 0
+
+
 # --- the drift of a JSON column's shape (#2111) ----------------------------------
 
 DRIFT_TABLE = "dex_maintain_json_shape"

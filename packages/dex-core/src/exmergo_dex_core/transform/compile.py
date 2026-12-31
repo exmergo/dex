@@ -406,6 +406,7 @@ def compile_models(
                     store=engine.store,
                     connection=engine.connection,
                     writes=False,
+                    config_root=engine.config_root,
                 )
             )
             spec = shadow.parent / "compile.json"

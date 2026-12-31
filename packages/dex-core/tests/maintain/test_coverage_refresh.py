@@ -555,6 +555,7 @@ def test_a_kept_score_is_marked_so_a_stale_one_is_retried_last():
     fingerprint = {
         "sql_digest": prior["sql_digest"],
         "tests_digest": prior["tests_digest"],
+        "tests_macro_digest": "c",
     }
     transform_commands._record_mutation_refusal(
         store,
@@ -637,6 +638,7 @@ def _refuse(store, manifest, model_id: str, reason: str = "baseline_not_passing"
         {
             "sql_digest": dbt_tests.model_sql_digest(node),
             "tests_digest": dbt_tests.own_tests_digest(manifest, node),
+            "tests_macro_digest": dbt_tests.own_tests_macro_digest(manifest, node),
         },
         reason,
         keep_fresh_score=True,

@@ -50,9 +50,15 @@ fingerprints of the dbt project and of the semantic layer.
   column a build shipped, and the grain and cardinality axes have no baseline for
   it until `explore profile <relation> --refresh` and another snapshot. A profile
   older than the relation's last successful build is `rebuilt_after_profile`:
-  pinned with row and byte counts refreshed. Both are listed under
-  `data.baseline.profile_check.stale`, with `schema` and `builds` each `checked`
-  or `unchecked` and a `reason`, and named in a warning.
+  pinned with row and byte counts refreshed. A profile whose columns still
+  match is pinned with the row and byte counts the metadata holds; where an
+  exact row count differs from the profile's, or a catalog estimate is at
+  least 10% off, the relation is `row_count_moved`, because its keys and
+  distinct counts may describe the earlier rows. A smaller estimate
+  difference is pinned and not listed. All
+  three are listed under `data.baseline.profile_check.stale`, with `schema`
+  and `builds` each `checked` or `unchecked` and a `reason`, and named in a
+  warning.
 - The baseline records the engine release that wrote it (`tool_version`). Every
   axis that reads it warns when that release is not the running one, because
   drift measured across an engine change can reflect the engine as well as the
@@ -297,8 +303,17 @@ with the shape the snapshot pinned.
 - Findings: `payload_path_added` (`low`), `payload_path_dropped` (`high`),
   `payload_path_retyped` (`high`, `medium` where a type only went away, `low` where a
   path that had only held `null` got its first value) and
-  `payload_path_presence_fell` (`medium`). Each is at the outermost path that explains
+  `payload_path_presence_fell` (`medium`), each `low` where nothing reads the path. Each is at the outermost path that explains
   it, with the paths that came or went with it in `data.paths_below`.
+- **`data.readers` says what the change breaks.** Relay it with the finding:
+  - `read`: name the models and columns in `items`. With `complete: false` there may be
+    others, and `reason_codes` says why.
+  - `not_read`: no model reads the path, and the finding is `low`. Mention the models in
+    `passed_on`, which hold the whole document: a tool outside dbt could read it there.
+  - `not_determined`: never relay this as unread. `not_compiled`, `no_manifest` and
+    `manifest_stale` are settled by `dbt compile` and another run; for the other codes,
+    read the SQL of the models below the column.
+- `impacted_models` lists every model below the relation, whatever path it reads.
 - `data.basis: added_rows` judges the rows added since the baseline, while old rows still
   hold the path. On `payload_path_dropped` none of them hold it: relay that the source
   seems to have stopped sending it. On `payload_path_presence_fell` some do: relay that it
@@ -308,8 +323,8 @@ with the shape the snapshot pinned.
   higher `map_keys` and pin again.
 - Accept one path with `maintain snapshot --finding <finding_id>`: it scans nothing and
   leaves the column's other findings outstanding.
-- `reconcile` answers with an advisory (`payload_path_undecided`) and no edit: find what
-  reads the path with `transform references`, and plan the staging change.
+- `reconcile` answers with an advisory (`payload_path_undecided`) and no edit. It names
+  the readers where they are known: plan the change to them.
 - It runs on every connector, with the limits of `explore shape`: a text column on
   Postgres before 16 is `engine_version_unsupported`, and a declared `depth` past 8 on
   Redshift is `depth_unsupported`. Declare a smaller depth and pin again.
@@ -779,7 +794,10 @@ it refreshes stale and missing mutation scores, and that runs dbt (see below).
 
 A generic test is named by the test it applies (`not_null`,
 `dbt_utils.unique_combination_of_columns`) and its column, never by its node
-name: dbt names an `accepted_values` test after the values it accepts.
+name: dbt names an `accepted_values` test after the values it accepts. Its
+`macro_digest` changes when the SQL of a macro it resolves to changes, also when
+the project defines a test that replaces a built-in one. It is `null` where the
+manifest does not carry a macro's SQL.
 
 Every test entry carries a `test_id`, which says which test it is: a digest of
 the resource's label, the test as the YAML names it, its column and its
@@ -820,7 +838,11 @@ one coverage number.
   `transform test --mutate` recorded. `fresh` means the model's SQL as written and its own tests
   are what the run measured, and every downstream test it ran still reads the
   same. `stale` lists what `changed` (`model_sql`, `own_tests`,
-  `downstream_tests`); its score is shown with its age and is not current.
+  `downstream_tests`); its score is shown with its age and is not current. A test
+  counts as changed when its definition or its `macro_digest` did. A score
+  recorded before `macro_digest` existed is compared without it, and the digest
+  does not cover a project's own `get_where_subquery`: refresh by hand with
+  `transform test --mutate` in both cases.
   `missing` has no record, and `untestable` has no test, own or downstream, so
   `--mutate` would refuse it. `score` (the model's own tests) and
   `score_with_downstream` stay apart, and `complete: false` marks a run the

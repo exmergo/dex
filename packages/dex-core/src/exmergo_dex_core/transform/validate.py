@@ -883,6 +883,16 @@ def _seed_pii_warnings(
 _NODE_SECTIONS = ("models", "seeds", "snapshots")
 
 
+def _check_properties(path: str, parsed: dict) -> None:
+    """What dex refuses in a properties file ahead of dbt's own parse."""
+
+    from .. import payload_columns, raw_log
+
+    assert_no_doubled_keys(path, parsed)
+    raw_log.check_document(path, parsed)
+    payload_columns.check_document(path, parsed)
+
+
 def assert_no_doubled_keys(path: str, parsed: dict) -> None:
     """Refuse an entry spelling one dbt property two ways, which dbt cannot parse.
 
@@ -1028,15 +1038,16 @@ def validate_edit(
                 f"{type(parsed).__name__ if parsed is not None else 'nothing'}"
             )
         if edit.kind is EditKind.SEMANTIC_YML:
+            from ..dbt_project import latest_spec_entries
             from .semantic import validate_semantic_yaml
 
             warnings.extend(validate_semantic_yaml(edit.path, parsed))
+            if latest_spec_entries(parsed):
+                # dbt's latest spec writes the layer in its models' own
+                # properties file, so the checks below read this one too.
+                _check_properties(edit.path, parsed)
         elif edit.kind is EditKind.SCHEMA_YML:
-            from .. import payload_columns, raw_log
-
-            assert_no_doubled_keys(edit.path, parsed)
-            raw_log.check_document(edit.path, parsed)
-            payload_columns.check_document(edit.path, parsed)
+            _check_properties(edit.path, parsed)
         elif edit.kind is EditKind.PACKAGES_YML and not (
             parsed.get("packages") or parsed.get("dependencies")
         ):

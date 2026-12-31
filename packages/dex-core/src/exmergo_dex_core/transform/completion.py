@@ -648,11 +648,19 @@ def _deliverables(
     status_of = {n.unique_id: n.status for n in evidence.nodes}
     label_of = {n.unique_id: n.name for n in evidence.nodes}
     tests_on = _tests_on(graph)
-    built_models = [
-        n.name
+    producer = evidence.invocation.get("artifact_producer") or {}
+    project_package = str(producer.get("project") or "")
+    # dbt unique_ids are `model.<package>.<name>`. Packages can contribute
+    # dozens of built models that sort ahead of the project's own, pushing the
+    # names a reader can act on out of the capped assurance lists (#1500).
+    built_nodes = [
+        n
         for n in evidence.nodes
         if n.unique_id.startswith("model.") and _status_kind(n.status) == "built"
     ]
+    if project_package:
+        built_nodes.sort(key=lambda n: n.unique_id.split(".")[1:2] != [project_package])
+    built_models = [n.name for n in built_nodes]
     coverage = evidence.coverage
     stale_paths = [d.path for d in evidence.plan_drift]
     stale_names = list(stale_paths)
@@ -1374,7 +1382,10 @@ def _replay_obligations(
     out = []
     for model, facts in sorted(recorded.items()):
         answers = set(facts.get("answers") or ()) | {model}
-        if required and not answers & required:
+        # A model whose `partitions` the plan changed owes the replay whatever
+        # else the plan requires: a removal deletes the YAML that would have
+        # named it, and a deletion requires no node (#1903).
+        if required and not answers & required and not facts.get("declared"):
             continue
         ran = [statuses[uid] for uid in facts.get("tests") or () if uid in statuses]
         if facts.get("partitioned"):

@@ -178,6 +178,44 @@ def _named(data: dict, section: str, name: str) -> dict:
     return next(r for r in data[section] if r["name"] == name)
 
 
+def test_a_projects_own_generic_test_moves_the_macro_digest(repo: Path, capsys):
+    """Real dbt picks the macro (#2145): a `not_null` the project defines takes
+    the place of the built-in, for every `not_null` test and for no other."""
+
+    def digests() -> dict[str, set]:
+        data = _run(repo, capsys, "--full")["data"]
+        found: dict[str, set] = {}
+        for section in ("models", "sources", "snapshots", "seeds"):
+            for resource in data.get(section) or ():
+                for test in resource["tests"]:
+                    if test["kind"] == "generic":
+                        found.setdefault(test["test"], set()).add(test["macro_digest"])
+        return found
+
+    builtin = digests()
+    assert None not in set().union(*builtin.values())
+    assert digests() == builtin
+
+    macro = repo / "analytics" / "macros" / "not_null.sql"
+    macro.parent.mkdir(exist_ok=True)
+
+    def define(condition: str) -> dict[str, set]:
+        macro.write_text(
+            "{% test not_null(model, column_name) %}\n"
+            f"select * from {{{{ model }}}} where {condition}\n"
+            "{% endtest %}\n",
+            encoding="utf-8",
+        )
+        return digests()
+
+    own = define("{{ column_name }} is null")
+    assert own.pop("not_null").isdisjoint(builtin["not_null"])
+    weaker = define("false")
+    assert weaker.pop("not_null").isdisjoint(builtin["not_null"])
+    rest = {name: found for name, found in builtin.items() if name != "not_null"}
+    assert rest and own == weaker == rest
+
+
 def test_the_fixture_project_inventories_every_case(repo: Path, capsys):
     envelope = _run(repo, capsys)
     assert envelope["status"] == "ok", envelope

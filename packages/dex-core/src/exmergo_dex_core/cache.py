@@ -20,6 +20,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, model_serializer, model_validator
 
 from .project_definitions import DeclaredHistory
+from .recognized_log import RecognizedLog
 
 # Bump when the stored cache shape changes in a way old readers cannot handle.
 #
@@ -305,6 +306,12 @@ class Dataset(BaseModel):
     #: `null_fraction`, never a replacement for either.
     findings: list[ProfileFinding] = Field(default_factory=list)
     profiled_at: str | None = None
+    #: Whether ``row_count`` is an exact count. ``None`` means the count was not
+    #: reclassified: a profiled dataset's count is the exact count the profile
+    #: stored, and an unprofiled one is whatever the catalog held. ``False``
+    #: where a snapshot replaced that count with a catalog estimate and left
+    #: ``profiled_at`` in place for the column statistics.
+    row_count_exact: bool | None = None
     #: The semantic models that sit on this relation, from the project's own
     #: semantic layer. This is the physical catalog's half of a link the semantic
     #: catalog carries in the other direction, and it is what makes "is this table
@@ -633,6 +640,10 @@ class DexCache(BaseModel):
     datasets: list[Dataset] = Field(default_factory=list)
     relationships: list[Relationship] = Field(default_factory=list)
     provenance: CacheProvenance = Field(default_factory=CacheProvenance)
+    #: The raw logs recognized by their column names (#2114), with the contract the
+    #: warehouse's own ledger gives each. A measurement, unlike a declaration, so it
+    #: is kept: the staging scaffold reads the cache and no warehouse.
+    recognized_logs: list[RecognizedLog] = Field(default_factory=list)
 
     def ranked_datasets(
         self,

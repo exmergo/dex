@@ -24,6 +24,15 @@ on:
 permissions:
   contents: read
 
+# A new push supersedes the previous run for the same pull request, so cancel
+# it instead of holding runners for a head the pull request no longer shows.
+# A label change supersedes it too, and the new run reads the labels as they are
+# after that change. A merge queue run has no pull request number, so the ref
+# fallback groups it by its own queue branch, and it is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   fragments:
     runs-on: ubuntu-latest

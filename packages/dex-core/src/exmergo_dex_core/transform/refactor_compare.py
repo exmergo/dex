@@ -344,6 +344,7 @@ def _compare(
             repo_root,
             store=store,
             connection=engine.connection,
+            config_root=engine.config_root,
             # A comparison compiles and reads; it materializes nothing.
             writes=False,
         )

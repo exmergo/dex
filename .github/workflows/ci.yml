@@ -361,13 +361,15 @@ jobs:
   # between them, they ran every test a single `pytest` would have, once each.
   # Splitting the suite is the one way a test could stop running with nothing
   # failing, so this is checked from what the groups report rather than trusted
-  # from how they were cut. always() so a failed or cancelled group fails this
-  # rather than skipping it, since a skipped check reads as passing. The event
-  # tells the check which Pythons the matrices ran, so a Python they dropped
-  # fails it rather than going unseen.
+  # from how they were cut. !cancelled() so a failed or timed-out group fails
+  # this rather than skipping it, since a skipped check reads as passing. Not
+  # always(), which would wait for a runner in a superseded run and hold up the
+  # run that replaces it. When the run is cancelled, this reports cancelled,
+  # which does not read as passing. The event tells the check which Pythons the
+  # matrices ran, so a Python they dropped fails it rather than going unseen.
   tests:
     needs: [test, test-transform, test-orchestration]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -546,12 +548,11 @@ jobs:
           overwrite: true
 
   # The merge gate for the eval groups: green only when every group passed and,
-  # between them, they ran every eval once each with none skipped. always() so a
-  # failed or cancelled group fails this rather than skipping it, since a skipped
-  # check reads as passing.
+  # between them, they ran every eval once each with none skipped. !cancelled()
+  # for the reasons the `tests` gate gives.
   evals:
     needs: eval
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
