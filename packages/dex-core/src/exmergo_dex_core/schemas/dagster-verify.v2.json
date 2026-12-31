@@ -184,6 +184,18 @@
       "default": null,
       "title": "Reason"
     },
+    "ahead_of_clock_count": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Ahead Of Clock Count"
+    },
     "findings": {
       "default": [],
       "items": {

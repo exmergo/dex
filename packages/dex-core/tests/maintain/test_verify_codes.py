@@ -486,7 +486,11 @@ def test_a_not_future_is_its_own_claim_with_counts_only(tmp_path: Path):
     assert finding.counts["future_rows"] == 1
     assert "9999" not in str(entry.metadata())
     # The one future row makes the stale column read as fresh: two verdicts.
-    assert found[("freshness", "loaded_at")].status is vc.CheckStatus.PASSED
+    freshness_entry = found[("freshness", "loaded_at")]
+    assert freshness_entry.status is vc.CheckStatus.PASSED
+    assert freshness_entry.reason == "ahead_of_clock"
+    assert freshness_entry.ahead_of_clock_count == 1
+    assert "9999" not in str(freshness_entry.metadata())
 
     kind = ClaimKind.NOT_FUTURE
     claim = _claim(verify_claims(stated), kind, "loaded_at").claim

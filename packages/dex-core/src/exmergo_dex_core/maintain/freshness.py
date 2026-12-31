@@ -306,6 +306,13 @@ def today_sql(dialect: str, quoted_column: str, kind: str, day_start: int) -> st
     return f"COUNT(CASE WHEN ({row_epoch}) >= {int(day_start)} THEN 1 END)"
 
 
+def future_sql(dialect: str, quoted_column: str, kind: str) -> str:
+    """Count future values without returning or computing the newest value."""
+
+    row_epoch = epoch_sql(dialect, quoted_column, kind)
+    return f"COUNT(CASE WHEN ({row_epoch}) > ({now_sql(dialect)}) THEN 1 END)"
+
+
 def due_sql(dialect: str, deadline: int) -> str:
     """1 where the warehouse's clock has reached ``deadline`` (whole UTC epoch
     seconds), else 0: a constant, read once with the counts."""
@@ -402,6 +409,7 @@ def write_probe(
             )
             continue
         q = _quote(dialect, spelled)
+        parts.append(f"{future_sql(dialect, q, kind)} AS dex_future_n_{index}")
         if rule.check == DEADLINE:
             # Counts and a constant only, so no value is computed, on a
             # column that looks like personal data too.
@@ -486,9 +494,18 @@ def run_probe(
     row = {str(k).lower(): v for k, v in row.items()}
     rows = _int(row.get("dex_rows")) or 0
     for index, rule, _spelled, _type, shown in written.rules:
+        future_count = _int(row.get(f"dex_future_n_{index}")) or 0
         if rule.check == DEADLINE:
             _judge_deadline(
-                model, rule, written.windows[index], row, index, rows, result, checked
+                model,
+                rule,
+                written.windows[index],
+                row,
+                index,
+                rows,
+                result,
+                checked,
+                future_count,
             )
             continue
         values = _int(row.get(f"dex_fresh_n_{index}")) or 0
@@ -507,7 +524,14 @@ def run_probe(
             within = _int(row.get(f"dex_fresh_in_{index}")) or 0
             status = "satisfied" if within > 0 else "contradicted"
             result.freshness.append(
-                record(model, rule, status, rows=rows, lag_withheld=True)
+                record(
+                    model,
+                    rule,
+                    status,
+                    rows=rows,
+                    lag_withheld=True,
+                    ahead_of_clock_count=future_count,
+                )
             )
             if within == 0:
                 result.findings.append(
@@ -534,18 +558,33 @@ def run_probe(
                     rows=rows,
                     reason_code=LAG_UNREADABLE,
                     reason=why,
+                    ahead_of_clock_count=future_count,
                 )
             )
             continue
         checked["freshness"] += 1
         if lag > int(rule.max_lag_seconds or 0):
             result.freshness.append(
-                record(model, rule, "contradicted", lag_seconds=lag, rows=rows)
+                record(
+                    model,
+                    rule,
+                    "contradicted",
+                    lag_seconds=lag,
+                    rows=rows,
+                    ahead_of_clock_count=future_count,
+                )
             )
             result.findings.append(finding(model, rule, lag, None, rows))
             continue
         result.freshness.append(
-            record(model, rule, "satisfied", lag_seconds=lag, rows=rows)
+            record(
+                model,
+                rule,
+                "satisfied",
+                lag_seconds=lag,
+                rows=rows,
+                ahead_of_clock_count=future_count,
+            )
         )
 
 
@@ -558,6 +597,7 @@ def _judge_deadline(
     rows: int,
     result: DeclaredFactsResult,
     checked: dict[str, int],
+    future_count: int,
 ) -> None:
     """Judge one declared deadline (#1486) as Elementary's
     ``data_freshness_sla`` does: nothing is due on a day ``days`` leaves out or
@@ -574,6 +614,7 @@ def _judge_deadline(
                 reason_code=NOT_SCHEDULED,
                 rows=rows,
                 window=window,
+                ahead_of_clock_count=future_count,
             )
         )
         return
@@ -586,6 +627,7 @@ def _judge_deadline(
                 reason_code=BEFORE_DEADLINE,
                 rows=rows,
                 window=window,
+                ahead_of_clock_count=future_count,
             )
         )
         return
@@ -593,13 +635,21 @@ def _judge_deadline(
     today = _int(row.get(f"dex_sla_today_{index}")) or 0
     if rows and values and today:
         result.freshness.append(
-            record(model, rule, "satisfied", rows=rows, window=window)
+            record(
+                model,
+                rule,
+                "satisfied",
+                rows=rows,
+                window=window,
+                ahead_of_clock_count=future_count,
+            )
         )
         return
     reason = "no_rows" if rows == 0 else "all_null" if values == 0 else "not_today"
     result.freshness.append(
         record(
-            model, rule, "contradicted", reason_code=reason, rows=rows, window=window
+            model, rule, "contradicted", reason_code=reason, rows=rows,
+            window=window, ahead_of_clock_count=future_count,
         )
     )
     result.findings.append(deadline_finding(model, rule, window, reason, rows))
@@ -635,6 +685,7 @@ def record(
     reason: str | None = None,
     lag_withheld: bool = False,
     window: DeadlineWindow | None = None,
+    ahead_of_clock_count: int = 0,
 ) -> dict[str, Any]:
     """A ``data.freshness`` record: which ``check`` (``max_lag`` or
     ``deadline``), the declaration, what was measured, and a status of
@@ -667,10 +718,9 @@ def record(
         out["lag_withheld"] = True
     if lag_seconds is not None:
         out["lag_seconds"] = lag_seconds
-        if lag_seconds < 0:
-            # The newest value sits ahead of the warehouse's clock: fresh, but a
-            # capture time there is a clock the loader and warehouse disagree on.
-            out["ahead_of_clock"] = True
+    if ahead_of_clock_count:
+        out["ahead_of_clock"] = True
+        out["ahead_of_clock_count"] = ahead_of_clock_count
     if reason_code is not None:
         out["reason_code"] = reason_code
     if reason is not None:

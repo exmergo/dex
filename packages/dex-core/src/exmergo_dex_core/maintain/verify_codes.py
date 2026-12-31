@@ -226,6 +226,7 @@ class VerifyCheckCodes(Value):
     column: Identifier | None = None
     status: CheckStatus
     reason: Code | None = None
+    ahead_of_clock_count: int | None = None
     findings: tuple[FindingCodes, ...] = ()
     #: ``None`` where no connector was opened (nothing ran).
     paradigm: Paradigm | None = None
@@ -479,6 +480,29 @@ def _judge(
             common,
             relation,
         )
+    if status is CheckStatus.PASSED and claim.kind in (
+        ClaimKind.FRESHNESS,
+        ClaimKind.DEADLINE,
+    ):
+        check = "deadline" if claim.kind is ClaimKind.DEADLINE else "max_lag"
+        future_count = sum(
+            int(r.get("ahead_of_clock_count") or 0)
+            for r in result.freshness or ()
+            if str(r.get("model") or "").lower() == claim.model.lower()
+            and str(r.get("column") or "").lower() == (claim.column or "").lower()
+            and r.get("check") == check
+            and r.get("status") == "satisfied"
+        )
+        if future_count:
+            return _entry(
+                claim,
+                status,
+                "ahead_of_clock",
+                (),
+                common,
+                relation,
+                ahead_of_clock_count=future_count,
+            )
     return _entry(claim, status, reason, (), common, relation)
 
 
@@ -786,6 +810,7 @@ def _entry(
     findings: tuple[FindingCodes, ...],
     common: Mapping[str, Any],
     relation: str | None = None,
+    ahead_of_clock_count: int | None = None,
 ) -> VerifyCheckCodes:
     if status in (CheckStatus.UNCHECKED, CheckStatus.NOT_APPLICABLE):
         relation = None
@@ -805,6 +830,7 @@ def _entry(
         column=_identifier(claim.column) if claim.column else None,
         status=status,
         reason=reason,
+        ahead_of_clock_count=ahead_of_clock_count,
         findings=findings,
         **common,
     )
