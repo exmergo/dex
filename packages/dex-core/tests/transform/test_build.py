@@ -1653,6 +1653,35 @@ def test_a_billed_dbt_run_keeps_the_warehouses_own_statement_ids(
     assert row["operation_ids"] is None and "any node" in notes[0]
 
 
+def test_a_hook_or_an_exposure_is_not_named_as_missing_its_id():
+    """dbt reports nothing for either, so with one the note would be on every build."""
+
+    from exmergo_dex_core.transform.commands import _operation_ids
+
+    nodes = [
+        {"unique_id": "model.p.a", "status": "success", "provider_operation_id": "id"},
+        {"unique_id": "operation.p.p-on-run-end-0", "status": "success"},
+        {"unique_id": "exposure.p.dash", "status": "no-op"},
+    ]
+    assert _operation_ids({"nodes": nodes}) == (["id"], [])
+
+
+def test_a_local_build_gets_no_note_about_operation_ids(tmp_path: Path):
+    from exmergo_dex_core.envelope import Paradigm
+    from exmergo_dex_core.storage import FilesystemStore
+    from exmergo_dex_core.transform.commands import _settle_dbt_spend
+
+    _, notes = _settle_dbt_spend(
+        {"nodes": [{"unique_id": "model.p.a", "status": "success"}]},
+        [],
+        paradigm=Paradigm.FREE_LOCAL,
+        connector="duckdb",
+        store=FilesystemStore(tmp_path),
+        estimate=None,
+    )
+    assert notes == []
+
+
 def test_a_billed_build_that_billed_nothing_still_reports_a_spend_of_zero(
     bigquery_project_dir: Path, tmp_path: Path, capsys, monkeypatch
 ):

@@ -8512,15 +8512,21 @@ def _record_build_spend(
 
 
 def _operation_ids(summary: dict) -> tuple[list[str] | None, list[str]]:
-    """The identifiers the warehouse gave one dbt run's statements, for the
-    ledger, and the note that says where dbt reported none (issue #585).
+    """The identifiers the warehouse gave the main statement of each node of one dbt
+    run, for the ledger, and the note that says where dbt reported none (issue #585).
 
     ``None`` rather than an empty list where there is none, as every key a
     ledger row does not have is null. A skipped node ran nothing, so it is not
     one that lacks an identifier.
     """
 
-    ran = [n for n in summary.get("nodes") or [] if n.get("status") != "skipped"]
+    # dbt reports nothing for a hook, whatever it ran, and an exposure is a no-op.
+    ran = [
+        n
+        for n in summary.get("nodes") or []
+        if n.get("status") not in ("skipped", "no-op")
+        and not str(n.get("unique_id")).startswith("operation.")
+    ]
     found = [
         node["provider_operation_id"] for node in ran if "provider_operation_id" in node
     ]
