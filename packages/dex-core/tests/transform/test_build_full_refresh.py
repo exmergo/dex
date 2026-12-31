@@ -440,6 +440,63 @@ def test_sql_that_reads_a_var_only_the_check_sets_is_refused(
     assert ("build" in [argv[1] for argv in seen]) is not refused
 
 
+def test_without_a_guard_a_var_read_costs_no_estimate(dbt_project_dir: Path):
+    """No check approves the SQL here, so what it reads is no reason to refuse."""
+
+    _install_package(dbt_project_dir, "elementary")
+    seen: list[list[str]] = []
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        done = _dbt(seen)(argv)
+        path = Path(argv[argv.index("--target-path") + 1]) / "manifest.json"
+        manifest = json.loads(path.read_text("utf-8"))
+        manifest["macros"] = {"macro.dex_test.reads": {"macro_sql": _QUIETED}}
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return done
+
+    priced = compile_estimate(
+        dbt_project_dir, _Estimator(), target="dev", runner=runner
+    )
+
+    assert priced.complete
+
+
+def test_a_package_at_a_templated_path_does_not_stop_the_build(dbt_project_dir: Path):
+    """Only dbt knows where its YAML is, and that is no reason to refuse it."""
+
+    path = dbt_project_dir / "dbt_project.yml"
+    path.write_text(
+        path.read_text("utf-8")
+        + "\npackages-install-path: \"{{ env_var('DBT_PKGS', 'x') }}\"\n",
+        encoding="utf-8",
+    )
+    seen: list[list[str]] = []
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        done = _dbt(seen)(argv)
+        path = Path(argv[argv.index("--target-path") + 1]) / "manifest.json"
+        manifest = json.loads(path.read_text("utf-8"))
+        manifest.setdefault("disabled", {})["model.other.m"] = [
+            {
+                "raw_code": "select 1",
+                "package_name": "other",
+                "patch_path": "other://models/m.yml",
+            }
+        ]
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return done
+
+    build(
+        dbt_project_dir,
+        target="dev",
+        confirmed=True,
+        runner=runner,
+        approved_functions=frozenset({"approved_udf"}),
+    )
+
+    assert seen[-1][1] == "build"
+
+
 @pytest.mark.parametrize("where", ["properties", "project", "vars"])
 def test_dbt_itself_shows_the_check_a_var_that_enables_a_model(
     tmp_path: Path, where: str

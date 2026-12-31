@@ -2690,7 +2690,9 @@ def _compile_checked(
 
     try:
         _compile_project(project, artifacts=artifacts, **kwargs)
-        if quiet := quiet_vars(project):
+        # Without a guard nothing approves the SQL, so there is nothing to refuse.
+        checked = guarded_subset or approved_functions
+        if checked and (quiet := quiet_vars(project)):
             _refuse_quieted_sql(project, artifacts, quiet)
     except (DbtRunError, OSError) as exc:
         if not guarded_subset:
@@ -2744,6 +2746,10 @@ def _properties_reader(project: Path, root_name: Any) -> Callable[[Any], str]:
             root = project
         elif package in roots:
             root = roots[package]
+        elif _is_templated(_configured_install_path(project)):
+            # Only dbt knows the directory (see ``quiet_vars``), so this leaves the
+            # package's SQL and its config in the manifest to check.
+            return ""
         else:
             raise OSError(f"the directory of the package {package} is not known")
         path = root / file
