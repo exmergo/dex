@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from exmergo_dex_core.cli import main
+from exmergo_dex_core.transform.init import sanitize_project_name
 from exmergo_dex_core.transform.validate import find_inlined_secret
 
 CONNECTORS = ("duckdb", "snowflake", "bigquery", "databricks", "postgres")
@@ -1655,3 +1656,13 @@ def test_init_trino_refuses_galaxy_before_rendering(
     assert rc == 1
     assert "Starburst Galaxy" in envelope["errors"][0]
     assert not (tmp_path / "analytics").exists()
+
+
+def test_sanitize_project_name_remaps_dbt_reserved_names() -> None:
+    # A directory called ``dbt`` must not name the project ``dbt``: dbt
+    # reserves that for its internal package and refuses to parse (#1858).
+    assert sanitize_project_name("dbt") == "dbt_project"
+    assert sanitize_project_name("DBT") == "dbt_project"
+    assert sanitize_project_name("dbt_duckdb") == "dbt_duckdb_project"
+    assert sanitize_project_name("dbt-postgres") == "dbt_postgres_project"
+    assert sanitize_project_name("analytics") == "analytics"

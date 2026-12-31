@@ -90,9 +90,17 @@ _BIGQUERY_PROJECT_ID = re.compile(
 )
 
 
+# Names dbt reserves for its own internal package and the adapter packages:
+# a project called ``dbt`` (or ``dbt_duckdb`` etc.) makes dbt refuse to parse
+# it ("more than one package with the name ..."), so init remaps them.
+_RESERVED_PROJECT_NAMES = frozenset(
+    {"dbt"} | {f"dbt_{connector}" for connector in VALID_CONNECTORS}
+)
+
+
 def sanitize_project_name(raw: str) -> str:
     """Reduce free-form input to a valid dbt project name (lowercase,
-    underscores, no leading digit)."""
+    underscores, no leading digit, never a name dbt reserves)."""
 
     name = re.sub(r"[^a-z0-9_]+", "_", (raw or "").lower()).strip("_")
     if not name:
@@ -101,6 +109,8 @@ def sanitize_project_name(raw: str) -> str:
         )
     if name[0].isdigit():
         name = f"_{name}"
+    if name in _RESERVED_PROJECT_NAMES:
+        name = f"{name}_project"
     return name
 
 
