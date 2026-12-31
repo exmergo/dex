@@ -2460,7 +2460,9 @@ default, or a filter or operator after it is refused. A key naming a location
   `data.outcome` and `data.completion.outcome`;
   `data.evidence.outcome` keeps `validated`, since a host recomputes that one
   from the evidence alone. `data.evidence` is where the
-  reasoning lives: the dbt invocation, per-node status and materialization and
+  reasoning lives: the dbt invocation, per-node status, materialization, the
+  warehouse's own id for the node's main statement (`provider_operation_id`,
+  where the dbt adapter reports one) and
   relation, what the selection asked for against what it matched, the manifest
   and run-results digests, the relations the run's successful nodes generated
   (a skipped node's surviving relation is not one), and the principal errors. `data.completion` leads the payload with

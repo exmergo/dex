@@ -8422,6 +8422,7 @@ def _record_build_spend(
     gate_billed: float = 0.0,
     command: str = "transform build",
     reservation_id: str | None = None,
+    operation_ids: list[str] | None = None,
 ) -> dict[str, float | None]:
     """Account a billed dbt run in the spend ledger and report what it cost.
 
@@ -8458,6 +8459,10 @@ def _record_build_spend(
     one command in :func:`settled_ratios`. ``None`` when the build settled with
     no gate (pricing degraded before a connection opened, or a batch runner
     with no gate of its own).
+
+    ``operation_ids`` are the warehouse's own identifiers for the run's
+    statements, written on the row so a disputed figure can be looked up there
+    (issue #585).
     """
 
     from ..guards.cost_guard import (
@@ -8487,6 +8492,7 @@ def _record_build_spend(
                 amount=billed,
                 reservation_id=reservation_id,
                 estimate=estimate,
+                operation_ids=operation_ids,
             )
         )
     # Read back best-effort, exactly as gate settlement reports the day's total:
@@ -8520,6 +8526,38 @@ def _record_build_spend(
         "unknown_settlement": billed is None,
         "reserved": None,
     }
+
+
+def _operation_ids(summary: dict) -> tuple[list[str] | None, list[str]]:
+    """The identifiers the warehouse gave the main statement of each node of one dbt
+    run, for the ledger, and the note that says where dbt reported none (issue #585).
+
+    ``None`` rather than an empty list where there is none, as every key a
+    ledger row does not have is null. A skipped node ran nothing, so it is not
+    one that lacks an identifier.
+    """
+
+    # dbt reports no id for a hook or a seed, whatever it ran; an exposure is a no-op.
+    ran = [
+        n
+        for n in summary.get("nodes") or []
+        if n.get("status") not in ("skipped", "no-op")
+        and not str(n.get("unique_id")).startswith(("operation.", "seed."))
+    ]
+    found = [
+        node["provider_operation_id"] for node in ran if "provider_operation_id" in node
+    ]
+    if not ran or len(found) == len(ran):
+        return found or None, []
+    missing = (
+        "any node in this run"
+        if not found
+        else f"{len(ran) - len(found)} of the {len(ran)} nodes that can have one"
+    )
+    return found or None, [
+        f"dbt reported no warehouse operation id for {missing}, so "
+        "provider_operation_id is absent there"
+    ]
 
 
 def _settle_dbt_spend(
@@ -8564,6 +8602,9 @@ def _settle_dbt_spend(
     from ..guards.cost_guard import spend_field
 
     spend: dict[str, float | None] | None = None
+    operation_ids, unidentified = _operation_ids(summary)
+    if paradigm is not Paradigm.FREE_LOCAL:
+        notes = [*notes, *unidentified]
     if paradigm is Paradigm.BYTES_SCANNED:
         notes = [
             "each statement was capped server-side by the profile's "
@@ -8609,6 +8650,7 @@ def _settle_dbt_spend(
             gate_billed=gate_billed,
             command=command,
             reservation_id=reservation_id,
+            operation_ids=operation_ids,
         )
     elif paradigm is Paradigm.COMPUTE_TIME:
         cap_note = (
@@ -8633,6 +8675,7 @@ def _settle_dbt_spend(
             gate_billed=gate_billed,
             command=command,
             reservation_id=reservation_id,
+            operation_ids=operation_ids,
         )
         translate = getattr(adapter, "compute_spend_translation", None)
         if translate is not None:
@@ -8661,6 +8704,7 @@ def _settle_dbt_spend(
             gate_billed=gate_billed,
             command=command,
             reservation_id=reservation_id,
+            operation_ids=operation_ids,
         )
     return spend, notes
 

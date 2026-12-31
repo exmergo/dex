@@ -66,6 +66,7 @@ from .artifact_runtime import (
     sanitize_artifact_directory,
     shared_target_dir,
 )
+from .evidence import provider_operation_id
 from .node_record import record_node_runs
 
 # Names that mean production no matter what the config says. The build target
@@ -3616,20 +3617,21 @@ def _summarize(
         for result in results:
             status = str(result.get("status", "unknown"))
             unique_id = str(result.get("unique_id", ""))
-            nodes.append(
-                {
-                    "name": manifest_node_label(
-                        unique_id, manifest_nodes.get(unique_id)
-                    ),
-                    "unique_id": unique_id,
-                    "status": status,
-                    "execution_time": result.get("execution_time"),
-                }
-            )
+            entry = {
+                "name": manifest_node_label(unique_id, manifest_nodes.get(unique_id)),
+                "unique_id": unique_id,
+                "status": status,
+                "execution_time": result.get("execution_time"),
+            }
+            nodes.append(entry)
             counts[status] = counts.get(status, 0) + 1
             # dbt-bigquery stamps per-node billing into adapter_response; free
             # adapters do not, so the key's absence means nothing to report.
             response = result.get("adapter_response") or {}
+            # What reconciling this build with the warehouse starts from (#585).
+            operation = provider_operation_id(response)
+            if operation is not None:
+                entry["provider_operation_id"] = operation
             if "bytes_billed" in response:
                 saw_billing = True
                 bytes_billed += float(response.get("bytes_billed") or 0)
