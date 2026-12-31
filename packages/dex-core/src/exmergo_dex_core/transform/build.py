@@ -2732,7 +2732,9 @@ def _refuse_quieted_sql(artifacts: Path, quiet: Collection[str]) -> None:
             ):
                 continue
             sql = entry.get("raw_code") or entry.get("macro_sql") or ""
-            if read := next((name for name in quiet if name in sql), None):
+            # Config from YAML, such as `enabled`, is not part of the SQL.
+            text = f"{sql} {entry.get('unrendered_config') or ''}"
+            if read := next((name for name in quiet if name in text), None):
                 raise DbtRunError(
                     f"cannot check the SQL of this build: {uid} reads the var "
                     f"{read}, which dex sets for the check and not for the build"

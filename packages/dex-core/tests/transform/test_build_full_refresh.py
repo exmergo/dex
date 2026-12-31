@@ -389,6 +389,7 @@ def test_a_templated_install_path_counts_as_installed(dbt_project_dir: Path):
 _QUIETED = (
     "{% if var('edr_cli_run', false) %} select 1 {% else %} select f() {% endif %}"
 )
+_ENABLED = {"enabled": "{{ not var('edr_cli_run', false) }}"}
 
 
 @pytest.mark.parametrize(
@@ -399,6 +400,8 @@ _QUIETED = (
         ("macros", {"macro_sql": _QUIETED, "package_name": "elementary"}, False),
         ("nodes", {"resource_type": "operation", "raw_code": _QUIETED}, False),
         ("disabled", [{"resource_type": "model", "raw_code": _QUIETED}], True),
+        ("disabled", [{"raw_code": "select 1", "unrendered_config": _ENABLED}], True),
+        ("nodes", {"raw_code": "select 1", "unrendered_config": _ENABLED}, True),
         ("disabled", [{"raw_code": _QUIETED, "package_name": "elementary"}], False),
     ],
 )
