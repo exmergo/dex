@@ -138,6 +138,33 @@ def test_a_plain_list_is_unchanged(listed):
     assert len(payload["dimensions"]) == len(VIEW.dimensions)
 
 
+def test_a_list_column_and_its_elements_count_once():
+    """SLayer lists both from one declaration, so its words are written once."""
+
+    rows = [
+        DimensionInfo(
+            name="posts.tags",
+            type="categorical",
+            definition="tags",
+            semantic_model="posts",
+        ),
+        DimensionInfo(
+            name="posts.tags.value",
+            type="categorical",
+            definition="tags.value",
+            semantic_model="posts",
+            vendor_params={"element_of": "tags"},
+        ),
+    ]
+    view = SemanticCatalogView(dimensions=rows)
+    catalog = SemanticCatalog(view=view, descriptor=_Backend().descriptor)
+
+    found = catalog.undocumented()
+
+    assert [d.name for d in found.dimensions] == ["posts.tags"]
+    assert found.documentation["dimensions"]["total"] == 1
+
+
 def test_the_flag_reaches_list_and_is_refused_elsewhere(monkeypatch):
     seen = {}
 

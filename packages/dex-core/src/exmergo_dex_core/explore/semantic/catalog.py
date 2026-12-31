@@ -266,7 +266,8 @@ class SemanticCatalog:
         more than one declaration answers, each of which has a row of its own.
 
         A declaration several paths reach is one element, listed by its shortest
-        token, since writing its words once documents every path.
+        token, since writing its words once documents every path. A list column and
+        the row for its elements are one declaration too.
         """
 
         kept: dict[str, list[Any]] = {}
@@ -278,7 +279,9 @@ class SemanticCatalog:
                 declared: dict[tuple[str, str], Any] = {}
                 for row in sorted(elements, key=lambda d: (len(d.name), d.name)):
                     if row.semantic_model:
-                        key = (row.semantic_model, row.definition or row.name)
+                        # SLayer adds a row for a list column's elements.
+                        source = (row.vendor_params or {}).get("element_of")
+                        key = (row.semantic_model, source or row.definition or row.name)
                         declared.setdefault(key, row)
                 if skipped := sum(not row.semantic_model for row in elements):
                     counts["not_counted"] = skipped
