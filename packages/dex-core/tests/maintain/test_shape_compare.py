@@ -394,9 +394,10 @@ def test_a_rare_type_still_arriving_is_not_expected_more_often():
     assert _changes(before, after, append_only=True) == {"$.a": "retyped"}
     pinned = sd.accept(before, after, ["$.a"], append_only=True)
     # Boolean was 10 of 1020 rows. Forty more strings do not say it stopped.
-    assert _changes(
-        pinned, _typed(number=980, boolean=10, string=70), append_only=True
-    ) == {}
+    assert (
+        _changes(pinned, _typed(number=980, boolean=10, string=70), append_only=True)
+        == {}
+    )
 
 
 def _elements(rows: int, **types: int):
