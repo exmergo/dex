@@ -406,8 +406,8 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
             # Register the file before anything else can fail, so the cleanup
             # below removes it; fdopen takes over closing the descriptor.
             temporaries.append((temporary, target, edit))
-            mode = _mode_for(target)
             with os.fdopen(handle, "wb") as out:
+                mode = _mode_for(target)
                 out.write((edit.new_content or "").encode("utf-8"))
                 out.flush()
                 # mkstemp creates the file owner-only; the written file keeps
