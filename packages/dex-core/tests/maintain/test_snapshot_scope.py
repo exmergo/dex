@@ -7,9 +7,12 @@ later check, and pinning again did not clear it.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
+from exmergo_dex_core.cache import Dataset
 from exmergo_dex_core.engine import DexEngine
 from exmergo_dex_core.maintain import stale_profiles
 from exmergo_dex_core.storage import FilesystemStore
@@ -118,6 +121,21 @@ def test_a_dev_schema_the_allowlist_reaches_is_pinned(maintain_repo, allowlist):
     assert (scope["left_out_count"], scope["left_out"]) == (0, [])
     assert DEV in {d.identifier for d in _pinned(maintain_repo).datasets}
     assert not [w for w in payload["warnings"] if "left out" in w]
+
+
+def test_a_table_name_with_a_dot_is_no_deeper_schema():
+    """The identifier does not quote its parts, so the last dot can be the table's."""
+
+    names = ["wh.main.orders.archive", "wh.dbt_dev.orders.archive", "wh.main.orders"]
+    adapter = SimpleNamespace(
+        in_scope=lambda namespace: namespace.partition(".")[2] == "main"
+    )
+    check = stale_profiles.ProfileCheck()
+    kept = stale_profiles.leave_out_of_scope(
+        [Dataset(identifier=name) for name in names], adapter=adapter, check=check
+    )
+    assert [d.identifier for d in kept] == [names[0], names[2]]
+    assert check.left_out == [names[1]]
 
 
 def test_a_relation_in_scope_that_cannot_be_read_is_still_pinned(

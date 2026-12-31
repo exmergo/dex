@@ -413,6 +413,10 @@ def leave_out_of_scope(
     schema the allowlist reaches is a source like any other, and a relation in scope
     that cannot be read is kept: whether it is gone is another question. A scope that
     does not resolve settles nothing, and every dataset is kept.
+
+    An identifier does not quote its parts, so a table named ``orders.archive`` reads
+    like one schema more. No connector nests a table deeper than two namespaces, so a
+    longer name is in scope where its first two parts are.
     """
 
     reached: dict[str, bool] = {}
@@ -422,7 +426,10 @@ def leave_out_of_scope(
         namespace = dataset.identifier.rpartition(".")[0]
         if namespace and namespace not in reached:
             try:
-                reached[namespace] = adapter.in_scope(namespace)
+                reached[namespace] = adapter.in_scope(namespace) or (
+                    namespace.count(".") > 1
+                    and adapter.in_scope(".".join(namespace.split(".")[:2]))
+                )
             except Exception:
                 logger.debug("source scope unreadable", exc_info=True)
                 check.scope_status = "unchecked"
