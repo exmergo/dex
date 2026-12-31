@@ -404,6 +404,20 @@ def check_pinned(
             )
             pinned.append(refreshed)
             continue
+        # Columns still match and dbt did not rebuild the relation. A source
+        # table can still have grown, and a whole snapshot is how that new
+        # count is accepted. Pin the count the warehouse just reported.
+        if meta is not None and (
+            (meta.row_count is not None and meta.row_count != dataset.row_count)
+            or (meta.byte_size is not None and meta.byte_size != dataset.byte_size)
+        ):
+            refreshed = dataset.model_copy(deep=True)
+            if meta.row_count is not None:
+                refreshed.row_count = meta.row_count
+            if meta.byte_size is not None:
+                refreshed.byte_size = meta.byte_size
+            pinned.append(refreshed)
+            continue
         pinned.append(dataset)
     return pinned
 

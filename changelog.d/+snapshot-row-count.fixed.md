@@ -1,0 +1,1 @@
+**A whole `maintain snapshot` accepts a source table's new row count.** The snapshot read the table's current count and then pinned the older count from the cache, so the next `maintain check` reported the same `row_count_changed` finding. It now pins the count the warehouse just reported when the columns have not moved.

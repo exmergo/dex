@@ -521,3 +521,44 @@ def test_a_success_on_another_relation_does_not_hide_the_first(tmp_path):
         "wh.dev.orders": "2026-01-01T00:00:00Z",
         "wh.prod.orders": "2026-01-02T00:00:00Z",
     }
+
+
+def test_a_whole_snapshot_accepts_a_source_tables_new_row_count(maintain_repo):
+    """A source table dbt never rebuilds. The advice on row_count_changed is
+    to re-run explore map and maintain snapshot. The snapshot reads the
+    current count, so the next check must not report the old one."""
+
+    maintain_repo.snapshot()
+    maintain_repo.sql(
+        "INSERT INTO orders "
+        "SELECT i, (i % 40) + 1, (i % 50) * 2.5, 'placed', DATE '2024-03-01' "
+        "FROM range(201, 301) t(i)"
+    )
+
+    rc, payload = maintain_repo.dex("maintain", "check")
+    assert rc == 0 and payload["status"] == "ok", payload
+    codes = {
+        (f["code"], (f.get("identifier") or "").rsplit(".", 1)[-1])
+        for f in payload["data"]["findings"]
+        if f["axis"] == "volume"
+    }
+    assert ("row_count_changed", "orders") in codes
+
+    rc, payload = maintain_repo.dex("explore", "map")
+    assert rc == 0 and payload["status"] == "ok", payload
+    maintain_repo.snapshot()
+
+    snap = FilesystemStore(maintain_repo.root).load_snapshot()
+    pinned = next(
+        d for d in snap.warehouse.datasets if d.identifier.endswith(".orders")
+    )
+    assert pinned.row_count == 300
+
+    rc, payload = maintain_repo.dex("maintain", "check")
+    assert rc == 0 and payload["status"] == "ok", payload
+    again = {
+        (f["code"], (f.get("identifier") or "").rsplit(".", 1)[-1])
+        for f in payload["data"]["findings"]
+        if f["axis"] == "volume"
+    }
+    assert ("row_count_changed", "orders") not in again
