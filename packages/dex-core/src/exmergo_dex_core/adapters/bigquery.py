@@ -471,9 +471,9 @@ class BigQueryAdapter:
         qualified = namespace.strip().lower()
         if "." not in qualified:
             qualified = f"{self.project.lower()}.{qualified}"
-        project, _, _dataset = qualified.partition(".")
         if not self.target.datasets:
-            return project == self.project.lower()
+            # A domain-scoped project's name holds a dot.
+            return qualified.startswith(f"{self.project.lower()}.")
         return qualified in {d.lower() for d in self._dataset_ids()}
 
     def _resolve_datasets(self) -> list[str]:

@@ -2812,3 +2812,14 @@ def test_bigquery_in_scope_respects_datasets_and_project(fake_bq_client):
     scoped = make_adapter(fake_bq_client, target=BigQueryTarget(datasets=["shop"]))
     assert scoped.in_scope("test-proj.shop") is True
     assert scoped.in_scope("test-proj.legacy") is False
+
+
+def test_bigquery_in_scope_with_a_domain_scoped_project(fake_bq_client):
+    """#2229: a domain-scoped project name holds a dot
+    (``example.com:shop``), so with no datasets set the whole project name
+    is matched, not just up to the first dot."""
+
+    adapter = make_adapter(fake_bq_client)
+    adapter.project = "example.com:shop"
+    assert adapter.in_scope("example.com:shop.raw") is True
+    assert adapter.in_scope("example.com:shop2.raw") is False
