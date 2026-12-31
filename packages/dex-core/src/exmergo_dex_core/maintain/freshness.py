@@ -309,8 +309,12 @@ def today_sql(dialect: str, quoted_column: str, kind: str, day_start: int) -> st
 def future_sql(dialect: str, quoted_column: str, kind: str) -> str:
     """Count future values without returning or computing the newest value."""
 
-    row_epoch = epoch_sql(dialect, quoted_column, kind)
-    return f"COUNT(CASE WHEN ({row_epoch}) > ({now_sql(dialect)}) THEN 1 END)"
+    from .not_future import future_sql as count_future_sql
+
+    # Reuse the precision-preserving comparison used by `not_future`: converting
+    # every row to whole epoch seconds loses subsecond values and may overflow
+    # for old sentinels even when the newest value is valid.
+    return count_future_sql(dialect, quoted_column, kind, None, 0)
 
 
 def due_sql(dialect: str, deadline: int) -> str:

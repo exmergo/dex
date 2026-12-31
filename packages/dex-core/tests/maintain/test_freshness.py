@@ -227,6 +227,32 @@ def test_a_value_ahead_of_the_clock_is_fresh_and_noted(tmp_path: Path):
     assert result.freshness[0]["ahead_of_clock_count"] == 1
 
 
+def test_a_same_second_future_value_is_counted(tmp_path: Path):
+    result = _run(
+        tmp_path,
+        {"loaded_at": _fresh("6h")},
+        "create view fct as select current_timestamp + interval 100 millisecond "
+        "as loaded_at",
+    )
+    [record] = result.freshness
+    assert record["status"] == "satisfied"
+    assert record["ahead_of_clock_count"] == 1
+
+
+def test_an_old_infinite_value_does_not_break_future_count(tmp_path: Path):
+    result = _run(
+        tmp_path,
+        {"loaded_at": _fresh("6h")},
+        _table(
+            "select '-infinity'::timestamp as loaded_at "
+            "union all select current_timestamp - interval 1 hour"
+        ),
+    )
+    [record] = result.freshness
+    assert record["status"] == "satisfied"
+    assert "ahead_of_clock_count" not in record
+
+
 def test_future_count_does_not_change_a_stale_verdict(tmp_path: Path):
     result = _run(
         tmp_path,
