@@ -836,6 +836,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
                 "metric",
                 "for_dimension",
                 "search",
+                "undocumented",
                 "full",
                 "deployed",
                 "group_by",

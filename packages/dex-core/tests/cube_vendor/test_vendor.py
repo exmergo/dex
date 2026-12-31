@@ -259,6 +259,24 @@ def test_cube_cloud_never_renders(cloud, monkeypatch, capsys):
     assert {c.url.path.rsplit("/v1", 1)[1] for c in cube.calls} == {"/meta", "/load"}
 
 
+@pytest.mark.parametrize("on_cloud", [True, False])
+def test_a_title_cube_cloud_derives_is_not_counted_as_written(
+    request, monkeypatch, capsys, on_cloud
+):
+    """`/meta` has a title for every member, so only the model files say which
+    ones the project wrote (#542)."""
+
+    root = request.getfixturevalue("cloud" if on_cloud else "shop")
+    _server(monkeypatch, root, cloud=on_cloud)
+    listed = ["explore", "semantic", "list", "--api", "--undocumented"]
+    counts = _run(capsys, root, *listed)["data"]["documentation"]
+
+    for kind in ("semantic_models", "metrics", "dimensions", "measures"):
+        assert ("label" in counts[kind].get("unavailable", ())) is on_cloud
+        assert ("label" in counts[kind]) is not on_cloud
+        assert "description" in counts[kind]
+
+
 def test_a_load_past_its_deadline_says_so(shop, monkeypatch, capsys):
     cube = _server(monkeypatch, shop)
     cube.waits = 5

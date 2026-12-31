@@ -298,7 +298,30 @@ where one was a typo still answers for the other two, and the note says which on
 was empty. `searched_for` names the terms in the payload, so a searched catalog is
 never mistaken for the layer.
 
-It is applied **after** `--metric` and `--for-dimension`, so `--metric x --search y`
+### Finding what has no documentation
+
+`explore semantic list --undocumented` lists only the elements with no label or no
+description, which is the worklist for a documentation pass. It is applied after the
+other three flags, so `--metric revenue --undocumented` is what is missing around one
+metric. `documentation` counts, per kind, the `total` and how many have each field:
+
+```json
+"documentation": {
+  "metrics": {"total": 27, "label": 27, "description": 25},
+  "dimensions": {"total": 44, "label": 40, "description": 38, "not_counted": 1},
+  "entities": {"total": 11, "description": 9, "unavailable": ["label"]}
+}
+```
+
+A field the backend cannot supply is named in `unavailable` and never reported as
+missing. So is a label the backend fills in where the project wrote none, as the
+dataset name in Ossie or the title Cube Cloud derives from a name. A dimension that several join paths reach counts once. A row that names no
+semantic model, such as `metric_time`, has no words of its own to write, so it is
+`not_counted`.
+
+### How the flags combine
+
+`--search` is applied **after** `--metric` and `--for-dimension`, so `--metric x --search y`
 reads as "within x, the parts about y". The search is over the catalog already in
 hand rather than a second call, so it costs nothing. dex does not pass it to the dbt
 Cloud API's own `search` argument, which sits on each root field separately: a
