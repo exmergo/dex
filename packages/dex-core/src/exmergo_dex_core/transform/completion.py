@@ -659,9 +659,7 @@ def _deliverables(
         if n.unique_id.startswith("model.") and _status_kind(n.status) == "built"
     ]
     if project_package:
-        built_nodes.sort(
-            key=lambda n: n.unique_id.split(".")[1:2] != [project_package]
-        )
+        built_nodes.sort(key=lambda n: n.unique_id.split(".")[1:2] != [project_package])
     built_models = [n.name for n in built_nodes]
     coverage = evidence.coverage
     stale_paths = [d.path for d in evidence.plan_drift]
