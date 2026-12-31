@@ -648,8 +648,13 @@ def _judge_deadline(
     reason = "no_rows" if rows == 0 else "all_null" if values == 0 else "not_today"
     result.freshness.append(
         record(
-            model, rule, "contradicted", reason_code=reason, rows=rows,
-            window=window, ahead_of_clock_count=future_count,
+            model,
+            rule,
+            "contradicted",
+            reason_code=reason,
+            rows=rows,
+            window=window,
+            ahead_of_clock_count=future_count,
         )
     )
     result.findings.append(deadline_finding(model, rule, window, reason, rows))
