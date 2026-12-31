@@ -788,6 +788,8 @@ class TestFlowStyleEntries:
                 "[\n  {name: a}, # on a\n  {name: b}\n]",
                 "[\n  {name: a}, # on a\n]",
             ),
+            ("[\n  {name: a},\n  {name: b}\n]", "[\n  {name: a},\n]"),
+            ("[\n  {name: a}, {name: b}\n]", "[\n  {name: a}\n]"),
             (
                 "[{name: a}, # on a\n  {name: b}]",
                 "[{name: a}, # on a\n  ]",
@@ -808,7 +810,9 @@ class TestFlowStyleEntries:
             "two-a-line",
             "comment-on-a-shared-line",
             "one-a-line",
+            "one-a-line-last-commented",
             "one-a-line-last",
+            "two-a-line-last",
             "a-comment-before-the-last",
             "closed-on-its-line",
             "comma-first",
