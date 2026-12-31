@@ -56,7 +56,6 @@ from .base import (
     QueryResult,
     ValueDomainSample,
     affordable_combinations,
-    below_database,
     blame,
     dev_target_entries,
     distinct_combination_sql,
@@ -596,10 +595,11 @@ class RedshiftAdapter:
         """Whether a dotted namespace lies inside this Redshift scope (#984)."""
         token = namespace.strip().lower()
         if "." in token:
-            below = below_database(token, self._current_database())
-            if below is None:
+            # The database's own name can hold a dot.
+            database = f"{self._current_database().lower()}."
+            if not token.startswith(database):
                 return False
-            schema = below
+            schema = token.removeprefix(database)
         else:
             schema = token
         if not self.target.schemas:

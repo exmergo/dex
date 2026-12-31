@@ -174,6 +174,36 @@ def test_schema_allowlist_scopes_inventory(fake_redshift_connection):
     assert {o.schema for o in adapter.list_objects()} == {"shop"}
 
 
+def test_redshift_in_scope_respects_schemas_and_database(
+    fake_redshift_connection,
+):
+    """#984/#2229: a redshift namespace is in scope if its database matches
+    and its schema lies in the configured scope; a database name holding a
+    dot (``shop.v2``) is matched whole, not just up to the first dot."""
+
+    adapter = make_adapter(fake_redshift_connection)
+    assert adapter.in_scope("dexdb.shop") is True
+    assert adapter.in_scope("dexdb.legacy") is True
+    assert adapter.in_scope("other_db.shop") is False
+
+    scoped = make_adapter(
+        fake_redshift_connection, target=RedshiftTarget(schemas=["shop"])
+    )
+    assert scoped.in_scope("dexdb.shop") is True
+    assert scoped.in_scope("dexdb.legacy") is False
+
+    dotted = FakeRedshiftConnection(database="shop.v2", empty_schemas=["raw", "shop"])
+    adapter = make_adapter(dotted)
+    assert adapter.in_scope("shop.v2.raw") is True
+    assert adapter.in_scope("shop.raw") is False
+    assert adapter.in_scope("shop.v3.raw") is False
+    assert adapter.in_scope("shop.v22.raw") is False
+
+    scoped = make_adapter(dotted, target=RedshiftTarget(schemas=["shop"]))
+    assert scoped.in_scope("shop.v2.raw") is False
+    assert scoped.in_scope("shop.v2.shop") is True
+
+
 def test_the_resolved_scope_is_pushed_into_the_census_sql(fake_redshift_connection):
     """A one-schema scope in a wide warehouse filters server-side: the three
     censuses must not transfer every other schema's catalog rows just to drop
@@ -1730,15 +1760,3 @@ def test_a_boolean_column_gets_no_min_or_max(fake_redshift_connection):
     sql = fake_redshift_connection.data_statements[0].sql
     assert 'MIN("full_refresh")' not in sql
     assert 'MIN("threads")' in sql
-
-
-def test_in_scope_reads_a_database_name_with_a_dot_whole(
-    fake_redshift_connection, monkeypatch
-):
-    monkeypatch.setattr(RedshiftAdapter, "_current_database", lambda _self: "wh.prod")
-    scoped = make_adapter(
-        fake_redshift_connection, target=RedshiftTarget(schemas=["shop"])
-    )
-    assert scoped.in_scope("wh.prod.shop") is True
-    assert scoped.in_scope("wh.prod.legacy") is False
-    assert scoped.in_scope("wh.shop") is False

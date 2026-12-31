@@ -319,6 +319,10 @@ dex explore semantic list         -> the semantic layer as the object graph it i
                                      resolves to the metrics it touches, or in a layer with no metrics to the
                                      elements that match. A search term that matches nothing is
                                      named in a note rather than refusing, unlike an unknown metric name.
+                                     --undocumented then keeps the elements with no label or no
+                                     description, and `documentation` counts both per kind. A field the
+                                     backend cannot supply, or a label it fills in itself, is named
+                                     under `unavailable` there and has no count.
                                      Budgeted like `explore map`: 50 semantic models, 60 metrics, 150
                                      dimension rows, 50 entities, 60 measures, 40 groupable tokens per metric.
                                      Every cut is counted in `elided` and named in `notes`, `elided` is present
@@ -2360,7 +2364,13 @@ default, or a filter or operator after it is refused. A key naming a location
   the refusal. On a billed connector the cost gate is priced upfront: dex runs a
   free `dbt compile` and dry-runs each compiled node through the connector's own
   estimator (the same one `explore` uses), summing the result into the
-  `needs_confirmation` estimate. It is a partial floor when a cold dev target has
+  `needs_confirmation` estimate. Where the Elementary package is installed, that
+  compile passes `edr_cli_run` and `disable_dbt_invocation_autoupload`, so it
+  adds no row to the package's tables. With `guards.approved_functions`, a project
+  whose own SQL or YAML reads one of the two is refused, since the build runs
+  without them. The YAML files of a package are not read where
+  `packages-install-path` is templated, as only dbt knows their directory.
+  It is a partial floor when a cold dev target has
   not built a node's inputs yet, and degrades to no estimate (with a note) when
   dex cannot open its own connection; the ceiling and the server-side
   per-statement cap bind regardless. On BigQuery, an incremental node whose

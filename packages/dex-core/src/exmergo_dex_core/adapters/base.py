@@ -244,19 +244,6 @@ def scope_within(scope: str, committed: list[str]) -> bool:
     )
 
 
-def below_database(namespace: str, database: str) -> str | None:
-    """The part of a dotted namespace below ``database``, or None outside it.
-
-    A database name can hold a dot (``wh.prod``, ``example.com:proj``) and an
-    identifier does not quote its parts, so the name is matched whole rather than
-    read up to the first dot. Both sides compare case-insensitively.
-    """
-
-    prefix = f"{database.lower()}."
-    entry = namespace.lower()
-    return entry[len(prefix) :] if entry.startswith(prefix) else None
-
-
 def dev_target_entries(
     scope: str | Sequence[str] | None, normalize: Callable[[str], str] = str
 ) -> tuple[str, ...] | None:

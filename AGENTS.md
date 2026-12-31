@@ -506,7 +506,7 @@ meaning from its name.
 | `explore query "<SELECT ...>" [more...] [--target dev]` | runs agent-authored SELECTs through the query firewall: columnar, capped, PII-gated results |
 | `explore shape <relation> --column <column> [--depth N] [--max-paths N] [--map-keys N] [--target dev]` | the structure of a text or JSON column that holds JSON: every path, its types and how many rows hold it, never a value or a map's key |
 | `explore cluster <object> [--features a,b] [-k N]` | k-means over a bounded sample of numeric columns: sizes, centroids, silhouette, never rows |
-| `explore semantic list [--local\|--api] [--metric <m>] [--for-dimension <d>] [--search <t>] [--full] [--deployed]` | the semantic layer's models, metrics, dimensions, entities and measures in one shape, from any vendor; no warehouse query |
+| `explore semantic list [--local\|--api] [--metric <m>] [--for-dimension <d>] [--search <t>] [--undocumented] [--full] [--deployed]` | the semantic layer's models, metrics, dimensions, entities and measures in one shape, from any vendor; no warehouse query |
 | `explore semantic values <dimension> [--metric <m>] [--local\|--api]` | one semantic dimension's value domain, the precondition for writing a filter; refuses a PII-flagged dimension |
 | `explore semantic query <m[,m]> [--metric <m[,m]>...] [--group-by <entity__dim[,dim]>...] [--where "<jinja>"] [--order-by <c[,c]>] [--grain <g>] [--limit N] [--local\|--api]` | a governed metric query; `execution: dex` runs under the cost guard, `execution: vendor` cannot be ceilinged and says so |
 | `transform init "<name>" --connector <c>` | a dbt project skeleton as create diffs; `--orchestrator dagster` adds a Dagster project |

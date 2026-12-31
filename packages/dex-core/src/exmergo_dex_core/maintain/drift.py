@@ -1557,6 +1557,9 @@ def _widening_combinations(
 
     if not dataset.grain or dataset.row_count is None or dataset.row_count < 2:
         return []
+    # A rebuilt table can retain old column profiles with a newer row count.
+    if not any((column.distinct_count or 0) > 1 for column in dataset.columns):
+        return []
     constant = [
         column.name
         for column in dataset.columns
