@@ -47,7 +47,10 @@ reviewed what it returns:
   a population as its shape, never its rule or filter values, and a test by its
   name, column, severity and threshold setting names. Test arguments and
   threshold expressions stay out. Semantic model entities, dimensions
-  and measures expose only names and type or aggregation codes)
+  and measures expose only names and type or aggregation codes. `--columns` and
+  `--column` read compiled SQL and return column names, the paths read of a JSON
+  column and reason codes: no literal, expression or parser message, and a key that
+  reads as an identifier is `.*`)
 - `explore query`, including several statements, `--sql-file` and `--across`
 - `explore shape` (path names, types and counts; [What `shape` returns](#what-shape-returns))
 - `explore semantic list` (it reads repository metadata, not the warehouse)
@@ -125,6 +128,12 @@ Under `--use-project`, `profile` and `map` report a source declared a raw log
 (`raw_log`) as they do outside the mode, without the sentence saying why one could not
 be read. It names columns, never the literals the declaration compares them with, and
 gives the latest complete load as an age in seconds and a count.
+
+A raw log [recognized by its column names](command-contract.md#recognized-raw-logs) is
+reported in the mode too. What comes from a closed list is kept: its delete rule, kind,
+payload format and order type. The stream's name, the paths of its record key and the
+path it is ordered by are text of the ledger's rows, so they are left out and named in
+`withheld_fields`, and a profile or a map in the mode caches the log without them.
 
 ## What `shape` returns
 
@@ -231,7 +240,8 @@ mode; only a later run that reuses a withheld entry infers without its ranges.
 ## Drift without values
 
 `maintain shape` runs in the mode with the payload it has outside it: paths, JSON type
-names and counts, as [`explore shape`](#what-shape-returns) returns. The pinned shape and
+names and counts, as [`explore shape`](#what-shape-returns) returns, and the names of
+the models and columns that read each path. The pinned shape and
 the reading kept in the drift report hold nothing else.
 
 `maintain snapshot`, `maintain schema` and `maintain volume` run in the mode on

@@ -329,3 +329,112 @@ def test_replay_stays_unchecked_until_both_runs_pass(scaffolded, capsys) -> None
         "no_watermark_test",
     )
     assert both["status"] == "satisfied"
+
+
+# --- a partitions written in YAML alone (#1903) -----------------------------------
+
+
+def _replay_records(built: dict) -> list[dict]:
+    return built["data"]["completion"]["obligations"].get("incremental_replay") or []
+
+
+def test_a_yaml_only_partitions_owes_the_replay_until_both_runs_pass(
+    tmp_path: Path, capsys
+) -> None:
+    """The model already reads both vars, so the declaration writes YAML
+    alone; its ``--for-plan`` build still owes the window run's test."""
+
+    duckdb = pytest.importorskip("duckdb")
+    pytest.importorskip("dbt.cli.main")
+    from exmergo_dex_core.transform import partition_window as pw
+
+    root = tmp_path
+    conn = duckdb.connect(str(root / "wh.duckdb"))
+    conn.execute(
+        "create table events (event_id integer, kind varchar, loaded_at timestamp)"
+    )
+    conn.execute("insert into events values (1, 'a', '2024-01-01 10:00')")
+    conn.close()
+    project = root / "proj"
+    (project / "models").mkdir(parents=True)
+    (project / "dbt_project.yml").write_text(
+        'name: ev\nversion: "1.0.0"\nprofile: ev\nmodel-paths: ["models"]\n',
+        encoding="utf-8",
+    )
+    (project / "profiles.yml").write_text(
+        "ev:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
+        f"      path: {root / 'wh.duckdb'}\n",
+        encoding="utf-8",
+    )
+    (project / "models" / "_sources.yml").write_text(
+        "version: 2\nsources:\n  - name: wh\n    schema: main\n"
+        "    tables:\n      - name: events\n",
+        encoding="utf-8",
+    )
+    _model(root).write_text(
+        pw.rewrite(MODEL, "fct_events", "loaded_at"), encoding="utf-8"
+    )
+    (root / ".dex").mkdir()
+    (root / ".dex" / "config.yml").write_text(
+        f"connector: duckdb\nduckdb:\n  path: {root / 'wh.duckdb'}\n",
+        encoding="utf-8",
+    )
+    base = ["--repo-root", str(root)]
+
+    def run(*argv: str) -> dict:
+        rc, out = _run([*base, *argv], capsys)
+        assert rc == 0, out["errors"]
+        return out
+
+    def build(*extra: str) -> dict:
+        _rc, out = _run(
+            [
+                *base,
+                *("transform", "build", "--target", "dev", "--select", "fct_events"),
+                *extra,
+            ],
+            capsys,
+        )
+        return out
+
+    def plan(declaration: dict) -> str:
+        payload = root / "declare.json"
+        payload.write_text(json.dumps({"declarations": [declaration]}), "utf-8")
+        planned = run("transform", "plan", "partitions", "--edits-file", str(payload))
+        return planned["data"]["plan_id"]
+
+    run("explore", "map")
+    declared = plan(
+        {
+            "model": "fct_events",
+            "description": "One row per event.",
+            "partitions": DAILY,
+            "columns": {"loaded_at": {"role": "time"}},
+        }
+    )
+    exported = run("transform", "export", declared)["data"]
+    document = root / "plan.json"
+    document.write_text(json.dumps(exported.get("plan") or exported), "utf-8")
+    applied = run("transform", "apply", declared)
+    assert applied["data"]["written"] == ["models/fct_events.yml"]
+
+    (from_plan,) = _replay_records(build("--for-plan", declared))
+    (from_document,) = _replay_records(build("--for-plan-file", str(document)))
+    for record in (from_plan, from_document):
+        assert (record["model"], record["status"], record.get("reason_code")) == (
+            "fct_events",
+            "unchecked",
+            "no_window_test",
+        )
+
+    scaffold = run("transform", "test", "--scaffold", "fct_events")
+    run("transform", "apply", scaffold["data"]["plan_id"])
+    tests = project / "models" / "test_fct_events.yml"
+    tests.write_text(_filled(tests.read_text("utf-8")), encoding="utf-8")
+    (satisfied,) = _replay_records(build("--for-plan", declared))
+    assert satisfied["status"] == "satisfied"
+
+    # A YAML edit that keeps the partitions owes nothing.
+    described = plan({"model": "fct_events", "description": "One event per row."})
+    run("transform", "apply", described)
+    assert _replay_records(build("--for-plan", described)) == []

@@ -61,7 +61,7 @@ from . import acknowledgements as ack_mod
 from . import advance as advance_mod
 from . import declared_facts as facts_mod
 from . import drift as drift_mod
-from . import finding_identity, orchestration_contract
+from . import finding_identity, orchestration_contract, shape_readers
 from . import foreign_keys as fk_mod
 from . import metric_limits as limits_mod
 from . import package_relations as package_mod
@@ -1991,7 +1991,7 @@ def shape_drift(
                 exc.request.data["shape_coverage"] = reads.records
             raise
         reads.run("maintain shape")
-    by_axis = _record_shapes(store, snap, adapter.name, reads, scope_names)
+    by_axis = _record_shapes(engine, store, snap, adapter.name, reads, scope_names)
     if no_project is not None:
         warnings.append(
             "no project could be read, so no JSON column is known to be watched"
@@ -2019,17 +2019,20 @@ def shape_drift(
 
 
 def _shape_findings(
-    reads: shape_mod.ShapeReads, snap: snapshot_mod.Snapshot
+    engine: DexEngine, reads: shape_mod.ShapeReads, snap: snapshot_mod.Snapshot
 ) -> list[drift_mod.DriftFinding]:
-    """The findings, each traced to the models that read its relation. They hold
+    """The findings, each traced to the models that read its relation, and to those
+    that read its path (#2129). They hold model and column names,
     paths, type names and counts, so values-free mode returns them as they are."""
 
     found = reads.findings()
     drift_mod.annotate_impacts(found, snap)
+    shape_readers.annotate(engine, found, reads.columns)
     return drift_mod.rank_findings(found)
 
 
 def _record_shapes(
+    engine: DexEngine,
     store: MaintainStore,
     snap: snapshot_mod.Snapshot,
     connector: str | None,
@@ -2039,7 +2042,7 @@ def _record_shapes(
     """The axis, recorded where at least one column was compared: an axis that
     compared nothing did not run, and an empty one would read as no drift."""
 
-    found = _shape_findings(reads, snap)
+    found = _shape_findings(engine, reads, snap)
     if not reads.compared():
         return {}
     return _record_axes(
@@ -4061,7 +4064,7 @@ def check(
 
     # The grain and cardinality scans below were admitted with these reads.
     reads.run("maintain check", reserved=grain_total + card_total)
-    shape_findings = _shape_findings(reads, snap)
+    shape_findings = _shape_findings(engine, reads, snap)
     warnings.extend(reads.say())
     probes = drift_mod.run_batched_probes(adapter, batched)
     planned_notes = len(plan.notes)

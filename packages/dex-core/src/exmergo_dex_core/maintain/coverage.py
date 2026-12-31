@@ -351,6 +351,8 @@ def inventory(
             if statuses is not None:
                 record["last_run"] = statuses.get(unique_id, "not_run")
                 summary_statuses[unique_id] = record["last_run"]
+            if kind in ("generic", "monitor"):
+                record["macro_digest"] = dbt_tests.test_macro_digest(manifest, test)
             if kind == "monitor":
                 # Listed apart, and it asserts neither the model nor any
                 # column it names (#1656): no asserted/undocumented
@@ -839,8 +841,13 @@ def _strength(
     changed: list[str] = []
     if record.get("sql_digest") != dbt_tests.model_sql_digest(resource.node):
         changed.append("model_sql")
+    # A record from before the macro digests (#2145) is judged without them.
     if record.get("tests_digest") != dbt_tests.own_tests_digest(
         manifest, resource.node
+    ) or (
+        "tests_macro_digest" in record
+        and record["tests_macro_digest"]
+        != dbt_tests.own_tests_macro_digest(manifest, resource.node)
     ):
         changed.append("own_tests")
     if record.get("refused"):
@@ -860,12 +867,18 @@ def _strength(
             "reason": str(record["refused"]),
             "recorded_at": record.get("recorded_at"),
         }
+    macro_digests = record.get("downstream_test_macros") or {}
     for unique_id, digest in (record.get("downstream_tests") or {}).items():
         test = dbt_tests.test_node(manifest, unique_id)
         if (
             test is None
             or not dbt_tests.test_enabled(test)
             or dbt_tests.test_digest(test) != digest
+            or (
+                unique_id in macro_digests
+                and macro_digests[unique_id]
+                != dbt_tests.test_macro_digest(manifest, test)
+            )
         ):
             changed.append("downstream_tests")
             break

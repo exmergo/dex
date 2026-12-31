@@ -165,7 +165,7 @@ def test_every_group_runs_every_eval_file_and_a_gate_verifies_them(jobs):
         in json.dumps(gate.get("steps", []))
     ]
     assert gates, "a job that needs the eval groups runs check_test_groups.py verify"
-    assert all(gate.get("if") == "always()" for gate in gates)
+    assert all(gate.get("if") == "${{ !cancelled() }}" for gate in gates)
     assert "evals" in jobs and jobs["evals"] in gates, (
         "the gate keeps the `evals` check name"
     )

@@ -632,7 +632,13 @@ def test_a_run_of_a_two_op_job_runs_each_test_as_often_as_recorded(
 
     from .fixture import INCREMENTAL_MODEL
     from .harness import materialize, run_job, run_results
-    from .partition_runs import builds, record_invocations, run, whole_range
+    from .partition_runs import (
+        builds,
+        frozen_clock,
+        record_invocations,
+        run,
+        whole_range,
+    )
 
     fixture, definitions = two_ops
     manifest = _manifest(fixture)
@@ -642,8 +648,11 @@ def test_a_run_of_a_two_op_job_runs_each_test_as_often_as_recorded(
         if n.get("resource_type") == "model" and n["name"] != INCREMENTAL_MODEL
     )
     assert materialize(definitions, models).success
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
-    assert run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True).success
+    with frozen_clock():
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
+        assert run(
+            definitions, INCREMENTAL_MODEL, first, last, full_refresh=True
+        ).success
     job = _job(fixture)
     before = run_results(fixture.root)
     started = record_invocations(monkeypatch)

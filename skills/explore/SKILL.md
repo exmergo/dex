@@ -508,7 +508,16 @@ fetches the engine's dependencies from PyPI or your configured index.
    returns the dbt graph (sources, models, seeds, snapshots, semantic models,
    metrics) from the manifest, free and connectionless. Add `--for-plan <id>` to
    see which nodes a plan edited and reached and what checked each one. Relay
-   every `unchecked` node with its `reason_code`; never call it verified. Use
+   every `unchecked` node with its `reason_code`; never call it verified. For
+   "where does this column come from" pass `--column <model>.<column>`, and for
+   "what breaks if it goes" add `--downstream`. Read `data.completeness` before
+   you answer: an `indeterminate` model may read the column. Pass `--full` when an
+   `elided_*` count is not zero. The walk stops at a model that only filters on
+   the column, so add what is below each reader, metrics included, with
+   `--select <model> --downstream`. For "what reads this field of the payload" or
+   "which fields does nothing read", add `--json-paths` to a `--column` that holds
+   JSON, and never call a path unread while `json_paths.completeness` is
+   `incomplete`. Use
    `diagram` for joins and `transform references` for code sites.
 8. `explore query "<SELECT ...>" ["<SELECT ...>" ...]` answers questions the
    fixed commands do not. Read `${CLAUDE_SKILL_DIR}/references/probe-playbook.md`
@@ -530,7 +539,8 @@ fetches the engine's dependencies from PyPI or your configured index.
    number is. Narrow `list` with `--metric` or `--for-dimension`; use `--search`
    to find matching metrics and what they reach. To discover a measure, dimension
    or semantic model that no metric uses yet, list without `--search` rather than
-   assuming an empty search result means the element is absent. Run
+   assuming an empty search result means the element is absent (a layer with no
+   metrics at all returns the elements that match). Run
    `values <dimension>` before writing a `--where`
    filter. On a native Ossie layer, `values` and `query` refuse and name the
    physical route instead (`explore profile`, then `explore query` on the
@@ -606,7 +616,7 @@ need is not described here.
 - On a metered connector, the scanning commands (`profile`, `map`,
   `relationships`, `query`, `cluster`, and a local `semantic values` or `query`)
   first return `needs_confirmation` with an estimate. Metadata (`connect test`,
-  `inventory`) is free.
+  `inventory`) is free. An inventory may offer a raw log's contract under `data.offer`.
 - When `.dex/config.yml` commits both `budget.ceiling` and
   `budget.session_ceiling` and the estimate fits `budget.ceiling`, re-issue the
   same command with `--confirm` alone and let `budget.ceiling` bind. Do not pick

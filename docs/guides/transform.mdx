@@ -47,6 +47,9 @@ versions, and what a deletion looks like), then scaffold it:
 dex transform plan "Stage orders" --scaffold orders
 ```
 
+Where the map shows the table as a recognized raw log, the same command writes the
+declaration too, for you to review in the diff.
+
 Dex writes the model the delete rule calls for, with the macros it reads the log
 through, and leaves mapping the payload to typed columns to you. Where the log marks
 deletions, a deleted key stays in the model with a flag, so filter on the flag to

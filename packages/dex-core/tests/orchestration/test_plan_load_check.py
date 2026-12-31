@@ -480,6 +480,42 @@ def test_a_project_with_its_package_installed_loads_with_no_dbt_deps(built, tmp_
     assert fixture.defs_yaml.read_text("utf-8") == defs
 
 
+def _install_deps(fixture: OrchestrationFixture, value: object) -> None:
+    document = yaml.safe_load(fixture.defs_yaml.read_text("utf-8"))
+    document["attributes"]["project"]["install_deps"] = value
+    fixture.defs_yaml.write_text(yaml.safe_dump(document, sort_keys=False), "utf-8")
+
+
+def test_an_install_deps_that_is_not_a_boolean_is_refused_by_the_load(built, tmp_path):
+    """The copy turns off only an absent or ``true`` ``install_deps`` (#1844).
+    Any other value reaches the load as written, so the load checks what apply
+    will write, and refuses it."""
+
+    fixture = _copy(built("packaged"), tmp_path)
+    _install_deps(fixture, 42)
+    with pytest.raises(olc.CodeLocationLoadError) as raised:
+        _plan(fixture, _model("stg_orders_extra", "select 1 as order_id\n"))
+    message = str(raised.value)
+    assert message.startswith(
+        "the code location at demo_project/orchestration does not load as the plan "
+        "leaves it: a component file Dagster's check refuses at "
+        f"{_relative(fixture, fixture.defs_yaml)}"
+    ), message
+
+
+@pytest.mark.parametrize("value", [True, None], ids=["true", "null"])
+def test_an_install_deps_of_true_or_null_is_loaded_with_no_dbt_deps(
+    built, tmp_path, value
+):
+    fixture = _copy(built("packaged"), tmp_path)
+    _install_deps(fixture, value)
+    defs = fixture.defs_yaml.read_text("utf-8")
+    planned = _plan(fixture, _model("stg_orders_extra", "select 1 as order_id\n"))
+    assert planned.orchestration["load"]["status"] == "loaded"
+    assert planned.orchestration["load"]["dbt_deps"] == "not_run"
+    assert fixture.defs_yaml.read_text("utf-8") == defs
+
+
 def test_the_same_project_with_no_package_installed_is_refused_naming_it(
     built, tmp_path
 ):
