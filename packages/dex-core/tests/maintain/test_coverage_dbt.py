@@ -16,6 +16,7 @@ import pytest
 
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.engine import DexEngine
+from exmergo_dex_core.transform.claims import claim_id
 
 pytest.importorskip("dbt.cli.main")
 pytest.importorskip("dbt.adapters.duckdb")
@@ -276,6 +277,38 @@ def test_the_engine_and_the_cli_return_the_same_payload(repo: Path, capsys):
         result = engine.coverage(["fct_orders", "raw.orders"])
     assert result.data() == {k: v for k, v in cli.items() if k != "notes"}
     assert cli["scope"] == {"selected": ["fct_orders", "raw.orders"]}
+
+
+def test_claim_matching_and_stale_claims_reach_engine_and_cli(repo: Path, capsys):
+    claim = claim_id("fct_orders", "grain", ["order_id"], {"check": "unique"})
+    path = repo / "analytics" / "models" / "marts" / "schema.yml"
+    text = path.read_text(encoding="utf-8")
+    text = text.replace(
+        "  - name: fct_orders\n    columns:",
+        "  - name: fct_orders\n    config:\n      meta:\n        dex:\n"
+        "          grain: [order_id]\n    columns:",
+    ).replace(
+        "      - name: order_id\n        data_tests:\n          - unique\n",
+        "      - name: order_id\n        data_tests:\n          - unique:\n"
+        "              config:\n                meta:\n                  dex:\n"
+        f"                    claim: '{claim}'\n",
+    )
+    path.write_text(text, encoding="utf-8")
+    cli = _run(repo, capsys)["data"]["declarations"]
+    grain = next(f for f in cli["facts"] if f["fact"] == "grain")
+    assert grain["matched_by"] == "claim"
+    assert cli["stale_claims"] == []
+    assert cli["summary"]["stale_claims"] == 0
+    with DexEngine.from_repo(str(repo)) as engine:
+        api = engine.coverage().data()["declarations"]
+    assert api == cli
+
+    path.write_text(
+        text.replace(f"claim: '{claim}'", "claim: 'stale'"), encoding="utf-8"
+    )
+    stale = _run(repo, capsys)["data"]["declarations"]
+    assert stale["summary"]["stale_claims"] == 1
+    assert stale["stale_claims"][0]["claim"] == "stale"
 
 
 def test_values_free_mode_runs_the_command(repo: Path, capsys):
