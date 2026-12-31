@@ -254,6 +254,8 @@ class DatabricksAdapter:
         # The startup floor is charged once per command, by whichever billed
         # statement runs first.
         self._startup_floor_pending: bool | None = None
+        # Wake charge the gate accepted, marked once the SQL session opens.
+        self._wake_due: float | None = None
         # What the wake charge was and when the first billed statement began,
         # and the statement seconds already booked: the gate's settlement tops
         # the ledger up to the floor (the Snowflake `_WarehouseUptime` model).
@@ -1015,7 +1017,7 @@ class DatabricksAdapter:
                 "DESCRIBE DETAIL; estimates for this table stay at the floor",
             )
             return
-        self._mark_wake(floor)
+        self._wake_due = floor
         try:
             rows, labels = self._run(f"DESCRIBE DETAIL {self._quote(identifier)}")
         except OverCeilingError:
@@ -1541,6 +1543,11 @@ class DatabricksAdapter:
         )
         if self._conn is None:
             self._conn = self._sql_connect()
+        if self._wake_due is not None:
+            # The session opened, so the warehouse was reached: the charged wake
+            # is real. A failed connection leaves it pending for the next try.
+            floor, self._wake_due = self._wake_due, None
+            self._mark_wake(floor)
         cursor = self._conn.cursor()
         if bounds:
             # An engine-built session statement, not agent SQL. STATEMENT_TIMEOUT
@@ -1562,12 +1569,13 @@ class DatabricksAdapter:
 
     def _charge_with_floor(self, estimate: float) -> None:
         """Charge the estimate plus the pending wake charge. The wake is marked
-        only once the gate accepted the charge: a refused statement leaves the
-        warehouse stopped and nothing to settle."""
+        only once the gate accepted the charge and the session opened: a refused
+        statement or a failed connection leaves the warehouse stopped and nothing
+        to settle."""
 
         floor = self._startup_floor()
         self.cost_gate.charge(estimate + floor)
-        self._mark_wake(floor)
+        self._wake_due = floor
 
     def _adopt_gate(self) -> None:
         """Install the wake settlement on the current cost gate. The engine

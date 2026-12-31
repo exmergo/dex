@@ -504,6 +504,26 @@ def test_ceiling_refusal_on_a_stopped_warehouse_settles_nothing(fake_databricks)
     assert not adapter.cost_gate.settlement_notes
 
 
+def test_failed_connection_settles_no_startup_floor(fake_databricks):
+    # The session never opened, so the warehouse was not reached: no wake to book.
+    entries: list[dict] = []
+    adapter = make_adapter(fake_databricks, record=entries.append)
+
+    def refuse():
+        raise RuntimeError("connector unavailable")
+
+    adapter._sql_connect = refuse
+    with pytest.raises(RuntimeError):
+        adapter.run_query(
+            "SELECT COUNT(*) AS n FROM `shop`.`core`.`customers`",
+            max_rows=10,
+            timeout_seconds=200,
+        )
+    adapter.cost_gate.settle()
+    assert sum(e["billed_seconds"] for e in entries) == 0
+    assert adapter._wake_started is None
+
+
 def test_each_new_cost_gate_receives_the_wake_settlement(fake_databricks):
     adapter = make_adapter(fake_databricks)
     adapter._wake_started = 1.0
