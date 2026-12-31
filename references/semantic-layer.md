@@ -306,7 +306,8 @@ metric. `documentation` counts, per kind, the `total` and how many have each fie
 ```
 
 A field the backend cannot supply is named in `unavailable` and never reported as
-missing. A dimension that several join paths reach counts once. A row that names no
+missing. So is a label the backend fills in where the project wrote none, as the
+dataset name in Ossie or the title Cube Cloud derives from a name. A dimension that several join paths reach counts once. A row that names no
 semantic model, such as `metric_time`, has no words of its own to write, so it is
 `not_counted`.
 

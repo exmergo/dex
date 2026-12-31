@@ -259,11 +259,12 @@ class SemanticCatalog:
         """This catalog narrowed to the elements missing a label or a description,
         with ``documentation`` counting both per kind (#542).
 
-        A field the backend declares it cannot supply is named under
-        ``unavailable`` rather than counted, because its absence says nothing about
-        the project. A dimension row that names no semantic model is ``not_counted``
-        for the same reason: ``metric_time``, which no project declares, and a path
-        more than one declaration answers, each of which has a row of its own.
+        A field the backend declares it cannot supply is named under ``unavailable``
+        rather than counted, because its absence says nothing about the project, and so
+        is a label the backend fills in itself. A dimension row that names no semantic
+        model is ``not_counted`` for the same reason: ``metric_time``, which no project
+        declares, and a path more than one declaration answers, each of which has a row
+        of its own.
 
         A declaration several paths reach is one element, listed by its shortest
         token, since writing its words once documents every path. A list column and
@@ -287,7 +288,9 @@ class SemanticCatalog:
                     counts["not_counted"] = skipped
                 chosen = {id(row) for row in declared.values()}
                 elements = [row for row in elements if id(row) in chosen]
-            gaps = self.unavailable.get(kind, ())
+            gaps = list(self.unavailable.get(kind, ()))
+            if kind in self.descriptor.filled_labels:
+                gaps.append("label")
             fields = [name for name in _DOCUMENTATION_FIELDS if name not in gaps]
             missing: set[int] = set()
             for name in fields:

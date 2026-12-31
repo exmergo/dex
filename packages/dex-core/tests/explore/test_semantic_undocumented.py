@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from exmergo_dex_core.cli import _build_parser
@@ -122,6 +124,22 @@ def test_a_field_the_backend_cannot_supply_is_never_missing(listed):
         "entities label, measures label, measures description" in note
         for note in payload["notes"]
     )
+
+
+def test_a_label_the_backend_fills_in_is_not_counted():
+    """Its presence says nothing about the project's own words."""
+
+    descriptor = replace(_Backend().descriptor, filled_labels=("metrics",))
+
+    found = SemanticCatalog(view=VIEW, descriptor=descriptor).undocumented()
+
+    assert found.documentation["metrics"] == {
+        "total": 2,
+        "description": 1,
+        "unavailable": ["label"],
+    }
+    assert found.documentation["dimensions"]["label"] == 1
+    assert "unavailable" not in found.to_data()
 
 
 def test_it_applies_within_the_other_scopes(listed):

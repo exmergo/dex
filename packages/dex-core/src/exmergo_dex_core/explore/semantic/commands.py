@@ -221,7 +221,8 @@ def semantic_list(
         )
         if gaps:
             notes.append(
-                "not checked, because this backend cannot supply them: "
+                "not checked, because this backend cannot supply them or fills them "
+                "in itself: "
                 f"{', '.join(gaps)}"
             )
         if skipped := catalog.documentation["dimensions"].get("not_counted"):
