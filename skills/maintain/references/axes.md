@@ -323,8 +323,8 @@ with the shape the snapshot pinned.
     stopped; `medium` means another type still arrives.
   - `payload_path_presence_fell`: some hold it, so it arrives less often.
   - `payload_path_added` (`low`): a field whose stop was accepted is back, with no
-    type the baseline did not hold there. Back with a new type, it is a
-    `payload_path_retyped` instead.
+    non-null type the baseline did not hold there, so also where it holds only `null`.
+    Back with a new non-null type, it is a `payload_path_retyped` instead.
 - The added rows are not judged on a sampled read (`scan.mode: sample`): never relay that
   as nothing having stopped. A whole `maintain snapshot` starts their count again, and a
   stop from before the first pin is reported as one since it, so do not date a stop by

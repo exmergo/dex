@@ -365,6 +365,40 @@ def test_an_accepted_stop_does_not_hide_the_stop_of_a_later_type():
     assert round(change.expected or 0) == 12
 
 
+@pytest.mark.parametrize("whole", [True, False])
+def test_the_rows_of_an_accepted_type_do_not_hide_the_next_stop(whole):
+    before, after = _typed(number=990, string=10), _typed(number=990, string=30)
+    change = _only(before, after)
+    assert (change.code, change.severity) == ("payload_path_retyped", "medium")
+    pinned = (
+        sd.repinned(before, after, append_only=True)
+        if whole
+        else sd.accept(before, after, ["$.a"], append_only=True)
+    )
+    entry = pinned.paths["$.a"]
+    assert (entry.rate, entry.stopped, entry.present) == (None, ["number"], 1020)
+    assert _changes(pinned, after, append_only=True) == {}
+
+    # 30 of 1020 rows would expect 3 strings: every row still arriving held one.
+    change = _only(pinned, _typed(number=990, string=30, null=100))
+    assert (change.code, change.severity) == ("payload_path_retyped", "high")
+    assert change.basis == "added_rows" and change.expected == 100
+    assert change.added is not None and change.added.stopped == {"string": 100}
+    few = _typed(number=990, string=30, null=9)
+    assert _changes(pinned, few, append_only=True) == {}
+
+
+def test_a_rare_type_still_arriving_is_not_expected_more_often():
+    before = _typed(number=980, boolean=10, string=10)
+    after = _typed(number=980, boolean=10, string=30)
+    assert _changes(before, after, append_only=True) == {"$.a": "retyped"}
+    pinned = sd.accept(before, after, ["$.a"], append_only=True)
+    # Boolean was 10 of 1020 rows. Forty more strings do not say it stopped.
+    assert _changes(
+        pinned, _typed(number=980, boolean=10, string=70), append_only=True
+    ) == {}
+
+
 def _elements(rows: int, **types: int):
     """``$.a`` is an array holding a value in every row, with the rows holding each
     type of element."""

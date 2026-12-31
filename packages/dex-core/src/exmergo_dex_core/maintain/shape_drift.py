@@ -498,11 +498,16 @@ def compare(
         # say which types the added ones hold.
         grew = sum(max(_gain(was, now, kind), 0) for kind in now.types)
         if 0 < held <= grew:
-            for kind in sorted(_kinds(was) - set(was.stopped)):
+            live = _kinds(was) - set(was.stopped)
+            for kind in sorted(live):
+                # One type still arriving is diluted by the rows of a stopped type.
+                # Several live types keep the whole-column share: the rows of a rare
+                # one are still in that count, and dropping the stopped rows would
+                # expect it far more often than it arrives.
                 share = (
-                    was.types[kind] / max(rows_before, 1)
-                    if was.rate is None
-                    else rate * _live_share(was, kind)
+                    rate * _live_share(was, kind)
+                    if was.rate is not None or (was.stopped and len(live) == 1)
+                    else was.types[kind] / max(rows_before, 1)
                 )
                 share = min(share, 1.0)
                 if (
