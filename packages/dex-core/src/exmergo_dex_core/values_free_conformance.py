@@ -480,6 +480,8 @@ _COVERAGE_RESOURCE = (
     "[].tests[].is_incremental",
     # The claim id a rendered test carries (#1498): a hash, never a value.
     "[].tests[].claim",
+    # The digest of the macros a generic test resolves to (#2145).
+    "[].tests[].macro_digest",
     "[].tests[].test_id",
     "[].downstream_tests",
     "[].downstream_tests.count",
@@ -1064,6 +1066,39 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
     | _under(
         "indeterminate", "[]", "[].node", "[].column", "[].reads", "[].reason_code"
     )
+    # What reads each path of a JSON column (#2128): names, paths and codes.
+    | frozenset({"elided_json_path_count"})
+    | _under(
+        "json_paths",
+        "",
+        ".node",
+        ".column",
+        ".completeness",
+        ".reason_codes",
+        ".reason_codes[]",
+        ".path_count",
+        ".paths",
+        ".paths[]",
+        ".paths[].path",
+        ".paths[].readers",
+        *(
+            f"{readers}[]{field}"
+            for readers in (".paths[].readers", ".whole_readers")
+            for field in ("", ".node", ".column", ".reads", ".presence_only")
+        ),
+        ".whole_readers",
+        ".passed_on",
+        ".passed_on[]",
+        ".passed_on[].node",
+        ".passed_on[].column",
+        ".indeterminate",
+        ".indeterminate[]",
+        ".indeterminate[].node",
+        ".indeterminate[].column",
+        ".indeterminate[].reads",
+        ".indeterminate[].reason_code",
+        ".indeterminate[].json_path",
+    )
     | _under("warning_codes", "[]", "[].code", "[].count", "[].leaves_out")
     | _under("schedule", ".read", ".reason_code")
     | _under(
@@ -1160,6 +1195,12 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].columns[]",
         "[].columns[].from",
         "[].columns[].to",
+        "[].columns[].json_path",
+        "[].columns[].json_origins",
+        "[].columns[].json_origins[]",
+        "[].columns[].json_origins[].node",
+        "[].columns[].json_origins[].column",
+        "[].columns[].json_origins[].json_path",
         "[].row_columns",
         "[].row_columns[]",
         "[].other_columns",
@@ -1324,6 +1365,28 @@ _SHAPE_DATA = tuple(
             f"types_{side}.{name}"
             for side in ("before", "after")
             for name in ("object", "array", "string", "number", "boolean", "null")
+        ),
+        "readers",
+        *(
+            f"readers.{name}"
+            for name in (
+                "status",
+                "complete",
+                "reason_codes",
+                "reason_codes[]",
+                "count",
+                "model_count",
+                "items",
+                "items[]",
+                *(
+                    f"items[].{part}"
+                    for part in ("model", "column", "path", "reads", "presence_only")
+                ),
+                "passed_on",
+                "passed_on[]",
+                "passed_on[].model",
+                "passed_on[].column",
+            )
         ),
     )
 )
@@ -2084,6 +2147,77 @@ class ValuesFreeContract:
         assert inputs["metric.shop.paid"][0]["node"] == "semantic_model.shop.orders"
         assert inputs["metric.shop.paid_share"][0]["role"] == "numerator"
         assert inputs["metric.shop.paid_delta"][0]["node"] == "metric.shop.paid"
+
+    def test_the_paths_read_of_a_json_column_carry_no_value(self) -> None:
+        """``explore lineage --json-paths`` and the paths on an edge (#2128): keys that
+        are field names, and never a literal compared with, a default, or a map's key
+        that is a value itself."""
+
+        pytest.importorskip("sqlglot")
+        from .explore.lineage import compose
+
+        name = SENTINELS[0]
+        email = f"{name}@example.com"
+
+        def model(uid: str, sql: str, parent: str) -> dict[str, Any]:
+            return {
+                "resource_type": "model",
+                "name": uid.rsplit(".", 1)[-1],
+                "unique_id": uid,
+                "relation_name": f"db.dev.{uid.rsplit('.', 1)[-1]}",
+                "compiled_code": sql,
+                "columns": {},
+                "depends_on": {"nodes": [parent]},
+            }
+
+        source, stg, fct = "source.shop.raw.log", "model.shop.stg", "model.shop.fct"
+        nodes = {
+            stg: model(
+                stg,
+                "select payload->'customer' as customer, "  # noqa: S608
+                f"coalesce(payload->>'city', '{name}') as city, "
+                f"payload->'by_email'->'{email}'->>'plan' as plan, "
+                f"payload->('{name}' || id) as x from db.raw.log "
+                f"where payload->>'owner' = '{name}'",
+                source,
+            ),
+            fct: model(fct, "select customer->>'id' as id from db.dev.stg", stg),
+        }
+        manifest = {
+            "metadata": {"project_name": "shop", "adapter_type": "duckdb"},
+            "nodes": nodes,
+            "sources": {
+                source: {
+                    "resource_type": "source",
+                    "source_name": "raw",
+                    "name": "log",
+                    "unique_id": source,
+                    "relation_name": "db.raw.log",
+                    "columns": {},
+                }
+            },
+            "parent_map": {
+                uid: node["depends_on"]["nodes"] for uid, node in nodes.items()
+            },
+        }
+        result = compose(
+            manifest,
+            column="raw.log.payload",
+            json_paths=True,
+            full=True,
+            result_mode=ResultMode.VALUES_FREE,
+        )
+        envelope = to_envelope(result)
+        self.assert_no_sentinel(envelope.model_dump(mode="json"))
+        assert _unknown_paths("lineage", envelope.data) == []
+        assert [p["path"] for p in envelope.data["json_paths"]["paths"]] == [
+            "$.by_email.*.plan",
+            "$.city",
+            "$.customer",
+            "$.customer.id",
+            "$.owner",
+        ]
+        assert envelope.data["json_paths"]["reason_codes"] == ["json_path_not_literal"]
 
     def test_diagnose_codes_names_codes_and_never_a_value(
         self, warehouse: Path, tmp_path: Path

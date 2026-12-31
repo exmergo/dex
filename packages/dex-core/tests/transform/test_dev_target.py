@@ -1779,3 +1779,25 @@ def test_trino_drift_folds_case_and_reads_the_catalog_as_database(
     config.trino.dev_catalog = "other"
     with pytest.raises(dev_target.DevTargetError, match=r"trino\.dev_catalog"):
         dev_target.check(dbt_project_dir, "dev", config, tmp_path)
+
+
+def test_a_configured_duckdb_path_resolves_against_the_config_root(
+    dbt_project_dir: Path, tmp_path: Path
+):
+    """#2143: with a supplied configuration's root pinned, the drift check
+    resolves `duckdb.path` where the engine opens it, not in the checkout."""
+    from exmergo_dex_core.config import DuckDBTarget
+
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "shop.duckdb").write_text("", encoding="utf-8")
+    (dbt_project_dir / "profiles.yml").write_text(
+        "dex_test:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
+        f"      path: {(base / 'shop.duckdb').as_posix()}\n",
+        encoding="utf-8",
+    )
+    config = DexConfig(connector="duckdb", duckdb=DuckDBTarget(path="shop.duckdb"))
+    head = tmp_path / "head"
+    dev_target.check(dbt_project_dir, "dev", config, head, config_root=base)
+    with pytest.raises(dev_target.DevTargetError, match=r"duckdb\.path: shop\.duckdb"):
+        dev_target.check(dbt_project_dir, "dev", config, head)

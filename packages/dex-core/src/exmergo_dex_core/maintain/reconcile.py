@@ -54,6 +54,7 @@ from .covered import (
 )
 from .declare import Covered, DeclarationEdits, Declined, Placed
 from .drift import DriftFinding
+from .shape_readers import advice as shape_advice
 from .snapshot import Snapshot
 
 if TYPE_CHECKING:
@@ -587,18 +588,22 @@ def _advisory(
         ),
         **dict.fromkeys(
             ("payload_path_dropped", "payload_path_retyped"),
-            "find the models that read this path and decide what they return now: a "
-            "column cast from it is NULL or fails. Then plan the change with "
-            "`transform plan`, and accept the path with `maintain snapshot --finding "
-            f"{finding.finding_id}`",
+            (
+                shape_advice(finding)
+                or "find the models that read this path and decide what they return "
+                "now: a column cast from it is NULL or fails"
+            )
+            + ". Plan any change with `transform plan`, and accept the path with "
+            f"`maintain snapshot --finding {finding.finding_id}`",
         ),
         "payload_path_added": (
-            "check whether a model already reads this path, add a column for it with "
-            "`transform plan` if it is wanted, and accept it with `maintain snapshot "
-            f"--finding {finding.finding_id}`"
+            (shape_advice(finding) or "check whether a model reads this path")
+            + "; add a column for it with `transform plan` if it is wanted, and accept "
+            f"it with `maintain snapshot --finding {finding.finding_id}`"
         ),
         "payload_path_presence_fell": (
-            "check whether the source changed when it sends this field; if the new "
+            (f"{said}. " if (said := shape_advice(finding)) else "")
+            + "check whether the source changed when it sends this field; if the new "
             "share is expected, accept it with `maintain snapshot --finding "
             f"{finding.finding_id}`"
         ),

@@ -200,6 +200,292 @@ class TestYaml:
         assert "- name: order_id" not in removed
         assert "name: stg_customers" in removed
 
+    def test_nested_semantic_exprs_are_read_under_their_model(self):
+        """The latest spec's metrics and derived semantics (#2101).
+
+        A bare ``expr`` is the column it names. A computed one and a simple
+        metric with no ``expr`` are recorded under their own forms, so a rename
+        can refuse them by line. A derived metric's ``expr`` names metrics, so
+        it is not read as a column at all.
+        """
+
+        content = (
+            "version: 2\n"
+            "models:\n"
+            "  - name: orders\n"
+            "    columns:\n      - name: amount\n"
+            "    derived_semantics:\n"
+            "      dimensions:\n"
+            "        - name: band\n          type: categorical\n"
+            "          expr: amount * 2\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+            "      - name: quantity\n        type: simple\n        agg: sum\n"
+            "      - name: doubled\n        type: derived\n"
+            "        expr: revenue * 2\n        input_metrics: [revenue]\n"
+        )
+
+        nested = [
+            (name.name, name.form, name.owner, content[name.span[0] : name.span[1]])
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_expr")
+        ]
+
+        assert nested == [
+            ("amount * 2", "semantic_expr_computed", "orders", "amount * 2"),
+            ("amount", "semantic_expr", "orders", "amount"),
+            ("quantity", "semantic_expr_implicit", "orders", "quantity"),
+        ]
+
+    def test_a_column_entity_or_dimension_is_read_with_its_column(self):
+        """A member with no ``name:`` of its own takes the column's (#2101).
+
+        Its occurrence carries the splice that states that name explicitly, so
+        a rename keeps the member's name. An explicit ``expr`` is read beside
+        it, bare or computed.
+        """
+
+        content = (
+            "version: 2\n"
+            "models:\n"
+            "  - name: orders\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    columns:\n"
+            "      - name: order_id\n        entity: primary\n"
+            "      - name: ordered_at\n        dimension: {type: time}\n"
+            "      - name: amount\n"
+            "        dimension: {type: categorical, expr: amount * 2}\n"
+            "      - name: customer_id\n"
+            "        entity: {type: foreign, name: customer, expr: customer_id}\n"
+            "      - name: shipped_at\n"
+            "        dimension: {name: ~, type: time}\n"
+        )
+
+        semantic = [
+            (name.name, name.form, name.owner, name.keep)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_expr")
+        ]
+
+        assert [(name, form, owner) for name, form, owner, _keep in semantic] == [
+            ("order_id", "semantic_expr", "orders"),
+            ("ordered_at", "semantic_expr", "orders"),
+            ("amount", "semantic_expr", "orders"),
+            ("amount * 2", "semantic_expr_computed", "orders"),
+            ("customer_id", "semantic_expr", "orders"),
+            ("shipped_at", "semantic_expr", "orders"),
+        ]
+        keeps = [keep for _name, _form, _owner, keep in semantic if keep]
+        assert [keep[2] for keep in keeps] == [
+            "{type: primary, name: order_id}",
+            "name: ordered_at, ",
+            "name: amount, ",
+            "shipped_at",
+        ]
+
+    def test_a_versioned_models_nested_expr_applies_to_its_versions(self):
+        content = (
+            "version: 2\n"
+            "models:\n"
+            "  - name: orders\n"
+            "    latest_version: 2\n"
+            "    versions:\n      - v: 1\n      - v: 2\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+        )
+
+        expr = next(n for n in yaml_names(content) if n.form == "semantic_expr")
+
+        assert expr.owner == "orders"
+        assert expr.versions == ["orders.v1", "orders.v2"]
+
+    def test_a_null_column_member_is_refused_not_given_a_type(self):
+        for value in ("", " ~", " null"):
+            content = (
+                "version: 2\nmodels:\n  - name: orders\n"
+                "    columns:\n      - name: ordered_at\n"
+                f"        dimension:{value}\n"
+            )
+
+            member = next(
+                n for n in yaml_names(content) if n.form.startswith("semantic_")
+            )
+
+            assert member.form == "semantic_member_shared"
+            assert member.keep is None
+
+    def test_a_versioned_columns_shared_member_is_refused(self):
+        """The alias sits under a version's own ``columns:``, where the
+        shared-node set must still reach the walk."""
+        content = (
+            "version: 2\nmodels:\n  - name: orders\n"
+            "    columns:\n      - name: ordered_at\n"
+            "        dimension: &dim\n          type: time\n"
+            "    versions:\n      - v: 2\n        columns:\n"
+            "          - name: ordered_at\n            dimension: *dim\n"
+        )
+
+        members = [n for n in yaml_names(content) if n.form.startswith("semantic_")]
+
+        assert [n.form for n in members] == [
+            "semantic_member_shared",
+            "semantic_member_shared",
+        ]
+        assert members[1].version == "orders.v2"
+        assert members[1].keep is None
+
+    def test_a_shared_nested_expr_is_refused_not_rewritten(self):
+        """An anchored ``expr`` aliased into another model is written once
+        and read in both places, so neither occurrence is rewritable on
+        its own: editing the anchor would rename the other model's
+        metric too."""
+
+        content = (
+            "version: 2\nmodels:\n"
+            "  - name: orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: &column |-\n          amount\n"
+            "    derived_semantics:\n"
+            "      dimensions:\n"
+            "        - name: band\n          type: categorical\n"
+            "          expr: &band amount\n"
+            "  - name: customers\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: spend\n        type: simple\n        agg: sum\n"
+            "        expr: *column\n"
+            "    derived_semantics:\n"
+            "      dimensions:\n"
+            "        - name: band\n          type: categorical\n"
+            "          expr: *band\n"
+        )
+
+        exprs = [
+            (name.name, name.form, name.owner)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert exprs == [
+            ("amount", "semantic_member_shared", "orders"),
+            ("amount", "semantic_member_shared", "orders"),
+            ("amount", "semantic_member_shared", "customers"),
+            ("amount", "semantic_member_shared", "customers"),
+        ]
+
+    def test_a_null_nested_expr_reads_the_column_its_name_spells(self):
+        """``expr:``, ``expr: ~`` and ``expr: null`` state no expression, so
+        a simple metric reads the column its name spells, as it does with
+        no ``expr`` at all. Classifying the token instead would rewrite an
+        unrelated ``expr: null`` when a column named ``null`` is renamed.
+        """
+        for value in ("", " ~", " null"):
+            content = (
+                "version: 2\nmodels:\n  - name: orders\n"
+                "    columns:\n      - name: amount\n"
+                "    metrics:\n      - name: amount\n        type: simple\n"
+                f"        agg: sum\n        expr:{value}\n"
+            )
+
+            exprs = [
+                (name.name, name.form, name.owner)
+                for name in yaml_names(content)
+                if name.form.startswith("semantic_")
+            ]
+
+            assert exprs == [("amount", "semantic_expr_implicit", "orders")]
+
+        content = (
+            "version: 2\nmodels:\n  - name: orders\n"
+            "    columns:\n      - name: 'null'\n"
+            "    metrics:\n      - name: revenue\n        type: simple\n"
+            "        agg: sum\n        expr: null\n"
+        )
+
+        exprs = [
+            (name.name, name.form)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert exprs == [("revenue", "semantic_expr_implicit")]
+
+    def test_a_merged_nested_expr_is_refused_not_rewritten(self):
+        """An ``expr`` merged in from anchored defaults is written once, in
+        the defaults, and read by every metric that merges them, so neither
+        occurrence is rewritable on its own."""
+        content = (
+            "version: 2\nmodels:\n"
+            "  - name: orders\n"
+            "    columns:\n      - name: amount\n"
+            "    meta:\n      defaults: &d {expr: amount}\n"
+            "    metrics:\n      - name: revenue\n        type: simple\n"
+            "        agg: sum\n        <<: *d\n"
+            "  - name: customers\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n      - name: spend\n        type: simple\n"
+            "        agg: sum\n        <<: *d\n"
+        )
+
+        exprs = [
+            (name.name, name.form, name.owner)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert exprs == [
+            ("amount", "semantic_member_shared", "orders"),
+            ("amount", "semantic_member_shared", "customers"),
+        ]
+
+    def test_a_merged_dimension_defaults_keep_is_refused(self):
+        """A dimension whose mapping is merged in from anchored defaults has
+        no locally written first key, so stating its inherited name above
+        that key would state it in the defaults, for every reader."""
+        content = (
+            "version: 2\nmodels:\n"
+            "  - name: orders\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    meta:\n      defaults: &d\n        type: time\n"
+            "    columns:\n      - name: ordered_at\n"
+            "        dimension:\n          <<: *d\n"
+            "  - name: customers\n"
+            "    agg_time_dimension: signed_up_at\n"
+            "    columns:\n      - name: signed_up_at\n"
+            "        dimension:\n          <<: *d\n"
+        )
+
+        members = [
+            (name.name, name.form, name.owner, name.keep)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert members == [
+            ("ordered_at", "semantic_member_shared", "orders", None),
+            ("signed_up_at", "semantic_member_shared", "customers", None),
+        ]
+
+    def test_a_block_scalar_nested_expr_spans_only_the_column(self):
+        content = (
+            "version: 2\n"
+            "models:\n"
+            "  - name: orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n"
+            "        expr: |\n          amount\n        agg: sum\n"
+        )
+
+        expr = next(n for n in yaml_names(content) if n.form == "semantic_expr")
+
+        assert content[expr.span[0] : expr.span[1]] == "amount"
+
     def test_a_model_entry_ends_before_the_next_model(self):
         block = next(
             b

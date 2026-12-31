@@ -259,7 +259,7 @@
       ]
     },
     "indeterminate": {
-      "description": "With --columns or --column: each column, or model, Dex could not trace. Nothing of what such a column reads is drawn.",
+      "description": "With --columns or --column: each column, or model, Dex could not trace, and each JSON path it could not tell. Nothing of what an untraced column reads is drawn; where only the path is unknown (json_path_* and json_* codes) the pair of columns is.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/untraced"
@@ -270,6 +270,166 @@
       "minimum": 0
     },
     "elided_indeterminate_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "json_paths": {
+      "description": "With --json-paths: what reads each path of the column followed.",
+      "type": "object",
+      "required": [
+        "node",
+        "column",
+        "completeness",
+        "reason_codes",
+        "path_count",
+        "paths",
+        "whole_readers",
+        "passed_on",
+        "indeterminate"
+      ],
+      "properties": {
+        "node": {
+          "type": "string",
+          "minLength": 1
+        },
+        "column": {
+          "type": "string",
+          "minLength": 1
+        },
+        "completeness": {
+          "description": "complete only where nothing below the column was left untraced and the manifest is not older than the project's files.",
+          "anyOf": [
+            {
+              "enum": [
+                "complete",
+                "incomplete"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "reason_codes": {
+          "description": "Why the answer is incomplete, each code once.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "path_count": {
+          "description": "The paths read, those past the cap included.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "readers"
+            ],
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1
+              },
+              "readers": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/json_reader"
+                }
+              }
+            }
+          }
+        },
+        "whole_readers": {
+          "description": "What uses the document as a whole, such as a hash or DISTINCT, and so depends on every path.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/json_reader"
+          }
+        },
+        "passed_on": {
+          "description": "The outputs that hold the whole document. Handing it on is no read.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "node",
+              "column"
+            ],
+            "properties": {
+              "node": {
+                "type": "string",
+                "minLength": 1
+              },
+              "column": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "indeterminate": {
+          "description": "What may read the column and could not be followed. json_path is the part of the path that is known.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "node",
+              "column",
+              "reads",
+              "reason_code",
+              "json_path"
+            ],
+            "properties": {
+              "node": {
+                "type": "string",
+                "minLength": 1
+              },
+              "column": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "minLength": 1
+              },
+              "reads": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "value",
+                      "rows",
+                      "other"
+                    ]
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "reason_code": {
+                "type": "string",
+                "minLength": 1
+              },
+              "json_path": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "elided_json_path_count": {
+      "description": "With --json-paths: entries left out of json_paths by the caps.",
       "type": "integer",
       "minimum": 0
     }
@@ -1126,6 +1286,37 @@
               "to": {
                 "type": "string",
                 "minLength": 1
+              },
+              "json_path": {
+                "description": "Where the parent's column holds JSON and the child reads a path of it: the path, as explore shape writes it. A pair of columns has one entry per path. Absent where no path is read or it could not be told.",
+                "type": "string",
+                "minLength": 1
+              },
+              "json_origins": {
+                "description": "With json_path, where the parent's column was itself read from a JSON column further up: each such column, with the whole path in it.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "node",
+                    "column",
+                    "json_path"
+                  ],
+                  "properties": {
+                    "node": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "column": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "json_path": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
               }
             }
           }
@@ -1527,13 +1718,58 @@
                 "unnamed_output",
                 "unresolved_column",
                 "unsupported_sql",
-                "whole_row"
+                "whole_row",
+                "json_function_unsupported",
+                "json_path_not_literal",
+                "json_path_unsupported",
+                "json_text_rewritten"
               ]
             },
             {
               "type": "string"
             }
           ]
+        }
+      }
+    },
+    "json_reader": {
+      "description": "One output of a model that reads the path, or with a null column the model's rows (a filter, a join) or an expression with no use found.",
+      "type": "object",
+      "required": [
+        "node",
+        "column",
+        "reads",
+        "presence_only"
+      ],
+      "properties": {
+        "node": {
+          "type": "string",
+          "minLength": 1
+        },
+        "column": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "reads": {
+          "anyOf": [
+            {
+              "enum": [
+                "value",
+                "rows",
+                "other"
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "presence_only": {
+          "description": "Only whether something is there is read: a null test, a length, a type.",
+          "type": "boolean"
         }
       }
     }

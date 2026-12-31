@@ -483,7 +483,8 @@ fetches the engine's dependencies from PyPI or your configured index.
    declared a payload), or `maintain semantic` (definitions, dangling
    references, and changed model declarations). Each takes optional `<objects>`.
    Relay each `data.shape_coverage` entry that is not `compared`: `not_pinned` and
-   `unchecked` are never "unchanged".
+   `unchecked` are never "unchanged". A shape finding's `data.readers` names the models
+   that read the path: relay it, and never `not_determined` as unread.
 4. **Reconcile.** `maintain reconcile [<class>]` stores the proposed edits as a
    plan and prints a `plan_id`. Read each proposal's `kind` (rules below), then
    apply with `transform apply <plan-id>`. A human edit made since detection
