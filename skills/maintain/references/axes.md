@@ -692,7 +692,9 @@ Needs no baseline. The classes of finding:
     warehouse rules it out for free, else `counted`.
   - `load_freshness`, where it declares `freshness.max_lag`: `raw_log_load_stale` when
     the latest complete load started longer ago, by the warehouse's clock
-    (`data.reason: older_than_limit`), or there is none (`no_complete_load`). A recent
+    (`data.reason: older_than_limit`), or there is none (`no_complete_load`). The finding
+    and the freshness record carry `max_lag_seconds` and, where a complete load exists,
+    `lag_seconds`, the age of the latest one, which the sentence says too. A recent
     load that failed or was incomplete does not count. A quiet log with a recent load is
     fresh, however old its newest row is.
 

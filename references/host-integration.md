@@ -888,7 +888,9 @@ billed = engine.settled_spend()
 ```
 
 `entry.model` is the log as `source.table`. A stale one is `failed` with
-`raw_log_load_stale` and a `reason` of `older_than_limit` or `no_complete_load`. An
+`raw_log_load_stale` and a `reason` of `older_than_limit` or `no_complete_load`. Its
+`counts` carry `max_lag_seconds`, the declared limit, and, where a complete load exists,
+`lag_seconds`, the age of the latest one. An
 `unchecked` one was not measured and is not fresh. `settled_spend()` is what the last
 `verify_codes` call billed, or `None` where it billed nothing. The other kind, `raw_log`,
 holds the declaration to its columns and its key, and can scan the log.
