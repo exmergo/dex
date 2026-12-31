@@ -2194,6 +2194,36 @@ def test_dagster_alone_runs_beside_a_linked_config(tmp_path, capsys):
     assert rc == 0, envelope
     assert config.is_symlink()
     assert (tmp_path / "orchestration/pyproject.toml").is_file()
+    # `dex config set` refuses this config, so it is not the command proposed.
+    proposal = envelope["data"]["orchestration"]["config"]
+    assert proposal["proposed"]
+    assert (proposal["by_hand"], proposal["command"]) == (True, None)
+    assert any("by hand to the file it points to" in w for w in envelope["warnings"])
+
+
+def test_the_orchestration_rollback_leaves_a_link_it_finds(
+    tmp_path, capsys, no_warehouse, monkeypatch
+):
+    """A link that took the place of an orchestration file before the dbt
+    project's write failed is another's; the files init made are taken back."""
+
+    from exmergo_dex_core.transform import init as init_mod
+
+    theirs = tmp_path / "theirs.toml"
+    theirs.write_text("theirs\n", encoding="utf-8")
+    link = tmp_path / "orchestration/pyproject.toml"
+
+    def write_scaffold(*args, **kwargs):
+        link.unlink()
+        _file_symlink(link, theirs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(init_mod, "write_scaffold", write_scaffold)
+    with pytest.raises(KeyboardInterrupt):
+        _init(tmp_path, capsys, *_COMBINED)
+    assert link.is_symlink()
+    assert theirs.read_text(encoding="utf-8") == "theirs\n"
+    assert [p.name for p in link.parent.iterdir()] == ["pyproject.toml"]
 
 
 @pytest.mark.parametrize("found", ["nothing", "a_config"])

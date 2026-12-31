@@ -915,7 +915,8 @@ def refuse_linked_edit(root: Path, edit: Edit) -> None:
 
     Written through, the file that changes is another one than the edit, its
     diff and its result name. A delete is admitted: it removes the link and
-    leaves the file it points to. A folder on the way that is a link is
+    leaves the file it points to, and one that points at nothing reads as
+    deleted already. A folder on the way that is a link is
     :func:`contained_path`'s to judge.
     """
 

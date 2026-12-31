@@ -53,6 +53,7 @@ from typing import Any
 
 import yaml
 
+from ..config_document import CONFIG_RELPATH
 from ..diffs import file_diff
 from ..errors import RequestError
 from ..orchestration_schedule import SCHEDULE_FILE
@@ -207,7 +208,7 @@ class OrchestrationScaffold:
     written: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     #: The proposed keys are for a person to add: ``dex config set`` refuses
-    #: to edit this config (it holds an anchor or alias).
+    #: to edit this config (it holds an anchor or alias, or is a link).
     by_hand: bool = False
     #: The component's ``defs.yaml``, repository-relative.
     component_file: str = ""
@@ -665,6 +666,15 @@ def prepare(
             + " and ".join(f"{k}: {v}" for k, v in scaffold.proposals.items())
             + " to it by hand"
         )
+    elif scaffold.proposals and (root / CONFIG_RELPATH).is_symlink():
+        # Refused there too, for the same reason not proposed.
+        scaffold.by_hand = True
+        scaffold.warnings.append(
+            ".dex/config.yml is a symbolic link, which dex config set does not "
+            "write through or replace; add "
+            + " and ".join(f"{k}: {v}" for k, v in scaffold.proposals.items())
+            + " by hand to the file it points to"
+        )
     return scaffold
 
 
@@ -755,6 +765,9 @@ def rollback(files: list[Path], directories: list[Path]) -> bool:
 
 
 def _remove_made_file(path: Path) -> None:
+    # This write makes no link, so one at the path is another's.
+    if path.is_symlink():
+        return
     with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
 

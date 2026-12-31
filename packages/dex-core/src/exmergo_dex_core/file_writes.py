@@ -1,7 +1,7 @@
 """How dex replaces a file in the repository without following a link.
 
-``ConfigDocument.write`` and the dbt project's writer both put new text beside a
-file and move it into place. The file they put it in is theirs alone: named
+``ConfigDocument.write`` and the dbt project's case-only rename put new text beside
+a file and move it into place. The file they put it in is theirs alone: named
 unpredictably, created exclusively, and removed only by the call that made it, so
 nothing already in the folder is written through, overwritten or taken away.
 """

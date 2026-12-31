@@ -34,7 +34,8 @@ file written against an older version never reverts a later change. Any other
 kind refuses the key.
 
 An edit whose own path is a symbolic link is refused: name the file it points to.
-A delete of one is admitted, and removes the link alone.
+A delete of a link to another file in the project is admitted (except an
+`orchestration_yml` one), and removes the link alone.
 
 ## Kinds and what each must be
 
