@@ -272,3 +272,228 @@ def test_fires_answers_as_runs_per_day(cron, tz, now, fires):
 
     assert cc.fires(cron, tz, now) is fires
     assert (cc.runs_per_day(cron, tz, now) > 0) is fires
+
+
+# --- across local midnight: a fold or a whole skipped day (#1935) -------------------
+
+#: St. John's fell back one hour at 00:01 local on 2009-11-01, back into
+#: 2009-10-31 23:01, so the repeated hour crosses local midnight:
+#: 23:30 on 2009-10-31 happens at 02:00Z and 03:00Z, and 00:00 on 2009-11-01
+#: happens at 02:30Z and 03:30Z.
+ST_JOHNS = "America/St_Johns"
+ST_JOHNS_START = _z("2009-11-01T01:45:00Z")
+ST_JOHNS_END = _z("2009-11-01T04:00:00Z")
+
+#: Apia crossed the International Date Line at the end of 2011-12-29: clocks
+#: jumped from 2011-12-29 23:59:59-10:00 straight to 2011-12-31 00:00:00+14:00
+#: at 2011-12-30T10:00:00Z, skipping the local date 2011-12-30 whole.
+APIA = "Pacific/Apia"
+APIA_START = _z("2011-12-28T00:00:00Z")
+APIA_END = _z("2012-01-02T00:00:00Z")
+
+
+def test_a_fold_crossing_midnight_keeps_every_distinct_tick():
+    """A break: a per-day walk yields 2009-10-31's second pass of 23:30
+    (03:00Z) before reading 2009-11-01, then drops 2009-11-01's first pass of
+    00:00 (02:30Z) as at or before the last instant yielded."""
+
+    expected = [
+        _z("2009-11-01T02:00:00Z"),
+        _z("2009-11-01T02:30:00Z"),
+        _z("2009-11-01T03:00:00Z"),
+        _z("2009-11-01T03:30:00Z"),
+        _z("2009-11-01T04:00:00Z"),
+    ]
+    mine = list(view.ticks("0,30 * * * *", ST_JOHNS, ST_JOHNS_START, ST_JOHNS_END))
+    assert mine == expected
+    assert (
+        _utc(cc.next_ticks("0,30 * * * *", ST_JOHNS, ST_JOHNS_START, count=4))
+        == expected[:4]
+    )
+
+
+@pytest.mark.parametrize(
+    ("cron", "tz", "start", "end"),
+    [
+        pytest.param(
+            "0,30 * * * *",
+            ST_JOHNS,
+            ST_JOHNS_START,
+            ST_JOHNS_END,
+            id="st-johns-midnight-fold",
+        ),
+        pytest.param(
+            "0,30 * * * *",
+            "UTC",
+            ST_JOHNS_START,
+            ST_JOHNS_END,
+            id="utc-pair",
+        ),
+    ],
+)
+def test_a_fold_crossing_midnight_matches_dagster(cron, tz, start, end):
+    """The contract: every tick across the midnight-crossing fold matches
+    Dagster's iterator, in its order."""
+
+    mine = list(view.ticks(cron, tz, start, end))
+    assert mine == sorted(mine)
+    assert len(mine) == len(set(mine))
+    assert mine == _dagster(cron, tz, start, end)
+
+
+@pytest.mark.parametrize(
+    ("cron", "expected"),
+    [
+        # Both fixed-hour crons land in St. John's midnight-crossing fold (hours
+        # 0 and 23). Dex places every fixed-hour repeated time on the second pass
+        # (fold=1), matching Dagster's documented rule and its general croniter
+        # path rather than its DAILY fast path, which only applies fold=1 inside
+        # DAYLIGHT_SAVINGS_HOURS = {1, 2, 3}.
+        pytest.param(
+            "0 0 * * *",
+            [
+                _z("2009-10-31T02:30:00Z"),
+                _z("2009-11-01T03:30:00Z"),
+                _z("2009-11-02T03:30:00Z"),
+            ],
+            id="st-johns-midnight-daily",
+        ),
+        pytest.param(
+            "30 23 * * *",
+            [
+                _z("2009-10-31T02:00:00Z"),
+                _z("2009-11-01T03:00:00Z"),
+                _z("2009-11-02T03:00:00Z"),
+            ],
+            id="st-johns-2330-daily",
+        ),
+    ],
+)
+def test_a_fixed_hour_cron_in_a_midnight_fold_takes_the_second_pass(cron, expected):
+    """Fixed-hour crons in a fold crossing midnight take the second pass
+    (fold=1) uniformly, regardless of whether the hour is in {1, 2, 3}."""
+
+    start, end = _z("2009-10-31T00:00:00Z"), _z("2009-11-03T00:00:00Z")
+    assert list(view.ticks(cron, ST_JOHNS, start, end)) == expected
+
+
+@pytest.mark.parametrize(
+    ("cron", "tz", "start", "end"),
+    [
+        # In the same St. John's fold, Dagster's general croniter path (non-DAILY
+        # crons) places the repeated local time on the second pass (fold=1),
+        # agreeing with view.ticks.
+        pytest.param(
+            "0 0 1 11 *",
+            ST_JOHNS,
+            _z("2009-10-31T00:00:00Z"),
+            _z("2009-11-03T00:00:00Z"),
+            id="st-johns-midnight-date",
+        ),
+        pytest.param(
+            "30 23 31 10 *",
+            ST_JOHNS,
+            _z("2009-10-31T00:00:00Z"),
+            _z("2009-11-03T00:00:00Z"),
+            id="st-johns-2330-date",
+        ),
+        pytest.param(
+            "0,30 0 * * *",
+            ST_JOHNS,
+            _z("2009-10-31T00:00:00Z"),
+            _z("2009-11-03T00:00:00Z"),
+            id="st-johns-midnight-two-minutes",
+        ),
+        pytest.param(
+            "0,30 23 * * *",
+            ST_JOHNS,
+            _z("2009-10-31T00:00:00Z"),
+            _z("2009-11-03T00:00:00Z"),
+            id="st-johns-2330-two-minutes",
+        ),
+        # The pair: within-day folds in hours {1, 2, 3}, where Dagster's fast
+        # path and croniter path both place the tick on the second pass.
+        pytest.param(
+            "30 2 * * *",
+            ROME,
+            _z("2027-10-30T00:00:00Z"),
+            _z("2027-11-02T00:00:00Z"),
+            id="rome-within-day-fold",
+        ),
+        pytest.param(
+            "30 1 * * *",
+            "America/New_York",
+            _z("2027-11-06T00:00:00Z"),
+            _z("2027-11-09T00:00:00Z"),
+            id="new-york-within-day-fold",
+        ),
+    ],
+)
+def test_fixed_hour_second_pass_agrees_with_dagster_croniter_and_within_day_folds(
+    cron, tz, start, end
+):
+    """The contract pair: Dagster's general croniter path in the St. John's
+    fold and its fast path in within-day folds both agree with the second pass."""
+
+    assert list(view.ticks(cron, tz, start, end)) == _dagster(cron, tz, start, end)
+
+
+def test_a_whole_skipped_day_places_skipped_times_at_gap_end_once():
+    """Apia skipped 2011-12-30 whole at 2011-12-30T10:00:00Z.
+
+    Dagster's iterator disagrees with itself across crons on that day because
+    its fast path only checks ``DAYLIGHT_SAVINGS_HOURS = {1, 2, 3}``: it yields
+    ``10:00Z`` twice for ``0 0 * * *`` and ``22:30Z`` twice for ``30 12 * * *``.
+    ``ticks`` holds to its uniform rule instead: every skipped local time lands
+    at the first instant after the gap (``10:00Z``), and equal instants across
+    the skipped day and the day after are yielded once.
+    """
+
+    midnight = list(view.ticks("0 0 * * *", APIA, APIA_START, APIA_END))
+    assert midnight == [
+        _z("2011-12-28T10:00:00Z"),
+        _z("2011-12-29T10:00:00Z"),
+        _z("2011-12-30T10:00:00Z"),
+        _z("2011-12-31T10:00:00Z"),
+        _z("2012-01-01T10:00:00Z"),
+    ]
+    assert midnight == sorted(set(_dagster("0 0 * * *", APIA, APIA_START, APIA_END)))
+
+    noon_half = list(view.ticks("30 12 * * *", APIA, APIA_START, APIA_END))
+    assert noon_half == [
+        _z("2011-12-28T22:30:00Z"),
+        _z("2011-12-29T22:30:00Z"),
+        _z("2011-12-30T10:00:00Z"),
+        _z("2011-12-30T22:30:00Z"),
+        _z("2011-12-31T22:30:00Z"),
+        _z("2012-01-01T22:30:00Z"),
+    ]
+    assert noon_half == sorted(noon_half)
+    assert len(noon_half) == len(set(noon_half))
+
+
+@pytest.mark.parametrize(
+    ("cron", "tz", "start", "end"),
+    [
+        pytest.param(
+            "0 * * * *",
+            APIA,
+            _z("2011-12-29T09:00:00Z"),
+            _z("2011-12-31T12:00:00Z"),
+            id="apia-hourly",
+        ),
+        pytest.param("0 0 * * *", "UTC", APIA_START, APIA_END, id="utc-midnight-pair"),
+        pytest.param(
+            "30 12 * * *", "UTC", APIA_START, APIA_END, id="utc-noon-half-pair"
+        ),
+    ],
+)
+def test_a_whole_skipped_day_hourly_and_utc_pairs_match_dagster(cron, tz, start, end):
+    """The contract pair: on an hourly cron across Apia's skipped day (where
+    Dagster skips the gap cleanly) and on the UTC pairs, ``ticks`` matches
+    Dagster's iterator tick for tick."""
+
+    mine = list(view.ticks(cron, tz, start, end))
+    assert mine == sorted(mine)
+    assert len(mine) == len(set(mine))
+    assert mine == _dagster(cron, tz, start, end)
