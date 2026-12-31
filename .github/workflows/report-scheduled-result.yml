@@ -1,0 +1,60 @@
+name: Report scheduled workflow result
+
+on:
+  workflow_call:
+    inputs:
+      failed:
+        required: true
+        type: boolean
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    concurrency:
+      group: scheduled-workflow-issue-${{ github.workflow }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SCHEDULE_FAILED: ${{ inputs.failed }}
+        with:
+          script: |
+            const repo = context.repo;
+            const title = `Scheduled workflow failing: ${context.workflow}`;
+            const marker = '<!-- dex-scheduled-workflow-alert -->';
+            const runUrl = `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}/attempts/${process.env.GITHUB_RUN_ATTEMPT}`;
+
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              ...repo, state: 'open', creator: 'github-actions[bot]', per_page: 100,
+            });
+            const issue = issues.find(item =>
+              !item.pull_request && item.title === title && item.body?.includes(marker)
+            );
+
+            if (process.env.SCHEDULE_FAILED === 'true') {
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+                ...repo, run_id: context.runId, attempt_number: process.env.GITHUB_RUN_ATTEMPT, per_page: 100,
+              });
+              const failedJobs = jobs.filter(job =>
+                ['failure', 'cancelled', 'timed_out', 'startup_failure', 'action_required'].includes(job.conclusion)
+              );
+              const details = failedJobs.map(job => `- [${job.name}](${job.html_url})`).join('\n');
+              const body = `[Scheduled run failed](${runUrl}).${details ? '\n\n' + details : ''}`;
+
+              if (issue) {
+                await github.rest.issues.createComment({ ...repo, issue_number: issue.number, body });
+              } else {
+                await github.rest.issues.create({ ...repo, title, body: `${marker}\n${body}` });
+              }
+            } else if (issue) {
+              await github.rest.issues.createComment({
+                ...repo, issue_number: issue.number, body: `[Scheduled run passed](${runUrl}).`,
+              });
+              await github.rest.issues.update({
+                ...repo, issue_number: issue.number, state: 'closed', state_reason: 'completed',
+              });
+            }

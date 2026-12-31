@@ -26,7 +26,7 @@ import pytest
 
 from .fixture import INCREMENTAL_MODEL, PARTITIONS_START, requires_orchestration
 from .harness import FixtureLoadError, load_definitions, materialize
-from .partition_runs import builds, relation_reads, whole_range
+from .partition_runs import builds, frozen_clock, relation_reads, whole_range
 from .partition_runs import run as run_range
 
 pytestmark = requires_orchestration
@@ -42,10 +42,11 @@ def partitioned(built):
     definitions = load_definitions(fixture)
     parent = materialize(definitions, ["stg_shipments"])
     assert parent.success
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
-    assert run_range(
-        definitions, INCREMENTAL_MODEL, first, last, full_refresh=True
-    ).success
+    with frozen_clock():
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
+        assert run_range(
+            definitions, INCREMENTAL_MODEL, first, last, full_refresh=True
+        ).success
     return fixture, definitions
 
 
@@ -210,10 +211,11 @@ def test_a_job_of_checks_reaches_a_partitioned_asset_with_no_partition(
     fixture = built("partitioned_cadenced")
     definitions = load_definitions(fixture)
     assert materialize(definitions, ["stg_shipments"]).success
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
-    assert run_range(
-        definitions, INCREMENTAL_MODEL, first, last, full_refresh=True
-    ).success
+    with frozen_clock():
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
+        assert run_range(
+            definitions, INCREMENTAL_MODEL, first, last, full_refresh=True
+        ).success
     (name,) = (
         j.name for j in definitions.jobs or () if j.name.startswith("dex_scheduled")
     )

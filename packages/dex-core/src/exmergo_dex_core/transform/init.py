@@ -25,7 +25,6 @@ import os
 import re
 import secrets
 import shutil
-import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +52,7 @@ from ..dbt_project import (
 from ..diffs import file_diff
 from ..errors import DexError
 from ..storage import DEX_DIR
+from .interrupts import note_second_interrupt, run_rollback_steps
 
 VALID_CONNECTORS = (
     "duckdb",
@@ -329,8 +329,16 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
                 missing.append(parent)
                 parent = parent.parent
             for directory in reversed(missing):
-                directory.mkdir()
+                # Recorded before it is made: an interrupt between the two
+                # would otherwise leave a folder the rollback does not know
+                # it made (#1823). A folder another process made in the
+                # meantime is not this init's to remove, so its record is
+                # dropped and the write goes on into it.
                 made_dirs.append(directory)
+                try:
+                    directory.mkdir()
+                except FileExistsError:
+                    made_dirs.remove(directory)
             replaced.append(
                 (
                     destination,
@@ -346,28 +354,60 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
             else:
                 write_project_file(destination, content)
     except BaseException as exc:
-        for destination, existed, previous, link in reversed(replaced):
-            if not existed:
-                with contextlib.suppress(OSError):
-                    destination.unlink(missing_ok=True)
-                continue
-            try:
-                if link is not None:
-                    _restore_link(destination, link)
-                elif previous is not None:
-                    _restore(destination, previous)
-            except OSError as failure:
-                # The rest of the rollback goes on, and the error that started
-                # it is the one raised: this says what it could not put back.
-                exc.add_note(
-                    f"{destination.relative_to(root).as_posix()} could not be put "
-                    f"back as it was before this init ({type(failure).__name__}); "
-                    "check it before running init again"
-                )
-        for directory in reversed(made_dirs):
-            with contextlib.suppress(OSError):
-                directory.rmdir()
+        # Held off a second interrupt (#1823): the rollback finishes, and
+        # the error that started it is the one raised, noting the second
+        # interrupt where one arrived.
+        steps = [
+            lambda entry=entry, exc=exc: _take_back(root, exc, *entry)
+            for entry in reversed(replaced)
+        ]
+        steps += [
+            lambda directory=directory: _remove_made_dir(directory)
+            for directory in reversed(made_dirs)
+        ]
+        if run_rollback_steps(steps):
+            note_second_interrupt(exc)
         raise
+
+
+def _take_back(
+    root: Path,
+    exc: BaseException,
+    destination: Path,
+    existed: bool,
+    previous: bytes | None,
+    link: str | None,
+) -> None:
+    """One rollback step of :func:`write_scaffold`: remove a file the write
+    made, or put back the file or link that was there before it."""
+
+    if not existed:
+        with contextlib.suppress(OSError):
+            destination.unlink(missing_ok=True)
+        return
+    try:
+        if link is not None:
+            _restore_link(destination, link)
+        elif previous is not None:
+            _restore(destination, previous)
+    except OSError as failure:
+        # The rest of the rollback goes on, and the error that started
+        # it is the one raised: this says what it could not put back.
+        exc.add_note(
+            f"{destination.relative_to(root).as_posix()} could not be put "
+            f"back as it was before this init ({type(failure).__name__}); "
+            "check it before running init again"
+        )
+
+
+def _remove_made_dir(directory: Path) -> None:
+    """Remove a folder the write recorded, where it is still there and
+    empty. A record can name a folder an interrupt stopped before it was
+    made, and a folder with anything left in it is not this rollback's to
+    clear out."""
+
+    with contextlib.suppress(OSError):
+        directory.rmdir()
 
 
 def _restore(destination: Path, previous: bytes) -> None:
@@ -379,22 +419,34 @@ def _restore(destination: Path, previous: bytes) -> None:
     with contextlib.suppress(OSError):
         if destination.read_bytes() == previous:
             return
+    # Named and recorded before it is created, under a name of its own: an
+    # interrupt between creating and recording would leave the temporary
+    # file behind (#1823), and a name already taken is another process's
+    # file, never removed here. Created owner-only, as `mkstemp` made it,
+    # so the bytes are never briefly readable by every account.
     temporary: Path | None = None
     try:
-        handle, name = tempfile.mkstemp(
-            dir=destination.parent,
-            prefix=f".{destination.name}.",
-            suffix=".dex-restore",
-        )
-        temporary = Path(name)
-        # Through the handle mkstemp opened, never the name again.
+        for _attempt in range(16):
+            temporary = destination.with_name(
+                f".{destination.name}.{secrets.token_hex(8)}.dex-restore"
+            )
+            try:
+                handle = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                temporary = None
+                continue
+            break
+        else:
+            raise FileExistsError(f"no free restore name beside {destination.name}")
+        # Through the handle the create opened, never the name again.
         with os.fdopen(handle, "wb") as out:
             out.write(previous)
         if destination.exists():
             shutil.copymode(destination, temporary)
         temporary.replace(destination)
     finally:
-        # Gone already where the replace went through.
+        # Gone already where the replace went through, and never created
+        # where an interrupt landed before the create.
         if temporary is not None:
             remove_temporary(temporary)
 
@@ -408,16 +460,22 @@ def _restore_link(destination: Path, target: str) -> None:
     temporary = destination.with_name(
         f".{destination.name}.{secrets.token_hex(8)}.dex-restore"
     )
-    made = False
+    # The name is recorded before the link is made: an interrupt between
+    # the two would otherwise leave the temporary link behind (#1823). A
+    # name already taken is another process's entry, and is left alone.
+    name_taken = False
     try:
-        # The text as recorded, and a name already taken is refused.
-        os.symlink(target, temporary)  # noqa: PTH211
-        made = True
+        try:
+            # The text as recorded, and a name already taken is refused.
+            os.symlink(target, temporary)  # noqa: PTH211
+        except FileExistsError:
+            name_taken = True
+            raise
         temporary.replace(destination)
     except BaseException:
-        if made:
+        if not name_taken:
             with contextlib.suppress(OSError):
-                temporary.unlink()
+                temporary.unlink(missing_ok=True)
         raise
 
 

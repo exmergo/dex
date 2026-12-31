@@ -13,11 +13,16 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.dbt_project import EditOp, load
 from exmergo_dex_core.transform.plans import EditKind, PlanEdit
-from exmergo_dex_core.transform.propagate import PropagationRefusedError, propagate
+from exmergo_dex_core.transform.propagate import (
+    PropagationRefusedError,
+    SourceColumn,
+    propagate,
+)
 
 
 def _write(path: Path, text: str) -> None:
@@ -107,6 +112,95 @@ class TestColumnRename:
 
         assert "models/staging/stg_customers.sql" not in {e.path for e in result.edits}
 
+    def test_a_semantic_member_named_after_the_column_keeps_its_name(
+        self, project: Path
+    ):
+        """`agg_time_dimension` and metric filters name the member, not the column."""
+
+        semantic = (
+            "semantic_models:\n"
+            "  - name: orders\n"
+            "    model: ref('stg_orders')\n"
+            "    defaults:\n      agg_time_dimension: ordered_at\n"
+            "    entities:\n"
+            "      - name: order_id\n        type: primary\n"
+            "    dimensions:\n"
+            "      - name: ordered_at\n        type: time\n"
+            "        type_params:\n          time_granularity: day\n"
+            "      - {name: status, type: categorical}\n"
+            "      - name: placed_at\n        type: time\n"
+            "        expr: ordered_at\n"
+            "        type_params:\n          time_granularity: day\n"
+            "    measures:\n"
+            "      - name: revenue_m\n        agg: sum\n        expr: amount\n"
+            "        agg_time_dimension: ordered_at\n"
+            "metrics:\n"
+            "  - name: revenue\n    label: Revenue\n    type: simple\n"
+            "    type_params:\n      measure: revenue_m\n"
+            "    filter: \"{{ Dimension('order_id__status') }} = 'a'\"\n"
+        )
+        _write(project / "models/semantic.yml", semantic)
+        _write(
+            project / "models/staging/stg_orders.sql",
+            "select order_id, ordered_at, status, amount\n"
+            "from {{ source('raw', 'orders') }}\n",
+        )
+
+        for column, new, edits in (
+            (
+                "ordered_at",
+                "placed_on",
+                [
+                    (
+                        "      - name: ordered_at\n",
+                        "      - name: ordered_at\n        expr: placed_on\n",
+                    ),
+                    ("        expr: ordered_at\n", "        expr: placed_on\n"),
+                ],
+            ),
+            (
+                "order_id",
+                "order_key",
+                [
+                    (
+                        "      - name: order_id\n",
+                        "      - name: order_id\n        expr: order_key\n",
+                    )
+                ],
+            ),
+            ("status", "state", [("{name: status,", "{name: status, expr: state,")]),
+        ):
+            result = _propagate(project, "column", f"stg_orders.{column}", new)
+
+            expected = semantic
+            for before, after in edits:
+                assert before in expected
+                expected = expected.replace(before, after)
+            yml = next(e for e in result.edits if e.path == "models/semantic.yml")
+            assert yml.new_content == expected
+
+    def test_an_added_expr_is_quoted_where_yaml_would_not_read_a_string(
+        self, project: Path
+    ):
+        _write(
+            project / "models/semantic.yml",
+            "semantic_models:\n"
+            "  - name: orders\n"
+            "    model: ref('stg_orders')\n"
+            "    entities:\n"
+            '      - name: "order_id"\n        type: primary\n'
+            "    dimensions:\n"
+            '      - {name: "amount", type: categorical}\n',
+        )
+
+        for column, group in (("order_id", "entities"), ("amount", "dimensions")):
+            result = _propagate(project, "column", f"stg_orders.{column}", "yes")
+
+            yml = next(e for e in result.edits if e.path == "models/semantic.yml")
+            model = yaml.safe_load(yml.new_content)["semantic_models"][0]
+            assert model[group][0]["name"] == column
+            assert model[group][0]["expr"] == "yes"
+
     def test_prose_that_contains_the_name_is_left_alone(self, project: Path):
         result = _propagate(project, "column", "stg_orders.order_id", "order_key")
 
@@ -180,6 +274,506 @@ class TestColumnRename:
         by_amount = _propagate(project, "column", "stg_orders.amount", "total")
         other = next(e for e in by_amount.edits if e.path.endswith("other.yml"))
         assert "field: total" in other.new_content
+
+
+class TestNestedSemanticRename:
+    """dbt's latest spec nests the semantic layer under the model (#2101)."""
+
+    NESTED = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model:\n      enabled: true\n"
+        "    columns:\n"
+        "      - name: amount\n"
+        "        description: the amount itself\n"
+        "    derived_semantics:\n"
+        "      dimensions:\n"
+        "        - name: amount_band\n          type: categorical\n"
+        "          expr: amount\n"
+        "      entities:\n"
+        "        - name: amount_key\n          type: foreign\n          expr: amount\n"
+        "    metrics:\n"
+        "      - name: revenue\n        type: simple\n        agg: sum\n"
+        "        expr: amount\n"
+    )
+
+    def _semantic(self, project: Path, text: str) -> None:
+        _write(project / "models/staging/semantic.yml", text)
+
+    def test_a_bare_nested_expr_is_renamed_with_its_column(self, project: Path):
+        self._semantic(project, self.NESTED)
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert yml.new_content == self.NESTED.replace("amount\n", "total\n").replace(
+            "expr: amount", "expr: total"
+        )
+        assert "description: the amount itself" in yml.new_content
+        assert result.sites["semantic_expr"] == 3
+
+    def test_a_bare_measure_expr_in_the_older_spelling_still_renames(
+        self, project: Path
+    ):
+        self._semantic(
+            project,
+            "version: 2\n"
+            "semantic_models:\n"
+            "  - name: stg_orders\n"
+            "    model: ref('stg_orders')\n"
+            "    measures:\n"
+            "      - name: revenue_m\n        agg: sum\n        expr: amount\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "expr: total\n" in yml.new_content
+        assert result.sites["semantic_expr"] == 1
+
+    def test_a_computed_nested_expr_refuses_and_names_each_line(self, project: Path):
+        """The refusal names where each definition starts, not its ``expr``."""
+
+        text = self.NESTED.replace(
+            "expr: amount\n      entities:", "expr: amount * 2\n      entities:"
+        ).replace("        expr: amount\n", "        expr: amount * 2\n")
+        self._semantic(project, text)
+        lines = [
+            number
+            for number, line in enumerate(text.splitlines(), start=1)
+            if any(
+                marker in line
+                for marker in (
+                    "- name: amount_band",
+                    "- name: amount_key",
+                    "- name: revenue",
+                )
+            )
+        ]
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "column", "stg_orders.amount", "total")
+
+        for line in lines:
+            assert f"models/staging/semantic.yml:{line}" in str(exc.value)
+
+    def test_a_block_scalar_nested_expr_keeps_its_block(self, project: Path):
+        """``expr: |`` with the column below it renames in place (#2104)."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n      - name: revenue\n        type: simple\n"
+            "        expr: |\n          amount\n        agg: sum\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert yml.new_content == text.replace("amount\n", "total\n")
+        assert yaml.safe_load(yml.new_content)
+
+    def test_a_simple_metric_with_no_expr_refuses_by_line(self, project: Path):
+        """Its name is the column it reads, so renaming the column strands it."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n      - name: amount\n        type: simple\n"
+            "        agg: sum\n"
+        )
+        self._semantic(project, text)
+        line = max(
+            number
+            for number, written in enumerate(text.splitlines(), start=1)
+            if written == "      - name: amount"
+        )
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "column", "stg_orders.amount", "total")
+
+        assert f"models/staging/semantic.yml:{line}" in str(exc.value)
+        assert "has no expr" in str(exc.value)
+
+    def test_a_nested_expr_on_another_lineage_is_untouched(self, project: Path):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_customers\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+            "      - name: doubled\n        type: simple\n        agg: sum\n"
+            "        expr: amount * 2\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        assert "models/staging/semantic.yml" not in {e.path for e in result.edits}
+
+    def test_a_derived_metric_expr_names_metrics_not_columns(self, project: Path):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: amount\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+            "      - name: doubled\n        type: derived\n"
+            "        expr: amount * 2\n        input_metrics: [amount]\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "        expr: total\n" in yml.new_content
+        assert "        expr: amount * 2\n" in yml.new_content
+        assert result.sites["semantic_expr"] == 1
+
+    def test_a_flow_style_quoted_bare_expr_keeps_its_quoting(self, project: Path):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    columns:\n      - name: amount\n"
+            '    metrics: [{name: revenue, type: simple, agg: sum, expr: "amount"}]\n',
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert 'expr: "total"' in yml.new_content
+
+    def test_a_downstream_carriers_nested_expr_is_renamed(self, project: Path):
+        _write(
+            project / "models/marts/semantic.yml",
+            "version: 2\nmodels:\n  - name: mart_a\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("marts/semantic.yml"))
+        assert "expr: total\n" in yml.new_content
+
+    def test_a_source_column_rename_reaches_a_nested_expr(self, project: Path):
+        """`maintain reconcile` renames from the source, through the same walk."""
+
+        self._semantic(project, self.NESTED)
+
+        result = _propagate(
+            project,
+            "column",
+            "amount",
+            "total",
+            source=SourceColumn(
+                names=("raw.orders",),
+                columns=lambda _source: {"order_id", "customer_id", "amount"},
+            ),
+        )
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert yml.new_content.count("expr: total") == 3
+        assert "expr: amount" not in yml.new_content
+
+    def test_a_computed_expr_naming_another_column_does_not_refuse(self, project: Path):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+            "      - name: weighted\n        type: simple\n        agg: sum\n"
+            "        expr: quantity * 2\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "expr: total\n" in yml.new_content
+        assert "expr: quantity * 2\n" in yml.new_content
+
+    def test_a_column_entity_or_dimension_keeps_its_inherited_name(self, project: Path):
+        """No explicit ``name:`` means the member is named after its column.
+
+        Renaming the column would rename the member with it and strand
+        ``agg_time_dimension`` and ``primary_entity``, which name the member.
+        The member keeps its old name explicitly instead, as a member in the
+        older spelling does.
+        """
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    primary_entity: order_id\n"
+            "    columns:\n"
+            "      - name: order_id\n        entity: primary\n"
+            "      - name: ordered_at\n        granularity: day\n"
+            "        dimension: time\n"
+            "      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert yml.new_content == text.replace(
+            "- name: ordered_at\n", "- name: placed_on\n"
+        ).replace("dimension: time\n", "dimension: {type: time, name: ordered_at}\n")
+        assert "agg_time_dimension: ordered_at\n" in yml.new_content
+
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "entity: {type: primary, name: order_id}\n" in yml.new_content
+        assert "primary_entity: order_id\n" in yml.new_content
+
+    def test_a_column_dimension_mapping_without_a_name_gains_one(self, project: Path):
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    columns:\n"
+            "      - name: ordered_at\n        granularity: day\n"
+            "        dimension:\n          type: time\n"
+            "      - name: amount\n"
+            "        dimension: {type: categorical, expr: amount}\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "dimension:\n          name: ordered_at\n          type: time\n" in (
+            yml.new_content
+        )
+        assert "agg_time_dimension: ordered_at\n" in yml.new_content
+        assert yaml.safe_load(yml.new_content)
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "dimension: {name: amount, type: categorical, expr: total}\n" in (
+            yml.new_content
+        )
+
+    def test_a_column_entity_with_an_explicit_name_is_left_alone(self, project: Path):
+        """An explicit name, even the column's own, already stays put: the
+        member then reads the renamed column by default."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    columns:\n"
+            "      - name: order_id\n"
+            "        entity: {type: primary, name: order}\n"
+            "      - name: ordered_at\n        granularity: day\n"
+            "        dimension: {type: time, name: ordered_at}\n"
+        )
+        self._semantic(project, text)
+
+        for column, new in (("order_id", "order_key"), ("ordered_at", "placed_on")):
+            result = _propagate(project, "column", f"stg_orders.{column}", new)
+
+            yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+            assert yml.new_content == text.replace(
+                f"- name: {column}\n", f"- name: {new}\n"
+            )
+
+    def test_a_column_entity_expr_renames_and_a_computed_one_refuses(
+        self, project: Path
+    ):
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    columns:\n"
+            "      - name: order_id\n"
+            "        entity: {type: primary, name: order, expr: order_id}\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "expr: order_key}" in yml.new_content
+
+        self._semantic(project, text.replace("expr: order_id", "expr: order_id * 2"))
+
+        with pytest.raises(PropagationRefusedError) as exc:
+            _propagate(project, "column", "stg_orders.order_id", "order_key")
+
+        assert "models/staging/semantic.yml:8" in str(exc.value)
+
+    def test_a_column_dimension_on_another_lineage_is_untouched(self, project: Path):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_customers\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: amount\n"
+            "    columns:\n"
+            "      - name: amount\n        granularity: day\n"
+            "        dimension: time\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        assert "models/staging/semantic.yml" not in {e.path for e in result.edits}
+
+    def test_a_kept_member_name_yaml_would_not_read_as_a_string_is_quoted(
+        self, project: Path
+    ):
+        self._semantic(
+            project,
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            '    columns:\n      - name: "yes"\n'
+            "        dimension: categorical\n",
+        )
+
+        result = _propagate(project, "column", "stg_orders.yes", "affirmative")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        column = yaml.safe_load(yml.new_content)["models"][0]["columns"][0]
+        assert column["name"] == "affirmative"
+        assert column["dimension"] == {"type": "categorical", "name": "yes"}
+
+    def test_a_member_with_an_empty_block_scalar_name_keeps_it(self, project: Path):
+        """The empty block spans its header and the newline after it.
+
+        Replacing the whole span would pull the next key onto the name's
+        line and leave YAML that does not parse.
+        """
+
+        for header in ("|", ">", "| # keep"):
+            text = (
+                "version: 2\nmodels:\n  - name: stg_orders\n"
+                "    semantic_model:\n      enabled: true\n"
+                "    agg_time_dimension: ordered_at\n"
+                "    columns:\n      - name: ordered_at\n"
+                "        granularity: day\n"
+                f"        dimension:\n          name: {header}\n"
+                "          type: time\n"
+            )
+            self._semantic(project, text)
+
+            result = _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
+            yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+            parsed = yaml.safe_load(yml.new_content)
+            column = parsed["models"][0]["columns"][0]
+            assert column["name"] == "placed_on"
+            assert column["dimension"] == {"name": "ordered_at", "type": "time"}
+            assert "agg_time_dimension: ordered_at\n" in yml.new_content
+
+    def test_an_anchored_flow_member_gains_its_name_after_the_brace(
+        self, project: Path
+    ):
+        """The node's start mark points at the anchor, not at the brace."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    columns:\n      - name: amount\n"
+            "        dimension: &dim {type: categorical}\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.amount", "total")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        assert "dimension: &dim {name: amount, type: categorical}\n" in (
+            yml.new_content
+        )
+        assert yaml.safe_load(yml.new_content)
+
+    def test_a_block_scalar_member_keeps_its_inherited_name(self, project: Path):
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    columns:\n      - name: ordered_at\n"
+            "        granularity: day\n"
+            "        dimension: >-\n          time\n"
+            "      - name: amount\n"
+        )
+        self._semantic(project, text)
+
+        result = _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
+        yml = next(e for e in result.edits if e.path.endswith("semantic.yml"))
+        parsed = yaml.safe_load(yml.new_content)
+        columns = parsed["models"][0]["columns"]
+        assert columns[0]["name"] == "placed_on"
+        assert columns[0]["dimension"] == {"type": "time", "name": "ordered_at"}
+        assert columns[1] == {"name": "amount"}
+        assert "agg_time_dimension: ordered_at\n" in yml.new_content
+
+    def test_a_shared_member_refuses_rather_than_renaming_every_reader(
+        self, project: Path
+    ):
+        """Stating the name in the anchor would rename the member at the
+        alias too, stranding the other model's ``agg_time_dimension``."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    columns:\n      - name: ordered_at\n"
+            "        granularity: day\n"
+            "        dimension: &dim\n          type: time\n"
+            "  - name: stg_customers\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    agg_time_dimension: signed_up_at\n"
+            "    columns:\n      - name: signed_up_at\n"
+            "        granularity: day\n"
+            "        dimension: *dim\n"
+        )
+        self._semantic(project, text)
+
+        with pytest.raises(PropagationRefusedError, match="shared through a YAML"):
+            _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
+        scalar = text.replace(
+            "dimension: &dim\n          type: time\n", "dimension: &dim time\n"
+        )
+        self._semantic(project, scalar)
+
+        with pytest.raises(PropagationRefusedError, match="shared through a YAML"):
+            _propagate(project, "column", "stg_orders.ordered_at", "placed_on")
+
+    def test_a_shared_nested_expr_refuses_rather_than_renaming_every_reader(
+        self, project: Path
+    ):
+        """The metric ``expr`` is anchored on orders and aliased into
+        customers, so renaming only orders.amount would rewrite the
+        customers metric through the anchor."""
+
+        text = (
+            "version: 2\nmodels:\n  - name: stg_orders\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: &column |-\n          amount\n"
+            "  - name: stg_customers\n"
+            "    semantic_model:\n      enabled: true\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: spend\n        type: simple\n        agg: sum\n"
+            "        expr: *column\n"
+        )
+        self._semantic(project, text)
+
+        with pytest.raises(PropagationRefusedError, match="shared through a YAML"):
+            _propagate(project, "column", "stg_orders.amount", "total")
 
 
 class TestSameNameInAnotherInput:
@@ -1030,3 +1624,146 @@ class TestFilesThatBuildNoNode:
 
         with pytest.raises(PropagationRefusedError, match=r"analyses/mart_a\.sql"):
             _propagate(project, "column", "mart_a.amount")
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        "models:\n  - name: dim\n    columns:\n      - name: extra\n",
+        "models:\n  - name: dim\n    versions:\n      - v: 1\n        columns:\n"
+        "          - name: extra\n",
+    ],
+    ids=["model", "version"],
+)
+def test_removing_the_only_column_leaves_an_empty_list(tmp_path: Path, schema: str):
+    """An empty `columns:` key parses as None, which dbt refuses."""
+
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    versioned = "versions:" in schema
+    model = "models/dim_v1.sql" if versioned else "models/dim.sql"
+    _write(tmp_path / model, "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/schema.yml", schema)
+    new_sql = PlanEdit(
+        path=model, kind=EditKind.MODEL_SQL, new_content="select 1 as id\n"
+    )
+
+    target = "dim.v1.extra" if versioned else "dim.extra"
+    result = _propagate(tmp_path, "column", target, extra_edits=[new_sql])
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    entry = yaml.safe_load(written.new_content)["models"][0]
+    assert (entry["versions"][0] if versioned else entry)["columns"] == []
+
+
+@pytest.mark.parametrize(
+    ("schema", "kept"),
+    [
+        (
+            "models:\n  - name: dim\n    columns: &cols  # keep\n      - name: extra\n",
+            "columns: &cols []  # keep\n",
+        ),
+        (
+            "models:\n  - name: dim\n    columns: [{name: extra}]\n",
+            "- name: dim\n",
+        ),
+    ],
+    ids=["anchor-and-comment", "flow"],
+)
+def test_emptying_a_column_list_keeps_what_surrounds_it(
+    tmp_path: Path, schema: str, kept: str
+):
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(tmp_path / "models/dim.sql", "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/other.sql", "select 1 as id\n")
+    _write(tmp_path / "models/schema.yml", schema)
+    new_sql = PlanEdit(
+        path="models/dim.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+
+    result = _propagate(tmp_path, "column", "dim.extra", extra_edits=[new_sql])
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    assert kept in written.new_content
+    assert "extra" not in written.new_content
+    yaml.safe_load(written.new_content)
+
+
+def _remove_extra(root: Path, schema: str) -> str:
+    _write(root / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(root / "models/dim.sql", "select 1 as id, 2 as extra\n")
+    _write(root / "models/other.sql", "select 1 as extra\n")
+    _write(root / "models/schema.yml", schema)
+    new_sql = PlanEdit(
+        path="models/dim.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+    result = _propagate(root, "column", "dim.extra", extra_edits=[new_sql])
+    return next(e for e in result.edits if e.path == "models/schema.yml").new_content
+
+
+def test_a_columns_key_inside_meta_is_not_a_column_list(tmp_path: Path):
+    written = _remove_extra(
+        tmp_path,
+        "models:\n  - name: dim\n    columns:\n"
+        "      - {name: extra, config: {meta: {columns: [id]}}}\n"
+        "      - name: id\n",
+    )
+
+    assert yaml.safe_load(written)["models"][0]["columns"] == [{"name": "id"}]
+
+
+def test_emptying_a_flow_list_keeps_its_anchor(tmp_path: Path):
+    written = _remove_extra(
+        tmp_path, "models:\n  - name: dim\n    columns: &cols [{name: extra}]\n"
+    )
+
+    assert "columns: &cols []\n" in written
+
+
+@pytest.mark.parametrize(
+    "shared",
+    ["&cols\n      - name: extra\n", "&cols [{name: extra}]\n"],
+    ids=["block", "flow"],
+)
+@pytest.mark.parametrize("names", [("dim", "other"), ("other", "dim")])
+def test_emptying_a_shared_column_list_is_refused(
+    tmp_path: Path, shared: str, names: tuple[str, str]
+):
+    """Emptying it would also change the model that only aliases it."""
+
+    owner, reader = names
+    schema = (
+        f"models:\n  - name: {owner}\n    columns: {shared}"
+        f"  - name: {reader}\n    columns: *cols\n"
+    )
+
+    with pytest.raises(PropagationRefusedError, match="YAML alias"):
+        _remove_extra(tmp_path, schema)
+
+
+def test_a_sole_entry_makes_way_for_the_exclude_added_beside_it(tmp_path: Path):
+    """`dim.v1` also runs the shared entry's test, so it gains an `exclude`."""
+
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    for model in ("dim_v1", "dim_v2"):
+        _write(tmp_path / f"models/{model}.sql", "select 1 as id, 2 as extra\n")
+    _write(
+        tmp_path / "models/schema.yml",
+        "models:\n  - name: dim\n    latest_version: 1\n    columns:\n"
+        "      - name: extra\n        data_tests: [not_null]\n    versions:\n"
+        "      - v: 1\n        columns:\n          - name: extra\n      - v: 2\n",
+    )
+    new_sql = PlanEdit(
+        path="models/dim_v1.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+
+    result = _propagate(tmp_path, "column", "dim.v1.extra", extra_edits=[new_sql])
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    version = yaml.safe_load(written.new_content)["models"][0]["versions"][0]
+    assert version["columns"] == [{"include": "all", "exclude": ["extra"]}]

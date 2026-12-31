@@ -16,7 +16,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from .conftest import TRINO_MAX_SECONDS, assert_generated_test_parity, trino_client
+from .conftest import (
+    TRINO_MAX_SECONDS,
+    assert_generated_test_parity,
+    assert_raw_log_recipes,
+    trino_client,
+)
 from .test_trino_connect import run_cli, seed_repo
 
 pytestmark = [pytest.mark.integration, pytest.mark.trino]
@@ -259,3 +264,25 @@ def test_generated_tests_agree_with_maintain_verify_live(
         run_cli, capsys, tmp_path, connector="trino", budget=BUILD_BUDGET
     )
     _drop_dev_schema(trino_url, "memory")
+
+
+def test_the_raw_log_recipes_hold_their_rows_live(
+    tmp_path: Path, capsys, dev_env, trino_url
+):
+    """Each staging recipe of a declared raw log (#2113) on Iceberg: the rows
+    owed on DuckDB, through three rounds of loads."""
+    _drop_dev_schema(trino_url, "iceberg")
+    seed_repo(
+        tmp_path, catalogs=["iceberg.app"], dev_catalog="iceberg", budget=BUILD_BUDGET
+    )
+    _init(tmp_path, capsys)
+    assert_raw_log_recipes(
+        run_cli,
+        capsys,
+        tmp_path,
+        connector="trino",
+        schema="dbt_dev",
+        database="iceberg",
+        budget=BUILD_BUDGET,
+    )
+    _drop_dev_schema(trino_url, "iceberg")

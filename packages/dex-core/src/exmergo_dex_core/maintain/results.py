@@ -97,6 +97,10 @@ class SnapshotResult(Result):
     #: relations (#2049). ``None`` on a whole one, which leaves the key out. Its
     #: ``carried_forward`` is complete here and capped in the payload.
     advance: Advance | None = None
+    #: One record per watched JSON column (#2111): ``pinned``, ``carried_forward`` or
+    #: ``not_pinned``, with why. ``None`` where none is declared, which leaves the key
+    #: out.
+    shape_coverage: list[dict[str, Any]] | None = None
 
     def _orchestration_data(self) -> dict[str, Any] | None:
         """The orchestration layer pinned (#1736), as counts: ``None`` where
@@ -150,6 +154,11 @@ class SnapshotResult(Result):
             ),
             "orchestration_layer": self._orchestration_data(),
             **({"advance": self.advance.data()} if self.advance is not None else {}),
+            **(
+                {"shape_coverage": self.shape_coverage}
+                if self.shape_coverage is not None
+                else {}
+            ),
         }
 
 
@@ -206,6 +215,10 @@ class DriftResult(Result):
     #: name a finding here and do not (#646).
     acknowledged: list[Acknowledged] = Field(default_factory=list)
     acknowledgements_not_applied: list[NotApplied] = Field(default_factory=list)
+    #: One record per watched JSON column (#2111): ``compared``, ``not_pinned`` or
+    #: ``unchecked`` with a ``reason_code``. ``None`` on a command that does not look,
+    #: and on ``maintain check`` where none is declared, which leaves the key out.
+    shape_coverage: list[dict[str, Any]] | None = None
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -236,6 +249,8 @@ class DriftResult(Result):
             payload["declaration_drift"] = self.declaration_drift
         if self.excluded is not None:
             payload["excluded"] = self.excluded.model_dump(mode="json")
+        if self.shape_coverage is not None:
+            payload["shape_coverage"] = self.shape_coverage
         return payload
 
 
@@ -275,6 +290,12 @@ class VerifyResult(Result):
     #: One record per limit declared on a metric (#2055): ``satisfied``,
     #: ``contradicted``, or ``unchecked`` with a ``reason_code``.
     metric_limits: list[dict] | None = None
+    #: One record per source table declared as a raw log (#2112), judged or not:
+    #: ``raw_log`` for the declaration against the relations, ``load_freshness``
+    #: for the age of its latest complete load where it declares a limit.
+    #: Not ``raw_logs``: the envelope refuses a list of records under a key that
+    #: reads as raw rows, and that guard is not this field's to loosen.
+    declared_logs: list[dict] | None = None
     #: One record per declared grain key (#1223): ``proven``, ``broken``,
     #: ``not_applicable``, ``unchecked`` or ``not_planned``, each with a
     #: ``reason`` code where it was not judged. ``None`` when the grain class
@@ -323,6 +344,8 @@ class VerifyResult(Result):
             payload["not_future"] = self.not_future
         if self.metric_limits:
             payload["metric_limits"] = self.metric_limits
+        if self.declared_logs:
+            payload["declared_logs"] = self.declared_logs
         if self.target is not None:
             payload["target"] = self.target
         if self.judged_namespace is not None:

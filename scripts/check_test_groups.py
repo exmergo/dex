@@ -9,6 +9,7 @@ Usage:
     python scripts/check_test_groups.py verify REPORT_DIR --suite evals
     python scripts/check_test_groups.py matrix --suite integration
     python scripts/check_test_groups.py verify REPORT_DIR --suite integration
+    python scripts/check_test_groups.py time REPORT [--suite evals]
 
 Three suites are split this way. ``engine`` (the default) is the engine's unit
 tests, grouped by packages/dex-core/tests/ci_groups.py; ``evals`` is the eval
@@ -56,6 +57,14 @@ also fails a split job the gate does not wait for, and a job that succeeded
 without reporting; a skipped job (a fork, where the live jobs do not run) owes
 no report.
 
+``time`` holds one group to its time, read from the report its run wrote
+(``seconds``: the pytest run, from before collection to after the last
+teardown, not the job's checkout and sync). Past ``WARN_AFTER`` it prints a
+GitHub warning annotation naming the group and the file that cuts it; past
+``FAIL_AFTER`` an error annotation, and it exits 1, as it does when the run
+left no report or no time. ci.yml runs it as a step of every engine and eval
+group's job, after the tests, whatever their result.
+
 Splitting the suite is the one way a test could silently stop running that a
 single ``pytest`` invocation never had; this is the check that it has not.
 Stdlib only, so the job running it installs nothing.
@@ -80,6 +89,12 @@ SUITES: dict[str, tuple[Path, bool]] = {
         False,
     ),
 }
+
+
+#: Seconds of a group's pytest run past which its job carries a warning, and
+#: past which it fails. A group is cut well under the first (ci_groups.py).
+WARN_AFTER = 300
+FAIL_AFTER = 600
 
 
 def _module(suite: str) -> dict:
@@ -253,6 +268,48 @@ def _verify_runs(
     return problems
 
 
+def _clock(seconds: float) -> str:
+    return f"{int(seconds) // 60}m{int(seconds) % 60:02d}s"
+
+
+def group_time(report: Path, suite: str = "engine") -> tuple[int, str]:
+    """One group's time held to the limits: the exit code and the line to print.
+
+    The line is a GitHub workflow command where the group is over a limit, so
+    the job carries it as an annotation; under both it is plain text.
+    """
+
+    groups_file = SUITES[suite][0].relative_to(ROOT).as_posix()
+    try:
+        written = json.loads(report.read_text(encoding="utf-8"))
+        seconds = float(written["seconds"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 1, (
+            "::error title=Test group left no time::"
+            f"{report.name} holds no time for its group: the run ended before"
+            " it could report, so nothing says how long it took"
+        )
+    group = written.get("group") or "the ungrouped run"
+    ran = f"{group} ran for {_clock(seconds)} on Python {written.get('python')}"
+    if seconds > FAIL_AFTER:
+        return 1, (
+            "::error title=Test group over its time limit::"
+            f"{ran}, past the {_clock(FAIL_AFTER)} a group may take."
+            f" Cut it in {groups_file}"
+        )
+    if seconds > WARN_AFTER:
+        return 0, (
+            "::warning title=Slow test group::"
+            f"{ran}, past the {_clock(WARN_AFTER)} a group is cut to stay"
+            f" under. Move prefixes out of it in {groups_file}; past"
+            f" {_clock(FAIL_AFTER)} its job fails"
+        )
+    return (
+        0,
+        f"{ran} (warns past {_clock(WARN_AFTER)}, fails past {_clock(FAIL_AFTER)})",
+    )
+
+
 def main(argv: list[str]) -> int:
     suite = "engine"
     if len(argv) >= 2 and argv[-2] == "--suite" and argv[-1] in SUITES:
@@ -281,6 +338,10 @@ def main(argv: list[str]) -> int:
             return 0
         print(json.dumps(_groups(suite)))
         return 0
+    if argv[:1] == ["time"] and len(argv) == 2 and suite != "integration":
+        code, line = group_time(Path(argv[1]), suite)
+        print(line)
+        return code
     if argv[:1] == ["verify"] and len(argv) == 2:
         problems = verify(Path(argv[1]), suite, event)
         for problem in problems:

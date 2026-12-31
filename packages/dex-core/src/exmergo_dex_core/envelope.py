@@ -21,7 +21,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .errors import DexError, StatementStage, WarehouseQueryError
+from .errors import DexError, ShapeRefusedError, StatementStage, WarehouseQueryError
+from .payload_columns import PayloadDeclarationError
+from .raw_log import RawLogError
 from .value_mask import mask_values
 from .values_free import ValuesFreeError, error_code
 
@@ -574,6 +576,13 @@ def stage_for(exc: BaseException) -> StatementStage | None:
     return None
 
 
+def _is_recipe_refusal(exc: BaseException) -> bool:
+    """Whether ``exc`` refuses a declared raw log its staging recipe (#2113). Read by
+    name, since importing the transform package here would load it on every error."""
+
+    return any(kind.__name__ == "RawLogRecipeError" for kind in type(exc).__mro__)
+
+
 def error_for(
     exc: BaseException, message: str | None = None, **kwargs: Any
 ) -> Envelope:
@@ -593,6 +602,13 @@ def error_for(
             "reason_code": exc.reason_code,
             "node": exc.node,
             "hook": exc.hook,
+        }
+    elif isinstance(
+        exc, ShapeRefusedError | RawLogError | PayloadDeclarationError
+    ) or _is_recipe_refusal(exc):
+        kwargs["data"] = {
+            **(kwargs.get("data") or {}),
+            "reason_code": exc.reason_code,
         }
     stage = stage_for(exc)
     if stage is not None:

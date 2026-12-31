@@ -295,6 +295,23 @@ target dataset through the free `tables.list` metadata API (never
 `INFORMATION_SCHEMA`, which bills a minimum per query) and warns when one
 already holds tables or views.
 
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads a `STRING` or a `JSON` column in one
+statement and bills the bytes of that column alone. A map found by its number of keys
+takes one more such read per nested level
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
+
+- Text is parsed with `SAFE.PARSE_JSON` and `wide_number_mode => 'round'`, so a number
+  wider than the native type does not make its document count as `invalid`.
+- `bigquery.max_full_profile_bytes` applies as it does to a profile: a larger table is
+  read from a block sample, and `data.scan` says so with its percentage. A path rare
+  enough to miss the sample is not listed.
+- A table that requires a partition filter is refused
+  (`reason_code: partition_filter_required`). A view that filters the partitions works.
+- DuckDB's parser is laxer than BigQuery's: it takes `NaN` and a trailing comma, so the
+  same text can count as valid there and `invalid` here.
+
 ## JSON quirks
 
 Two BigQuery behaviors cost real debugging time when modeling JSON with

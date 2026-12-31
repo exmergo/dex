@@ -48,6 +48,7 @@ as it stands judged as a hand edit.
 from __future__ import annotations
 
 import bisect
+import heapq
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -86,6 +87,13 @@ _YEAR = timedelta(days=366)
 #: day, the longest ``lower_bound_delta`` a weekly deadline allows; a longer
 #: ``lower_bound_delta`` (a monthly deadline's) reads back that far instead.
 _LOOKBACK = timedelta(days=8)
+
+#: Longest possible gap between two ticks of any five-field cron that ticks at
+#: all in the Gregorian calendar: 29 February across a non-leap century
+#: (2096-02-29 to 2104-02-29 is eight years; restricted day-of-month and
+#: day-of-week fields combine with OR, never AND). Searching further back
+#: cannot find a tick and avoids date underflow on very large windows (#1851).
+_MAX_CRON_GAP = timedelta(days=8 * 366)
 
 _CRON_FIELDS = (
     (0, 59, {}),
@@ -628,9 +636,10 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
     ``materialized_within``, the gap from the last tick before ``now`` (else
     from ``now``) to the first after it, each gap between two ticks, and the
     gap after the year's last tick are judged, each a miss only where the
-    window passes within the year. A ``fail_window`` longer than the year is
-    not judged: the answer is ``{"not_judged": <why>}``, which the plan says in
-    a warning."""
+    window passes within the year; windows longer than a year are judged the
+    same way (#1851). A ``lower_bound_delta`` longer than the year is not
+    judged: the answer is ``{"not_judged": <why>}``, which the plan says in a
+    warning."""
 
     tz = entry.tz or "UTC"
     freshness = entry.freshness
@@ -667,26 +676,19 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
         return None
     window = timedelta(seconds=freshness.fail_window or 0)
     stated = normalized_lag(int(window.total_seconds()))
-    if window > _YEAR:
-        # The judge reads a year of ticks either side of the coming year, and a
-        # sparse cron can still miss a longer window within it: said, never
-        # taken as met.
-        return {
-            "not_judged": (
-                f"its fail_window of {stated} is longer than the year the judge reads"
-            )
-        }
-    found = sorted(set(ticks(entry.cron, tz, start - window, end + window)))
-    # From the last tick before the year starts, else from its start: a gap
-    # before the first tick, between two, and after the last are each judged.
-    previous = max((t for t in found if t <= start), default=start)
-    for tick in found:
+    # Find the last tick in [start - window, start] by a bounded backward walk,
+    # then stream forward through the coming year, stopping at the first miss
+    # or as soon as a tick's window reaches past the year's end (#1851).
+    last_before = _last_tick_at_or_before(entry.cron, tz, start, window)
+    previous = start if last_before is None else last_before
+    has_tick = last_before is not None
+    if has_tick and end - previous <= window:
+        return None
+    for tick in ticks(entry.cron, tz, start, end):
         if tick <= start:
             continue
+        has_tick = True
         if tick - previous > window:
-            if previous + window >= end:
-                # The window passes after the coming year: no miss within it.
-                return None
             gap = int((tick - previous).total_seconds())
             return {
                 "policy": "materialized_within",
@@ -698,16 +700,14 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
                 ),
             }
         previous = tick
-        if previous > end:
+        if end - previous <= window:
             return None
-    if previous <= start:
+    if not has_tick:
         return {
             "policy": "materialized_within",
             "day": _local_day(start, tz).isoformat(),
             "detail": "its cron does not tick in the coming year",
         }
-    if previous + window >= end:
-        return None
     return {
         "policy": "materialized_within",
         "day": _local_day(previous + window, tz).isoformat(),
@@ -719,24 +719,27 @@ def judge(entry: Any, now: datetime) -> dict[str, Any] | None:
     }
 
 
-def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[datetime]:
-    """Each instant, in UTC, in ``[start, end]`` at which Dagster ticks
-    ``cron`` in ``tz``, in order and once each.
+def _parse_cron(
+    cron: str,
+) -> tuple[
+    tuple[int, ...],
+    tuple[int, ...],
+    set[int],
+    set[int],
+    set[int],
+    bool,
+    bool,
+    bool,
+    tuple[timedelta, ...],
+]:
+    """Parse a five-field cron once for forward or backward day walks."""
 
-    It walks one local day at a time, so a reader that stops early stops
-    early. A day's instants are sorted before they are yielded, since a
-    repeated hour places the second pass of a minute after the first pass of
-    the next; and an instant already yielded is not yielded again, since a
-    time the clocks skip is placed where the gap ends, which another skipped
-    time, or the time the gap ends on, can share. Dagster fires that instant
-    once."""
-
+    fields = cron.split()
     minutes, hours, days, months, weekdays = (
         _field(text, low, high, names)
-        for text, (low, high, names) in zip(cron.split(), _CRON_FIELDS, strict=True)
+        for text, (low, high, names) in zip(fields, _CRON_FIELDS, strict=True)
     )
     weekdays = {0 if d == 7 else d for d in weekdays}
-    fields = cron.split()
     # As Dagster's iterator reads a cron (croniter's rules): the day fields
     # combine by :func:`~exmergo_dex_core.cron.restricted_day_fields`, so
     # ``*/2`` restricts the days and ``*/1`` beside a ``*`` does not; and a
@@ -744,33 +747,198 @@ def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[dateti
     # ticks both passes of a repeated hour.
     restricted_day, restricted_weekday = restricted_day_fields(fields[2], fields[4])
     both_passes = hours == set(range(24))
+    hours_sorted = tuple(sorted(hours))
+    minutes_sorted = tuple(sorted(minutes))
+    offsets = tuple(
+        timedelta(hours=hour, minutes=minute)
+        for hour in hours_sorted
+        for minute in minutes_sorted
+    )
+    return (
+        minutes_sorted,
+        hours_sorted,
+        days,
+        months,
+        weekdays,
+        restricted_day,
+        restricted_weekday,
+        both_passes,
+        offsets,
+    )
+
+
+def _constant_day_utc(day: date, zone: ZoneInfo) -> datetime | None:
+    """UTC midnight of ``day`` in ``zone`` when the entire local day holds one
+    constant UTC offset (no DST fold or skip on ``day`` or at either midnight),
+    else ``None``."""
+
+    if day == date.max:
+        return None
+    s0 = datetime(day.year, day.month, day.day, 0, 0, tzinfo=zone, fold=0)
+    off = s0.utcoffset()
+    if off != s0.replace(fold=1).utcoffset():
+        return None
+    next_day = day + timedelta(days=1)
+    e0 = datetime(
+        next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=zone, fold=0
+    )
+    if e0.utcoffset() != off or e0.replace(fold=1).utcoffset() != off:
+        return None
+    s_utc = s0.astimezone(UTC)
+    if e0.astimezone(UTC) - s_utc != timedelta(days=1):
+        return None
+    return s_utc
+
+
+def _last_tick_at_or_before(
+    cron: str, tz: str, at: datetime, window: timedelta
+) -> datetime | None:
+    """The latest instant in ``[at - window, at]`` at which Dagster ticks
+    ``cron`` in ``tz``, found by walking local days backwards and stopping as
+    soon as a tick is found (with one extra day checked for a midnight fold),
+    or ``None`` if no tick lies in that lookback (#1851)."""
+
+    (
+        minutes_sorted,
+        hours_sorted,
+        days,
+        months,
+        weekdays,
+        restricted_day,
+        restricted_weekday,
+        both_passes,
+        offsets,
+    ) = _parse_cron(cron)
+    if not offsets:
+        return None
+    lookback = min(window, _MAX_CRON_GAP)
+    min_utc = datetime(1, 1, 3, tzinfo=UTC)
+    lower = at - lookback if at - min_utc > lookback else min_utc
     zone = ZoneInfo(tz)
-    first = start.astimezone(zone).date() - timedelta(days=1)
-    last = end.astimezone(zone).date() + timedelta(days=1)
+    one_day = timedelta(days=1)
+    top_date = at.astimezone(zone).date()
+    day = top_date + one_day if top_date < date.max else date.max
+    low_date = lower.astimezone(zone).date()
+    floor = low_date - one_day if low_date > date.min else date.min
+    best: datetime | None = None
+    stop_after: date | None = None
+    while day >= floor:
+        if day.month in months and _day_matches(
+            day, days, weekdays, restricted_day, restricted_weekday
+        ):
+            s_utc = _constant_day_utc(day, zone)
+            if s_utc is not None:
+                if s_utc + offsets[0] <= at and s_utc + offsets[-1] >= lower:
+                    idx = bisect.bisect_right(offsets, at - s_utc) - 1
+                    if idx >= 0:
+                        candidate = s_utc + offsets[idx]
+                        if lower <= candidate <= at and (
+                            best is None or candidate > best
+                        ):
+                            best = candidate
+            else:
+                for hour in hours_sorted:
+                    for minute in minutes_sorted:
+                        for instant in _placed(
+                            day, hour, minute, tz, zone, both_passes
+                        ):
+                            if lower <= instant <= at and (
+                                best is None or instant > best
+                            ):
+                                best = instant
+            if best is not None and stop_after is None:
+                stop_after = day - one_day if day > date.min else date.min
+        if stop_after is not None and day <= stop_after:
+            break
+        if day == date.min:
+            break
+        day -= one_day
+    return best
+
+
+def ticks(cron: str, tz: str, start: datetime, end: datetime) -> Iterator[datetime]:
+    """Each instant, in UTC, in ``[start, end]`` at which Dagster ticks
+    ``cron`` in ``tz``, in order and once each.
+
+    It walks one local day at a time, so a reader that stops early stops
+    early. The instants of a day a clock change touches are held in a min-heap
+    until the next matching day's earliest has passed. That keeps distinct ticks in
+    order even when a repeated hour crosses local midnight (where one day's
+    second pass falls after the next day's first pass), while dropping equal
+    instants only: a time the clocks skip is placed where the gap ends, which
+    another skipped time, or the time the gap ends on (including across a
+    whole skipped day), can share, and each distinct instant fires once.
+
+    A repeated local time on a fixed-hour cron is placed on its second pass
+    (``fold=1``) uniformly, matching Dagster's documented rule and its general
+    croniter path rather than its fast-path ``DAYLIGHT_SAVINGS_HOURS = {1, 2, 3}``
+    shortcut."""
+
+    (
+        minutes_sorted,
+        hours_sorted,
+        days,
+        months,
+        weekdays,
+        restricted_day,
+        restricted_weekday,
+        both_passes,
+        offsets,
+    ) = _parse_cron(cron)
+    if not offsets:
+        return
+    zone = ZoneInfo(tz)
+    one_day = timedelta(days=1)
+    first = start.astimezone(zone).date() - one_day
+    last = end.astimezone(zone).date() + one_day
     day = first
-    # The last instant yielded: the days are walked in order and each is
-    # sorted, so an instant at or before it has been yielded already. This
-    # holds while every instant of one local day comes before the next day's,
-    # as it does wherever a change of the clocks starts or ends within a day
-    # or at midnight; a fold crossing midnight off the hour would break it.
+    # Hold a clock-change day's instants in a min-heap until the next matching
+    # day's earliest instant passes them, then drop equal instants only (#1935).
+    # A fold crossing local midnight places one day's second pass after the next
+    # day's first pass, and a whole skipped day shares its gap-end instant with
+    # the day after.
+    pending: list[datetime] = []
     yielded: datetime | None = None
     while day <= last:
         if day.month in months and _day_matches(
             day, days, weekdays, restricted_day, restricted_weekday
         ):
-            held = [
-                instant
-                for hour in sorted(hours)
-                for minute in sorted(minutes)
-                for instant in _placed(day, hour, minute, tz, zone, both_passes)
-                if start <= instant <= end
-            ]
-            for instant in sorted(held):
-                if yielded is not None and instant <= yielded:
-                    continue
-                yielded = instant
-                yield instant
-        day += timedelta(days=1)
+            s_utc = _constant_day_utc(day, zone)
+            if s_utc is not None:
+                # No clock change touches this day: its instants come after
+                # everything held and before the next day's.
+                while pending:
+                    instant = heapq.heappop(pending)
+                    if instant != yielded:
+                        yielded = instant
+                        yield instant
+                for offset in offsets:
+                    instant = s_utc + offset
+                    if start <= instant <= end and instant != yielded:
+                        yielded = instant
+                        yield instant
+            else:
+                placed = [
+                    instant
+                    for hour in hours_sorted
+                    for minute in minutes_sorted
+                    for instant in _placed(day, hour, minute, tz, zone, both_passes)
+                ]
+                earliest = min(placed)
+                while pending and pending[0] < earliest:
+                    instant = heapq.heappop(pending)
+                    if instant != yielded:
+                        yielded = instant
+                        yield instant
+                for instant in placed:
+                    if start <= instant <= end:
+                        heapq.heappush(pending, instant)
+        day += one_day
+    while pending:
+        instant = heapq.heappop(pending)
+        if instant != yielded:
+            yielded = instant
+            yield instant
 
 
 def _placed(

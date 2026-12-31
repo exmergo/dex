@@ -1355,15 +1355,19 @@ RANGE_NUMERIC = ParityRow(
     count=lambda f: int(f["data"]["out_of_range_rows"]),
     measured=_range_measured,
 )
+#: A NULL date, typed by ``nullif`` as in ``_loads``: ClickHouse refuses a NULL
+#: cast to a type that is not Nullable.
+_NULL_DATE = f"nullif({_date('2024-02-29')}, {_date('2024-02-29')})"
+
 RANGE_DATE = ParityRow(
     test=gt.RANGE,
     name="dex_range_date",
     codes=frozenset({"range_out_of_bounds"}),
     declaration={"columns": {"share": {"range": {"min": "2024-02-29"}}}},
     violating=lambda null: _shares(
-        "cast(null as date)", _date("2024-02-28"), _date("2024-02-29"), None
+        _NULL_DATE, _date("2024-02-28"), _date("2024-02-29"), None
     ),
-    clean=lambda null: _shares("cast(null as date)", _date("2024-02-29"), None),
+    clean=lambda null: _shares(_NULL_DATE, _date("2024-02-29"), None),
     count=lambda f: int(f["data"]["out_of_range_rows"]),
     measured=_range_measured,
 )

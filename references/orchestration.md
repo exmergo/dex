@@ -256,7 +256,10 @@ not a `dg` project's (another Python project's `pyproject.toml`) is refused as
 that, committed or not, and so is a defs module that is a file. Adoption does
 not write `dex_schedule.yml`; where it is absent, a warning says the component
 refuses to load until it exists. The next `transform plan` that edits the dbt
-project writes it, derived from the declarations.
+project writes it, derived from the declarations, except where nothing derives,
+as in a project with only ephemeral or disabled models and no observable
+sources: a plan writes no empty schedule, so write a minimal version 1 file
+(`version: 1` and `entries: []`) by hand.
 
 **What it proposes.** The orchestration settings are never written. The
 `orchestration.vendor` and `orchestration.path` the project needs are proposed
@@ -489,8 +492,8 @@ that writes `dex_schedule.yml` itself is not derived over
 | a column's `freshness.deadline`, with `timezone` and `days` | `trigger: on_cron` at the deadline less `deadline_lead` (or the deadline's own `lead`), in the deadline's zone; `freshness: {kind: materialized_by, deadline_cron, lower_bound_delta}` |
 | `freshness.max_lag`, capture basis | `trigger: on_cron` at a cadence whose largest gap plus `lag_margin` is at most the lag, in `default_schedule`'s zone; `freshness: {kind: materialized_within, fail_window: <max_lag>, margin}` |
 | `freshness.max_lag`, business basis | `freshness: {kind: materialized_within, fail_window: <twice the lag>, warn_window: <max_lag>}`, and no trigger of its own: `downstream` where a model below it has a trigger, else `on_cron` from `default_schedule` with `evidence: {kind: default}` |
-| nothing, and a model below declares a trigger | `trigger: downstream`, `evidence: {kind: consumer}` |
-| nothing, and nothing below declares one | `trigger: on_cron` from `default_schedule`, `evidence: {kind: default}` |
+| nothing, and a model below has a trigger, one from `default_schedule` included | `trigger: downstream`, `evidence: {kind: consumer}` |
+| nothing, and no model below has a trigger | `trigger: on_cron` from `default_schedule`, `evidence: {kind: default}` |
 | a source with `loaded_at_field` (the table's, else the source's) | `trigger: observation` with `probe: {rung, column: <loaded_at_field>}` |
 | a source without one | no entry, and a note naming the cron its nearest consumer runs on |
 | a model's `partitions`, on a model dbt materializes `incremental` | `partitions: {grain, start, column}` on its entry, whatever its trigger |
@@ -725,9 +728,10 @@ and each probe's cost is under `probe_cost.sources`.
   year's last tick, each only where the window passes within the coming
   year. The `day` is the one on which the window passes. A deadline's
   triggers are read back its whole `lower_bound_delta`, a monthly one's
-  included. An entry whose `fail_window` or `lower_bound_delta` is longer
-  than a year is not judged, and a warning names it and says why; any other entry the judge cannot read is said in a warning
-  as not judged. Neither is a refusal. Ticks are placed as
+  included. A `fail_window` longer than a year is judged the same way (#1851);
+  an entry whose `lower_bound_delta` is longer than a year is not judged, and a
+  warning names it and says why; any other entry the judge cannot read is said
+  in a warning as not judged. Neither is a refusal. Ticks are placed as
   Dagster places them ("Deadlines", above), and a cron that ticks every
   hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a
   repeated hour. The two day fields combine as Dagster's iterator combines
@@ -1255,7 +1259,11 @@ builds:
   the moment Dagster created the run, so a run queued past a partition
   boundary keeps the range it was launched over. A narrower range with the flag fails before any dbt
   runs, naming the range it selected and the range to select
-  (`2026-01-01...2026-12-13`). The unpartitioned assets take no such run config,
+  (`2026-01-01...2026-12-13`). For a selected already-built model whose
+  manifest config sets `full_refresh: false`, the run proceeds as written and
+  logs a warning naming the model, since dbt ignores `--full-refresh` and runs
+  it incrementally over the range instead of rebuilding it from scratch (a
+  never-built model still builds from scratch). The unpartitioned assets take no such run config,
   and the rest of the project is not changed.
 - **A never-built model.** The run reads whether each of its selected models'
   relations exists with one
@@ -1274,18 +1282,18 @@ builds:
   resolves as the build's does, and it runs at info log level whatever
   `DBT_LOG_LEVEL` or `DBT_QUIET` the deployment sets. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST
   <JSON object>`, holds a boolean for each model asked about and nothing else;
-  any other answer fails the run, and the failure message repeats none of the
-  macro's text (dagster-dbt still writes each dbt event of the read, the
-  macro's log lines included, to the step's stdout, as it does for a build). A
+  the read collects dbt's JSON log from the process directly without echoing
+  dbt's events or unparsed lines to the step's stdout (#1913). Any other answer
+  fails the run, and neither the failure message nor the step's stdout repeats
+  the macro's text. A
   missing relation without the flag fails the run before dbt builds, naming
   the flag and the whole range; with the flag over the whole range the run
   goes on; a present relation runs as before. It costs one more dbt invocation
   per partitioned run.
 - **dbt failing inside the read** (an adapter's approximate match on a relation
   written in another case, say) fails the run before dbt builds, naming the
-  `dbt run-operation` command that shows dbt's error. dbt's own words are not
-  carried into the failure message, though the step's stdout holds them, as
-  dagster-dbt writes every dbt event there.
+  `dbt run-operation` command that shows dbt's error. dbt's own words are
+  carried into neither the failure message nor the step's stdout.
 - **The macro.** The plan that writes a `partitions` entry into
   `dex_schedule.yml` writes `dex_relations_exist` into the dbt project's macro
   paths where the project defines none, as a plan writes a generated test's

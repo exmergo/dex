@@ -1145,6 +1145,55 @@ def test_a_shared_test_every_version_overrides_is_not_listed():
     assert [t for t in _rows(one) if t[1] == "not_null"] == [("m.v1", "not_null")]
 
 
+@pytest.mark.parametrize(
+    ("shared_tagged", "expected"),
+    [
+        (False, [("m.v1", "not_null")]),
+        (True, [("m.v1", "unique")]),
+    ],
+)
+def test_a_versioned_column_keeps_each_columns_tags_with_its_tests(
+    shared_tagged, expected
+):
+    shared_tags = "        tags: [dex_scheduled]\n" if shared_tagged else ""
+    own_tags = "" if shared_tagged else "            tags: [dex_scheduled]\n"
+    yml = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: m\n"
+        "    columns:\n"
+        "      - name: id\n"
+        f"{shared_tags}"
+        "        data_tests: [unique]\n"
+        "    versions:\n"
+        "      - v: 1\n"
+        "        columns:\n"
+        "          - name: id\n"
+        f"{own_tags}"
+        "            data_tests: [not_null]\n"
+    )
+    assert _rows(yml) == expected
+
+
+def test_held_out_tests_skips_non_list_shared_column_tests():
+    yml = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: m\n"
+        "    columns:\n"
+        "      - name: id\n"
+        "        tags: [dex_scheduled]\n"
+        "        tests: unique\n"
+        "    versions:\n"
+        "      - v: 1\n"
+        "        columns:\n"
+        "          - name: id\n"
+        "            tags: [dex_scheduled]\n"
+        "            tests: [not_null]\n"
+    )
+    assert _rows(yml) == [("m.v1", "not_null")]
+
+
 def test_an_unversioned_models_rows_read_as_before():
     held = jp.held_out_tests({"models/schema.yml": SCHEDULED_YML})
     assert [(t["model"], t["test"], t["monitor"], t["reached"]) for t in held] == [

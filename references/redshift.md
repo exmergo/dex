@@ -214,6 +214,26 @@ spelling is universal in the other direction: BigQuery has `SUBSTR` and no
 `SUBSTRING`, which is why the idiom is per-connector rather than swapped in
 the shared builder.
 
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads a text or a `SUPER` column
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
+
+- **`--depth` goes to 8, not 12.** Planning time doubles with each level, and the
+  planner does not finish at 9. A deeper walk is refused
+  (`reason_code: depth_unsupported`); at 8, a path that holds something deeper is
+  marked `truncated`.
+- `CAN_JSON_PARSE` refuses a document that repeats a key in one object, so it counts as
+  `invalid`. On other connectors it is read.
+- `JSON_PARSE` reads `1e3` as `1000`, so a number written that way counts under the
+  `integer` format.
+- Every row is read: Redshift has no `TABLESAMPLE`. A read takes seconds to plan before
+  it scans anything, and the quote includes that.
+- On Serverless, reading the catalog wakes the workgroup. So an unconfirmed `maintain
+  snapshot` neither prices nor pins the shape of a declared column, and says
+  `metadata_read_billed`. Run it with `--confirm --budget <n>`, where the budget covers
+  the 60 second wake and the read. A smaller one is refused before Dex connects.
+
 ## dbt builds
 
 `transform init` renders a `type: redshift` dev profile from whichever

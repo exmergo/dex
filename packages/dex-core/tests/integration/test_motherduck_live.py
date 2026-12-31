@@ -106,3 +106,41 @@ def test_a_query_is_priced_and_a_write_is_refused(repo: Path, capsys):
     )
     assert refused["status"] == "error"
     assert len(_settled(repo)) == before
+
+
+def test_the_shape_of_a_text_column_is_priced_and_settled(repo: Path, capsys):
+    """The walk is DuckDB's own, which the unit suite runs on every shared case. What
+    only a live read shows is that this connector prices it and books it."""
+
+    text = next(
+        (
+            (entry["identifier"], column["name"])
+            for entry in _cli(
+                capsys,
+                "explore",
+                "profile",
+                _first_table(capsys),
+                "--columns",
+                "all",
+                "--confirm",
+                "--budget",
+                "60",
+            )["data"]["profiles"]
+            for column in entry["columns"]
+            if column["data_type"] == "VARCHAR"
+        ),
+        None,
+    )
+    if text is None:
+        pytest.skip("the test table has no text column")
+    relation, column = text
+    settled = len(_settled(repo))
+    args = ("explore", "shape", relation, "--column", column)
+    assert _cli(capsys, *args)["status"] == "needs_confirmation"
+    assert len(_settled(repo)) == settled
+    ran = _cli(capsys, *args, "--confirm", "--budget", "60")
+    assert ran["status"] == "ok", ran["errors"]
+    scan = ran["data"]["scan"]
+    assert (scan["mode"], scan["sample_percent"]) == ("full", None)
+    assert scan["reads"] >= 1
+    assert len(_settled(repo)) > settled

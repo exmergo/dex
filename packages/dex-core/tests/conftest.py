@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -60,8 +61,9 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--ci-group-report",
         metavar="PATH",
         help=(
-            "write what was collected, selected and run as JSON, for "
-            "scripts/check_test_groups.py to prove the groups cover the suite"
+            "write what was collected, selected and run as JSON, and how long "
+            "the run took, for scripts/check_test_groups.py to prove the groups "
+            "cover the suite and to hold each to its time"
         ),
     )
     # The integration workflow's split jobs (tests/integration_groups.py).
@@ -119,6 +121,9 @@ def pytest_runtest_logfinish(nodeid: str) -> None:
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
+    # Before collection, which a group's time counts: every group collects the
+    # whole suite before it runs its own part.
+    session.config.stash[_STARTED] = time.monotonic()
     _DEX_BEFORE.update(path for path in _CHECKOUT_DEX if path.exists())
 
 
@@ -141,6 +146,9 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
                     "collected": collected,
                     "selected": config.stash.get(_SELECTED, collected),
                     "ran": _RAN,
+                    # The group's time: this run, from before collection to
+                    # here, after the last teardown (ci_groups.py).
+                    "seconds": round(time.monotonic() - config.stash[_STARTED], 1),
                 }
             ),
             encoding="utf-8",
@@ -166,6 +174,7 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
 
 _COLLECTED = pytest.StashKey[list[str]]()
 _SELECTED = pytest.StashKey[list[str]]()
+_STARTED = pytest.StashKey[float]()
 _RAN: list[str] = []
 
 

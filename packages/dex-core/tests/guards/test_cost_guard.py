@@ -1141,3 +1141,28 @@ def test_claims_read_back_as_nothing_without_a_readable_history():
         raise OSError("ledger unreadable")
 
     assert _ledger_gate(ledger, history=broken).warehouse_claims() == []
+
+
+def test_a_phase_counts_what_was_billed_when_that_is_more_than_was_charged():
+    """BigQuery bills 10 MB for a statement whose dry run reads less. A phase added
+    to the charge alone booked less than its own statement can be capped at, so the
+    statement was refused inside a budget with room for it."""
+
+    mib = 1024 * 1024
+    gate = CostGate(
+        paradigm=Paradigm.BYTES_SCANNED,
+        ceiling=100 * mib,
+        session_ceiling=1000 * mib,
+        session_spent=0.0,
+        confirmed=True,
+        connector="bigquery",
+        command="explore shape",
+        record=lambda entry: None,
+    )
+    gate.preflight_command(10 * mib)
+    gate.charge(700_000)
+    gate.record_billed(10 * mib)
+
+    assert gate.preflight_phase(10 * mib).estimate == 20 * mib
+    gate.charge(700_000)
+    assert gate.statement_cap(unit="byte", minimum=10 * mib) == 10 * mib

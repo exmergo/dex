@@ -246,6 +246,23 @@ def test_update_classifies_changed_and_unchanged_views(tmp_path, capsys):
     assert envelope["data"]["unchanged"] == ["customers"]
 
 
+def test_apply_writes_where_python_has_no_fchmod(tmp_path, capsys, monkeypatch):
+    """Windows before Python 3.13."""
+
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    layered(tmp_path)
+    changed = dump_yaml(dict(ORDERS, comment="Placed orders."))
+    _, envelope = plan(capsys, tmp_path, "update", {ORDERS_FILE: changed})
+
+    rc, applied = run(
+        capsys, tmp_path, "transform", "apply", envelope["data"]["plan_id"]
+    )
+
+    assert rc == 0, applied["errors"]
+    assert read(tmp_path, ORDERS_FILE) == changed
+    assert not list((tmp_path / ORDERS_FILE).parent.glob(".*.dex*"))
+
+
 def test_define_refuses_an_existing_view(tmp_path, capsys):
     layered(tmp_path)
     rc, envelope = plan(

@@ -191,7 +191,10 @@ dex explore inventory [--rank]    -> ranked object summary (counts, sizes; no ro
                                      it; both no-ops without --rank
   [--include-elementary]             a ranked call leaves the Elementary dbt package's own tables out
                                      (#1311), named in data.excluded with a note; this ranks them
-                                     with the rest. An unranked call lists every object
+                                     with the rest. An unranked call lists every object.
+                                     A table that is a raw log by its column names carries raw_log
+                                     (#2114); a billed connector offers its ledger's read under
+                                     data.offer, and the inventory itself stays free
 dex explore profile <objects>     -> column profiles + PII flags + candidate keys, grain, data-quality warnings.
   [--columns all]                    Verdict fields (grain, keys, data quality, row count) lead the
                                      payload, columns trails; by default columns is summarized to the
@@ -261,6 +264,19 @@ dex explore lineage               -> the project graph from the dbt manifest on 
                                      --compare marks each node both, first or second, by
                                      which of two selectors reads it (--feeds: feeds it),
                                      with uncapped counts in data.comparison
+  [--columns]                        adds to each ref and source edge the parent's columns
+                                     the child reads, from dbt's compiled SQL: columns
+                                     ({from, to}, what feeds a value), row_columns (what
+                                     decides its rows) and other_columns (named, no use
+                                     found); data.indeterminate lists what was not traced
+                                     with a reason_code and data.completeness says whether
+                                     that is empty; never an edge the manifest lacks
+  [--column <model>.<column>]        one column's path: up to its sources, or with
+                                     --downstream down to what reads it
+  [--json-paths]                     with --column on a JSON column: data.json_paths lists each
+                                     path of it that is read, with every model and column that
+                                     reads it, and whether that is all of them (completeness);
+                                     on every edge a pair read by path carries json_path
                                      data.warning_codes lists lineage warnings in order
                                      (code, leaves_out and count when stated). Shared CLI
                                      notices may precede them in warnings
@@ -277,6 +293,10 @@ dex explore query "<SELECT ...>"  -> firewall-approved SELECTs, capped and row-m
                                      outside the source scope is refused naming the namespace and the
                                      flag. A refusal for an uncached relation behind a connection that
                                      cannot open (a locked DuckDB file) says why
+dex explore shape <relation>      -> the structure of one text or JSON column that holds JSON: every path, its
+  --column <column>                  types and the rows that hold it, never a value; an object used as a map is
+  [--depth N] [--max-paths N]        one path with its distinct keys counted and withheld; validates against a
+  [--map-keys N] [--target dev]      shipped JSON schema (schema_version 1)
 dex explore cluster <object>      -> k-means over a bounded sample of numeric non-PII non-key columns
                                      (a key is a unique column, a column that joins out, or one named like one);
                                      returns cluster sizes + centroids (means) + silhouette, no rows
@@ -296,7 +316,8 @@ dex explore semantic list         -> the semantic layer as the object graph it i
                                      the metrics groupable by all the named tokens, which is also the cheapest
                                      way to find the metrics that share an axis; --search matches a word
                                      against every element's name and the project's own words about it, and
-                                     resolves to the metrics it touches. A search term that matches nothing is
+                                     resolves to the metrics it touches, or in a layer with no metrics to the
+                                     elements that match. A search term that matches nothing is
                                      named in a note rather than refusing, unlike an unknown metric name.
                                      Budgeted like `explore map`: 50 semantic models, 60 metrics, 150
                                      dimension rows, 50 entities, 60 measures, 40 groupable tokens per metric.
@@ -632,7 +653,12 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
              [--full-refresh]        model's logic changed: priced as the full rebuild, the
                                      rebuilt nodes named under data.full_refresh, recorded in
                                      data.evidence.invocation.full_refresh. Every dbt invocation
-                                     writes data.artifact_directory, which transform.artifacts
+                                     writes data.artifact_directory, a path relative to the
+                                     dbt project directory (data.artifact_directory_relative_to
+                                     is dbt_project), or only the final directory name when the
+                                     target path is outside the project
+                                     (data.artifact_directory_relative_to is directory_name),
+                                     which transform.artifacts
                                      sets: isolated (default) <target-path>/dex/<dbt-version>,
                                      or shared, refused when another runtime left it incompatible
                                      data.outcome says what the run established, which success cannot:
@@ -675,7 +701,9 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      counted under elided, each passing test whose pass is not
                                      counted, which makes no model asserted: an Elementary test
                                      compiled to its no-results query, package_disabled or
-                                     compiled_to_no_results, or one judging the run against stored
+                                     compiled_to_no_results, a freshness SLA still in its grace period
+                                     (before_deadline), an SLA pass with inconclusive execution
+                                     timing (sla_timing_unavailable), or one judging the run against stored
                                      history dex did not measure, whenever the package is enabled,
                                      history_unmeasured, #1308; on an Elementary release outside the
                                      range from the oldest release the fixture runs to the newest (a
@@ -728,6 +756,8 @@ dex transform build --target dev  -> cost preflight FIRST; runs only with --conf
                                      no_watermark_test) (#1739). A test inherits vars it does not
                                      override from the root project's own block and global vars
                                      in dbt_project.yml, not from a dependency's block (#1909).
+                                     A model whose partitions the plan adds, changes or removes in
+                                     YAML alone is listed too (#1903).
                                      obligations.comparison (--for-plan only) holds each required
                                      rewrite to its recorded compare verdict: equivalent or
                                      as_expected satisfied, different or unexpected contradicted,
@@ -902,7 +932,11 @@ dex maintain snapshot [--project-only] [--finding <id>...] [--relation <name>...
                                      check reads (data.baseline.revision|configuration), which every
                                      drift command compares with now;
                                      --finding and --relation advance only what they name, carry the
-                                     rest forward and report both under data.advance
+                                     rest forward and report both under data.advance;
+                                     pins the shape of each JSON column declared a payload
+                                     (data.shape_coverage), a scan: on a billed connector the rest is
+                                     written, the scan is under data.offer, and until it is confirmed
+                                     a shape already pinned is carried forward
 dex maintain check                -> sweep every drift axis vs the snapshot; ranked report (read-only;
                                      two-phase on billed connectors: free axes now, one estimate for scans)
   [<objects>]                        narrows every axis; a relation named here is checked whatever it is
@@ -930,6 +964,15 @@ dex maintain grain [<objects>]    -> cardinality/identity drift: lost key unique
                                      baseline never measured, or measured already over the bound,
                                      held to a 20% orphan bound (declared_join_orphans)
                                      (aggregates; gated by --confirm --budget on billed connectors)
+dex maintain shape [<objects>]    -> shape drift of a JSON column: a path added, dropped, retyped, or held by
+                                     far fewer rows (payload_path_*), against the shape a snapshot pinned;
+                                     for each column declared meta.dex.payload or a raw log's payload;
+                                     data.shape_coverage says which were compared, not_pinned or
+                                     unchecked; data.readers on a finding names the models that
+                                     read its path, and one nothing reads is low; never a value,
+                                     and allowed in values-free mode
+                                     (scans the column; gated by --confirm --budget on billed
+                                     connectors)
 dex maintain semantic [<objects>] -> definition drift and dangling refs (free) + declaration drift
                                      (declaration_added|removed|changed naming the model, column and
                                      field, population/grain/additivity/unit ranked above a description;
@@ -1019,6 +1062,13 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      declared timezone; counts only, one data.not_future record per
                                      column; medium, with freshness_declared where the column's
                                      freshness verdict cannot be relied on; #2053),
+                                     raw_log_column_missing, raw_log_key_null and raw_log_load_stale
+                                     (a source table declared an append-only raw log: a column either
+                                     relation lacks, rows with no record key, and a latest complete
+                                     load older than the declared limit or absent, counted in the
+                                     loads relation alone; one data.declared_logs record per log, its
+                                     raw_log and load_freshness halves each satisfied, contradicted
+                                     or unchecked with a reason_code; high; #2112),
                                      metric_out_of_bounds (a metric's value over its declared period is
                                      outside its declared limit; one data.metric_limits record per
                                      limit, satisfied, contradicted or unchecked with a reason_code;
@@ -1076,7 +1126,9 @@ dex maintain coverage [<names>] [--full] [--mutate [--max-models N] [--target <t
                                      history, asserts neither the model nor any column, and counts
                                      toward no assertion figure. A generic test is
                                      named by the test it applies and its column, never by its node
-                                     name, which can carry its arguments. data.summary leads: each
+                                     name, which can carry its arguments. Its macro_digest covers the
+                                     SQL of the macros it resolves to, null where the manifest does
+                                     not carry it (#2145). data.summary leads: each
                                      ratio is {numerator, denominator, of}, never one blended number.
                                      Selector as on maintain verify, plus source.table, snapshots and
                                      seeds. Capped (25 resources per section, untested first; 12 tests
@@ -1784,7 +1836,21 @@ default, or a filter or operator after it is refused. A key naming a location
 - `transform plan` also accepts `--scaffold <table>` (repeatable): a
   deterministic staging skeleton (`stg_<table>.sql` plus per-model YAML with key
   tests under `data_tests:` and PII flags in model and column `config.meta`)
-  generated from the `.dex/` cache.
+  generated from the `.dex/` cache. A table whose source is declared a raw log
+  (`meta.dex.raw_log`, on disk or in the same payload) gets the staging model its
+  delete rule calls for and the shipped macros it reads the log with (#2113).
+  `data.staging_recipes` has one entry per such table: `table`, `declared_on`,
+  `model`, `recipe` (`newest_version`, `latest_load`, `still_present` or
+  `latest_slices`), `deletes`, `materialized`, `unique_key`, `macros`,
+  `payload_columns`, `payload_paths_unmapped`, `payload_shape` (`baseline` or
+  `not_pinned`), `incremental_unit_test` (`written`, `owed` or `not_applicable`)
+  and, where deletes are flagged, `deleted_flag`. A raw log that only its column
+  names say is one ([Recognized raw logs](#recognized-raw-logs)) is declared first,
+  in the same plan, and its entry names the file in `declaration_written`. A declaration the recipes cannot
+  serve is refused with `data.reason_code` and stores no plan:
+  `declaration_unreadable`, `declared_column_missing`, `payload_path_unsupported`,
+  `column_name_reserved`, `source_relation_unresolved`, `loads_relation_undeclared` or `loads_not_separated`. From Python the refusal is
+  `RawLogRecipeError`.
 - `transform plan` leaves out an edit whose content is identical to the
   file already on disk (#1415): it is not in the diffs, `data.paths`, the
   comparison offer or `transform compare`'s seed and snapshot check, and one
@@ -2056,7 +2122,10 @@ default, or a filter or operator after it is refused. A key naming a location
   (`not_numeric`, #1670): the package's numeric monitors compute no metric
   on it, and its row names the cached type, the profile that typed it and
   the `explore profile` that would refresh it (`data_type`, `profile`,
-  `command`). A column the cache has not profiled is still written: its row
+  `command`). A numeric type that Elementary 0.26.1 does not list for the
+  connector (DuckDB `VARINT`, Snowflake `DECFLOAT`, ClickHouse 128-bit and
+  256-bit integers and `BFloat16`) gets none for the same reason, as
+  `type_not_monitored` (#1689), with the same row fields. A column the cache has not profiled is still written: its row
   carries the `explore profile` that would settle its type (`command`,
   `detail`) only where the type is unsettled, and the `profile` it has
   (`profile`) where a profile exists but carries no count. A
@@ -2539,8 +2608,19 @@ default, or a filter or operator after it is refused. A key naming a location
   in `dbt_project.yml`, then `target`. A templated `target-path` cannot be
   rendered here and falls back to `target`; setting `DBT_TARGET_PATH` to the
   rendered path points readers and the `shared` policy at the directory dbt
-  uses. `data.artifact_directory` is the project-relative label of
-  the directory written.
+  uses. `data.artifact_directory` is the label of the directory
+  written, relative to the dbt project directory (the directory that
+  holds `dbt_project.yml`), not to the repository root or the process
+  working directory. `data.artifact_directory_relative_to` is
+  `dbt_project` and names that base. When the artifacts sit outside
+  the dbt project (for example a `DBT_TARGET_PATH` that is not under
+  it), only the final directory name is published and
+  `data.artifact_directory_relative_to` is `directory_name`, because
+  the full path is withheld. A path such as
+  `target/dex/dbt-1.12.5` is therefore
+  `<dbt-project>/target/dex/dbt-1.12.5`, even when the project sits
+  in a subdirectory of the repository and the command was run from
+  the repository root.
 
   Readers do not know which tool wrote last. Every manifest, semantic-manifest
   and run-results reader (`maintain verify`, `--use-project`, local
@@ -2720,6 +2800,17 @@ default, or a filter or operator after it is refused. A key naming a location
   file that declares every existing definition of that kind or, when none of
   that kind exists yet, the project's only semantic file, with a warning naming
   the file, and is required when there is no such file or more than one.
+  dbt's latest YAML spec nests a definition in a model's own entry. A new one that
+  goes there names that model in `model` beside its content and goes to the file
+  holding the entry; a metric in the top-level `metrics:` is sent without `model`,
+  and with one its update is refused as a move. A model that no file builds is
+  refused, since dbt ignores its entry. A semantic model in an entry is the entry's
+  semantic keys and those of its columns, replaced as a set; the entry's other keys
+  are compared before and after and must not move. A removal is refused while metrics would be left under a
+  model with no semantic model, which dbt ignores without a warning. Only files in
+  a definition's own spelling are its defaults, and neither spelling is started in
+  a file written wholly in the other, unless the model's entry is already there.
+  No semantic model is derived for a model whose semantics the payload writes.
   An explicit path that would relocate an existing definition is refused, because
   writing it to a second file duplicates the name. The engine writes each
   definition in place and preserves every other byte, comments included, then
@@ -2908,8 +2999,17 @@ a column the relation no longer has leaves the baseline too. A profile older
 than the relation's last successful build, with its columns unchanged, is
 `rebuilt_after_profile`: pinned with its row and byte counts refreshed, and
 reported, since its keys and distinct counts may describe the data before the
-build. Both are listed under `data.baseline.profile_check.stale` (25 at most, the
-rest counted in `elided`) and named in a warning. A connection that cannot be
+build. A profile whose columns still match, and which dbt did not rebuild, is
+still pinned with the row and byte counts the metadata holds. Where an exact
+row count differs from the profile's, or a catalog estimate is at least 10%
+off, the relation is `row_count_moved`: listed and named in a warning, since
+its keys and distinct counts may describe the earlier rows, and
+`explore profile <relation> --refresh` is what gives those a new baseline.
+A smaller estimate difference is pinned and not listed, the same fraction
+`maintain check` uses before it reports a volume change. A byte-size change
+alone is not listed. All three are listed
+under `data.baseline.profile_check.stale` (25 at most, the rest counted in
+`elided`) and named in a warning. A connection that cannot be
 opened, a catalog whose read bills (Redshift Serverless, where pinning a cache
 never woke the workgroup before), or a project with no manifest, leaves that half
 `unchecked` with a `reason`, and a profile only that half would have caught is
@@ -2925,8 +3025,9 @@ description or reordering a grain is not a change and no declared value lands
 in `.dex/`. `maintain semantic` and `maintain check` report
 `declaration_changed` (one field, with `data.change` of `changed`, `added` or
 `removed`), `declaration_added` and `declaration_removed` on the semantic axis.
-A change to the population, grain, additivity, unit or aggregation is `high`,
-a description `low`. The comparison reads the repository and the snapshot
+Changes to population, history, grain, additivity, unit, aggregation, range,
+date_format, freshness, continuity, not_future, partitions or raw_log are
+`high`; a description is `low`. The comparison reads the repository and the snapshot
 only, so it is free on every connector. `data.declaration_drift.checked` says
 whether it ran: a baseline pinned before declarations were fingerprinted, or a
 project format that does not read them, is `false` with a `reason` and a
@@ -3369,8 +3470,8 @@ all three accept `--refresh`.
 
 Global flags (shared resolution path): `--connector`, `--path` (DuckDB),
 `--scope`, `--project` and `--dataset` (BigQuery only), `--repo-root`,
-`--confirm`, `--budget`, `--session-ceiling`, `--no-session-ceiling`, and
-`--values-free`.
+`--config-root`, `--confirm`, `--budget`, `--session-ceiling`,
+`--no-session-ceiling`, and `--values-free`.
 
 `--values-free` runs the command in values-free mode, where no value read from a
 table appears in any result, refusal, error, note or warning: `explore profile`
@@ -3424,6 +3525,20 @@ one to read: a relative one resolves against the `--repo-root` directory itself
 (not the walked-up project root), so the demo writes exactly what
 `cd <repo-root> && dex demo` would.
 
+`--config-root <dir>` takes the configuration from `<dir>/.dex/config.yml`
+instead, and nothing of the configuration is read from the project: a
+`.dex/config.yml` there is not opened, so one that does not parse does not stop
+the command. A relative `duckdb.path` in it resolves against `<dir>`, so two
+checkouts read under one `--config-root` open the same file. `--repo-root` stays
+the project: the dbt project, the `.dex/` cache and baselines are its own. A
+`<dir>` without a `.dex/config.yml` is refused (`reason: configuration`) rather
+than falling back to the project's. The flag reads a configuration and writes
+none, so the commands that write the project's own `.dex/config.yml` refuse it:
+`dex init`, `dex demo`, `transform init <name>`, every `dex config` verb,
+and the `--session-ceiling` / `--no-session-ceiling` answers. The library's spelling is
+`DexEngine.from_repo(repo_root, config=..., config_root=...)`
+([Read two checkouts under one configuration](host-integration.md#read-two-checkouts-under-one-configuration)).
+
 `--scope` is repeatable and narrows the source allowlist for one command. Each
 connector reads it in its own namespace vocabulary: a `dataset` on BigQuery, a
 `schema`, `database`, or `database.schema` on Snowflake, a `catalog` or
@@ -3435,6 +3550,51 @@ Two rules make it a cost control rather than a hint, both in
 honored or named in an error, never dropped. `--project` and `--dataset` are
 BigQuery vocabulary and error on any other connector; DuckDB has no namespace to
 scope and refuses all three (its target is `--path`).
+
+## Recognized raw logs
+
+`explore inventory`, `explore profile` and `explore map` report a raw log that no
+project declares (#2114). Dex looks for one layout, by its names:
+
+- **The log** is a table whose columns are exactly `_dex_stream`, `_dex_key`, `_dex_op`,
+  `_dex_payload`, `_dex_observed_at`, `_dex_run_id` and `_dex_seq`, in any case. One
+  column more, one fewer or one renamed is another table, and so is a view.
+- **Its ledger** is a schema or dataset that holds `requests`, `runs` and `streams`. It
+  may sit apart from the logs: the `landing_table` of a stream says which log is its.
+
+Dex reads the ledger and never the log. The layout may change, and a table that has it
+today is not promised to be recognized by a later release. The declaration
+(`meta.dex.raw_log`) is the stable way to say what a table is, and it always wins.
+
+`raw_log` is absent on every other object. Its `status` says what it was read from:
+
+| `status` | Read from |
+|---|---|
+| `declared`, `unreadable` | the project's declaration. For a table with this layout it is read without `--use-project` too |
+| `recognized` | the column names and the ledger |
+
+A recognized log whose ledger was read has `contract: known` and the fields a declared
+one has, with `stream`, `kind` (`change` or `full_only`), `record_key` (the payload's
+paths that form the key, empty where the key is a digest), `payload_format` (`json` or
+`text`), `ledger` and `latest_complete_load`. In values-free mode `stream`, `record_key`
+and the path in `order` are left out and named in `withheld_fields`.
+
+Otherwise it has `contract: unknown`, the columns that play each part, and a
+`reason_code`:
+
+| `reason_code` | Meaning |
+|---|---|
+| `ledger_not_found` | no ledger in the scope this command reads |
+| `stream_not_in_ledger` | no current stream names this table. One that spells another database names another table |
+| `ledger_ambiguous` | two ledgers, or two current rows of one, name it |
+| `ledger_too_large` | a ledger holds more than 10,000 streams, so none of its contracts is known to be the only one |
+| `contract_unreadable` | the row holds a word or a name Dex does not accept. It is not quoted |
+| `contract_version_unsupported` | the row was written under a version Dex does not know |
+| `not_confirmed`, `budget_exhausted`, `probe_refused` | the ledger was not read: its price is under `data.offer`, the budget or a ceiling has no room for it, or the warehouse refused the statement |
+
+What was read is kept in the `.dex/` cache for `transform plan --scaffold`, except the
+age of a load. A relation one of the project's own models builds is never recognized,
+where a parsed manifest names it.
 
 ## Baseline provenance
 
@@ -3548,6 +3708,7 @@ whole:
 | `model` | a model's file and its declaration | a `model_*` or `declaration_*` finding |
 | `definition` | one semantic definition and its declaration | a `definition_*`, `compiled_only_changed` or native `declaration_*` finding |
 | `orchestration_definition` | one `defs.yaml` | an `orchestration_definition_changed` finding |
+| `payload_path` | one path of a watched JSON column, with the paths its finding lists below it | a `payload_path_*` finding |
 
 - **Everything else is carried forward unchanged**, and its findings stay in
   `.dex/drift.json`, measured against the new baseline. The accepted ones leave it.
@@ -3568,6 +3729,11 @@ whole:
     advance together, with `--project-only`.
 
   When no selected finding would clear, the command refuses and writes nothing.
+- **A payload path is accepted as it was reported.** `--finding` pins it from the reading
+  the finding was made on, so it scans nothing and the column's other findings stay
+  outstanding. `--relation` reads the relation's watched columns again and accepts
+  everything on them; where that scan is billed and not confirmed, their findings are
+  `still_reported` as `evidence_not_refreshed` and the scan is under `data.offer`.
 - **Each part has its own age.** `created_at` in the baseline is when the document was
   written. `warehouse_pinned_at` is when the part carried forward was pinned, and
   `advanced` maps each relation pinned since to when its columns and counts were read.
@@ -3582,6 +3748,101 @@ whole:
   catalog wakes a billed Redshift Serverless workgroup, as `maintain schema` does.
 - Two runs of `maintain snapshot` on one baseline are not serialized: a host that
   advances several findings runs them one after another.
+
+### What reads a JSON path
+
+`explore lineage --column <source>.<table>.<column> --json-paths`
+(`DexEngine.lineage(column=, json_paths=True)`) returns `data.json_paths`:
+
+| Field | Meaning |
+|---|---|
+| `paths` | Each path read, once, with its `readers`: `node`, `column`, `reads` and `presence_only` |
+| `whole_readers` | What uses the document as a whole (a hash, a length, `DISTINCT`, a cast to a struct), and so depends on every path |
+| `passed_on` | The outputs that hold the whole document under some name. Handing it on is no read, and what reads a path from one is listed under that path |
+| `completeness`, `reason_codes` | `incomplete` where something may read the column and could not be followed, or the manifest is older than the project's files (`manifest_stale`) |
+| `indeterminate` | What could not be followed: `node`, `column`, `reads`, `reason_code`, and in `json_path` the part of the path that is known |
+
+- **A reader** is where the path is taken out of the document. A model that later selects
+  the column it was put in reads that column, which `--column <model>.<column>` follows.
+- **`reads`** is `value`; `rows` for a filter, a join or a grouping, with a `null`
+  column; or `other` for an expression with no use found.
+- **`presence_only`** marks a null test, a length or a type: it depends on the path being
+  there and not on what is under it. A null or validity test of the whole document is
+  no read of any path.
+- **Paths** are spelled as `explore shape` spells them, whatever the dialect does. One
+  element of a list and all of them are both `[]`. A key that reads as an identifier is
+  `.*`, as `explore shape` withholds it.
+- **A dot or a bracket** is a path only where the value is shown to be JSON. A struct's
+  field is none.
+
+Beside the codes of column lineage, a path has four: `json_path_not_literal` (built at
+run time), `json_path_unsupported` (recursive descent, a filter, or a function that
+searches at any depth), `json_function_unsupported` (a JSON function Dex does not
+follow) and `json_text_rewritten` (read after the text was changed). The column is known
+in each, so its edge stands.
+
+### The shape of a JSON column
+
+`maintain shape` (`DexEngine.shape_drift`) compares each JSON column the project declares
+as a payload with the shape `maintain snapshot` pinned. A column is declared with
+`meta.dex.payload` on the column of a source table or a model, or by a raw log's
+`payload`. `data.shape_coverage` holds one record per declared column, on `maintain
+shape`, on `maintain check` and `maintain snapshot` where one is declared:
+
+| `status` | On | Meaning |
+|---|---|---|
+| `compared` | `shape`, `check` | Held to its pinned shape. `paths_unchecked` counts the paths a sample or the cap on paths could have hidden, `became_maps` names objects whose keys are no longer listed, and `limits_changed` says the declaration sets other limits than the shape was pinned with |
+| `not_pinned` | all | No shape was ever pinned. Never read it as unchanged |
+| `unchecked` | `shape`, `check` | A shape is pinned and was not compared; `reason_code` says why |
+| `pinned` | `snapshot` | Read now |
+| `carried_forward` | `snapshot` | Not read now, so the shape pinned at `pinned_at` stands |
+
+`reason_code` is `not_confirmed`, `over_ceiling`, `budget_exhausted`,
+`metadata_read_billed`, `invalid_declaration`, `relation_not_resolved`,
+`column_not_found`, `column_not_text_or_json`, `columns_unreadable`,
+`unsupported_on_connector`, `partition_filter_required`, `engine_version_unsupported`,
+`depth_unsupported`, `query_refused`, `no_documents` or `connection_unavailable`. New ones can be added. `axes_run` names `shape` only where at
+least one column was compared.
+
+A finding names the relation, the column and `data.path`, spelled as `explore shape`
+spells it, and is made at the outermost path that explains the change:
+`data.paths_below` lists up to 50 paths that came or went with it and
+`data.paths_below_count` counts them all. `types_before` and `types_after` map each JSON
+type to its rows, `present_before` and `present_after` count the rows holding the path,
+and `rows_before` and `rows_after` the rows that could: those where its parent is an
+object, or an array for elements. `null` alone joining a path's types is no finding.
+
+`data.basis` says what the finding rests on:
+
+- **`column`**: every row now, against every row then.
+- **`added_rows`**: the pinned counts taken from the current ones. An append-only table
+  keeps its old rows, so a field its source stopped sending never leaves the column, and
+  this is what shows it. `data.expected` is how many of the added rows would have held
+  the path at its earlier share. `payload_path_dropped` needs 10 expected and none found,
+  and `payload_path_presence_fell` 50 expected and at most half found. These carry
+  `exact: false`. A table not declared a raw log may have been rewritten instead, so
+  there the shortfall also has to exceed what two samples would differ by.
+
+`data.readers` says which models read the path, from the SQL dbt compiled into the
+manifest and with no query:
+
+| Field | Meaning |
+|---|---|
+| `status` | `read`; `not_read`, said only where every model below the column was followed; or `not_determined` |
+| `complete` | Whether that is all of them. `read` with `false` means there may be more |
+| `reason_codes` | Why it is not complete: a code of [column lineage](#what-reads-a-json-path), `manifest_stale` (project files are newer than the manifest), `no_manifest`, `relation_not_in_project` or `lineage_unavailable` |
+| `count`, `model_count`, `items` | How many readers, in how many models, and up to 20 of them: `model`, `column` (`null` for a filter or a join), the `path` it reads, `reads` and `presence_only` |
+| `passed_on` | The outputs that hold the whole document. Handing it on is no read |
+
+A reader of a path below the finding's counts, and so does one of a path that holds it.
+A finding whose path is `not_read` is `low`, and any other keeps the rating of its code.
+The readers are no part of `finding_id`. `impacted_models` is what it is on every axis:
+the models below the relation, whatever they read of it.
+
+Keys of an object used as a map are never compared; the types of its values are. A map
+under the cap keyed by plain words reads as an object (see
+[what `shape` returns](values-free-mode.md#what-shape-returns)), so a new key is a new
+path, and its keys are in the baseline: lower `map_keys` for such a column.
 
 ### Finding identity
 
@@ -3819,6 +4080,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | `decision` | `declaration_unconfirmed` | A declared rule changed since the baseline. Confirm it or revert it. |
 | `decision` | `baseline_not_comparable` | The semantic layer cannot be compared with the baseline. Review the change before accepting a new baseline. |
 | `decision` | `column_read_by_logic` | The staging model's own logic depends on the column or the row grain. Decide what that logic becomes. |
+| `decision` | `payload_path_undecided` | The shape of a watched JSON column moved. Decide what the models that read the path become. |
 | `decision` | `schedule_undecided` | An orchestration definition was changed by a person. Keep it or hand it back to Dex. |
 | `decision` | `deadline_undecided` | Moving the trigger cannot meet the deadline. Revisit the deadline or the run. |
 | `decision` | `finding_unreviewed` | Dex has no specific repair for this finding. Review it. |
@@ -3854,6 +4116,10 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Schema and volume | `column_dropped` | A relation lost a column. | `identifier`, `column` |
 | Schema and volume | `possible_rename` | A dropped column has a plausible replacement. | `identifier`, `data.renamed_from` |
 | Schema and volume | `column_retyped` | A column's reported type changed. | `identifier`, `column` |
+| Schema and volume | `payload_path_added` | A path appeared in a watched JSON column. | `identifier`, `column`, `data.path` |
+| Schema and volume | `payload_path_dropped` | A path of a watched JSON column is gone, or none of the rows added since the baseline hold it. | `identifier`, `column`, `data.path` |
+| Schema and volume | `payload_path_retyped` | The JSON types at a path of a watched column changed. | `identifier`, `column`, `data.path` |
+| Schema and volume | `payload_path_presence_fell` | A path of a watched JSON column is held by half the rows expected, or fewer. | `identifier`, `column`, `data.path` |
 | Schema and volume | `nullability_changed` | A column's nullability changed. | `identifier`, `column` |
 | Schema and volume | `dangling_source` | A dbt source no longer resolves in the warehouse. | `identifier` |
 | Schema and volume | `model_added` | A dbt model appeared. | `identifier` |
@@ -3913,6 +4179,9 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Declared facts and history | `freshness_exceeded` | The latest observation exceeds the allowed lag. | `identifier`, `column` |
 | Declared facts and history | `deadline_missed` | The model missed its declared freshness deadline. | `identifier`, `column` |
 | Declared facts and history | `future_values` | Values are later than the warehouse's clock in a column declared `not_future`. | `identifier`, `column` |
+| Declared facts and history | `raw_log_column_missing` | A declared raw log names a column its relation does not have. | `identifier`, `column`, `data.field` |
+| Declared facts and history | `raw_log_key_null` | Rows of a declared raw log have no record key. | `identifier`, `column` |
+| Declared facts and history | `raw_log_load_stale` | A raw log's latest complete load is older than its declared limit, or it has none. | `identifier` |
 | Declared facts and history | `temporal_transition_count_mismatch` | A transition count disagrees with the declared history. | `identifier` |
 | Declared facts and history | `temporal_latest_transition_mismatch` | The latest target transition time disagrees with history. | `identifier` |
 | Declared facts and history | `temporal_first_attainment_mismatch` | The first target attainment time disagrees with history. | `identifier` |
@@ -4255,7 +4524,8 @@ Rules the envelope enforces, all of them Tier-2 eval targets:
 
 ### Versioned payloads
 
-A payload Dex publishes a JSON schema for (`explore lineage`'s `data`, and the
+A payload Dex publishes a JSON schema for (the `data` of `explore lineage` and
+`explore shape`, and the
 Dagster entries `dex_diagnosis`, `dex_observation` and `dex_verify`) names its
 contract with `schema` and `schema_version`, and the schema ships in the package
 under `exmergo_dex_core/schemas/`. A version grows only by addition: a new
@@ -4267,13 +4537,14 @@ and treats a code it does not know as unknown. A removal, a rename, a change of
 type or a change of meaning moves the version, and the old schema keeps shipping
 as released.
 
-`explore lineage` follows this from version 2. Its version 1 and the Dagster
-schemas at version 1 were written closed (every object refuses unlisted keys,
-every code refuses unlisted values), so an added field fails a copy of them;
-each moves to an open version at its next change. Dex's own tests hold its
-output to a closed variant of the current schema
-(`exmergo_dex_core.explore.lineage.strict_schema()`), which catches a misspelt
-field or an unlisted code in Dex's output and is no consumer's contract.
+`explore shape` follows this from version 1, and `explore lineage` from version
+2. Lineage's version 1 and the Dagster schemas at version 1 were written closed
+(every object refuses unlisted keys, every code refuses unlisted values), so an
+added field fails a copy of them; each moves to an open version at its next
+change. Dex's own tests hold its output to a closed variant of the current
+schema (`exmergo_dex_core.explore.lineage.strict_schema()`), which catches a
+misspelt field or an unlisted code in Dex's output and is no consumer's
+contract.
 
 ## Why this is the first artifact
 

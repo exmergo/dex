@@ -90,6 +90,7 @@ def test_a_baseline_keeps_only_reviewed_fields():
             "data_quality",
             "findings",
             "declaration",
+            "raw_log",
         },
         ColumnProfile: {
             "data_type",  # through `withheld_type`

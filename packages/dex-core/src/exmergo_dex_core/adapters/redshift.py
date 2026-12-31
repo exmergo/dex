@@ -45,9 +45,10 @@ from typing import Any
 
 from ..config import RedshiftTarget
 from ..envelope import EstimateQuality, Paradigm
-from ..errors import ConnectorError
+from ..errors import ConnectorError, ShapeRefusedError
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape_dialects
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -61,6 +62,7 @@ from .base import (
     is_blob_type,
     is_integer_type,
     is_string_type,
+    json_column_kind,
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
@@ -75,6 +77,7 @@ from .base import (
     warehouse_refusal,
     with_dev_target,
 )
+from .json_shape import JsonShapeStatement, walk_seconds
 
 PARADIGM = "compute_time"
 DIALECT = "redshift"
@@ -274,6 +277,8 @@ class RedshiftAdapter:
         clock: Callable[[], float] = time.monotonic,
         owns_connection: bool = True,
     ):
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self._conn = connection
         self._owns_connection = owns_connection
         self.cost_gate = cost_gate
@@ -849,6 +854,8 @@ class RedshiftAdapter:
         return self._statement_estimate(checked) + self._estimate_floor()
 
     def _statement_estimate(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         # Unknown or empty referenced tables contribute nothing; _scan_seconds
         # floors the zero-byte case to the per-statement minimum.
         total_bytes = 0
@@ -1240,6 +1247,50 @@ class RedshiftAdapter:
     #: A ``LIMIT 0`` still runs on the cluster, and on Serverless wakes it at its
     #: 60-second minimum, so a comparison prices before it reads a schema here.
     describe_query_free = False
+
+    def json_column_kind(self, data_type: str) -> str | None:
+        """How ``explore shape`` reads a column of this type."""
+
+        return json_column_kind(data_type, frozenset({"SUPER"}))
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``. Always every row:
+        Redshift has no ``TABLESAMPLE``, so the budget is the only bound."""
+
+        deepest = json_shape_dialects.REDSHIFT_MAX_DEPTH
+        if depth > deepest:
+            raise ShapeRefusedError(
+                f"Redshift cannot plan a walk deeper than {deepest} levels, and "
+                f"--depth asks for {depth}. At {deepest}, a path that holds something "
+                "deeper is marked `truncated`",
+                reason_code="depth_unsupported",
+            )
+        meta, _ = self.table_metadata(identifier)
+        source = self._quote(identifier)
+        statement = JsonShapeStatement(
+            json_shape_dialects.redshift_statement(
+                source,
+                _quote_ident(column.name),
+                native=self.json_column_kind(column.data_type) == "native",
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+        )
+        self._walk_seconds[statement.sql] = walk_seconds(
+            self.name, meta.row_count, meta.byte_size
+        )
+        return statement
 
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, from a ``LIMIT 0`` that reads no rows."""

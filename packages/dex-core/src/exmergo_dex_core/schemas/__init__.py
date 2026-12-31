@@ -4,6 +4,8 @@
 (#1765), open to added fields and codes; ``explore-lineage.v1.json`` is the
 closed version 1, kept as released. :func:`exmergo_dex_core.explore.lineage.schema`
 loads either.
+``explore-shape.v1.json`` is the schema of ``explore shape``'s ``data`` (#2109), open
+in the same way and loaded by :func:`exmergo_dex_core.explore.json_shape.schema`.
 ``dagster-diagnosis.v1.json`` is the schema of one ``dex_diagnosis`` entry the
 Dagster diagnosis sensor writes (#1730), generated from
 :class:`~exmergo_dex_core.maintain.diagnosis_codes.DiagnosisCodes` and loaded by

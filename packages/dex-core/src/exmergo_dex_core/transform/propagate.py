@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from io import StringIO
 from typing import TYPE_CHECKING, Any
 
+import yaml
+
 from .. import model_versions as mv
 from ..dbt_project import (
     DbtProjectView,
@@ -61,6 +63,7 @@ from .rewrite import (
     jinja_names,
     narrow_quotes,
     rename_column_in_sql,
+    sole_column_removal,
     splice,
     stop_inheriting_column,
     unproject_column_in_sql,
@@ -684,12 +687,19 @@ def _version_has(
         for hit in index.references_to(column, "column")[0]
     ):
         return True
-    return any(
-        isinstance(declared, dict) and declared.get("name") == column
+    return column in _declared_columns(model, label)
+
+
+def _declared_columns(model: mv.VersionedModel, label: str) -> list[str]:
+    """The columns of the entry dbt builds version ``label`` from."""
+
+    return [
+        str(declared.get("name"))
         for variant, entry in mv.entry_variants(model.entry)
         if variant == label
         for declared in entry.get("columns") or []
-    )
+        if isinstance(declared, dict)
+    ]
 
 
 class _Builder:
@@ -766,6 +776,9 @@ class _Builder:
             for label in model.labels
             if index.version_nodes([label]) & self.scope.carriers
         }
+        #: Nested semantic definitions a column rename cannot rewrite, by
+        #: ``path:line``, collected across the walk so one refusal names each.
+        self._nested_refusals: list[str] = []
 
     # --- the walk ------------------------------------------------------------
 
@@ -781,6 +794,14 @@ class _Builder:
                 self._yaml_file(path, content)
             elif path.endswith(".csv"):
                 self._seed_file(path, content)
+        if self._nested_refusals:
+            raise PropagationRefusedError(
+                f"'{self.column}' is read by a nested semantic definition dex "
+                f"does not rewrite at {', '.join(self._nested_refusals)}. "
+                "Update each computed `expr` by hand together with the rename, "
+                "and give a metric with no `expr` an explicit one, through "
+                "`transform plan`, then re-run"
+            )
         if self.kind in _FILE_NODES:
             self._node_file()
         if allow_nothing:
@@ -846,6 +867,49 @@ class _Builder:
                 "does not rewrite. Update it by hand together with the rename, "
                 "through `transform plan`"
             )
+
+    def _nested_refusal(self, path: str, content: str, name: Any) -> None:
+        """Record a nested semantic ``expr`` this rename cannot rewrite (#2101).
+
+        A computed ``expr`` naming the column, and a simple metric with no
+        ``expr`` whose name is the column, would both be left reading the old
+        name by a rename that reported success. They are collected, with their
+        lines, and refused together at the end of the walk. One on a model the
+        column does not reach names some other model's column, so it is left
+        alone, as a bare ``expr`` there is.
+        """
+
+        if self.kind != "column" or self.column is None:
+            return
+        scope = self._version_scope(name.versions)
+        if scope == "none":
+            return
+        if scope is None and not self._owned(name.owner):
+            return
+        if name.form == "semantic_expr_implicit":
+            if not self._matches(name.name, "column"):
+                return
+            note = (
+                f" (metric '{name.name}' has no expr, so it reads the column by name)"
+            )
+        elif name.form == "semantic_member_shared":
+            if not re.search(
+                rf"\b{re.escape(self.column)}\b", name.name, re.IGNORECASE
+            ):
+                return
+            note = (
+                " (a semantic definition there is shared through a YAML"
+                " anchor, or written in a form dex cannot state a name in, so"
+                " editing it would rename it wherever it is reused; give that"
+                " member an explicit name where it has one, or unshare it,"
+                " then re-run)"
+            )
+        elif not re.search(rf"\b{re.escape(self.column)}\b", name.name, re.IGNORECASE):
+            return
+        else:
+            note = ""
+        line = content.count("\n", 0, name.span[0]) + 1
+        self._nested_refusals.append(f"{path}:{line}{note}")
 
     def _refuse_declared_twice(self, path: str, content: str, found: Any) -> None:
         if found.form != "yaml_column":
@@ -924,6 +988,13 @@ class _Builder:
             self._yaml_removal(path, content)
             return
         for name in yaml_names(content, self.index.versions):
+            if name.form in (
+                "semantic_expr_computed",
+                "semantic_expr_implicit",
+                "semantic_member_shared",
+            ):
+                self._nested_refusal(path, content, name)
+                continue
             if not self._matches(name.name, name.kind):
                 continue
             if name.kind == "column":
@@ -952,6 +1023,7 @@ class _Builder:
                     self._spans[path].append(span)
 
     def _yaml_removal(self, path: str, content: str) -> None:
+        sole: list[tuple[tuple[int, int, str], tuple[int, int, str]]] = []
         for block in yaml_blocks(content, versions=True):
             if not self._matches(block.name, block.kind):
                 continue
@@ -977,7 +1049,23 @@ class _Builder:
                     continue
             self.sites[block.form] += 1
             start = with_leading_comments(content, block.span[0])
-            self._spans[path].append((start, block.span[1], ""))
+            emptied = None
+            if block.kind == "column":
+                try:
+                    emptied = sole_column_removal(content, block.span, start)
+                except RewriteError as exc:
+                    raise PropagationRefusedError(f"{path}: {exc}") from exc
+            removal = (start, block.span[1], "")
+            self._spans[path].append(removal)
+            if emptied:
+                sole.append((removal, emptied))
+        # Only now is it known whether something else lands in such a list: a
+        # version that stops inheriting a column can add an `include` to it.
+        spans = self._spans.get(path, [])
+        for removal, emptied in sole:
+            start, end = emptied[:2]
+            if not any(s != removal and start <= s[0] <= end for s in spans):
+                spans[spans.index(removal)] = emptied
 
     def _version_scope(self, versions: list[str] | None) -> str | None:
         """How much of a versioned model's YAML entry the change reaches.
@@ -1001,7 +1089,8 @@ class _Builder:
         reach, and each version it does reach stops inheriting it, declaring its
         own entry under the new name for a rename. The name in an ``include``
         or ``exclude`` list goes with that edit. A test the versions share is
-        refused, since dex cannot split one test into two.
+        refused, since dex cannot split one test into two, and so is a rename on
+        a version that runs the shared entry's tests beside its own entry (#2100).
         """
 
         if found.form in ("yaml_version_include", "yaml_version_exclude"):
@@ -1010,18 +1099,30 @@ class _Builder:
         others = sorted(set(found.versions) - self.in_scope)
         line = content.count("\n", 0, found.span[0]) + 1
         if found.form != "yaml_column" or found.version is not None:
-            declared = found.form == "yaml_declaration_column"
-            what = "declaration" if declared else "test"
+            what = {
+                "yaml_declaration_column": "declaration",
+                "semantic_expr": "semantic definition",
+            }.get(found.form, "test")
             raise PropagationRefusedError(
                 f"{path}:{line} names '{found.name}' for {', '.join(found.versions)}, "
                 f"and this change reaches only {', '.join(reached)}. dex will not "
                 f"split one {what} between versions: give each version its own "
                 f"{what}s, or change the column on every version, and re-run"
             )
+        copied_from = None
+        if self.new is not None:
+            for label in reached:
+                self._refuse_second_entry(f"{path}:{line}", found, label, others)
+            copied_from = self._with_related_fields_renamed(content)
         for label in reached:
             try:
                 spans = stop_inheriting_column(
-                    content, found.owner, label, found.name, self.new
+                    content,
+                    found.owner,
+                    label,
+                    found.name,
+                    self.new,
+                    copied_from=copied_from,
                 )
             except RewriteError as exc:
                 raise PropagationRefusedError(str(exc)) from exc
@@ -1037,6 +1138,65 @@ class _Builder:
             f"{', '.join(others)}, so it was kept; {', '.join(reached)} now "
             f"{'excludes' if len(reached) == 1 else 'exclude'} it and {verb}"
         )
+
+    def _refuse_second_entry(
+        self, where: str, found: Any, label: str, others: list[str]
+    ) -> None:
+        """Refuse a rename that would give version ``label`` a copy of the shared
+        entry beside an entry it already has under the old or the new name.
+
+        An entry the version writes itself under the new name always refuses, since
+        dbt keeps one of the two (#2119). A new name it only inherits is judged
+        where no other version takes the shared entry as its own, which is where
+        the entry would otherwise be renamed in place.
+        """
+
+        model = self.index.versions[found.owner]
+        takers = mv.column_versions(model.entry, found.name)
+        if label not in takers:
+            raise PropagationRefusedError(
+                f"{where}: '{label}' has its own entry for '{found.name}' and also "
+                f"runs the tests of the top-level one, which {', '.join(others)} "
+                "still uses. dex will not merge the two: take "
+                f"'{found.name}' out of the columns '{label}' includes, write the "
+                "tests it needs in its own entry, and re-run"
+            )
+        if set(others) & set(takers):
+            item = dict(mv.version_items(model.entry))[label]
+            declared = [str(own["name"]) for own in mv.own_columns(item)]
+        else:
+            declared = _declared_columns(model, label)
+        new = self._respelled(found.name).casefold()
+        if any(name.casefold() == new for name in declared):
+            raise PropagationRefusedError(
+                f"{where}: '{label}' already declares a column '{self.new}' beside "
+                f"'{found.name}', so renaming one would declare it twice. Take "
+                f"'{self.new}' out of the columns '{label}' includes or declares, "
+                "and re-run"
+            )
+
+    def _with_related_fields_renamed(self, content: str) -> str:
+        """``content`` with the ``field:`` of each relationship test renamed where
+        the column it names is the one this rename changes, as it is in place."""
+
+        return splice(
+            content,
+            [
+                span
+                for name in yaml_names(content, self.index.versions)
+                if name.form == "yaml_test_column"
+                and name.relation is not None
+                and self._matches(name.name, name.kind)
+                and self._reaches(name)
+                and (span := self._replacement_span(name, content)) is not None
+            ],
+        )
+
+    def _reaches(self, name: Any) -> bool:
+        """Whether the whole of a YAML column occurrence is in the change's scope."""
+
+        scope = self._version_scope(name.versions)
+        return self._owned(name.owner) if scope is None else scope == "all"
 
     def _seed_file(self, path: str, content: str) -> None:
         """A seed's header row, and never a row below it.
@@ -1165,12 +1325,25 @@ class _Builder:
             span = narrow_quotes(content, span)
         replacement = self.new
         if self.kind == "column":
+            if getattr(name, "keep", None):
+                # A column's entity or dimension with no name of its own keeps
+                # the column's old name explicitly, so what names the member,
+                # such as `agg_time_dimension`, still names it (#2101).
+                return name.keep
             replacement = self._respelled(name.name)
-            if self.sources and getattr(name, "implicit", None):
+            if getattr(name, "implicit", None):
                 # A semantic member named after its column keeps its name, which
                 # metrics and filters read, and states the column instead.
                 at, before = name.implicit
-                return at, at, before + replacement
+                # Dumped in a list, so that a name YAML would not read back as a
+                # string, such as `yes`, is quoted.
+                dumped = yaml.safe_dump(
+                    [replacement],
+                    default_flow_style=True,
+                    allow_unicode=True,
+                    width=float("inf"),
+                )
+                return at, at, before + dumped.strip()[1:-1]
         if self.kind == "source":
             # A source is named in two halves and either half can change. A
             # `source()` call spells them separately and gets the matching half; a
