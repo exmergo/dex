@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -128,30 +129,34 @@ def test_a_load_within_the_limit_passes_with_an_old_newest_row(tmp_path: Path):
     assert result.findings == []
     assert _fresh(result)["status"] == "satisfied"
     assert _fresh(result)["complete_loads_within"] == 1
+    # The record carries the latest complete load's age within the limit too.
+    assert abs(_fresh(result)["lag_seconds"] - 25 * 3600) < 60
     # The statement that judged it reads the loads relation and never the log.
     [freshness] = [sql for sql in sent if "dex_within_0" in sql]
     assert '"runs"' in freshness and '"orders"' not in freshness
 
 
 @pytest.mark.parametrize(
-    ("rows", "reason", "loads"),
+    ("rows", "reason", "loads", "lag_hours"),
     [
-        ([_run_row("orders", 27)], "older_than_limit", 1),
-        ([], "no_complete_load", 0),
-        ([_run_row("orders", 1, "failed", "null")], "no_complete_load", 1),
-        ([_run_row("orders", 1, "committed", "false")], "no_complete_load", 1),
-        # A recent failure on top of an old success is not a fresh load.
+        ([_run_row("orders", 27)], "older_than_limit", 1, 27),
+        ([], "no_complete_load", 0, None),
+        ([_run_row("orders", 1, "failed", "null")], "no_complete_load", 1, None),
+        ([_run_row("orders", 1, "committed", "false")], "no_complete_load", 1, None),
+        # A recent failure on top of an old success is not a fresh load, and does
+        # not change the age either.
         (
             [_run_row("orders", 40), _run_row("orders", 1, "failed", "null")],
             "older_than_limit",
             2,
+            40,
         ),
         # Another log's recent load is not this one's.
-        ([_run_row("orders", 40), _run_row("items", 1)], "older_than_limit", 1),
+        ([_run_row("orders", 40), _run_row("items", 1)], "older_than_limit", 1, 40),
     ],
 )
 def test_a_log_with_no_recent_complete_load_is_reported_once(
-    tmp_path: Path, rows, reason, loads
+    tmp_path: Path, rows, reason, loads, lag_hours
 ):
     result, _ = _verify(tmp_path, [_log("orders")], *rows)
 
@@ -163,9 +168,38 @@ def test_a_log_with_no_recent_complete_load_is_reported_once(
     )
     assert found.data["reason"] == reason
     assert found.data["loads"] == loads
+    assert found.data["max_lag_seconds"] == 93600
+    if lag_hours is None:
+        assert "lag_seconds" not in found.data
+        assert "lag_seconds" not in _fresh(result)
+    else:
+        assert abs(found.data["lag_seconds"] - lag_hours * 3600) < 60
+        said = re.search(r"the latest started \S+ \((\d+) seconds\) ago", found.detail)
+        assert said and int(said[1]) == found.data["lag_seconds"]
     assert found.data["loads_relation"] == "warehouse.ledger.runs"
     assert found.impacted_models == ["stg_orders"]
     assert _fresh(result)["reason_code"] == reason
+
+
+def test_a_stale_load_says_how_old_it_is_in_one_statement(tmp_path: Path):
+    """The issue's case: a limit of 26h and a latest complete load 50 hours ago."""
+
+    result, sent = _verify(tmp_path, [_log("orders")], _run_row("orders", 50))
+
+    [found] = result.findings
+    assert abs(found.data["lag_seconds"] - 180000) < 60
+    assert found.data["max_lag_seconds"] == 93600
+    assert (
+        f"the latest started 2d ({found.data['lag_seconds']} seconds) ago"
+        in found.detail
+    )
+    # One statement reads the loads relation, as before: the age is one more
+    # aggregate in it, and no timestamp leaves the warehouse.
+    [freshness] = [sql for sql in sent if '"runs"' in sql]
+    assert "dex_age_0" in freshness and "dex_within_0" in freshness
+    stamp = re.compile(r"\d{4}-\d{2}-\d{2}")
+    assert not any(stamp.search(str(value)) for value in found.data.values())
+    assert not stamp.search(found.detail)
 
 
 def test_the_finding_is_the_same_one_while_it_lasts(tmp_path: Path):
@@ -366,11 +400,12 @@ def test_every_dialect_gets_a_statement_its_parser_reads(dialect: str):
         93600,
     )
     for age in (False, True):
-        sql = rl._loads_sql([reader, reader], dialect, age=age)
-        tree = sqlglot.parse_one(sql, read=dialect)
-        texts = {str(node.this) for node in tree.find_all(sqlglot.exp.Literal)}
-        assert {"it's", "b\\c", "committed"} <= texts
-        assert ("dex_within_1" in sql) is not age and ("dex_age_1" in sql) is age
+        for within in (False, True):
+            sql = rl._loads_sql([reader, reader], dialect, age=age, within=within)
+            tree = sqlglot.parse_one(sql, read=dialect)
+            texts = {str(node.this) for node in tree.find_all(sqlglot.exp.Literal)}
+            assert {"it's", "b\\c", "committed"} <= texts
+            assert ("dex_within_1" in sql) is within and ("dex_age_1" in sql) is age
 
 
 # --- through the command --------------------------------------------------------------
@@ -480,8 +515,23 @@ def test_verify_reports_a_stale_log_from_the_cli_as_from_python(repo, scope):
     assert "raw_log" not in data["suppressed"]
     with DexEngine(repo_root=str(repo.root)) as engine:
         result = engine.verify(scope or None)
-    assert result.data()["declared_logs"] == data["declared_logs"]
-    assert found in result.data()["findings"]
+    # The two runs are seconds apart, and the age moves with the clock (#2220).
+    assert _without_age(result.data()["declared_logs"]) == _without_age(
+        data["declared_logs"]
+    )
+    assert _without_age(found) in _without_age(result.data()["findings"])
+
+
+def _without_age(value: Any) -> Any:
+    """``value`` with the latest load's age taken out, as a second read sees it."""
+
+    if isinstance(value, dict):
+        return {k: _without_age(v) for k, v in value.items() if k != "lag_seconds"}
+    if isinstance(value, list):
+        return [_without_age(item) for item in value]
+    if isinstance(value, str):
+        return re.sub(r"started \S+ \(\d+ seconds\) ago", "started _ ago", value)
+    return value
 
 
 def test_a_declaration_verify_cannot_read_is_said_and_stops_nothing(repo):
@@ -514,7 +564,14 @@ def test_verify_codes_judges_a_log_in_values_free_mode_and_keeps_its_spend(repo)
     assert alone.status.value == "failed"
     [found] = alone.findings
     assert (found.code, found.reason) == ("raw_log_load_stale", "older_than_limit")
-    assert found.counts == {"loads": 1, "complete_loads": 1}
+    assert set(found.counts) == {
+        "loads",
+        "complete_loads",
+        "lag_seconds",
+        "max_lag_seconds",
+    }
+    assert (found.counts["loads"], found.counts["complete_loads"]) == (1, 1)
+    assert found.counts["lag_seconds"] > found.counts["max_lag_seconds"] == 93600
     assert alone.relation == "warehouse.raw.orders"
     # DuckDB bills nothing, and says so by saying nothing.
     assert engine.settled_spend() is None

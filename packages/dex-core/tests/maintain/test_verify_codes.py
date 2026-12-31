@@ -496,6 +496,24 @@ def test_a_not_future_is_its_own_claim_with_counts_only(tmp_path: Path):
     assert _claim(verify_claims(moved), kind, "loaded_at").claim != claim
 
 
+def test_an_exceeded_freshness_carries_its_limit_beside_its_lag(tmp_path: Path):
+    """An entry says by how much the limit was missed, not only that it was (#2220)."""
+
+    stated = _manifest(freshness={"max_lag": "6h", "basis": "capture"})
+    root, warehouse = _project(tmp_path, stated)
+    con = duckdb.connect(str(warehouse))
+    con.execute("UPDATE main.fct_items SET loaded_at = now() - INTERVAL 2 DAY")
+    con.close()
+
+    entry = _run(root, warehouse, stated, Cadence.SCHEDULED)[("freshness", "loaded_at")]
+
+    assert entry.status is vc.CheckStatus.FAILED
+    (finding,) = entry.findings
+    assert finding.code == "freshness_exceeded"
+    assert finding.counts["max_lag_seconds"] == 6 * 3600
+    assert finding.counts["lag_seconds"] > finding.counts["max_lag_seconds"]
+
+
 # --- the budget gate on a billed connector ----------------------------------------
 
 
