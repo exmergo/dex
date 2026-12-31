@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -618,3 +619,35 @@ def test_project_only_snapshot_warns_on_semantic_vendor_mismatch(maintain_repo):
     assert len(vendor_warnings) == 1
     assert "'cube'" in vendor_warnings[0]
     assert "'dbt'" in vendor_warnings[0]
+
+
+def test_snapshot_does_not_warn_when_the_other_vendor_held_nothing(maintain_repo):
+    """A vendor with no definitions loses nothing when another one replaces it."""
+
+    maintain_repo.snapshot()
+    _rewrite_semantic_layer(
+        maintain_repo.root, vendor="ossie", semantic_models=[], metrics=[]
+    )
+
+    payload = maintain_repo.snapshot()
+    assert not [w for w in payload["warnings"] if "semantic layer" in w]
+
+
+def test_snapshot_warns_when_the_new_layer_records_no_vendor(
+    maintain_repo, monkeypatch
+):
+    """Without the new vendor's package its layer is empty, so the baseline is lost."""
+
+    maintain_repo.snapshot()
+    config = maintain_repo.root / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text(encoding="utf-8")
+        + "semantic:\n  vendor: ossie\n  ossie:\n    files: [commerce.ossie.yaml]\n",
+        encoding="utf-8",
+    )
+    (maintain_repo.root / "commerce.ossie.yaml").write_text("{}", encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "jsonschema", None)  # the extra is missing
+
+    payload = maintain_repo.snapshot()
+    [warning] = [w for w in payload["warnings"] if "previous baseline" in w]
+    assert "'dbt'" in warning and "no vendor" in warning
