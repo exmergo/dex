@@ -1850,6 +1850,27 @@ def test_nothing_is_widened_without_evidence_the_key_is_incidental(overrides):
     assert plan.widening_checks == []
 
 
+def test_one_row_profile_with_newer_row_count_does_not_widen_a_lost_key():
+    from exmergo_dex_core.cache import ColumnProfile
+    from exmergo_dex_core.maintain.drift import grain_drift, grain_plan
+
+    dataset = _events_dataset(
+        row_count=300,
+        columns=[
+            ColumnProfile(name=name, data_type="INTEGER", distinct_count=1)
+            for name in ("id", "tenant", "region", "day")
+        ],
+    )
+    adapter = _TenantAdapter(rows=300, distinct={"id": 300, "day": 150})
+    plan = grain_plan(adapter, _events_snapshot(dataset))
+    assert plan.widening_checks == []
+
+    (finding,) = grain_drift(adapter, plan)
+    assert finding.column == "day"
+    assert finding.severity == "high"
+    assert "still_unique_as" not in finding.data
+
+
 def test_a_connector_without_combination_counts_plans_no_widening():
     from exmergo_dex_core.maintain.drift import grain_plan
 
