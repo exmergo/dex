@@ -426,12 +426,15 @@ class LimitCheck:
                 if own
                 else f"{name} reads the cumulative metric {value.metric}"
             )
-            on = f", {value.day}" if value.day is not None else ""
+            on = (
+                f" ({value.day}, or the next day with data)"
+                if value.day is not None
+                else ""
+            )
             warning = (
                 f"{subject} with period_agg: first, so its declared limit is held to "
-                f"the value on the first day of the {request.grain}{on}, not at its "
-                f"close. Set period_agg: last on {value.metric} for the period's "
-                "closing value"
+                f"the first daily value of the {request.grain}{on}, not to its closing "
+                f"value. Set period_agg: last on {value.metric} for that one"
             )
             if warning not in self.result.warnings:
                 self.result.warnings.append(warning)

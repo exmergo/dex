@@ -1226,8 +1226,9 @@ limit and the period. It runs in every layer, with or without a dbt project.
   cut, so both cover only the groups that came back.
 - A cumulative dbt metric has one value per day, and MetricFlow reports one of them
   for a longer period by its `period_agg`: the first unless the metric says
-  otherwise. The record carries that `period_agg`, and `value_day` where it is
-  `first`. A warning then names the metric, or the cumulative input a derived metric
+  otherwise. The record carries that `period_agg`, and `value_day`, the period's
+  first day, where it is `first`; when no data falls on that day the value is the
+  next day's that has some. A warning then names the metric, or the cumulative input a derived metric
   reads, and the day. Relay it with the verdict: a month-to-date total was judged on
   the month's first day, and `period_agg: last` gives the closing value. An offset
   input is warned about without a date.

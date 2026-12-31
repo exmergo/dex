@@ -113,7 +113,7 @@ statement.
 
 `vendor_params` is the boundary of that portability, declared rather than blurred.
 MetricFlow's cumulative `window`, its `grain_to_date` and its `period_agg` where the
-project states one, a derived metric's per-input `offset_windows`, and `requires_metric_time` (a metric that accumulates along a
+project states one, a derived metric's per-input `offset_windows` and `offset_to_grain`, and `requires_metric_time` (a metric that accumulates along a
 time axis cannot be queried without one) are real and only mean something under
 this vendor's semantics, so they travel under one key instead of being promoted
 into the shared shape. `requires_metric_time` is written only when true, so an

@@ -70,8 +70,9 @@ class PeriodRequest:
 class PeriodValue:
     """Which of its daily values a cumulative metric reports for a whole period.
 
-    ``day`` is the day that value is taken on where ``period_agg`` is ``first``, and
-    None where an offset moves it out of the period.
+    ``day`` is the period's first day where ``period_agg`` is ``first``, and None where
+    an offset moves the value out of the period. MetricFlow has no value for a day its
+    window holds no row for, so the value is then the next day's that has one.
     """
 
     metric: str
@@ -212,10 +213,12 @@ def cumulative_period_values(metric: Any, request: PeriodRequest) -> list[Period
         composition = current.composition
         if composition is None:
             continue
-        # Only an offset input makes a metric that is not cumulative need the axis.
-        offset = offset or bool(params.get("requires_metric_time"))
+        shifted = {
+            *(params.get("offset_windows") or ()),
+            *(params.get("offset_to_grain") or ()),
+        }
         pending.extend(
-            (request.metrics.get(name), offset)
+            (request.metrics.get(name), offset or name in shifted)
             for name in (
                 composition.numerator,
                 composition.denominator,

@@ -464,7 +464,7 @@ def test_a_cumulative_limit_held_to_the_first_day_says_so(monkeypatch, period_ag
     assert (record["status"], record["value"]) == ("contradicted", 100)
     (warning,) = result.warnings
     assert warning.startswith("late is cumulative with period_agg: first")
-    assert "2026-11-01" in warning
+    assert "2026-11-01, or the next day with data" in warning
     assert "period_agg: last on late" in warning
     assert result.findings[0].data["value_day"] == "2026-11-01"
 
@@ -537,16 +537,37 @@ def test_a_derived_metric_names_its_cumulative_input(monkeypatch):
     assert "period_agg: last on to_date" in warning
 
 
-def test_an_offset_input_is_named_without_a_day(monkeypatch):
+@pytest.mark.parametrize(
+    "offset",
+    [
+        {"offset_windows": {"prior": {"count": 1, "granularity": "month"}}},
+        {"offset_to_grain": {"prior": "month"}},
+    ],
+)
+def test_only_an_offset_input_is_named_without_a_day(monkeypatch, offset):
     """Its value comes from another period, so the limit's first day is not its."""
 
     metrics = [
-        _over("to_date", requires_metric_time=True),
-        MetricInfo("to_date", "cumulative"),
+        _over("current", "prior", requires_metric_time=True, **offset),
+        MetricInfo("current", "cumulative"),
+        MetricInfo("prior", "cumulative"),
     ]
-    (warning,) = _run(_check(monkeypatch, _bucket(), *metrics)).warnings
-    assert "to_date" in warning
-    assert "2026-" not in warning
+    current, prior = _run(_check(monkeypatch, _bucket(), *metrics)).warnings
+    assert "metric current with" in current
+    assert "2026-11-01" in current
+    assert "metric prior with" in prior
+    assert "2026-" not in prior
+
+
+def test_each_input_offset_to_a_grain_is_read_by_name():
+    from exmergo_dex_core.dbt_project import _metricflow_params
+
+    inputs = [{"name": "a"}, {"name": "b", "offset_to_grain": "month"}]
+    vendor = _metricflow_params({"type": "derived"}, {"metrics": inputs})
+    assert vendor == {
+        "offset_to_grain": {"b": "month"},
+        "requires_metric_time": True,
+    }
 
 
 def test_a_limit_only_the_vendor_can_run_says_it_beside_the_command(monkeypatch):

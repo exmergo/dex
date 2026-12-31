@@ -3369,10 +3369,13 @@ def _metricflow_params(
             offsets[input_metric["name"]] = offset
     if offsets:
         vendor["offset_windows"] = offsets
-    offset_to_grain = any(
-        isinstance(x, dict) and x.get("offset_to_grain")
+    offset_to_grain = {
+        x["name"]: x["offset_to_grain"]
         for x in params.get("metrics") or []
-    )
+        if isinstance(x, dict) and x.get("offset_to_grain") and x.get("name")
+    }
+    if offset_to_grain:
+        vendor["offset_to_grain"] = offset_to_grain
     if metric_type == "cumulative" or offsets or offset_to_grain:
         vendor["requires_metric_time"] = True
     return vendor or None
