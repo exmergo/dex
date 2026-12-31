@@ -59,6 +59,10 @@ CODE = DriftCode.FUTURE_VALUES.value
 #: The declared-fact class, as ``suppressed`` names it.
 CLASS = "not_future"
 
+#: A block the schema refuses (#2206): reported ``unchecked`` rather than
+#: dropped whole, as an unreadable ``raw_log`` is.
+UNREADABLE = "invalid_declaration"
+
 #: Why a declared rule on a date column was not measured.
 TIMEZONE_MISSING = "timezone_missing"
 
@@ -100,6 +104,47 @@ def read_rule(column: str, dex: Any) -> NotFutureRule | None:
         declared.tolerance_seconds,
         isinstance(dex.get("freshness"), dict),
     )
+
+
+def unreadable(dex: Any) -> str | None:
+    """Why a column's stated ``dex.not_future`` cannot be read (#2206), or
+    ``None`` where it states none or one the schema accepts.
+
+    The problem names the fields at fault, never a value under one, so the
+    record it lands on is the same in values-free mode."""
+
+    if not isinstance(dex, dict) or dex.get("not_future") is None:
+        return None
+    from ..semantic_declarations import NotFuture, read_not_future
+
+    value = dex["not_future"]
+    if read_not_future(value) is not None:
+        return None
+    if isinstance(value, dict):
+        unknown = sorted(str(key) for key in value if key not in NotFuture.model_fields)
+        if unknown:
+            return (
+                ", ".join(f"not_future.{key}" for key in unknown)
+                + " is not a not_future field"
+            )
+    return "not_future is true, or a mapping with a timezone, a tolerance or both"
+
+
+def unreadable_record(model: str, column: str, problem: str) -> dict[str, Any]:
+    """The ``data.not_future`` record for a block that cannot be read: no
+    rule was stated that a reader could judge, so it is ``unchecked`` with
+    why, and raises no finding (#2206)."""
+
+    return {
+        "model": model,
+        "column": column,
+        "status": "unchecked",
+        "reason_code": UNREADABLE,
+        "reason": (
+            f"the declared not_future on {model}.{column} could not be read: "
+            f"{problem}; it was not checked"
+        ),
+    }
 
 
 # --- the expressions, per warehouse ----------------------------------------------
@@ -406,6 +451,13 @@ def record_unmeasured(
     reads as unchecked rather than as absent."""
 
     recorded = {(r["model"], r["column"]) for r in result.not_future}
+    for model in prepared.not_future_models:
+        for column, problem in model.not_future_unreadable:
+            if (model.model, column) not in recorded:
+                result.not_future.append(
+                    unreadable_record(model.model, column, problem)
+                )
+                recorded.add((model.model, column))
     for model in prepared.not_future_models:
         for rule in model.not_future:
             key = (model.model, rule.column)

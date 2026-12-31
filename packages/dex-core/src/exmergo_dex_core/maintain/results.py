@@ -287,6 +287,12 @@ class VerifyResult(Result):
     freshness: list[dict] | None = None
     #: One record per declared ``not_future`` on a time column (#2053).
     not_future: list[dict] | None = None
+    #: Each key under ``meta.dex`` no reader knows at that placement
+    #: (#2206), by file, resource, column and key, never its value. A
+    #: warning each, never a finding: nothing is refused, and the findings
+    #: and exit code are what they were. ``None`` where the manifest could
+    #: not be read, which leaves the key out.
+    unread_declaration_keys: list[dict] | None = None
     #: One record per limit declared on a metric (#2055): ``satisfied``,
     #: ``contradicted``, or ``unchecked`` with a ``reason_code``.
     metric_limits: list[dict] | None = None
@@ -342,6 +348,8 @@ class VerifyResult(Result):
             payload["freshness"] = self.freshness
         if self.not_future:
             payload["not_future"] = self.not_future
+        if self.unread_declaration_keys:
+            payload["unread_declaration_keys"] = self.unread_declaration_keys
         if self.metric_limits:
             payload["metric_limits"] = self.metric_limits
         if self.declared_logs:
