@@ -52,7 +52,6 @@ from ..dbt_project import (
 )
 from ..errors import RequestError
 from ..references import BUILT_KINDS, KINDS, ReferenceIndex, column_parse_limit
-from ..yaml_spans import with_leading_comments
 from .column_scope import ColumnScope, column_scope
 from .materialization import materialized
 from .plans import EditKind, PlanEdit
@@ -62,6 +61,7 @@ from .rewrite import (
     _relation_target,
     jinja_names,
     narrow_quotes,
+    removal_start,
     rename_column_in_sql,
     sole_column_removal,
     splice,
@@ -1048,7 +1048,7 @@ class _Builder:
                 elif not self._owned(block.owner, defining=True):
                     continue
             self.sites[block.form] += 1
-            start = with_leading_comments(content, block.span[0])
+            start = removal_start(content, block)
             emptied = None
             if block.kind == "column":
                 try:

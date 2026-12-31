@@ -22,6 +22,7 @@ from exmergo_dex_core.transform.rewrite import (
     output_columns,
     prevailing_test_key,
     project_column_in_sql,
+    removal_start,
     rename_column_in_sql,
     splice,
     unproject_column_in_sql,
@@ -703,6 +704,136 @@ class TestColumnDeclarations:
             column_tests_span(
                 self.FLOW, current, ["unique", "relationships"], key="tests"
             )
+
+
+def _without(content: str, name: str) -> str:
+    """``content`` once the entry called ``name`` is removed from it."""
+
+    [block] = [b for b in yaml_blocks(content, versions=True) if b.name == name]
+    return splice(content, [(removal_start(content, block), block.span[1], "")])
+
+
+class TestFlowStyleEntries:
+    """Entries that share a line: a removal takes one and one comma (#2170)."""
+
+    @pytest.mark.parametrize(
+        ("content", "name", "expected"),
+        [
+            ("models: [{name: a}, {name: b}]\n", "b", "models: [{name: a}]\n"),
+            ("seeds: [{name: b}, {name: a}]\n", "b", "seeds: [{name: a}]\n"),
+            ("snapshots: [{name: b}]\n", "b", "snapshots: []\n"),
+            ("metrics: [{name: a}, {name: b}]\n", "b", "metrics: [{name: a}]\n"),
+            (
+                "sources:\n  - name: raw\n    tables: [{name: a}, {name: b}]\n",
+                "raw.b",
+                "sources:\n  - name: raw\n    tables: [{name: a}]\n",
+            ),
+            (
+                "models:\n  - {name: m, columns: [{name: a}, {name: b}]}\n",
+                "b",
+                "models:\n  - {name: m, columns: [{name: a}]}\n",
+            ),
+            (
+                "models:\n  - name: m\n    versions:\n      - v: 1\n"
+                "        columns: [{name: a}, {name: b}]\n",
+                "b",
+                "models:\n  - name: m\n    versions:\n      - v: 1\n"
+                "        columns: [{name: a}]\n",
+            ),
+            ("vars: {a: 1, b: 2}\n", "b", "vars: {a: 1}\n"),
+            ("vars: {b: 2}\n", "b", "vars: {}\n"),
+            (
+                'vars: {"a": 1, "b": [2, {x: \'y, ]\'}], c: 3}\n',
+                "b",
+                'vars: {"a": 1, c: 3}\n',
+            ),
+        ],
+        ids=[
+            "model",
+            "seed",
+            "snapshot",
+            "metric",
+            "source-table",
+            "column",
+            "version-column",
+            "var",
+            "only-var",
+            "nested-value",
+        ],
+    )
+    def test_every_kind_leaves_its_siblings(
+        self, content: str, name: str, expected: str
+    ):
+        assert _without(content, name) == expected
+
+    @pytest.mark.parametrize(
+        ("listed", "expected"),
+        [
+            ("[{name: a}, {name: b}, {name: c}]", "[{name: a}, {name: c}]"),
+            ("[{name: a}, {name: b},]", "[{name: a},]"),
+            (
+                "[\n  {name: a}, {name: b},\n  {name: c}\n]",
+                "[\n  {name: a},\n  {name: c}\n]",
+            ),
+            (
+                "[\n  # both\n  {name: b}, {name: c}\n]",
+                "[\n  # both\n  {name: c}\n]",
+            ),
+            (
+                "[\n  {name: a}, # on a\n  # on b\n  {name: b}, # b, too\n\n"
+                "  # on c\n  {name: c}\n]",
+                "[\n  {name: a}, # on a\n  # on c\n  {name: c}\n]",
+            ),
+            (
+                "[\n  {name: a}, # on a\n  {name: b}\n]",
+                "[\n  {name: a}, # on a\n]",
+            ),
+            (
+                "[{name: a}, # on a\n  {name: b}]",
+                "[{name: a}, # on a\n  ]",
+            ),
+            ("[{name: a},\n  {name: b}]", "[{name: a}]"),
+            (
+                "[\n    {name: a}\n  , {name: b} # on b\n  # on c\n  , {name: c}\n]",
+                "[\n    {name: a}\n  # on c\n  , {name: c}\n]",
+            ),
+            (
+                "[\n  {name: b} # x, y\n  , {name: c}\n]",
+                "[\n  {name: c}\n]",
+            ),
+        ],
+        ids=[
+            "middle",
+            "trailing-comma",
+            "two-a-line",
+            "comment-on-a-shared-line",
+            "one-a-line",
+            "one-a-line-last",
+            "a-comment-before-the-last",
+            "closed-on-its-line",
+            "comma-first",
+            "comma-on-the-next-line",
+        ],
+    )
+    def test_the_layout_of_the_list_survives(self, listed: str, expected: str):
+        assert _without(f"models: {listed}\n", "b") == f"models: {expected}\n"
+
+    def test_an_alias_is_removed_where_it_is_written(self):
+        """Its node carries the position of the entry it repeats."""
+
+        content = (
+            "metrics:\n  - &shared {name: b}\nmodels: [*shared, &other {name: a}]\n"
+        )
+        model = next(b for b in yaml_blocks(content) if b.kind == "model")
+
+        out = splice(content, [(*model.span, "")])
+
+        assert out == "metrics:\n  - &shared {name: b}\nmodels: [&other {name: a}]\n"
+
+    def test_a_one_line_entry_of_a_block_list_goes_as_a_line(self):
+        content = "models:\n  - {name: a}\n  # on b\n  - {name: b}\n  - {name: c}\n"
+
+        assert _without(content, "b") == "models:\n  - {name: a}\n  - {name: c}\n"
 
 
 class TestJinja:
