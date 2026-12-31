@@ -608,8 +608,8 @@ def _advisory(
             f"{finding.finding_id}`"
         ),
         "row_count_changed": (
-            "check the load or pipeline; if the new volume is expected, re-run "
-            "`explore map` and `maintain snapshot` to accept it"
+            "check the load or pipeline; if the new volume is expected, accept "
+            f"it with `maintain snapshot --finding {finding.finding_id}`"
         ),
         # No promise of a test here. `_grain_test_edits` runs after this and
         # declines on five separate paths, so a clause asserting an edit would be

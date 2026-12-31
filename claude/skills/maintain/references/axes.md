@@ -50,9 +50,13 @@ fingerprints of the dbt project and of the semantic layer.
   column a build shipped, and the grain and cardinality axes have no baseline for
   it until `explore profile <relation> --refresh` and another snapshot. A profile
   older than the relation's last successful build is `rebuilt_after_profile`:
-  pinned with row and byte counts refreshed. Both are listed under
-  `data.baseline.profile_check.stale`, with `schema` and `builds` each `checked`
-  or `unchecked` and a `reason`, and named in a warning.
+  pinned with row and byte counts refreshed. A profile whose columns still
+  match is pinned with the row and byte counts the metadata holds; where that
+  row count differs from the profile's, the relation is `row_count_moved`,
+  because its keys and distinct counts may describe the earlier rows. All
+  three are listed under `data.baseline.profile_check.stale`, with `schema`
+  and `builds` each `checked` or `unchecked` and a `reason`, and named in a
+  warning.
 - The baseline records the engine release that wrote it (`tool_version`). Every
   axis that reads it warns when that release is not the running one, because
   drift measured across an engine change can reflect the engine as well as the

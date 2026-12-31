@@ -24,6 +24,12 @@ Two questions are asked of every pinned profile with column detail, both free:
   it is pinned as it was, with the row and byte counts refreshed from the
   metadata, and reported, since its distinct counts and keys may describe the
   data before the build.
+- **Did the catalog's row count move?** A source table dbt never rebuilds can
+  still grow, with its columns unchanged. Where the metadata holds a row count
+  that differs from the profile's, the profile is ``row_count_moved``: the
+  counts are pinned from the metadata, the profile stays, and it is reported,
+  since its keys and distinct counts may describe the earlier rows. A byte-size
+  change alone is not that reason.
 
 Neither question can refuse a snapshot. A connection that cannot be opened, or
 a project with no manifest, leaves that question ``unchecked`` with a reason, so
@@ -55,7 +61,7 @@ class StaleProfile:
     """One pinned profile that no longer describes its relation."""
 
     identifier: str
-    reason: str  # "schema_changed" | "rebuilt_after_profile"
+    reason: str  # "schema_changed" | "rebuilt_after_profile" | "row_count_moved"
     profiled_at: str | None
     rebuilt_at: str | None = None
     columns_added: list[str] = field(default_factory=list)
@@ -142,6 +148,7 @@ class ProfileCheck:
         changed = [s.identifier for s in self.stale if s.reason == "schema_changed"]
         rebuilt_entries = [s for s in self.stale if s.reason == "rebuilt_after_profile"]
         rebuilt = [s.identifier for s in rebuilt_entries]
+        moved = [s.identifier for s in self.stale if s.reason == "row_count_moved"]
         if changed:
             out.append(
                 f"{len(changed)} cached profile(s) no longer match the warehouse's "
@@ -173,6 +180,15 @@ class ProfileCheck:
                 "distinct counts may describe the data before that build; run "
                 f"`explore profile {' '.join(rebuilt[:5])} --refresh` and "
                 f"{again(rebuilt)} again to pin the data as it is now"
+            )
+        if moved:
+            out.append(
+                f"{len(moved)} cached profile(s) have a row count the warehouse "
+                f"no longer holds ({_names(moved)}): pinned with the row count "
+                "the warehouse just reported, but their keys and distinct counts "
+                "may describe the earlier rows; run `explore profile "
+                f"{' '.join(moved[:5])} --refresh` and {again(moved)} again "
+                "to give them one"
             )
         if self.schema_status != "checked":
             why = (
@@ -405,20 +421,29 @@ def check_pinned(
             pinned.append(refreshed)
             continue
         # Columns still match and dbt did not rebuild the relation. A source
-        # table can still have grown, and a whole snapshot is how that new
-        # count is accepted. Pin the count the warehouse just reported.
-        if meta is not None and (
-            (meta.row_count is not None and meta.row_count != dataset.row_count)
-            or (meta.byte_size is not None and meta.byte_size != dataset.byte_size)
-        ):
+        # table can still have grown. Pin the counts the warehouse just
+        # reported, wherever the metadata holds them. A moved row count keeps
+        # the profile, whose keys and distinct counts may describe earlier rows.
+        if meta is None:
+            pinned.append(dataset)
+            continue
+        refreshed = dataset
+        if meta.row_count is not None or meta.byte_size is not None:
             refreshed = dataset.model_copy(deep=True)
             if meta.row_count is not None:
                 refreshed.row_count = meta.row_count
             if meta.byte_size is not None:
                 refreshed.byte_size = meta.byte_size
-            pinned.append(refreshed)
-            continue
-        pinned.append(dataset)
+        if meta.row_count is not None and meta.row_count != dataset.row_count:
+            check.stale.append(
+                StaleProfile(
+                    identifier=dataset.identifier,
+                    reason="row_count_moved",
+                    profiled_at=dataset.profiled_at,
+                    counts_refreshed=True,
+                )
+            )
+        pinned.append(refreshed)
     return pinned
 
 
