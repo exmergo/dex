@@ -501,6 +501,8 @@ def leave_out_of_scope(
     check.scope_status = "checked"
     check.left_out = sorted(left_out)
     return kept
+
+
 def scope_listing(adapter: Any) -> tuple[list[Any] | None, str | None]:
     """The relations this connection lists, or why none could be read.
 

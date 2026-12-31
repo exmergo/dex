@@ -1297,6 +1297,8 @@ def test_postgres_in_scope_with_a_dot_in_the_database_name():
     scoped = make_adapter(connection, target=PostgresTarget(schemas=["shop"]))
     assert scoped.in_scope("shop.v2.raw") is False
     assert scoped.in_scope("shop.v2.shop") is True
+
+
 def test_postgres_listing_covered_is_the_read_scope_exactly(fake_pg_connection):
     """#1661: coverage names what the listing enumerated, in warehouse
     spelling — a case-only difference is not coverage, and neither is a
