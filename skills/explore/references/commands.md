@@ -39,7 +39,9 @@ found the way every command finds it, by walking up to the git root.
 - `set` refuses a change that would add a problem stopping commands, and a
   credential-like name in the key or anywhere inside the value. A problem already
   in the file is a warning, not a refusal, so a broken file can be repaired one
-  key at a time. Per-run flags (`--connector`, `--budget`, `--scope`, ...) are
+  key at a time. A `.dex/config.yml` that is a symbolic link is refused, by `unset`
+  too: whether to change the shared file or stop sharing it is the person's to
+  decide. Per-run flags (`--connector`, `--budget`, `--scope`, ...) are
   refused, because they would change nothing in the file.
 - `set --comment "<text>"` (one pair only) writes `#` lines saying why the value
   is there, since the file carries its reasoning: above the first item a list

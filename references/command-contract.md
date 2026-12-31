@@ -169,7 +169,9 @@ dex config set <key> <value>      -> an in-place edit that keeps every comment, 
                                      already in the file is a warning, so a broken file
                                      is repaired one key at a time. Refuses a
                                      credential-like name in the key or inside the
-                                     value. data.changes is one row per value (key,
+                                     value. A config that is a symbolic link is refused
+                                     (reason configuration), by unset too: the link and
+                                     its target stay as they are. data.changes is one row per value (key,
                                      before, after, or withheld). --comment "<text>"
                                      (one pair only) writes # lines saying why the
                                      value is there: above the first item a list gains

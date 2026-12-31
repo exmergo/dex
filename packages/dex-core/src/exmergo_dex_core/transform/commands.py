@@ -35,6 +35,7 @@ import yaml
 from .. import command_args
 from .. import envelope as env
 from ..config import pii_override_paths
+from ..config_document import CONFIG_RELPATH, refuse_linked_config
 from ..dbt_tests import IncrementalUnitTest
 from ..dbt_tests import attached_tests as _attached_tests
 from ..dbt_tests import incremental_unit_tests as _incremental_unit_tests
@@ -300,6 +301,9 @@ def init_project(
                 PROJECT_FILE if project_dir == "." else f"{project_dir}/{PROJECT_FILE}"
             ),
         )
+        # `write_scaffold` refuses this too, after the orchestration project is
+        # written.
+        refuse_linked_config(Path(repo_root) / CONFIG_RELPATH)
         made = orchestration_mod.write(Path(repo_root), orchestration)
         try:
             init_mod.write_scaffold(repo_root, scaffold)

@@ -266,12 +266,12 @@ sources: a plan writes no empty schedule, so write a minimal version 1 file
 as one `dex config set` under `data.orchestration.config.command`, which
 writes only once run with `--confirm`. A key the file already writes is shown
 under `written` and left out of the proposal. With the flag alone, which edits
-no config, a file holding a YAML anchor or alias, which `dex config set` does
-not edit, gets no command: `by_hand` is true and a warning names the keys to
-add. With a name, init writes the new dbt project's keys into
-`.dex/config.yml`, as plain `transform init` does, and refuses a file holding
-an anchor or alias before anything is written; write the anchored values out
-in full, then run it again.
+no config, a file that is a symbolic link or holds a YAML anchor or alias, which
+`dex config set` does not edit, gets no command: `by_hand` is true and a warning
+names the keys to add. With a name, init writes the new dbt project's keys into
+`.dex/config.yml`, as plain `transform init` does, and refuses such a file before
+anything is written. For an anchor or alias, write the anchored values out in
+full; for a link, put a regular file in its place. Then run it again.
 
 `dex init` lists the same command as an optional next step, under
 `data.orchestration` (`offer: listed`), beside the Elementary install, and
