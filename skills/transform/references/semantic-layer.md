@@ -30,20 +30,56 @@ its kind lives in one file or, when none of that kind exists yet, the project's
 only semantic file: it is added to that file, and the plan's `warnings` say so.
 With no such file, or more than one, give it a `path`. Everything else in the
 file, comments included, is preserved byte for byte. Use `--edits-file` to
-create a file, move a definition between files, or empty one, and when the
-engine refuses a layout it will not splice into.
+move a definition between files or models, or empty a file, and when the engine
+refuses a layout it will not splice into. On a file in dbt's latest spec, use
+`semantic plan --edits-file`: `define` refuses the names the file already holds. To
+remove a definition that way, send the file to `transform plan --edits-file` as
+`schema_yml`, since a semantic edit refuses a file left with no semantics.
 
-### A file in dbt's latest YAML spec
+### In dbt's latest YAML spec
 
-dbt 1.12 nests a semantic model under its model in `models:`, puts entities and
-dimensions on the columns, and drops `type_params`. Edit a file written that way
-as a whole file, with `semantic plan --edits-file`: `define` refuses the names it
-already holds. `--definitions-file` writes the older spelling only and refuses a
-definition nested under a model, one authored in the latest spec, and one that
-would start the older spelling in such a file. To remove a nested definition, send
-the file without it to `transform plan --edits-file` as `schema_yml`: a semantic
-edit refuses a file left with no definition. A file that already holds both
-spellings is edited as before, in its top-level blocks.
+dbt 1.12 nests a semantic model in its model's own entry in `models:`, puts
+entities and dimensions on the columns, and drops `type_params`. Write the content
+in that spec and name the model beside it. It is placed as sent, never translated
+from the older spelling:
+
+```json
+{"definitions": [
+  {"kind": "semantic_model", "model": "customers",
+   "content": "semantic_model: {enabled: true}\nagg_time_dimension: signed_up_at\ncolumns:\n  - {name: customer_id, entity: primary}\n  - {name: signed_up_at, granularity: day, dimension: {type: time}}\n"},
+  {"kind": "metric", "model": "customers",
+   "content": "name: customer_total\ntype: simple\nagg: count\nexpr: customer_id\n"}
+]}
+```
+
+- **A simple metric needs `model`.** Any other type can leave it out, and then goes
+  in the top-level `metrics:`, which suits one that reads metrics of several
+  models. An update or a removal finds a metric by name and needs no `model`; for
+  one in the top-level `metrics:`, leave it out, since naming a model there is
+  refused as a move.
+- **A `semantic_model` holds only its own keys:** `semantic_model`,
+  `agg_time_dimension`, `primary_entity`, `derived_semantics`, and on a column
+  `entity`, `dimension` and `granularity`. An update replaces that whole set, so a
+  column you leave out is no longer an entity or a dimension. Descriptions and
+  tests are never touched. Its name is the model's, or `semantic_model.name`;
+  changing that name is a whole-file edit.
+- **Removing a semantic model** leaves the model's entry. Remove its metrics in the
+  same payload: dbt ignores metrics under a model with no `semantic_model`, and
+  says nothing.
+- **Write a time dimension as `dimension: {type: time}`.** Beside
+  `dimension: time`, dbt drops the `granularity`; the plan warns.
+- With `model`, `path` can be left out: the definition goes where that model's
+  entry is. A model with no entry needs a `path`, and gets one there. A versioned
+  model is refused, and so is one that no `.sql` or `.py` file builds in the project
+  or an installed package, since dbt ignores semantics written on either.
+
+Each key that changes is written in the lines you sent, with the comments on and
+above it; one that does not change keeps the file's own.
+
+Neither spelling is started in a file written wholly in the other, with one
+exception: a definition under a model goes where that model's entry is, whatever
+else the file holds. With no `path`, only files in a definition's own spelling are
+candidates.
 
 ### Removing a definition
 
@@ -59,8 +95,8 @@ under `removed`.
 If a metric still reads what you remove (its input is that metric, or a measure
 of the semantic model you remove), the plan is refused naming the reader; add the
 reader's own delete or update to the same payload, in any order. A removal that
-would leave a file with no semantic model or metric is refused too: deleting or
-emptying a file is a whole-file edit, done with `transform plan --edits-file` and
+empties a file's top-level blocks, with no other semantics in it, is refused too:
+deleting or emptying a file is a whole-file edit, done with `transform plan --edits-file` and
 `"op": "delete"`.
 
 ### Validation

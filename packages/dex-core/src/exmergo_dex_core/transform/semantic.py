@@ -19,6 +19,13 @@ adding two metrics to restate the twenty-seven it is not touching, which buries
 the real change in the review and puts twenty-seven hand-copied definitions at
 risk of a typo that only ``dbt parse`` would catch.
 
+dbt has two spellings of the layer, and the unit writes both. The older one
+lists definitions in top-level blocks. The latest one (dbt 1.12) nests them in
+their model's own entry, which :mod:`.nested_semantics` edits: an entry names
+that model beside its content, and the content is placed as it was sent. Neither
+is translated into the other, since a measure has no counterpart in the latest
+spec but a public metric nobody named.
+
 A definition can also be *removed*: an entry carrying ``"op": "delete"`` names
 one and takes it out of the file that declares it. Removal is always declared
 and never inferred from an omission, because the unit's whole promise is that a
@@ -30,6 +37,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
@@ -43,9 +51,23 @@ from ..dbt_project import (
     document_semantic_entries,
     latest_spec_entries,
     metric_inputs,
+    model_file,
+    yaml_documents,
 )
+from ..errors import RequestError
 from ..metric_annotations import annotation_problems
 from ..yaml_spans import uses_anchors_or_aliases
+from .declarations import _python_models
+from .nested_semantics import (
+    check_semantic_model,
+    drop_metric,
+    ensure_entry,
+    ignored_keys,
+    put_metric,
+    refuse_ignored_metrics,
+    set_semantic_model,
+    ungrained_time_dimensions,
+)
 from .validate import EditValidationError
 
 
@@ -124,19 +146,18 @@ def _latest_metrics(parsed: Any) -> _LatestMetrics:
     )
 
 
-def _only_latest_spec(parsed: Any) -> bool:
-    """Whether a document's semantic definitions are all in dbt's latest spec.
+def _spellings(parsed: Any) -> set[bool]:
+    """The spellings a document writes semantics in: ``True`` for dbt's latest
+    spec, ``False`` for the older one, both for a file that holds both."""
 
-    False for one that declares none, and for one that already holds both
-    spellings, which dbt reads.
-    """
-
-    if not isinstance(parsed, dict) or parsed.get("semantic_models"):
-        return False
-    written = parsed.get("metrics") or []
-    if not all(_is_latest_metric(entry) for entry in written):
-        return False
-    return bool(written or latest_spec_entries(parsed))
+    if not isinstance(parsed, dict):
+        return set()
+    found = {_is_latest_metric(entry) for entry in parsed.get("metrics") or []}
+    if parsed.get("semantic_models"):
+        found.add(False)
+    if latest_spec_entries(parsed):
+        found.add(True)
+    return found
 
 
 def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
@@ -350,19 +371,28 @@ class SkippedSemanticFile(NamedTuple):
     reason: str
 
 
+class NestedDefinition(NamedTuple):
+    """Where dbt's latest spec writes a definition: a file, and the model whose
+    entry holds it."""
+
+    path: str
+    model: str
+
+
 class SemanticDefinitions(NamedTuple):
     """The definitions a project view declares, plus the files left unread.
 
     ``definitions`` is keyed by role and name; ``skipped`` lists every YAML
     file that did not parse, so a name that reads as absent can be told apart
     from one the read could not see. ``nested`` maps each definition written
-    under a model in dbt's latest YAML spec, which this editor cannot address,
-    to the file that writes it.
+    under a model in dbt's latest YAML spec to every place that writes it, and
+    ``top_level`` names the ones written in a top-level block.
     """
 
     definitions: dict[DefinitionKey, tuple[str, dict[str, Any]]]
     skipped: list[SkippedSemanticFile]
-    nested: Mapping[DefinitionKey, str] = MappingProxyType({})
+    nested: Mapping[DefinitionKey, Sequence[NestedDefinition]] = MappingProxyType({})
+    top_level: frozenset[DefinitionKey] = frozenset()
 
 
 def _definition_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
@@ -388,6 +418,17 @@ def _definition_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
     return entries
 
 
+def _nested_names(parsed: Any) -> list[tuple[str, str, str]]:
+    """Each latest-spec definition of a document as ``(model, kind, name)``."""
+
+    models = parsed.get("models") if isinstance(parsed, dict) else None
+    return [
+        (model["name"], kind, entry["name"])
+        for model in (models if isinstance(models, list) else [])
+        for kind, entry in latest_spec_entries({"models": [model]})
+    ]
+
+
 def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
     """Every definition the project declares, keyed by role and name.
 
@@ -409,7 +450,8 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
 
     definitions: dict[DefinitionKey, tuple[str, dict[str, Any]]] = {}
     skipped: list[SkippedSemanticFile] = []
-    nested: dict[DefinitionKey, str] = {}
+    nested: dict[DefinitionKey, list[NestedDefinition]] = {}
+    top_level: set[DefinitionKey] = set()
     for source in view.files.values():
         if not source.path.endswith((".yml", ".yaml")):
             continue
@@ -424,9 +466,19 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
             continue
         for kind, entry in _definition_entries(parsed):
             definitions[(kind, entry["name"])] = (source.path, entry)
-        for kind, entry in latest_spec_entries(parsed):
-            nested[(kind, entry["name"])] = source.path
-    return SemanticDefinitions(definitions, skipped, MappingProxyType(nested))
+        latest = latest_spec_entries(parsed)
+        written = document_semantic_entries(parsed)
+        top_level.update(
+            (kind, entry["name"])
+            for kind, entry in written[: len(written) - len(latest)]
+        )
+        for model, kind, name in _nested_names(parsed):
+            nested.setdefault((kind, name), []).append(
+                NestedDefinition(source.path, model)
+            )
+    return SemanticDefinitions(
+        definitions, skipped, MappingProxyType(nested), frozenset(top_level)
+    )
 
 
 def _unreadable_note(skipped: Sequence[SkippedSemanticFile]) -> str:
@@ -801,7 +853,7 @@ def check_removals(
         if kind != "metric":
             continue
         measures, metrics = metric_inputs(body)
-        if remaining.nested.get((kind, name)) == path:
+        if path in {place.path for place in remaining.nested.get((kind, name), ())}:
             # A latest-spec simple metric reads its own model's lineage measure
             # (#1790), never a measure a payload can remove. The path tells it
             # from a top-level metric of the same name that won the read.
@@ -910,6 +962,11 @@ class DefinitionEdit(NamedTuple):
     ``content`` and ``parsed`` are empty. The op is dbt's own edit vocabulary
     (:class:`~..dbt_project.EditOp`) rather than a second spelling of it, so one
     word means the same thing in both payload units.
+
+    ``model`` is the dbt model whose entry holds the definition in dbt's latest
+    YAML spec. It sits beside the content rather than in it, so the content is
+    still exactly what is written. A semantic model has no name of its own there
+    unless ``semantic_model`` states one, so its ``name`` is the model's.
     """
 
     kind: str
@@ -918,6 +975,7 @@ class DefinitionEdit(NamedTuple):
     parsed: dict[str, Any]
     path: str | None = None
     op: EditOp = EditOp.UPSERT
+    model: str | None = None
 
 
 def parse_definition_payload(entries: Iterable[Any]) -> list[DefinitionEdit]:
@@ -925,7 +983,9 @@ def parse_definition_payload(entries: Iterable[Any]) -> list[DefinitionEdit]:
 
     The name of an authored definition is read from the content rather than
     declared beside it, so the two cannot disagree; an entry that declares one
-    anyway is held to it rather than having it quietly ignored.
+    anyway is held to it rather than having it quietly ignored. A semantic model
+    with a ``model`` is written in dbt's latest spec, whose content has no name:
+    there it is what ``semantic_model`` names, or else the model.
 
     ``op`` is ``upsert`` (the default: create or update, carrying ``content``)
     or ``delete``, which declares the ``name`` and carries no content, there
@@ -959,6 +1019,11 @@ def parse_definition_payload(entries: Iterable[Any]) -> list[DefinitionEdit]:
         declared = entry.get("name")
         if declared is not None and not isinstance(declared, str):
             raise EditValidationError(f"{where}: name must be a string")
+        model = entry.get("model")
+        if model is not None and (not isinstance(model, str) or not model):
+            raise EditValidationError(
+                f"{where}: model must be the name of a dbt model, not {model!r}"
+            )
 
         if op is EditOp.DELETE:
             # Both refusals show the accepted entry, since `name` is the field a
@@ -974,7 +1039,7 @@ def parse_definition_payload(entries: Iterable[Any]) -> list[DefinitionEdit]:
                     f"{where}: a delete needs the name of the definition to remove: "
                     f"{shape}"
                 )
-            definition = DefinitionEdit(kind, declared, "", {}, path, op)
+            definition = DefinitionEdit(kind, declared, "", {}, path, op, model)
         else:
             content = entry.get("content")
             if not isinstance(content, str) or not content.strip():
@@ -983,18 +1048,37 @@ def parse_definition_payload(entries: Iterable[Any]) -> list[DefinitionEdit]:
                 body = yaml.safe_load(content)
             except yaml.YAMLError as exc:
                 raise EditValidationError(f"{where}: invalid YAML: {exc}") from exc
-            if not isinstance(body, dict) or not body.get("name"):
+            if kind == "semantic_model" and model and isinstance(body, dict):
+                if uses_anchors_or_aliases(content):
+                    raise EditValidationError(
+                        f"{where}: content uses YAML anchors or aliases, and its keys "
+                        "are placed one by one; write each value out"
+                    )
+                check_semantic_model(where, body)
+                stated = body["semantic_model"]
+                name = stated.get("name") if isinstance(stated, dict) else None
+                name = name or model
+            elif isinstance(body, dict) and "semantic_model" in body:
+                raise EditValidationError(
+                    f"{where}: content writes a semantic model in dbt's latest YAML "
+                    "spec, which sits in a model's entry; name that model beside it, "
+                    'as {"kind": "semantic_model", "model": "<model>", '
+                    '"content": ...}'
+                )
+            elif isinstance(body, dict) and body.get("name"):
+                name = body["name"]
+            else:
                 raise EditValidationError(
                     f"{where}: content must be a YAML mapping with a name; write the "
                     "definition's body alone, without the leading '- '"
                 )
-            if declared and declared != body["name"]:
+            if declared and declared != name:
                 raise EditValidationError(
                     f"{where}: names '{declared}' but the content defines "
-                    f"'{body['name']}'; the content is the definition, so drop the "
+                    f"'{name}'; the content is the definition, so drop the "
                     "name or correct it"
                 )
-            definition = DefinitionEdit(kind, body["name"], content, body, path, op)
+            definition = DefinitionEdit(kind, name, content, body, path, op, model)
 
         # One entry per definition. Two entries for the same name would make the
         # payload's meaning depend on the order it happens to be read in, and a
@@ -1037,123 +1121,59 @@ def splice_definitions(
     and the spliced result is re-parsed and compared against the incoming body
     so a splice that landed in the wrong place cannot reach the plan store.
 
-    Writes the older spelling only. A definition nested under a model (dbt's
-    latest YAML spec), one authored in that spec, and one that would put the
-    older spelling into a file written wholly in it are each refused, naming the
-    whole-file edit that does write it.
-
-    A new definition with no path goes to the one file that declares every
-    existing definition of its kind or, when none of that kind exists yet, the
-    project's only semantic file, and ``notes`` is told where it went. With no
-    such file, or more than one, it is refused: there is nothing unambiguous to
-    pick. A file the read could not parse is named in the refusal, because a
-    definition hidden inside a broken file is not the same as one the project
-    lacks.
+    Where a definition goes is :func:`_place`'s to say. One that goes under a
+    model is written by :mod:`.nested_semantics`, which holds each edit to the
+    same two promises, and a file left with no definition by such a removal is
+    still its models' own documentation, so it stands.
     """
 
     on_disk = project_definitions(view)
-    targets: list[tuple[str, DefinitionEdit]] = []
+    targets = [_place(d, view, on_disk, notes) for d in definitions]
+    owners: dict[str, str] = {}
     for definition in definitions:
-        current = on_disk.definitions.get((definition.kind, definition.name))
-        nested_in = on_disk.nested.get((definition.kind, definition.name))
-        if current is not None and nested_in is not None:
-            # dbt's latest spec (#1790): written under a model, where neither a
-            # removal nor a replacement can reach it, and a top-level copy would
-            # declare the name twice.
-            raise EditValidationError(
-                f"{definition.kind} '{definition.name}' is written under a model in "
-                f"'{nested_in}' (dbt's latest YAML spec), and this editor writes "
-                "only top-level semantic_models and metrics; "
-                + (
-                    f"remove it there with {_WHOLE_FILE_REMOVAL}"
-                    if definition.op is EditOp.DELETE
-                    else f"change it there with {_WHOLE_FILE_EDIT}"
-                )
-            )
-        if (
-            _is_latest_metric(definition.parsed)
-            if definition.kind == "metric"
-            else "semantic_model" in definition.parsed
-        ):
-            raise EditValidationError(
-                f"{definition.kind} '{definition.name}' is authored in dbt's latest "
-                "YAML spec, and this editor writes only the older spelling; write "
-                f"it with {_WHOLE_FILE_EDIT}"
-            )
-        if definition.op is EditOp.DELETE:
-            if current is None:
+        if definition.kind == "semantic_model" and definition.model is not None:
+            other = owners.setdefault(definition.model, definition.name)
+            if other != definition.name:
                 raise EditValidationError(
-                    f"{definition.kind} '{definition.name}' is not declared in the "
-                    "project, so there is nothing to remove"
-                    + _unreadable_note(on_disk.skipped)
+                    f"model '{definition.model}' holds one semantic model, and this "
+                    f"payload names two for it: '{other}' and '{definition.name}'"
                 )
-            if definition.path is not None and definition.path != current[0]:
-                raise EditValidationError(
-                    f"{definition.kind} '{definition.name}' is declared in "
-                    f"'{current[0]}', not '{definition.path}'; drop the path and the "
-                    "removal lands where the definition actually lives"
-                )
-            targets.append((current[0], definition))
-            continue
-        if definition.path is None:
-            if current is None:
-                homes = {
-                    p
-                    for (k, _n), (p, _b) in on_disk.definitions.items()
-                    if k == definition.kind
-                }
-                where = (
-                    "the project's only file that declares "
-                    + _KIND_PLURAL[definition.kind]
-                )
-                if not homes:
-                    # No definition of this kind yet: the first one goes to the
-                    # project's only semantic file, if there is exactly one.
-                    homes = {p for p, _b in on_disk.definitions.values()}
-                    where = "the project's only semantic file"
-                if len(homes) == 1:
-                    (home,) = homes
-                    notes.append(
-                        f"{definition.kind} '{definition.name}' placed in "
-                        f"{home}, {where}"
-                    )
-                    targets.append((home, definition))
-                    continue
-                raise EditValidationError(
-                    f"{definition.kind} '{definition.name}' is not in the project, "
-                    "so there is no file to rewrite: give it a path"
-                    + _unreadable_note(on_disk.skipped)
-                )
-            targets.append((current[0], definition))
-            continue
-        if current is not None and current[0] != definition.path:
-            raise EditValidationError(
-                f"{definition.kind} '{definition.name}' is declared in "
-                f"'{current[0]}' but this edit targets '{definition.path}'. "
-                "Writing it to both would duplicate the name; move a definition "
-                "with whole-file edits (--edits-file) so the removal and the "
-                "addition land in one plan"
-            )
-        targets.append((definition.path, definition))
-
-    ordered_paths: list[str] = []
-    for path, _definition in targets:
-        if path not in ordered_paths:
-            ordered_paths.append(path)
+    notes.extend(
+        f"semantic_model '{definition.name}': column '{column}' writes "
+        "`dimension: time`, and dbt drops the granularity beside it; write "
+        "`dimension: {type: time}`"
+        for definition in definitions
+        if definition.kind == "semantic_model" and definition.model is not None
+        for column in ungrained_time_dimensions(definition.parsed)
+    )
 
     spliced: list[tuple[str, str]] = []
-    for path in ordered_paths:
+    for path in dict.fromkeys(target.path for target in targets):
         source = view.files.get(path)
         text = source.content if source is not None else ""
-        applied = [d for target_path, d in targets if target_path == path]
-        _refuse_older_in_latest(path, text, applied)
-        for definition in applied:
+        applied = [t for t in targets if t.path == path]
+        nested = [t for t in applied if t.model is not None]
+        top_level = [t.definition for t in applied if t.model is None]
+        # Read before any edit: a file that holds both spellings takes either, also
+        # where this payload removes the last of one before it adds another.
+        mixed = _spellings(_loaded(text)) == {True, False}
+        if nested:
+            _reject_unspannable(path, text)
+        for target in nested:
+            text = _write_nested(path, text, target.definition, str(target.model))
+            if target.definition.op is not EditOp.DELETE:
+                _refuse_unbuilt_model(target.definition, str(target.model), view)
+        for model in dict.fromkeys(str(t.model) for t in nested):
+            refuse_ignored_metrics(path, text, model)
+        for definition in top_level:
+            if not mixed:
+                _refuse_mixing(path, text, definition)
             text = (
                 _remove_entry(path, text, definition)
                 if definition.op is EditOp.DELETE
                 else _splice_entry(path, text, definition)
             )
-        removals = [d for d in applied if d.op is EditOp.DELETE]
+        removals = [d for d in top_level if d.op is EditOp.DELETE]
         # A file emptied of its semantic content is a file-level question this
         # unit has no answer for: whether what is left should stay as plain model
         # documentation or go away entirely is the caller's call, and both are
@@ -1161,7 +1181,7 @@ def splice_definitions(
         # validator, which would otherwise refuse the same edit for a reason
         # ("must declare semantic_models or metrics") that says nothing about the
         # removal that caused it.
-        if removals and not _declares_semantics(text):
+        if removals and not nested and not declares_semantics(text):
             raise EditValidationError(
                 f"{path}: removing "
                 + ", ".join(f"{d.kind} '{d.name}'" for d in removals)
@@ -1170,49 +1190,385 @@ def splice_definitions(
                 '`transform plan --edits-file` (with `"op": "delete"` to remove the '
                 "file), or keep one definition in it"
             )
-        _verify_splice(path, text, applied)
+        _verify_splice(path, text, top_level)
         spliced.append((path, text))
     return spliced
 
 
-# The one way to write dbt's latest spec: `define` would refuse the names the
-# file already holds, and `update` a new one.
-_WHOLE_FILE_EDIT = "a whole-file edit (`semantic plan --edits-file`)"
-# A removal can leave the file with no definition, which a semantic edit refuses.
-_WHOLE_FILE_REMOVAL = (
-    "a whole-file edit (`transform plan --edits-file`, as kind schema_yml)"
-)
+class _Target(NamedTuple):
+    """Where one definition is written: a file, and in dbt's latest spec the
+    model whose entry holds it (``None`` for a top-level block)."""
+
+    path: str
+    definition: DefinitionEdit
+    model: str | None = None
 
 
-def _refuse_older_in_latest(
-    path: str, text: str, definitions: Sequence[DefinitionEdit]
-) -> None:
-    """Refuse to start the older spelling in a file written wholly in the latest.
+def _place(
+    definition: DefinitionEdit,
+    view: DbtProjectView,
+    on_disk: SemanticDefinitions,
+    notes: list[str],
+) -> _Target:
+    """The one place this definition belongs, or a refusal that says why not.
 
-    dbt reads a file holding both, so nothing downstream would stop it. A file
-    that already holds both is edited as it always was.
+    A name the project declares is edited where it is, whatever the entry says.
+    A new one goes under the ``model`` it names, or to a top-level block.
     """
 
-    authored = [d for d in definitions if d.op is not EditOp.DELETE]
+    label = f"{definition.kind} '{definition.name}'"
+    key = (definition.kind, definition.name)
+    places = on_disk.nested.get(key, ())
+    if len(places) + (key in on_disk.top_level) > 1:
+        where = [f"under model '{p.model}' in '{p.path}'" for p in places]
+        if key in on_disk.top_level:
+            where.append("in a top-level block")
+        raise EditValidationError(
+            f"{label} is declared more than once ({', '.join(where)}), which dbt "
+            f"refuses, so there is no one definition to edit; leave one, with "
+            f"{_WHOLE_FILE_EDIT}"
+        )
+    if places:
+        (place,) = places
+        if definition.model not in (None, place.model):
+            raise EditValidationError(
+                f"{label} is written under model '{place.model}' in '{place.path}', "
+                f"not under '{definition.model}'; drop the model to edit it there. "
+                f"Moving it is {_WHOLE_FILE_EDIT}"
+            )
+        _hold_path(definition, place.path)
+        _one_entry(place.model, _entry_homes(view, place.model), label)
+        _refuse_older_body(definition, f"is written under model '{place.model}'")
+        return _Target(place.path, definition, place.model)
+
+    current = on_disk.definitions.get(key)
+    if definition.op is EditOp.DELETE and current is None and definition.model:
+        # A metric dbt ignores is not in the read, and its model says where it is.
+        for home in _entry_homes(view, definition.model):
+            if definition.kind == "metric" and ignored_keys(
+                view.files[home].content, definition.model, definition.name
+            ):
+                _hold_path(definition, home)
+                return _Target(home, definition, definition.model)
+    if definition.op is EditOp.DELETE and current is None:
+        raise EditValidationError(
+            f"{label} is not declared in the project, so there is nothing to remove"
+            + _unreadable_note(on_disk.skipped)
+        )
+    if current is not None:
+        if definition.model is not None:
+            raise EditValidationError(
+                f"{label} is declared in a top-level block of '{current[0]}', not "
+                f"under model '{definition.model}'; moving it is {_WHOLE_FILE_EDIT}"
+            )
+        _hold_path(definition, current[0])
+        return _Target(current[0], definition)
+    if definition.model is not None:
+        return _place_under_model(definition, definition.model, view, on_disk, notes)
+    return _place_top_level(definition, on_disk, notes)
+
+
+def _hold_path(definition: DefinitionEdit, home: str) -> None:
+    """Refuse a path that is not where the definition already lives."""
+
+    if definition.path in (None, home):
+        return
+    label = f"{definition.kind} '{definition.name}'"
+    if definition.op is EditOp.DELETE:
+        raise EditValidationError(
+            f"{label} is declared in '{home}', not '{definition.path}'; drop the "
+            "path and the removal lands where the definition actually lives"
+        )
+    raise EditValidationError(
+        f"{label} is declared in '{home}' but this edit targets "
+        f"'{definition.path}'. Writing it to both would duplicate the name; move a "
+        "definition with whole-file edits (--edits-file) so the removal and the "
+        "addition land in one plan"
+    )
+
+
+def _refuse_older_body(definition: DefinitionEdit, where: str) -> None:
+    """Refuse the older spelling for what goes under a model: dbt takes only the
+    latest there, and nothing here translates one into the other."""
+
+    if definition.op is EditOp.DELETE:
+        return
+    label = f"{definition.kind} '{definition.name}'"
+    if definition.kind == "semantic_model" and definition.model is None:
+        raise EditValidationError(
+            f"{label} {where}, in dbt's latest YAML spec; send its semantic keys "
+            "alone, with that `model` beside the content"
+        )
+    if "type_params" in definition.parsed:
+        raise EditValidationError(
+            f"{label} {where}, in dbt's latest YAML spec, which has no type_params; "
+            "write its keys on the metric itself"
+        )
+
+
+def _place_under_model(
+    definition: DefinitionEdit,
+    model: str,
+    view: DbtProjectView,
+    on_disk: SemanticDefinitions,
+    notes: list[str],
+) -> _Target:
+    """A new definition's place in ``model``'s entry. dbt takes one entry per
+    model, so the file that holds it is the only one the definition can go to."""
+
+    label = f"{definition.kind} '{definition.name}'"
+    _refuse_older_body(definition, f"goes under model '{model}'")
+    if definition.kind == "semantic_model":
+        held = [
+            name
+            for (kind, name), places in on_disk.nested.items()
+            if kind == "semantic_model" and model in {p.model for p in places}
+        ]
+        if held:
+            raise EditValidationError(
+                f"model '{model}' already holds semantic model '{held[0]}', which "
+                f"this would replace with '{definition.name}'; renaming it is "
+                f"{_WHOLE_FILE_EDIT}"
+            )
+    homes = _entry_homes(view, model)
+    _one_entry(model, homes, label)
+    if not homes:
+        _refuse_unbuilt_model(definition, model, view)
+        if definition.path is None:
+            raise EditValidationError(
+                f"model '{model}' has no YAML entry to write {label} in: give it a "
+                "path" + _unreadable_note(on_disk.skipped)
+            )
+        source = view.files.get(definition.path)
+        if source is not None and _spellings(_loaded(source.content)) == {False}:
+            _refuse_other_spelling(definition.path, label, True)
+        return _Target(definition.path, definition, model)
+    (home,) = homes
+    if definition.path not in (None, home):
+        raise EditValidationError(
+            f"model '{model}' has its YAML entry in '{home}', and dbt takes one per "
+            f"model, so {label} cannot go to '{definition.path}'; drop the path"
+        )
+    if definition.path is None:
+        notes.append(f"{label} placed in {home}, under model '{model}'")
+    metric = definition.name if definition.kind == "metric" else None
+    if replaced := ignored_keys(view.files[home].content, model, metric):
+        notes.append(
+            f"{label} replaces what model '{model}' already wrote with no "
+            f"semantic_model enabled, which dbt ignored: {', '.join(replaced)}"
+        )
+    return _Target(home, definition, model)
+
+
+def _refuse_unbuilt_model(
+    definition: DefinitionEdit, model: str, view: DbtProjectView
+) -> None:
+    """Refuse a model that no file builds. dbt parses an entry for one with a
+    warning and ignores what it holds.
+
+    The view holds the project's own SQL. A Python file builds a model too, and so
+    does an installed package, whose models dbt reads a project's entry for, unless
+    the project's ``dbt_project.yml`` disables it (#2221). With a declared package
+    not installed there is no telling, so nothing is refused here.
+    """
+
+    from .build import has_package_shortfall, missing_packages
+    from .package_overrides import package_models
+
+    try:
+        model_file(view, model)
+    except RequestError as exc:
+        root = Path(view.root)
+        project = view.files.get("dbt_project.yml")
+        packaged = package_models(
+            root, {model}, project.content if project is not None else None
+        )
+        if (
+            _python_models(root, view.model_paths, {model})
+            or any(found.enabled for found in packaged)
+            or missing_packages(root)
+            or has_package_shortfall(root)
+        ):
+            return
+        label = f"{definition.kind} '{definition.name}'"
+        if packaged:
+            raise EditValidationError(
+                f"{label}: model '{model}' comes from package "
+                f"'{packaged[0].package}', and dbt_project.yml disables it, so dbt "
+                "would ignore what its entry holds; enable the model first"
+            ) from exc
+        raise EditValidationError(f"{label}: {exc}") from exc
+
+
+def _entry_homes(view: DbtProjectView, model: str) -> list[str]:
+    """The file of each YAML entry the project writes for ``model``."""
+
+    return [
+        path
+        for parsed, path in yaml_documents(view)
+        for entry in _list(parsed.get("models"))
+        if _names(entry, model)
+    ]
+
+
+def _one_entry(model: str, homes: Sequence[str], label: str) -> None:
+    if len(homes) > 1:
+        raise EditValidationError(
+            f"model '{model}' has more than one YAML entry ({', '.join(homes)}), "
+            f"which dbt refuses, so {label} has no one place to go"
+        )
+
+
+def _loaded(text: str) -> Any:
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None  # `_reject_unspannable` says where it breaks
+
+
+def models_named(
+    definitions: Sequence[DefinitionEdit], view: DbtProjectView
+) -> set[str]:
+    """The models whose own entries these definitions write to or remove from."""
+
+    nested = project_definitions(view).nested
+    named = {d.model for d in definitions if d.model is not None}
+    for definition in definitions:
+        places = nested.get((definition.kind, definition.name), ())
+        named.update(place.model for place in places)
+    return named
+
+
+def _place_top_level(
+    definition: DefinitionEdit, on_disk: SemanticDefinitions, notes: list[str]
+) -> _Target:
+    """A new definition's place in a top-level block, for one that names no model.
+
+    Only files in the definition's own spelling are candidates, so a project that
+    holds both is not a reason to ask, and neither is ever added to the other's.
+    """
+
+    label = f"{definition.kind} '{definition.name}'"
+    latest = _is_latest_metric(definition.parsed)
+    if latest and _is_simple(definition.parsed):
+        raise EditValidationError(
+            f"{label} aggregates a column, so in dbt's latest YAML spec it goes under "
+            'its model: name that model beside the content, as {"kind": "metric", '
+            '"model": "<model>", "content": ...}'
+        )
+    if definition.path is not None:
+        return _Target(definition.path, definition)
+
+    def files(own: bool, kind: str | None) -> set[str]:
+        return {
+            path
+            for key, (path, body) in on_disk.definitions.items()
+            if (key in on_disk.nested or _is_latest_metric(body)) is (latest is own)
+            and kind in (None, key[0])
+        }
+
+    homes = files(True, definition.kind)
+    where = "the project's only file that declares " + _KIND_PLURAL[definition.kind]
+    if not homes:
+        # No definition of this kind yet: the first one goes to the project's
+        # only semantic file, if there is exactly one.
+        homes = files(True, None)
+        where = "the project's only semantic file"
+    if len(homes) == 1:
+        (home,) = homes
+        notes.append(f"{label} placed in {home}, {where}")
+        return _Target(home, definition)
+    others = files(False, None)
+    if not homes and others:
+        raise EditValidationError(
+            f"{', '.join(sorted(others))} is written in {_spec(not latest)}, and "
+            f"{label} in {_spec(latest)}; {_author_in(not latest)}, or give it a path "
+            "to another file" + _unreadable_note(on_disk.skipped)
+        )
+    raise EditValidationError(
+        f"{label} is not in the project, so there is no file to rewrite: give it a "
+        "path" + _unreadable_note(on_disk.skipped)
+    )
+
+
+def _list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _is_simple(entry: dict[str, Any]) -> bool:
+    """dbt's latest spec defaults a metric's type to ``simple``."""
+
+    return "agg" in entry or str(entry.get("type") or "simple").lower() == "simple"
+
+
+def _spec(latest: bool) -> str:
+    return "dbt's latest YAML spec" if latest else "the older spelling"
+
+
+def _author_in(latest: bool) -> str:
+    """How to send a definition a file of the other spelling can take."""
+
+    if latest:
+        return (
+            "author it in that spec, with its `model` beside the content where it "
+            "goes under one"
+        )
+    return "author it in that spelling"
+
+
+def _write_nested(path: str, text: str, definition: DefinitionEdit, model: str) -> str:
+    if definition.op is EditOp.DELETE:
+        if definition.kind == "metric":
+            return drop_metric(path, text, model, definition.name)
+        return set_semantic_model(path, text, model, "", {})
+    text = ensure_entry(path, text, model)
+    write = put_metric if definition.kind == "metric" else set_semantic_model
+    return write(path, text, model, definition.content, definition.parsed)
+
+
+# How to change what one definition cannot: `define` would refuse the names the
+# file already holds, and `update` a new one.
+_WHOLE_FILE_EDIT = "a whole-file edit (`semantic plan --edits-file`)"
+
+
+def _refuse_mixing(path: str, text: str, definition: DefinitionEdit) -> None:
+    """Refuse to start one spelling in a file written wholly in the other.
+
+    dbt reads a file holding both, so nothing downstream would stop it. A file
+    that already holds both takes either, and a definition under a model goes
+    where that model's entry is, whatever else the file holds.
+    """
+
+    if definition.op is EditOp.DELETE:
+        return
     try:
         parsed = yaml.safe_load(text)
     except yaml.YAMLError:
         return  # `_reject_unspannable` says where it breaks
-    if authored and _only_latest_spec(parsed):
-        held = {entry.get("name") for entry in _latest_metrics(parsed).top_level}
-        for definition in authored:
-            if definition.kind == "metric" and definition.name in held:
-                raise EditValidationError(
-                    f"metric '{definition.name}' is written in dbt's latest YAML "
-                    f"spec in {path}, and this editor would rewrite it in the older "
-                    f"spelling; change it there with {_WHOLE_FILE_EDIT}"
-                )
-        names = ", ".join(f"{d.kind} '{d.name}'" for d in authored)
+    latest = _is_latest_metric(definition.parsed)
+    held = _spellings(parsed)
+    if not held or latest in held:
+        return
+    label = f"{definition.kind} '{definition.name}'"
+    written = _list(parsed.get(_TOP_LEVEL_KEY[definition.kind]))
+    if any(_names(entry, definition.name) for entry in written):
         raise EditValidationError(
-            f"{path} is written in dbt's latest YAML spec, and this editor would "
-            f"add {names} to it in the older spelling; write it there in the latest "
-            f"spec with {_WHOLE_FILE_EDIT}, or give it a path to another file"
+            f"{label} is written in {_spec(not latest)} in {path}, and this "
+            f"edit would rewrite it in {_spec(latest)}; {_author_in(not latest)}"
         )
+    _refuse_other_spelling(path, label, latest)
+
+
+def _refuse_other_spelling(path: str, label: str, latest: bool) -> None:
+    raise EditValidationError(
+        f"{path} is written in {_spec(not latest)}, and this edit would add "
+        f"{label} to it in {_spec(latest)}; {_author_in(not latest)}, or give it "
+        "a path to another file"
+    )
+
+
+def _names(entry: Any, name: str) -> bool:
+    return isinstance(entry, dict) and entry.get("name") == name
 
 
 def _reject_unspannable(path: str, text: str) -> None:
@@ -1419,7 +1775,7 @@ def _remove_entry(path: str, text: str, definition: DefinitionEdit) -> str:
     return "".join(lines[: block.start - 1]) + "".join(lines[end:])
 
 
-def _declares_semantics(text: str) -> bool:
+def declares_semantics(text: str) -> bool:
     """Whether this document still declares a semantic model or a metric, in
     either of dbt's spellings.
 

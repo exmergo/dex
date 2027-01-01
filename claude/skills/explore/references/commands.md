@@ -158,13 +158,6 @@ column named `window`, which DuckDB reserves and dbt must quote).
   read the newest version of each record, and never join to the log as it is. On a
   billed connector with everything cached, the load is `not_confirmed` and its price is
   under `data.offer`.
-- With `--use-project` and an `orchestration:` block, `explore map` shows when an object
-  runs: `schedule`, read from the orchestration project's `dex_schedule.yml` without
-  Dagster. It holds what the entry states: `trigger`, `cron`, `tz`, `freshness`
-  (`materialized_by` or `materialized_within`), `evidence`, and an observed source's `probe`
-  rung. An object with no entry has no `schedule`. A file that does not load, or a project
-  with no compiled manifest to say what each model builds, is a warning, and the rest of the
-  map is unchanged.
 - A raw log nothing declares can still carry `raw_log`, with `status: recognized`, here,
   on `map` and on `inventory`, with no flag: Dex knows one layout by its column names
   and reads the key, order, delete rule and latest complete load from the ledger beside

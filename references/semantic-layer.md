@@ -112,8 +112,8 @@ month. An absent field means the backend could not say, which is a different
 statement.
 
 `vendor_params` is the boundary of that portability, declared rather than blurred.
-MetricFlow's cumulative `window`, its `grain_to_date`, a derived metric's per-input
-`offset_windows`, and `requires_metric_time` (a metric that accumulates along a
+MetricFlow's cumulative `window`, its `grain_to_date` and its `period_agg` where the
+project states one, a derived metric's per-input `offset_windows` and `offset_to_grain`, and `requires_metric_time` (a metric that accumulates along a
 time axis cannot be queried without one) are real and only mean something under
 this vendor's semantics, so they travel under one key instead of being promoted
 into the shared shape. `requires_metric_time` is written only when true, so an
@@ -279,6 +279,14 @@ it. That last one is wide on purpose, because an entity is the layer's join hub 
 a search for one is a search for what can be sliced by it. A measure deliberately
 does not widen to its own model: "in the same model as" is not "made of".
 
+A layer with no metrics has none to resolve to, and it is the layer an author
+searches before writing the first one. There a search returns the measures and
+dimensions that matched with the semantic models that declare them, and a matched
+semantic model or entity brings everything its models declare. A note says that
+the read returned no metrics. Once the layer has a metric, a term matching only
+an element no metric reads returns an empty catalog; list without `--search` to
+find it.
+
 **The union across terms, not the intersection**, which is the opposite of
 `--for-dimension`. Two terms are two searches, and a caller writing `--search
 revenue,session` is widening.
@@ -290,7 +298,30 @@ where one was a typo still answers for the other two, and the note says which on
 was empty. `searched_for` names the terms in the payload, so a searched catalog is
 never mistaken for the layer.
 
-It is applied **after** `--metric` and `--for-dimension`, so `--metric x --search y`
+### Finding what has no documentation
+
+`explore semantic list --undocumented` lists only the elements with no label or no
+description, which is the worklist for a documentation pass. It is applied after the
+other three flags, so `--metric revenue --undocumented` is what is missing around one
+metric. `documentation` counts, per kind, the `total` and how many have each field:
+
+```json
+"documentation": {
+  "metrics": {"total": 27, "label": 27, "description": 25},
+  "dimensions": {"total": 44, "label": 40, "description": 38, "not_counted": 1},
+  "entities": {"total": 11, "description": 9, "unavailable": ["label"]}
+}
+```
+
+A field the backend cannot supply is named in `unavailable` and never reported as
+missing. So is a label the backend fills in where the project wrote none, as the
+dataset name in Ossie or the title Cube Cloud derives from a name. A dimension that several join paths reach counts once. A row that names no
+semantic model, such as `metric_time`, has no words of its own to write, so it is
+`not_counted`.
+
+### How the flags combine
+
+`--search` is applied **after** `--metric` and `--for-dimension`, so `--metric x --search y`
 reads as "within x, the parts about y". The search is over the catalog already in
 hand rather than a second call, so it costs nothing. dex does not pass it to the dbt
 Cloud API's own `search` argument, which sits on each root field separately: a

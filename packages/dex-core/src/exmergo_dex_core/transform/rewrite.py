@@ -1778,7 +1778,8 @@ class YamlBlock:
 
     ``span`` covers the entry's own lines including its ``- `` bullet and its
     trailing newline, so splicing it out leaves neither a stranded bullet nor a
-    blank line where the entry was.
+    blank line where the entry was. In a flow-style list or mapping, where the
+    entry can share its line, it is what :func:`_flow_spans` gives (#2170).
     """
 
     name: str
@@ -1815,18 +1816,11 @@ def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
     found: list[YamlBlock] = []
     for key, node in _mapping(root):
         if key in ("models", "seeds", "snapshots"):
-            for entry in _sequence(node):
+            for entry, span in _entries(content, node):
                 fields = dict(_mapping(entry))
                 name = _scalar_value(fields.get("name"))
                 if name:
-                    found.append(
-                        YamlBlock(
-                            name,
-                            "yaml_model_entry",
-                            "model",
-                            _entry_span(content, entry),
-                        )
-                    )
+                    found.append(YamlBlock(name, "yaml_model_entry", "model", span))
                 parsed = _construct(entry)
                 if not (name and isinstance(parsed, dict) and mv.version_items(parsed)):
                     found.extend(_column_blocks(content, fields, name))
@@ -1848,7 +1842,7 @@ def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
             for entry in _sequence(node):
                 fields = dict(_mapping(entry))
                 source_name = _scalar_value(fields.get("name"))
-                for table in _sequence(fields.get("tables")):
+                for table, span in _entries(content, fields.get("tables")):
                     table_fields = dict(_mapping(table))
                     table_name = _scalar_value(table_fields.get("name"))
                     owner = (
@@ -1857,34 +1851,22 @@ def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
                         else None
                     )
                     if owner:
-                        found.append(
-                            YamlBlock(
-                                owner,
-                                "definition",
-                                "source",
-                                _entry_span(content, table),
-                            )
-                        )
+                        found.append(YamlBlock(owner, "definition", "source", span))
                     found.extend(_column_blocks(content, table_fields, owner))
         elif key == "metrics":
-            for entry in _sequence(node):
+            for entry, span in _entries(content, node):
                 name = _scalar_value(dict(_mapping(entry)).get("name"))
                 if name:
-                    found.append(
-                        YamlBlock(
-                            name, "definition", "metric", _entry_span(content, entry)
-                        )
-                    )
-        elif key in ("vars", "+vars"):
-            for pair, value in _mapping(node, spans=True):
-                found.append(
-                    YamlBlock(
-                        pair[0],
-                        "project_yml_var",
-                        "var",
-                        _pair_span(content, pair[1], value),
-                    )
-                )
+                    found.append(YamlBlock(name, "definition", "metric", span))
+        elif key in ("vars", "+vars") and isinstance(node, yaml.MappingNode):
+            if node.flow_style:
+                spans = _flow_spans(content, node)
+            else:
+                spans = [_pair_span(content, _span(k), v) for k, v in node.value]
+            for (name_node, _value), span in zip(node.value, spans, strict=True):
+                name = _scalar_value(name_node)
+                if name is not None:
+                    found.append(YamlBlock(name, "project_yml_var", "var", span))
     return found
 
 
@@ -1892,15 +1874,108 @@ def _column_blocks(
     content: str, fields: dict[str, Any], owner: str | None
 ) -> list[YamlBlock]:
     blocks = []
-    for column in _sequence(fields.get("columns")):
+    for column, span in _entries(content, fields.get("columns")):
         name = _scalar_value(dict(_mapping(column)).get("name"))
         if name:
-            blocks.append(
-                YamlBlock(
-                    name, "yaml_column", "column", _entry_span(content, column), owner
-                )
-            )
+            blocks.append(YamlBlock(name, "yaml_column", "column", span, owner))
     return blocks
+
+
+def _entries(content: str, node: Any) -> list[tuple[Any, tuple[int, int]]]:
+    """Each entry of a list, with the span that removes it and no sibling.
+
+    The list's own style decides, not the entry's: ``- {name: a}`` in a block
+    list goes as a line, since its own text alone would leave a bare ``-``.
+    """
+
+    items = _sequence(node)
+    if items and node.flow_style:
+        return list(zip(items, _flow_spans(content, node), strict=True))
+    return [(item, _entry_span(content, item)) for item in items]
+
+
+_FLOW_OPENS = (yaml.FlowSequenceStartToken, yaml.FlowMappingStartToken)
+_FLOW_CLOSES = (yaml.FlowSequenceEndToken, yaml.FlowMappingEndToken)
+
+
+def _flow_spans(content: str, node: Any) -> list[tuple[int, int]]:
+    """Where each entry of a flow-style list or mapping starts and stops.
+
+    Measured from the tokens between the brackets rather than from the entries'
+    nodes, because an alias's node carries the position of its original.
+    """
+
+    base = node.start_mark.index
+    entries: list[tuple[int, int, int | None]] = []
+    depth = 0
+    for token in yaml.scan(content[base : node.end_mark.index], yaml.SafeLoader):
+        start, end = base + token.start_mark.index, base + token.end_mark.index
+        if isinstance(token, _FLOW_CLOSES):
+            depth -= 1
+        if depth == 1 and isinstance(token, yaml.FlowEntryToken):
+            entries[-1] = (*entries[-1][:2], start)
+        elif depth and (not entries or entries[-1][2] is not None):
+            entries.append((start, end, None))
+        elif depth:
+            entries[-1] = (entries[-1][0], end, None)
+        if isinstance(token, _FLOW_OPENS):
+            depth += 1
+    previous = [None, *(comma for _start, _end, comma in entries)]
+    return [
+        _flow_entry_span(content, *entry, before)
+        for entry, before in zip(entries, previous, strict=False)
+    ]
+
+
+#: The rest of a line that holds nothing more, and the blank lines after it.
+_LINE_DONE = re.compile(r"[ \t]*(?:#[^\n]*)?\n(?:[ \t]*\n)*")
+
+
+def _flow_entry_span(
+    content: str, start: int, end: int, comma: int | None, before: int | None
+) -> tuple[int, int]:
+    """One flow-style entry's own text and one comma, and no sibling's text.
+
+    ``comma`` is the one after the entry and ``before`` the one ahead of it. An
+    entry with its lines to itself goes as whole lines, as a block entry does;
+    the comma that then trails the entry above is valid YAML. One that opens its
+    line takes the comments between it and a comma on a later line.
+    """
+
+    def opens_line(at: int) -> bool:
+        return not content[content.rfind("\n", 0, at) + 1 : at].strip()
+
+    stop = end if comma is None else comma + 1
+    if before is not None and not content[before + 1 : start].strip():
+        # Nothing but space is in between, so no comment goes with the comma.
+        if comma is None:
+            whole_lines = opens_line(start) and _LINE_DONE.match(content, stop)
+            take_before = not whole_lines
+        else:
+            # `, {name: b}` on its line: the comma on the next line is the next's.
+            take_before = not opens_line(start) and "\n" in content[end:comma]
+        if take_before:
+            start, stop = before, end
+    done = _LINE_DONE.match(content, stop)
+    if done and opens_line(start):
+        return (content.rfind("\n", 0, start) + 1, done.end())
+    after = len(content) - len(content[stop:].lstrip(" \t"))
+    if not opens_line(start) and (done or content[after] in "]}"):
+        return (len(content[:start].rstrip(" \t")), stop)
+    return (start, after)
+
+
+def removal_start(content: str, block: YamlBlock) -> int:
+    """Where removing ``block`` begins: above the comments written on it.
+
+    A comment above a line the entry only shares is about the whole line, or
+    about the list that opens on it, so it stays.
+    """
+
+    start, end = block.span
+    if end < len(content) and content[end - 1] != "\n":
+        return start
+    return with_leading_comments(content, start)
 
 
 def sole_column_removal(
@@ -1924,7 +1999,7 @@ def sole_column_removal(
                 # Nothing else is walked: `meta` may have a `columns` key too.
                 pending.extend(_sequence(value))
     for key, value in declared:
-        if len(value.value) != 1 or _entry_span(content, value.value[0]) != span:
+        if len(value.value) != 1 or _entries(content, value)[0][1] != span:
             continue
         if sum(other is value for _, other in declared) > 1:
             raise RewriteError(

@@ -39,7 +39,9 @@ found the way every command finds it, by walking up to the git root.
 - `set` refuses a change that would add a problem stopping commands, and a
   credential-like name in the key or anywhere inside the value. A problem already
   in the file is a warning, not a refusal, so a broken file can be repaired one
-  key at a time. Per-run flags (`--connector`, `--budget`, `--scope`, ...) are
+  key at a time. A `.dex/config.yml` that is a symbolic link is refused, by `unset`
+  too: whether to change the shared file or stop sharing it is the person's to
+  decide. Per-run flags (`--connector`, `--budget`, `--scope`, ...) are
   refused, because they would change nothing in the file.
 - `set --comment "<text>"` (one pair only) writes `#` lines saying why the value
   is there, since the file carries its reasoning: above the first item a list
@@ -158,6 +160,15 @@ column named `window`, which DuckDB reserves and dbt must quote).
   read the newest version of each record, and never join to the log as it is. On a
   billed connector with everything cached, the load is `not_confirmed` and its price is
   under `data.offer`.
+- With `--use-project` and an `orchestration:` block, `explore map` shows when an object
+  runs: `schedule`, read from the orchestration project's `dex_schedule.yml` without
+  Dagster. It holds what the entry states: `trigger`, `cron`, `tz`, `freshness`
+  (`materialized_by` or `materialized_within`), `evidence`, and an observed source's `probe`
+  rung. An object with no entry has no `schedule`. A file that does not load, or a project
+  with no compiled manifest to say what each model builds, is a warning, and the rest of the
+  map is unchanged. A note says so when no entry matches an object in the map, as with a
+  project compiled for a dev schema and a map of production: that is not "nothing is
+  scheduled".
 - A raw log nothing declares can still carry `raw_log`, with `status: recognized`, here,
   on `map` and on `inventory`, with no flag: Dex knows one layout by its column names
   and reads the key, order, delete rule and latest complete load from the ledger beside
@@ -690,7 +701,8 @@ and says so in `unavailable`; use `--local` for the physical side.
 Narrowing composes: `--metric <m>` keeps those metrics and what they reach;
 `--for-dimension <d>` returns the metrics groupable by all the named tokens (also
 the cheapest way to find metrics that share one chart axis); `--search <t>`
-matches a word against every element's name, label, and description. Each names
+matches a word against every element's name, label, and description;
+`--undocumented` keeps only elements with no label or no description. Each names
 its scope in the payload (`scoped_to`, `for_dimensions`, `searched_for`). An
 unknown metric or dimension is refused by name; a search term that matched
 nothing comes back as a note. The catalog is capped, with every cut counted in

@@ -655,7 +655,10 @@ a field, flag, or macro you need is not described here.
 
 - Prefer `--definitions-file` over `--edits-file` for dbt semantic models: send
   only the definitions that change, so every other byte of the shared file
-  survives. Use `--edits-file` to create, move between, or empty files.
+  survives. Use `--edits-file` to move between or empty files. In a project
+  written in dbt's latest YAML spec, author the content in that spec. `model` names
+  the dbt model it goes under; a metric in the top-level `metrics:` takes none
+  (`${CLAUDE_SKILL_DIR}/references/semantic-layer.md`).
 - `semantic define` refuses a name that exists and `update` one that does not;
   use `semantic plan` for a change that mixes both. A removal is
   `{"kind": "metric", "op": "delete", "name": "<metric>"}` (the name, and no

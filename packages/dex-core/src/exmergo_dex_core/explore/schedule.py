@@ -27,9 +27,9 @@ if TYPE_CHECKING:
 
 def object_schedules(
     engine: DexEngine, defs: ProjectDefinitions, identifiers: Iterable[str]
-) -> tuple[dict[str, dict[str, Any]], list[str]]:
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
     """The schedule of each of ``identifiers`` that has one, keyed by the lowered
-    identifier, and the warnings reading the file earned.
+    identifier, and the warnings and notes reading the file earned.
 
     Empty, and free, where no project was read or the config has no
     ``orchestration`` block. The block is enough without its ``vendor``, which
@@ -39,10 +39,9 @@ def object_schedules(
     """
 
     if not defs.present or engine.repo_root is None:
-        return {}, []
+        return {}, [], []
     if "orchestration" not in engine.config.model_fields_set:
-        return {}, []
-    from ..maintain.raw_logs import resolve
+        return {}, [], []
     from ..transform.orchestration_edits import OrchestrationSurface
 
     surface = OrchestrationSurface(
@@ -53,31 +52,27 @@ def object_schedules(
         found = surface.read(path)
         entries = load_schedule(found.content).entries if found is not None else ()
     except (DexError, OSError) as error:
-        return {}, [f"{path} could not be read, so no object carries schedule: {error}"]
+        warning = f"{path} could not be read, so no object carries schedule: {error}"
+        return {}, [warning], []
 
     if entries and not defs.manifest_loaded:
         # A name alone says neither the schema nor whether a source and a model
         # of one name are the same table, so nothing is matched by it.
-        return {}, [
+        warning = (
             f"{path} was read, but no object carries schedule: which relation each "
             "model builds comes from the project's compiled manifest, and there is "
             "none (run `dbt parse`)"
-        ]
+        )
+        return {}, [warning], []
 
-    known = list(identifiers)
-    by_object: dict[str, list[ScheduleEntry]] = {}
-    # Models first: a source declared over a model's own table is not what builds it.
-    for entry in sorted(entries, key=lambda e: e.kind != "model"):
-        identifier = resolve(_relation(entry, defs), known)
-        if identifier is None:
-            continue
-        found_entries = by_object.setdefault(identifier.lower(), [])
-        if not found_entries or found_entries[0].kind == entry.kind:
-            found_entries.append(entry)
-
+    placed, unclear = _place(entries, defs, identifiers)
     schedules: dict[str, dict[str, Any]] = {}
-    warnings: list[str] = []
-    for key, same in by_object.items():
+    warnings = [
+        f"{path}: {identifier} could be {' or '.join(relations)}, so it carries "
+        "no schedule"
+        for identifier, relations in unclear.items()
+    ]
+    for key, same in placed.items():
         if len(same) == 1:
             schedules[key] = _block(same[0])
             continue
@@ -86,7 +81,70 @@ def object_schedules(
         warnings.append(
             f"{path}: {named} are the same relation, so it carries no schedule"
         )
-    return schedules, warnings
+    notes = []
+    if entries and not placed and not unclear:
+        # Without it, a project compiled for a dev schema and a map of production
+        # read as "nothing is scheduled".
+        notes.append(
+            f"{path} has entries, but none matches an object in this map, so no "
+            "object carries schedule: the project may be compiled for another "
+            "database or schema"
+        )
+    return schedules, warnings, notes
+
+
+def _place(
+    entries: Iterable[ScheduleEntry],
+    defs: ProjectDefinitions,
+    identifiers: Iterable[str],
+) -> tuple[dict[str, list[ScheduleEntry]], dict[str, list[str]]]:
+    """The entries of each object by its lowered identifier, and the objects an
+    entry could be about that could as well be another relation, with those
+    relations.
+
+    By full name first. A manifest's database routinely differs from the
+    adapter's, so an object whose full name no model or source has is matched by
+    schema and table. One that has an owner never is: two databases may hold the
+    same schema and table, and the other one's schedule is not this object's.
+    """
+
+    def short(name: str) -> tuple[str, ...]:
+        return tuple(name.split(".")[-2:])
+
+    known = {identifier.lower(): identifier for identifier in identifiers}
+    relations = {
+        relation.lower(): relation
+        for relation in (
+            *defs.model_relations.values(),
+            *defs.source_relations.values(),
+        )
+    }
+    # What is left for the shorter match, on both sides.
+    objects: dict[tuple[str, ...], list[str]] = {}
+    for key in known.keys() - relations.keys():
+        objects.setdefault(short(key), []).append(key)
+    elsewhere: dict[tuple[str, ...], list[str]] = {}
+    for key in sorted(relations.keys() - known.keys()):
+        elsewhere.setdefault(short(key), []).append(relations[key])
+
+    placed: dict[str, list[ScheduleEntry]] = {}
+    unclear: dict[str, list[str]] = {}
+    # Models first: a source declared over a model's own table is not what builds it.
+    for entry in sorted(entries, key=lambda e: e.kind != "model"):
+        key = (_relation(entry, defs) or "").lower()
+        if key not in known:
+            name = short(key)
+            matches = objects.get(name, []) if len(name) == 2 else []
+            if len(matches) != 1:
+                continue
+            key = matches[0]
+            if len(elsewhere[name]) > 1:
+                unclear[known[key]] = elsewhere[name]
+                continue
+        same = placed.setdefault(key, [])
+        if not same or same[0].kind == entry.kind:
+            same.append(entry)
+    return placed, unclear
 
 
 def _relation(entry: ScheduleEntry, defs: ProjectDefinitions) -> str | None:

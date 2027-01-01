@@ -400,6 +400,49 @@ class LimitCheck:
             check.query = backend.period_query(check.metric, request)
             added = [t for t in check.query.group_by if t not in request.group_by]
             check.period_token = added[0] if added else None
+            if check.period_token is not None:
+                self._say_period_value(check, request)
+
+    def _say_period_value(self, check: _Check, request: Any) -> None:
+        """Say which value of the period a cumulative metric's limit is held to.
+
+        The layer's definition decides the value; one taken at the period's start reads
+        like the period's total, so it is named on the record and in a warning.
+        """
+
+        from ..explore.semantic.period import cumulative_period_values
+
+        name = check.metric.name
+        for value in cumulative_period_values(check.metric, request):
+            own = value.metric == name
+            if own:
+                check.record["period_agg"] = value.period_agg
+                if value.day is not None:
+                    check.record["value_day"] = str(value.day)
+            if value.period_agg != "first":
+                continue
+            subject = (
+                f"{name} is cumulative"
+                if own
+                else f"{name} reads the cumulative metric {value.metric}"
+            )
+            on = ""
+            if value.day is not None:
+                starts = {
+                    "day": f"{value.day}",
+                    "week": f"the week starting {value.day}",
+                    "month": f"{value.day:%Y-%m}",
+                    "quarter": f"the quarter starting {value.day}",
+                }.get(value.grain, f"{value.day} 00:00")
+                on = f" ({starts}, or the next {value.grain} with data)"
+            warning = (
+                f"{subject} with period_agg: first, so its declared limit is held to "
+                f"the value for the first {value.grain} of the {request.grain}{on}, "
+                "not to its closing value. Set period_agg: last on "
+                f"{value.metric} for that one"
+            )
+            if warning not in self.result.warnings:
+                self.result.warnings.append(warning)
 
     def _not_boundable(self, check: _Check) -> None:
         """The vendor is the only one that would run it: say so, and how to."""
@@ -408,6 +451,7 @@ class LimitCheck:
 
         with _reasons(check):
             query = metricflow_period_query(check.metric, check.query)
+            self._say_period_value(check, check.query)
             command = ["dex", "explore", "semantic", "query", *query.metrics]
             for token in query.group_by:
                 command += ["--group-by", token]
@@ -580,8 +624,15 @@ class LimitCheck:
                 f"{name} is {_plain(outside[0][1])} {over}, outside its declared "
                 f"limit ({limit.describe()})"
             )
-        carried = ("limit", "period", "value", "group_by", "groups_checked")
-        listed = ("groups_outside_count", "groups_outside", "complete", "source")
+        carried = ("limit", "period", "period_agg", "value_day", "value")
+        listed = (
+            "group_by",
+            "groups_checked",
+            "groups_outside_count",
+            "groups_outside",
+            "complete",
+            "source",
+        )
         return DriftFinding.builtin(
             axis="declaration",
             code=DriftCode.METRIC_OUT_OF_BOUNDS,

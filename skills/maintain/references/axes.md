@@ -50,9 +50,37 @@ fingerprints of the dbt project and of the semantic layer.
   column a build shipped, and the grain and cardinality axes have no baseline for
   it until `explore profile <relation> --refresh` and another snapshot. A profile
   older than the relation's last successful build is `rebuilt_after_profile`:
-  pinned with row and byte counts refreshed. Both are listed under
-  `data.baseline.profile_check.stale`, with `schema` and `builds` each `checked`
-  or `unchecked` and a `reason`, and named in a warning.
+  pinned with row and byte counts refreshed. A profile whose columns still
+  match is pinned with the row and byte counts the metadata holds; where an
+  exact row count differs from the profile's, or a catalog estimate is at
+  least 10% off, the relation is `row_count_moved`, because its keys and
+  distinct counts may describe the earlier rows. A smaller estimate
+  difference is pinned and not listed. A cached relation the warehouse's
+  listing no longer holds is `relation_gone`: it is left out of the baseline
+  and named, so the next `check` does not report a `table_dropped` for a
+  relation that was already gone when this snapshot was taken. All
+  four are listed under `data.baseline.profile_check.stale`, with `schema`,
+  `listing` and `builds` each `checked` or `unchecked` and a `reason`, and
+  named in a warning. The `listing` part is left out where the listing was
+  never read, as `scope` is: `maintain snapshot --relation` asks no such
+  question.
+- A cached relation the warehouse's listing no longer holds is left out of the
+  baseline and kept in the cache: the relation is gone, not unreadable, so
+  pinning it would make the next `check` report it dropped since the snapshot.
+  A listing that cannot be read settles nothing and every entry stays, and so
+  does an entry whose namespace the listing never read (a dataset the caller
+  lost access to, a schema that differs from the committed one only in case):
+  absence of evidence is never a drop. The listing part names how many
+  relations it read (`data.baseline.profile_check.listing.listed`) and how
+  many were left out (`dropped`), and each one left out is listed under
+  `data.baseline.profile_check.stale` with the reason `relation_gone`.
+- A cached relation the source allowlist does not reach is left out of the baseline
+  and kept in the cache: a dev build profiled with `--target dev`, or a schema that
+  has since left the allowlist. `check` never lists one, so pinned it would be
+  `table_dropped` every time. A warning names each, and
+  `data.baseline.profile_check.scope.left_out` lists them. When that
+  leaves nothing, the baseline is read from the warehouse's metadata. With `--scope` the
+  question is not asked (`scope` is `unchecked`) and the whole cache is pinned.
 - The baseline records the engine release that wrote it (`tool_version`). Every
   axis that reads it warns when that release is not the running one, because
   drift measured across an engine change can reflect the engine as well as the
@@ -309,9 +337,23 @@ with the shape the snapshot pinned.
     read the SQL of the models below the column.
 - `impacted_models` lists every model below the relation, whatever path it reads.
 - `data.basis: added_rows` judges the rows added since the baseline, while old rows still
-  hold the path. On `payload_path_dropped` none of them hold it: relay that the source
-  seems to have stopped sending it. On `payload_path_presence_fell` some do: relay that it
-  arrives less often. The counts suggest either and prove neither (`exact: false`).
+  hold the path. The counts suggest a cause and prove none (`exact: false`). Relay:
+  - `payload_path_dropped`: none of them hold it, so the source seems to have stopped
+    sending it.
+  - `payload_path_retyped`: none of them hold a type in `data.types_stopped`. `high` means
+    they hold only `null` there, which to a model that casts the path is a field that
+    stopped; `medium` means another type still arrives. Where `detail` says presence fell
+    as well, relay both.
+  - `payload_path_presence_fell`: some hold it, so it arrives less often.
+  - `payload_path_added` (`low`): a field whose stop was accepted is back, with no
+    non-null type the baseline did not hold there, so also where it holds only `null`.
+    Back with a new non-null type, it is a `payload_path_retyped` instead.
+- The added rows are not judged on a sampled read (`scan.mode: sample`): never relay that
+  as nothing having stopped. A whole `maintain snapshot` starts their count again, and a
+  snapshot read as a sample keeps a stop already accepted. A stop from before the first
+  pin is reported as one since it, so do not date a stop by the pin. A type that stops
+  partway through the added rows is not reported, since some of them hold it: no finding
+  does not say that the latest rows still do.
 - Map keys are never compared. An object listed under `became_maps` crossed the cap on
   keys: its fields are no longer compared one by one. If they are field names, declare a
   higher `map_keys` and pin again.
@@ -344,8 +386,9 @@ is one, and the field:
 
 - `declaration_changed`: one field of a declaration present on both sides was
   changed, newly set, or cleared (`data.field`, `data.change` of `changed`,
-  `added` or `removed`). A changed population, grain, additivity, unit or
-  aggregation is `high`; a role, references, null rule, assumptions, or a
+  `added` or `removed`). Changes to population, history, grain, additivity, unit,
+  aggregation, range, date_format, freshness, continuity, not_future,
+  partitions or raw_log are `high`; a role, references, null rule, assumptions, or a
   `meta.dex` key Dex does not define is `medium`; a description is `low`. A
   cleared field ranks one step lower, capped at `medium`, and a newly set one is
   `low`.
@@ -685,8 +728,13 @@ Needs no baseline. The classes of finding:
     warehouse rules it out for free, else `counted`.
   - `load_freshness`, where it declares `freshness.max_lag`: `raw_log_load_stale` when
     the latest complete load started longer ago, by the warehouse's clock
-    (`data.reason: older_than_limit`), or there is none (`no_complete_load`). A recent
-    load that failed or was incomplete does not count. A quiet log with a recent load is
+    (`data.reason: older_than_limit`), or there is none (`no_complete_load`). The finding
+    and the freshness record carry `max_lag_seconds` and, where a complete load started at
+    or before the clock, `lag_seconds`, the age of the latest such one, which the sentence
+    says too. A recent load that failed or was incomplete does not count. Nor does one
+    recorded as starting ahead of the clock: `complete_loads_ahead` counts those, and where
+    they are the only complete ones the reason is `load_ahead_of_clock`. A quiet log with a
+    recent load is
     fresh, however old its newest row is.
 
   All three are high, and `impacted_models` names the models that read the log. The fix
@@ -1224,6 +1272,18 @@ limit and the period. It runs in every layer, with or without a dbt project.
 - With `group_by`, `groups_outside` lists up to 20 groups and
   `groups_outside_count` counts them all. With `complete: false` the result was
   cut, so both cover only the groups that came back.
+- A cumulative dbt metric has one value for each hour, day or week of its finest grain,
+  and MetricFlow reports one of them for a longer period by its `period_agg`: the first
+  unless the metric says otherwise. The record carries that `period_agg`, and
+  `value_day` where it is `first`: the day that hour, day or week starts on. A weekly
+  metric's first week is the one the period's first day falls in, so it can start
+  before the period. When no data falls in it, the value is the next one's that has
+  some. A warning then names the metric, or the cumulative input a derived or ratio
+  metric reads, and the hour, day or week. Relay it with the verdict: a month-to-date
+  total was judged on the month's first day, and `period_agg: last` gives the closing
+  value. An offset input is warned about without a date. A limit whose period is
+  already that finest grain, such as a daily limit on a daily metric, has a single
+  value to judge, so the record has neither field and there is no warning.
 - On a billed connector the queries join the one `data.offer` verify makes.
 - `transform build --verify` does not run this check, because dev often holds only
   part of the data. It names `metric_limit` under `suppressed`.

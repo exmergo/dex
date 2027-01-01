@@ -37,6 +37,7 @@ from .harness import load_definitions, materialize, row_count
 from .partition_runs import (
     builds,
     failure,
+    frozen_clock,
     materialized,
     partition_count,
     record_invocation_environments,
@@ -89,58 +90,72 @@ def test_a_project_without_the_macro_fails_before_dbt(
     loaded, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fixture, definitions = loaded("partitioned_no_macro")
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
-    for selected, full_refresh in (
-        (("2026-03-05", "2026-03-05"), None),
-        ((first, last), True),
-    ):
-        started = record_invocations(monkeypatch)
-        result = run(
-            definitions, INCREMENTAL_MODEL, *selected, full_refresh=full_refresh
-        )
+    with frozen_clock():
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
+        for selected, full_refresh in (
+            (("2026-03-05", "2026-03-05"), None),
+            ((first, last), True),
+        ):
+            started = record_invocations(monkeypatch)
+            result = run(
+                definitions, INCREMENTAL_MODEL, *selected, full_refresh=full_refresh
+            )
 
-        assert not result.success
-        assert started == []
-        message = failure(result)
-        assert "dex_relations_exist" in message
-        assert "dex transform plan" in message
-        assert "transform macro dex_relations_exist" in message
+            assert not result.success
+            assert started == []
+            message = failure(result)
+            assert "dex_relations_exist" in message
+            assert "dex transform plan" in message
+            assert "transform macro dex_relations_exist" in message
     assert not relation_exists(fixture, "main", INCREMENTAL_MODEL)
 
 
 def test_a_raising_project_macro_fails_the_run_before_dbt_builds(
-    loaded, monkeypatch: pytest.MonkeyPatch
+    loaded, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fixture, definitions = loaded("partitioned_macro_raises")
     started = record_invocations(monkeypatch)
+    capsys.readouterr()
 
     result = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+    captured = capsys.readouterr()
 
     assert not result.success
     assert len(relation_reads(started)) == 1
     assert builds(started) == []
     message = failure(result)
     assert "dbt failed inside" in message
-    # dbt's own words stay out of Dagster: the macro's error text is not here.
+    # dbt's own words stay out of Dagster: neither the failure message nor the
+    # step's stdout carries the macro's error text (#1913).
     assert "is broken" not in message
+    assert "is broken" not in captured.out
     assert not relation_exists(fixture, "main", INCREMENTAL_MODEL)
 
 
 def test_a_chatty_project_macro_is_read_among_its_other_lines(
-    loaded, monkeypatch: pytest.MonkeyPatch
+    loaded, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The project's own macro of the name, logging a line that names the
-    marker mid-line and one after its answer: its one answer line is read."""
+    marker mid-line and one after its answer: its one answer line is read, and
+    none of its log lines are echoed to stdout (#1913)."""
 
     fixture, definitions = loaded("partitioned_macro_chatty")
     started = record_invocations(monkeypatch)
+    capsys.readouterr()
     never = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+    captured = capsys.readouterr()
     assert not never.success
     assert "never built" in failure(never)
     assert builds(started) == []
+    assert "DEX_RELATIONS_EXIST" not in captured.out
+    assert "reading relations" not in captured.out
+    assert "done reading" not in captured.out
 
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
-    assert run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True).success
+    with frozen_clock():
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
+        assert run(
+            definitions, INCREMENTAL_MODEL, first, last, full_refresh=True
+        ).success
     again = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
     assert again.success, failure(again)
     assert relation_exists(fixture, "main", INCREMENTAL_MODEL)
@@ -171,8 +186,9 @@ def test_a_model_in_a_custom_schema_is_read_there(
     assert builds(started) == []
     assert not relation_exists(fixture, CUSTOM_SCHEMA, INCREMENTAL_MODEL)
 
-    first, last = whole_range(definitions, SCHEMA_KEY)
-    full = run(definitions, SCHEMA_KEY, first, last, full_refresh=True)
+    with frozen_clock():
+        first, last = whole_range(definitions, SCHEMA_KEY)
+        full = run(definitions, SCHEMA_KEY, first, last, full_refresh=True)
     assert full.success, failure(full)
     assert relation_exists(fixture, CUSTOM_SCHEMA, INCREMENTAL_MODEL)
     assert row_count(fixture, f"{CUSTOM_SCHEMA}.{INCREMENTAL_MODEL}") == row_count(
@@ -253,26 +269,22 @@ def test_each_group_judges_the_range_on_its_own_definition(
     assert isinstance(daily.partitions_def, dg.DailyPartitionsDefinition)
     assert hourly is not daily
 
-    from dagster._core.test_utils import freeze_time
-    from dagster._time import get_current_datetime
-
     started = record_invocations(monkeypatch)
-    with freeze_time(get_current_datetime()):
+    with frozen_clock():
         first, last = whole_range(definitions, HOURLY_MODEL)
         narrow = run(definitions, HOURLY_MODEL, last, last, full_refresh=True)
     assert not narrow.success
     assert started == []
     assert f"{first}...{last}" in failure(narrow)
 
-    with freeze_time(get_current_datetime()):
+    with frozen_clock():
         first, last = whole_range(definitions, HOURLY_MODEL)
         full = run(definitions, HOURLY_MODEL, first, last, full_refresh=True)
+        expected = partition_count(definitions, HOURLY_MODEL, first, last)
     assert full.success, failure(full)
     (build,) = builds(started)
     assert "--full-refresh" in build
-    assert len(materialized(full, HOURLY_MODEL)) == partition_count(
-        definitions, HOURLY_MODEL, first, last
-    )
+    assert len(materialized(full, HOURLY_MODEL)) == expected
     # The daily group is untouched by the hourly run: still never built.
     assert not relation_exists(fixture, "main", INCREMENTAL_MODEL)
     day = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
@@ -288,9 +300,10 @@ def test_a_model_built_under_the_builds_own_profile_is_read_there(
 ) -> None:
     fixture, definitions = loaded("partitioned_profile")
     started = record_invocations(monkeypatch)
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
 
-    refreshed = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
+    with frozen_clock():
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
+        refreshed = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
     assert refreshed.success, failure(refreshed)
     # The first full refresh wrote the model under the build's profile only.
     assert relation_exists(fixture, OTHER_SCHEMA, INCREMENTAL_MODEL)
@@ -335,24 +348,25 @@ def test_a_profile_naming_its_schema_from_the_orchestrator_is_read_there(
     assert materialize(definitions, ["stg_shipments"]).success
     assert not relation_exists(fixture, "dagster", INCREMENTAL_MODEL)
     assert not relation_exists(fixture, "local", INCREMENTAL_MODEL)
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
     started = record_invocation_environments(monkeypatch)
 
-    never = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+    with frozen_clock():
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
+        never = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
 
-    assert not never.success
-    message = failure(never)
-    assert "never built" in message
-    assert "full_refresh: true" in message
-    assert f"{first}...{last}" in message
-    (read,) = [(args, env) for args, env in started if relation_reads([args])]
-    assert read[1] == {"ORCHESTRATOR": "dagster", "JOB_RUN_ID": never.run_id}
-    assert builds([args for args, _env in started]) == []
-    assert "ORCHESTRATOR" not in os.environ
-    assert "JOB_RUN_ID" not in os.environ
+        assert not never.success
+        message = failure(never)
+        assert "never built" in message
+        assert "full_refresh: true" in message
+        assert f"{first}...{last}" in message
+        (read,) = [(args, env) for args, env in started if relation_reads([args])]
+        assert read[1] == {"ORCHESTRATOR": "dagster", "JOB_RUN_ID": never.run_id}
+        assert builds([args for args, _env in started]) == []
+        assert "ORCHESTRATOR" not in os.environ
+        assert "JOB_RUN_ID" not in os.environ
 
-    started.clear()
-    full = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
+        started.clear()
+        full = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
     assert full.success, failure(full)
     assert relation_exists(fixture, "dagster", INCREMENTAL_MODEL)
     assert not relation_exists(fixture, "local", INCREMENTAL_MODEL)

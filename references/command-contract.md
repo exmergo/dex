@@ -169,7 +169,9 @@ dex config set <key> <value>      -> an in-place edit that keeps every comment, 
                                      already in the file is a warning, so a broken file
                                      is repaired one key at a time. Refuses a
                                      credential-like name in the key or inside the
-                                     value. data.changes is one row per value (key,
+                                     value. A config that is a symbolic link is refused
+                                     (reason configuration), by unset too: the link and
+                                     its target stay as they are. data.changes is one row per value (key,
                                      before, after, or withheld). --comment "<text>"
                                      (one pair only) writes # lines saying why the
                                      value is there: above the first item a list gains
@@ -316,8 +318,13 @@ dex explore semantic list         -> the semantic layer as the object graph it i
                                      the metrics groupable by all the named tokens, which is also the cheapest
                                      way to find the metrics that share an axis; --search matches a word
                                      against every element's name and the project's own words about it, and
-                                     resolves to the metrics it touches. A search term that matches nothing is
+                                     resolves to the metrics it touches, or in a layer with no metrics to the
+                                     elements that match. A search term that matches nothing is
                                      named in a note rather than refusing, unlike an unknown metric name.
+                                     --undocumented then keeps the elements with no label or no
+                                     description, and `documentation` counts both per kind. A field the
+                                     backend cannot supply, or a label it fills in itself, is named
+                                     under `unavailable` there and has no count.
                                      Budgeted like `explore map`: 50 semantic models, 60 metrics, 150
                                      dimension rows, 50 entities, 60 measures, 40 groupable tokens per metric.
                                      Every cut is counted in `elided` and named in `notes`, `elided` is present
@@ -916,7 +923,11 @@ dex maintain snapshot [--project-only] [--finding <id>...] [--relation <name>...
                                      --project-only re-fingerprints only project layers and carries the
                                      existing warehouse baseline and its timestamps forward without opening
                                      a warehouse connection, reporting data.baseline.carried_forward: true;
-                                     a cache-pinned snapshot first checks each cached profile against the
+                                     a cache-pinned snapshot first leaves out each cached relation the
+                                     source scope does not reach, which maintain check never lists, then
+                                     checks each cached profile against the warehouse's free listing (a
+                                     cached relation the listing does not hold is left out of the baseline
+                                     and named, relation_gone), the
                                      relation's free table metadata and its last successful dbt build:
                                      a changed schema is pinned from metadata, a profile older than the
                                      build is pinned with refreshed counts, both reported under
@@ -965,6 +976,8 @@ dex maintain grain [<objects>]    -> cardinality/identity drift: lost key unique
                                      (aggregates; gated by --confirm --budget on billed connectors)
 dex maintain shape [<objects>]    -> shape drift of a JSON column: a path added, dropped, retyped, or held by
                                      far fewer rows (payload_path_*), against the shape a snapshot pinned;
+                                     the rows added since are judged too, per path and per type,
+                                     except on a sampled read;
                                      for each column declared meta.dex.payload or a raw log's payload;
                                      data.shape_coverage says which were compared, not_pinned or
                                      unchecked; data.readers on a finding names the models that
@@ -1064,7 +1077,8 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      raw_log_column_missing, raw_log_key_null and raw_log_load_stale
                                      (a source table declared an append-only raw log: a column either
                                      relation lacks, rows with no record key, and a latest complete
-                                     load older than the declared limit or absent, counted in the
+                                     load older than the declared limit or absent (one starting
+                                     ahead of the warehouse's clock does not count), counted in the
                                      loads relation alone; one data.declared_logs record per log, its
                                      raw_log and load_freshness halves each satisfied, contradicted
                                      or unchecked with a reason_code; high; #2112),
@@ -2357,7 +2371,13 @@ default, or a filter or operator after it is refused. A key naming a location
   the refusal. On a billed connector the cost gate is priced upfront: dex runs a
   free `dbt compile` and dry-runs each compiled node through the connector's own
   estimator (the same one `explore` uses), summing the result into the
-  `needs_confirmation` estimate. It is a partial floor when a cold dev target has
+  `needs_confirmation` estimate. Where the Elementary package is installed, that
+  compile passes `edr_cli_run` and `disable_dbt_invocation_autoupload`, so it
+  adds no row to the package's tables. With `guards.approved_functions`, a project
+  whose own SQL or YAML reads one of the two is refused, since the build runs
+  without them. The YAML files of a package are not read where
+  `packages-install-path` is templated, as only dbt knows their directory.
+  It is a partial floor when a cold dev target has
   not built a node's inputs yet, and degrades to no estimate (with a note) when
   dex cannot open its own connection; the ceiling and the server-side
   per-statement cap bind regardless. On BigQuery, an incremental node whose
@@ -2446,7 +2466,9 @@ default, or a filter or operator after it is refused. A key naming a location
   `data.outcome` and `data.completion.outcome`;
   `data.evidence.outcome` keeps `validated`, since a host recomputes that one
   from the evidence alone. `data.evidence` is where the
-  reasoning lives: the dbt invocation, per-node status and materialization and
+  reasoning lives: the dbt invocation, per-node status, materialization, the
+  warehouse's own id for the node's main statement (`provider_operation_id`,
+  where the dbt adapter reports one) and
   relation, what the selection asked for against what it matched, the manifest
   and run-results digests, the relations the run's successful nodes generated
   (a skipped node's surviving relation is not one), and the principal errors. `data.completion` leads the payload with
@@ -2799,6 +2821,17 @@ default, or a filter or operator after it is refused. A key naming a location
   file that declares every existing definition of that kind or, when none of
   that kind exists yet, the project's only semantic file, with a warning naming
   the file, and is required when there is no such file or more than one.
+  dbt's latest YAML spec nests a definition in a model's own entry. A new one that
+  goes there names that model in `model` beside its content and goes to the file
+  holding the entry; a metric in the top-level `metrics:` is sent without `model`,
+  and with one its update is refused as a move. A model that no file builds is
+  refused, since dbt ignores its entry. A semantic model in an entry is the entry's
+  semantic keys and those of its columns, replaced as a set; the entry's other keys
+  are compared before and after and must not move. A removal is refused while metrics would be left under a
+  model with no semantic model, which dbt ignores without a warning. Only files in
+  a definition's own spelling are its defaults, and neither spelling is started in
+  a file written wholly in the other, unless the model's entry is already there.
+  No semantic model is derived for a model whose semantics the payload writes.
   An explicit path that would relocate an existing definition is refused, because
   writing it to a second file duplicates the name. The engine writes each
   definition in place and preserves every other byte, comments included, then
@@ -2973,7 +3006,12 @@ a profile until something profiles that relation again, and a `transform build`
 that adds a column to a model does not, so pinning the cache as it was made the
 next `maintain check` report the columns the plan shipped as `column_added`
 ([#1518](https://github.com/exmergo/dex/issues/1518)). Before pinning,
-`maintain snapshot` compares each cached profile's columns (names, types,
+`maintain snapshot` also reads the warehouse's free listing of the scopes the
+cache covers: a cached relation the listing does not hold is `relation_gone`,
+left out of the baseline and named in a warning, so the next `maintain check`
+does not report a table that was already gone as `table_dropped`
+([#1661](https://github.com/exmergo/dex/issues/1661)). It compares each
+remaining cached profile's columns (names, types,
 nullability) with the relation's table metadata, the free read the schema axis
 makes, and reads the dbt runs on disk and Dex's node record, each build counted against the
 relation each run recorded (the manifest's only for the invocation that wrote
@@ -2983,17 +3021,49 @@ pinned from the metadata, which is what the schema and volume axes compare
 against, without the keys and distinct counts that described the relation
 before, so the grain and cardinality axes have no baseline for it until
 `explore profile <relation> --refresh` and another snapshot; a join measured on
-a column the relation no longer has leaves the baseline too. A profile older
+a column the relation no longer has, or on a relation left out of the baseline
+altogether, leaves the baseline too. A profile older
 than the relation's last successful build, with its columns unchanged, is
 `rebuilt_after_profile`: pinned with its row and byte counts refreshed, and
 reported, since its keys and distinct counts may describe the data before the
-build. Both are listed under `data.baseline.profile_check.stale` (25 at most, the
-rest counted in `elided`) and named in a warning. A connection that cannot be
+build. A profile whose columns still match, and which dbt did not rebuild, is
+still pinned with the row and byte counts the metadata holds. Where an exact
+row count differs from the profile's, or a catalog estimate is at least 10%
+off, the relation is `row_count_moved`: listed and named in a warning, since
+its keys and distinct counts may describe the earlier rows, and
+`explore profile <relation> --refresh` is what gives those a new baseline.
+A smaller estimate difference is pinned and not listed, the same fraction
+`maintain check` uses before it reports a volume change. A byte-size change
+alone is not listed. All four are listed under
+`data.baseline.profile_check.stale` (25 at most, the rest counted in
+`elided`) and named in a warning. A connection that cannot be
 opened, a catalog whose read bills (Redshift Serverless, where pinning a cache
 never woke the workgroup before), or a project with no manifest, leaves that half
 `unchecked` with a `reason`, and a profile only that half would have caught is
 pinned as it was: a snapshot that could not look never reads as one that found
-nothing.
+nothing. A catalog that cannot be read at all leaves the `listing` half
+`unchecked` too (`catalog_unreadable`) and keeps every entry: absence of
+evidence never drops a baseline entry. Neither does a cached relation whose
+own namespace lies outside the connection's committed scope: the listing never
+looked for it, so it is kept, the same rule
+[#984](https://github.com/exmergo/dex/issues/984)'s carry-forward follows. A
+namespace the listing did not enumerate is kept for the same reason: coverage
+asks what the listing read, not what the scope allowed it to read, so a schema
+the listing's own schema list does not name was never enumerated. A cached name
+that carries no namespace at all has nothing to place and is kept too.
+
+**A cached relation `maintain check` does not list is not pinned**
+([#2204](https://github.com/exmergo/dex/issues/2204)). The cache can hold a relation
+the source allowlist does not reach: a dev build profiled with `--target dev`, or a
+schema that has since left the allowlist. A whole snapshot leaves it, and any join
+measured on it, out of the baseline, where it would be reported as `table_dropped`
+on every check. The cache keeps it. `data.baseline.profile_check.scope` lists each
+one under `left_out` (25 at most, the rest counted in `elided`) with `reason`
+`outside_source_scope`, and a warning names them. `scope` is `unchecked`, and the
+whole cache is pinned, where the catalog was not read (`connection_unavailable`,
+`metadata_read_billed`), where `--scope`, `--project` or `--dataset` narrowed the
+connection (`connection_narrowed`), and where the allowlist does not resolve
+(`scope_unreadable`). `--finding` and `--relation` do not ask, and carry no `scope`.
 
 **A changed declaration is drift, even with the SQL untouched.** A model's
 declaration ([#491](https://github.com/exmergo/dex/issues/491)) records which
@@ -3004,8 +3074,9 @@ description or reordering a grain is not a change and no declared value lands
 in `.dex/`. `maintain semantic` and `maintain check` report
 `declaration_changed` (one field, with `data.change` of `changed`, `added` or
 `removed`), `declaration_added` and `declaration_removed` on the semantic axis.
-A change to the population, grain, additivity, unit or aggregation is `high`,
-a description `low`. The comparison reads the repository and the snapshot
+Changes to population, history, grain, additivity, unit, aggregation, range,
+date_format, freshness, continuity, not_future, partitions or raw_log are
+`high`; a description is `low`. The comparison reads the repository and the snapshot
 only, so it is free on every connector. `data.declaration_drift.checked` says
 whether it ran: a baseline pinned before declarations were fingerprinted, or a
 project format that does not read them, is `false` with a `reason` and a
@@ -3788,18 +3859,48 @@ spells it, and is made at the outermost path that explains the change:
 `data.paths_below_count` counts them all. `types_before` and `types_after` map each JSON
 type to its rows, `present_before` and `present_after` count the rows holding the path,
 and `rows_before` and `rows_after` the rows that could: those where its parent is an
-object, or an array for elements. `null` alone joining a path's types is no finding.
+object, or an array for elements. `null` joining a path's types is no finding in
+itself: `added_rows` below says when it has replaced another type.
 
 `data.basis` says what the finding rests on:
 
 - **`column`**: every row now, against every row then.
 - **`added_rows`**: the pinned counts taken from the current ones. An append-only table
-  keeps its old rows, so a field its source stopped sending never leaves the column, and
-  this is what shows it. `data.expected` is how many of the added rows would have held
-  the path at its earlier share. `payload_path_dropped` needs 10 expected and none found,
-  and `payload_path_presence_fell` 50 expected and at most half found. These carry
-  `exact: false`. A table not declared a raw log may have been rewritten instead, so
-  there the shortfall also has to exceed what two samples would differ by.
+  keeps its old rows, so a field its source stopped sending never leaves the column, nor
+  does a type it stopped sending there, and this is what shows either. `data.expected` is
+  how many of the added rows would have held the path, or the types that stopped, at the
+  earlier share. Once such a finding is accepted, each type is expected there as often
+  as the rows added since the earlier pin held it: rows from before the change no longer
+  count towards it, unless fewer than 10 rows were added or none of them held the type.
+  These carry `exact: false`. A table not declared a raw log may have been
+  rewritten instead, so there a shortfall also has to exceed what two samples would
+  differ by.
+
+| Code | Reported on `added_rows` where |
+|---|---|
+| `payload_path_dropped` | 10 or more were expected to hold the path and none does. It is the only finding of that path |
+| `payload_path_retyped` | Some hold the path, and 10 or more were expected to hold one of its types and none does. `high` where they hold only `null` there, `medium` where they hold another type. `data.types_stopped` maps each type that stopped to the rows expected to hold it. Where presence fell as well, this is the one finding and its `detail` says both |
+| `payload_path_presence_fell` | 50 or more were expected to hold the path and at most half do |
+| `payload_path_added` | The path's stop was accepted, any of them holds it again, and none holds a non-null type there that the baseline did not. `low`, also where they hold only `null`. Where they bring a new non-null type, the finding is `payload_path_retyped` |
+
+What the counts of added rows cannot say:
+
+- **A sampled read turns the added-rows rule off.** Where the baseline or the current
+  read was a sample (`scan.mode: sample`), none of these findings is made, and only
+  `basis: column` is judged.
+- **A whole snapshot starts the count of added rows again.** `maintain snapshot` pins the
+  counts as they are now, so rows added before it, too few to be reported then, are not
+  added to those after it. A stop the snapshot accepts, whole or with `--finding`, is
+  not reported again as more rows arrive. A snapshot read as a sample keeps a stop
+  already accepted, so the next full read does not report it again. A type that comes
+  back after its stop was accepted is no finding.
+- **A stop from before the first pin is reported as one since it.** The first baseline
+  holds counts and no dates, so the finding comes once enough rows are added after the
+  pin.
+- **A type that stops partway through the added rows is not reported.** One added row that
+  holds it is enough to say it still arrives: 40 rows with a number and then 2,000 with
+  only `null`, all since the pin, give no finding. Pin again after rows known to be good,
+  and the rows after that pin are judged on their own.
 
 `data.readers` says which models read the path, from the SQL dbt compiled into the
 manifest and with no query:
@@ -4094,9 +4195,9 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Schema and volume | `column_dropped` | A relation lost a column. | `identifier`, `column` |
 | Schema and volume | `possible_rename` | A dropped column has a plausible replacement. | `identifier`, `data.renamed_from` |
 | Schema and volume | `column_retyped` | A column's reported type changed. | `identifier`, `column` |
-| Schema and volume | `payload_path_added` | A path appeared in a watched JSON column. | `identifier`, `column`, `data.path` |
+| Schema and volume | `payload_path_added` | A path appeared in a watched JSON column, or came back after its stop was accepted. | `identifier`, `column`, `data.path` |
 | Schema and volume | `payload_path_dropped` | A path of a watched JSON column is gone, or none of the rows added since the baseline hold it. | `identifier`, `column`, `data.path` |
-| Schema and volume | `payload_path_retyped` | The JSON types at a path of a watched column changed. | `identifier`, `column`, `data.path` |
+| Schema and volume | `payload_path_retyped` | The JSON types at a path of a watched column changed, or none of the rows added since the baseline hold one of them. | `identifier`, `column`, `data.path` |
 | Schema and volume | `payload_path_presence_fell` | A path of a watched JSON column is held by half the rows expected, or fewer. | `identifier`, `column`, `data.path` |
 | Schema and volume | `nullability_changed` | A column's nullability changed. | `identifier`, `column` |
 | Schema and volume | `dangling_source` | A dbt source no longer resolves in the warehouse. | `identifier` |
@@ -4159,7 +4260,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Declared facts and history | `future_values` | Values are later than the warehouse's clock in a column declared `not_future`. | `identifier`, `column` |
 | Declared facts and history | `raw_log_column_missing` | A declared raw log names a column its relation does not have. | `identifier`, `column`, `data.field` |
 | Declared facts and history | `raw_log_key_null` | Rows of a declared raw log have no record key. | `identifier`, `column` |
-| Declared facts and history | `raw_log_load_stale` | A raw log's latest complete load is older than its declared limit, or it has none. | `identifier` |
+| Declared facts and history | `raw_log_load_stale` | A raw log's latest complete load is older than its declared limit, or it has none. A load that starts ahead of the clock does not count. | `identifier` |
 | Declared facts and history | `temporal_transition_count_mismatch` | A transition count disagrees with the declared history. | `identifier` |
 | Declared facts and history | `temporal_latest_transition_mismatch` | The latest target transition time disagrees with history. | `identifier` |
 | Declared facts and history | `temporal_first_attainment_mismatch` | The first target attainment time disagrees with history. | `identifier` |

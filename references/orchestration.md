@@ -266,12 +266,12 @@ sources: a plan writes no empty schedule, so write a minimal version 1 file
 as one `dex config set` under `data.orchestration.config.command`, which
 writes only once run with `--confirm`. A key the file already writes is shown
 under `written` and left out of the proposal. With the flag alone, which edits
-no config, a file holding a YAML anchor or alias, which `dex config set` does
-not edit, gets no command: `by_hand` is true and a warning names the keys to
-add. With a name, init writes the new dbt project's keys into
-`.dex/config.yml`, as plain `transform init` does, and refuses a file holding
-an anchor or alias before anything is written; write the anchored values out
-in full, then run it again.
+no config, a file that is a symbolic link or holds a YAML anchor or alias, which
+`dex config set` does not edit, gets no command: `by_hand` is true and a warning
+names the keys to add. With a name, init writes the new dbt project's keys into
+`.dex/config.yml`, as plain `transform init` does, and refuses such a file before
+anything is written. For an anchor or alias, write the anchored values out in
+full; for a link, put a regular file in its place. Then run it again.
 
 `dex init` lists the same command as an optional next step, under
 `data.orchestration` (`offer: listed`), beside the Elementary install, and
@@ -708,9 +708,10 @@ and each probe's cost is under `probe_cost.sources`.
   year's last tick, each only where the window passes within the coming
   year. The `day` is the one on which the window passes. A deadline's
   triggers are read back its whole `lower_bound_delta`, a monthly one's
-  included. An entry whose `fail_window` or `lower_bound_delta` is longer
-  than a year is not judged, and a warning names it and says why; any other entry the judge cannot read is said in a warning
-  as not judged. Neither is a refusal. Ticks are placed as
+  included. A `fail_window` longer than a year is judged the same way (#1851);
+  an entry whose `lower_bound_delta` is longer than a year is not judged, and a
+  warning names it and says why; any other entry the judge cannot read is said
+  in a warning as not judged. Neither is a refusal. Ticks are placed as
   Dagster places them ("Deadlines", above), and a cron that ticks every
   hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a
   repeated hour. The two day fields combine as Dagster's iterator combines
@@ -848,9 +849,11 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   load parses the packages `dbt_packages/` holds. A declared package that is
   not installed refuses the plan with dbt's count of what it expects and
   finds, and `dex transform deps` installs it. An ejected module prepares
-  its project in its own code, which the copy does not rewrite: one that
-  leaves `install_deps` unset reaches for the package hub, and the plan is
-  refused saying so. Give its `DbtProject` `install_deps=False`.
+  its project in its own code, which the copy does not rewrite. The eject
+  writes `install_deps=False` when the component leaves it unset, so the load
+  runs no `dbt deps`. A module that sets it to `True`, or leaves it unset (as
+  one ejected by an earlier version may), reaches for the package hub, and the
+  plan is refused saying so. Give its `DbtProject` `install_deps=False`.
 - **A file that moves while the load runs.** Each file the plan edits is
   hashed before the copy is built, again after the load, and again after
   the second load the held-out cases may run (below). One that changed
@@ -1238,7 +1241,11 @@ builds:
   the moment Dagster created the run, so a run queued past a partition
   boundary keeps the range it was launched over. A narrower range with the flag fails before any dbt
   runs, naming the range it selected and the range to select
-  (`2026-01-01...2026-12-13`). The unpartitioned assets take no such run config,
+  (`2026-01-01...2026-12-13`). For a selected already-built model whose
+  manifest config sets `full_refresh: false`, the run proceeds as written and
+  logs a warning naming the model, since dbt ignores `--full-refresh` and runs
+  it incrementally over the range instead of rebuilding it from scratch (a
+  never-built model still builds from scratch). The unpartitioned assets take no such run config,
   and the rest of the project is not changed.
 - **A never-built model.** The run reads whether each of its selected models'
   relations exists with one
@@ -1257,18 +1264,18 @@ builds:
   resolves as the build's does, and it runs at info log level whatever
   `DBT_LOG_LEVEL` or `DBT_QUIET` the deployment sets. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST
   <JSON object>`, holds a boolean for each model asked about and nothing else;
-  any other answer fails the run, and the failure message repeats none of the
-  macro's text (dagster-dbt still writes each dbt event of the read, the
-  macro's log lines included, to the step's stdout, as it does for a build). A
+  the read collects dbt's JSON log from the process directly without echoing
+  dbt's events or unparsed lines to the step's stdout (#1913). Any other answer
+  fails the run, and neither the failure message nor the step's stdout repeats
+  the macro's text. A
   missing relation without the flag fails the run before dbt builds, naming
   the flag and the whole range; with the flag over the whole range the run
   goes on; a present relation runs as before. It costs one more dbt invocation
   per partitioned run.
 - **dbt failing inside the read** (an adapter's approximate match on a relation
   written in another case, say) fails the run before dbt builds, naming the
-  `dbt run-operation` command that shows dbt's error. dbt's own words are not
-  carried into the failure message, though the step's stdout holds them, as
-  dagster-dbt writes every dbt event there.
+  `dbt run-operation` command that shows dbt's error. dbt's own words are
+  carried into neither the failure message nor the step's stdout.
 - **The macro.** The plan that writes a `partitions` entry into
   `dex_schedule.yml` writes `dex_relations_exist` into the dbt project's macro
   paths where the project defines none, as a plan writes a generated test's
@@ -2350,7 +2357,9 @@ the marker:
 A `store` attribute is read and named in `notes`: the module opens no Dex
 store. The `project` keys pass to `DbtProject` as the component passes them:
 only `project_dir` is resolved from the component's folder, and `target_path`,
-`profiles_dir`, `profile` and `install_deps` are written as they stand.
+`profiles_dir`, `profile` and `install_deps` are written as they stand. An
+unset `install_deps` is written as `False` and named in `notes`: the component
+installed packages at load, and the module does not.
 
 **What it refuses**, each with `data.code`: anything the component would not
 load on (`no_target`, `target_twice`, `dev_target`, `no_schedule`, a `template_*`
@@ -2393,7 +2402,10 @@ imports no Dagster, runs no dbt and opens no connection.
 deployment builds it with
 `dagster-dbt project prepare-and-package --file <module>`, or with
 `dbt parse --target <target>` in the dbt project. `dg dev` prepares it on its
-own.
+own. With `install_deps=False`, none of these installs the packages the dbt
+project declares: run `dex transform deps` (or `dbt deps` in the component's dbt
+project, if Dex is configured for another) before `prepare-and-package` or
+`dbt parse`, and before `dg dev` on a fresh checkout or after changing packages.
 
 ### Verify schema compatibility
 

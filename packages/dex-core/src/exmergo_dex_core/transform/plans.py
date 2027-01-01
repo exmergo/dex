@@ -383,9 +383,12 @@ def admit_edit(
     if edit.kind is EditKind.ORCHESTRATION_YML:
         return []
 
-    from ..dbt_project import contained_path, path_family
+    from ..dbt_project import contained_path, path_family, refuse_linked_edit
 
     resolved = contained_path(project, edit.path, view).resolve()
+    # Refused again when the plan is written; here so nobody reviews a plan that
+    # could not be applied.
+    refuse_linked_edit(project, edit)
     assert_kind_placement(edit, path_family(project, edit.path, view), view)
 
     # The one root file each config kind may target. Both the kind and the path

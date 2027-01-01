@@ -378,6 +378,20 @@ _RAW_LOG = (
     ".withheld_fields",
     ".withheld_fields[]",
 )
+
+# When an object runs, from `dex_schedule.yml` (#1750): what the file states.
+_SCHEDULE = (
+    "",
+    ".trigger",
+    ".cron",
+    ".tz",
+    ".freshness",
+    ".probe",
+    ".evidence",
+    ".evidence.kind",
+    ".evidence.field",
+    ".evidence.basis",
+)
 _DECLARATION = (
     "",
     ".model",
@@ -543,7 +557,9 @@ _FACT_KINDS = (
     "population_filter",
     "population_parent",
     "population_rule",
+    "range",
     "unit",
+    "date_format",
     "additivity",
     "history",
     "freshness",
@@ -956,6 +972,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].semantic_models[]",
         *(f"[].declaration{p}" for p in _DECLARATION),
         *(f"[].raw_log{p}" for p in _RAW_LOG),
+        *(f"[].schedule{p}" for p in _SCHEDULE),
         "[].columns",
         "[].columns[]",
         "[].columns[].name",
@@ -1363,7 +1380,7 @@ _SHAPE_DATA = tuple(
         "paths_below[]",
         *(
             f"types_{side}.{name}"
-            for side in ("before", "after")
+            for side in ("before", "after", "stopped")
             for name in ("object", "array", "string", "number", "boolean", "null")
         ),
         "readers",
@@ -1420,11 +1437,25 @@ KNOWN_FIELDS["snapshot"] = (
                 ".schema.reason",
                 ".schema.compared",
                 ".schema.unreadable",
+                ".listing",
+                ".listing.status",
+                ".listing.reason",
+                ".listing.listed",
+                ".listing.dropped",
                 ".builds",
                 ".builds.status",
                 ".builds.reason",
                 ".builds.built_relations",
                 ".builds.unattributed",
+                ".scope",
+                ".scope.status",
+                ".scope.reason",
+                ".scope.left_out_count",
+                ".scope.left_out",
+                ".scope.left_out[]",
+                ".scope.left_out[].identifier",
+                ".scope.left_out[].reason",
+                ".scope.elided",
                 ".stale_count",
                 ".elided",
                 ".stale",
@@ -2970,8 +3001,33 @@ class ValuesFreeContract:
         manifest["nodes"][model]["columns"]["status"]["meta"] = {
             "dex": {"role": "dimension", "null_rule": "never"}
         }
+        manifest["nodes"][model]["columns"]["amount"] = {
+            "name": "amount",
+            "meta": {"dex": {"range": {"min": 0, "max": 100}}},
+        }
+        manifest["nodes"][model]["columns"]["day"] = {
+            "name": "day",
+            "meta": {"dex": {"date_format": "YYYY-MM-DD"}},
+        }
         from . import dbt_tests
         from .maintain.coverage_declarations import declarations
+        from .transform.claims import claim_id
+
+        grain_claim = claim_id("orders", "grain", ["status"], {"check": "unique"})
+        manifest["nodes"]["test.shop.unique"] = {
+            "resource_type": "test",
+            "name": "unique_orders_status",
+            "package_name": "shop",
+            "attached_node": model,
+            "column_name": "status",
+            "test_metadata": {"name": "unique", "kwargs": {}},
+            "config": {
+                "severity": "ERROR",
+                "enabled": True,
+                "meta": {"dex": {"claim": grain_claim}},
+            },
+            "depends_on": {"nodes": [model]},
+        }
 
         record = {
             "model_id": model,
@@ -3011,6 +3067,12 @@ class ValuesFreeContract:
             referenced=reads,
         )
         declared = declarations(manifest, selected={model}, values_free=True)
+        assert {"range", "date_format"} <= set(declared["summary"]["facts"]["by_kind"])
+        assert (
+            next(f for f in declared["facts"] if f["fact"] == "grain")["matched_by"]
+            == "claim"
+        )
+        assert declared["stale_claims"] == []
         result = CoverageResult(
             summary=found.summary,
             scope=found.scope,
@@ -3018,6 +3080,7 @@ class ValuesFreeContract:
             declarations={
                 "summary": declared["summary"],
                 "facts": declared["facts"],
+                "stale_claims": declared["stale_claims"],
             },
             last_run={
                 "invocation_id": "00000000-0000-0000-0000-000000000000",

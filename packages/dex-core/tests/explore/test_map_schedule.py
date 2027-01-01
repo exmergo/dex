@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from exmergo_dex_core.cli import main
+from exmergo_dex_core.values_free_conformance import _unknown_paths
 
 _SCHEDULE = """\
 version: 1
@@ -135,8 +136,16 @@ def _schedules(payload: dict) -> dict[str, dict]:
     }
 
 
+def _said(payload: dict, channel: str) -> list[str]:
+    lines = (payload["data"] if channel == "notes" else payload).get(channel, [])
+    return [line for line in lines if "dex_schedule.yml" in line]
+
+
 def test_each_object_carries_its_entry(repo, capsys):
     payload = _map(repo, capsys, "--use-project")
+    assert not _said(payload, "warnings")
+    # `gone_model` matches nothing, and the others do.
+    assert not _said(payload, "notes")
     assert _schedules(payload) == {
         "fct_orders": _ORDERS,
         # A bare name is the version an unversioned ref() reads.
@@ -269,6 +278,7 @@ def test_a_manifest_that_builds_no_relation_is_not_called_missing(repo, capsys):
     payload = _map(repo, capsys, "--use-project")
     assert _schedules(payload) == {}
     assert not [w for w in payload.get("warnings", []) if "dex_schedule.yml" in w]
+    assert len(_said(payload, "notes")) == 1
 
 
 def test_two_entries_for_one_model_are_a_warning_and_no_schedule(repo, capsys):
@@ -321,3 +331,112 @@ def test_dagster_is_not_imported(repo, capsys, monkeypatch):
         monkeypatch.delitem(sys.modules, name)
     monkeypatch.setitem(sys.modules, "dagster", None)
     assert _schedules(_map(repo, capsys, "--use-project"))
+
+
+def _relations(repo: Path, **relations: str) -> None:
+    """Build `fct_orders` and `dim_customers`, and read `payments`, where the
+    keyword says. The fixture's database is `wh`."""
+
+    manifest = _manifest()
+    nodes = {
+        "fct_orders": manifest["nodes"]["model.shop.fct_orders"],
+        "dim_customers": manifest["nodes"]["model.shop.dim_customers.v2"],
+        "payments": manifest["sources"]["source.shop.shop.payments"],
+    }
+    for name, relation in relations.items():
+        nodes[name]["relation_name"] = relation
+    (repo / "target" / "manifest.json").write_text(json.dumps(manifest), "utf-8")
+
+
+def _entries(repo: Path, *kept: str) -> None:
+    """Keep the schedule's entries of `kept`."""
+
+    head, *entries = _SCHEDULE.replace("  - ", "\0  - ").split("\0")
+    text = head + "".join(e for e in entries if e.split("\n")[0].endswith(kept))
+    (repo / "orchestration" / "dex_schedule.yml").write_text(text, "utf-8")
+
+
+_PAYMENTS = {
+    "trigger": "observation",
+    "probe": "metadata",
+    "evidence": {"kind": "declaration", "field": "loaded_at_field"},
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "source", "kept", "expected"),
+    [
+        ("other", "wh", ["fct_orders"], None),
+        ("other", "wh", ["fct_orders", "payments"], _PAYMENTS),
+        ("wh", "other", ["payments"], None),
+        ("wh", "other", ["fct_orders", "payments"], _ORDERS),
+    ],
+    ids=[
+        "model's entry",
+        "both, source mapped",
+        "source's entry",
+        "both, model mapped",
+    ],
+)
+def test_the_other_database_keeps_its_schedule(
+    repo, capsys, model, source, kept, expected
+):
+    # A source and a model with one schema and table in two databases, and only
+    # one of the databases is mapped.
+    _relations(
+        repo,
+        fct_orders=f"{model}.main.fct_orders",
+        payments=f"{source}.main.fct_orders",
+    )
+    _entries(repo, *kept)
+    payload = _map(repo, capsys, "--use-project")
+    assert _schedules(payload).get("fct_orders") == expected
+    assert not _said(payload, "warnings")
+
+
+def test_two_models_in_two_databases_are_not_one_relation(repo, capsys):
+    _relations(repo, dim_customers="other.main.fct_orders")
+    payload = _map(repo, capsys, "--use-project")
+    assert _schedules(payload)["fct_orders"] == _ORDERS
+    assert not _said(payload, "warnings")
+
+
+def test_an_object_that_could_be_either_of_two_relations_carries_none(repo, capsys):
+    # Neither database is called what the adapter calls it.
+    _relations(
+        repo,
+        fct_orders="analytics.main.fct_orders",
+        payments="raw.main.fct_orders",
+    )
+    payload = _map(repo, capsys, "--use-project")
+    assert set(_schedules(payload)) == {"dim_customers_v2"}
+    [warning] = _said(payload, "warnings")
+    assert "analytics.main.fct_orders or raw.main.fct_orders" in warning
+
+
+def test_a_file_that_matches_nothing_is_a_note(repo, capsys):
+    # Compiled for a dev schema, and the map is of production.
+    _relations(
+        repo,
+        fct_orders="wh.dev.fct_orders",
+        dim_customers="wh.dev.dim_customers_v2",
+        payments="wh.dev.payments",
+    )
+    payload = _map(repo, capsys, "--use-project")
+    assert _schedules(payload) == {}
+    assert not _said(payload, "warnings")
+    [note] = _said(payload, "notes")
+    assert "none matches an object in this map" in note
+
+
+def test_a_file_without_entries_is_no_note(repo, capsys):
+    path = repo / "orchestration" / "dex_schedule.yml"
+    path.write_text("version: 1\nentries: []\n", encoding="utf-8")
+    payload = _map(repo, capsys, "--use-project")
+    assert not _said(payload, "notes") + _said(payload, "warnings")
+
+
+def test_every_field_of_a_schedule_is_a_known_one(repo, capsys):
+    payload = _map(repo, capsys, "--use-project", "--values-free")
+    assert len(_schedules(payload)) == 3
+    assert _unknown_paths("map", payload["data"]) == []

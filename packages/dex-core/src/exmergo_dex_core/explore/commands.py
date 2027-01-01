@@ -3554,10 +3554,11 @@ def map(
         notes.extend(raw_logs.notes)
     # The schedule file is the repository's too, so it is read here for the same
     # reason and reaches the payload only (#1750).
-    schedules, schedule_warnings = object_schedules(
+    schedules, schedule_warnings, schedule_notes = object_schedules(
         engine, defs, [d.identifier for d in displayed.datasets]
     )
     warnings.extend(schedule_warnings)
+    notes.extend(schedule_notes)
     view = summarize_map(
         displayed, detail=detail, excluded=left_out, schedules=schedules
     )
