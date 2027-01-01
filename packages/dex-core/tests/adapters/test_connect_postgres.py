@@ -1346,3 +1346,24 @@ def test_a_boolean_column_gets_no_min_or_max(fake_pg_connection):
     by_name = {a.name: a for a in aggregates}
     assert by_name["full_refresh"].min_value is None
     assert by_name["full_refresh"].null_fraction == 0.0
+
+
+def test_postgres_listing_covered_with_a_dot_in_the_database_name():
+    """#2229: a quoted database name can hold a dot (``"shop.v2"``), so the
+    whole current database name is the prefix and the schema is what follows
+    it. Splitting at the first dot instead read ``shop.v2.public`` as the
+    database ``shop`` and the schema ``v2.public``, so no schema counted as
+    covered and a dropped table stayed pinned."""
+
+    connection = FakePostgresConnection(
+        database="shop.v2", empty_schemas=["raw", "shop"]
+    )
+    adapter = make_adapter(connection)
+    assert adapter.listing_covered("shop.v2.shop") is True
+    assert adapter.listing_covered("shop.v2.raw") is True
+    assert adapter.listing_covered("shop.shop") is False
+    assert adapter.listing_covered("shop.v3.shop") is False
+
+    scoped = make_adapter(connection, target=PostgresTarget(schemas=["shop"]))
+    assert scoped.listing_covered("shop.v2.shop") is True
+    assert scoped.listing_covered("shop.v2.raw") is False

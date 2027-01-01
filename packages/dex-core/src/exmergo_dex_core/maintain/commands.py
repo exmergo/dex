@@ -639,12 +639,14 @@ def _check_pinned_profiles(
         # workgroup wakes and bills for its catalog: never spent unasked.
         check.schema_reason = "metadata_read_billed"
         check.listing_reason = "metadata_read_billed"
+        check.listing_status = "unchecked"
     else:
         try:
             adapter = engine._adapter("maintain snapshot")
         except Exception:  # no connection leaves the check unchecked
             check.schema_reason = "connection_unavailable"
             check.listing_reason = "connection_unavailable"
+            check.listing_status = "unchecked"
         else:
             check.schema_status = "checked"
 
@@ -662,6 +664,8 @@ def _check_pinned_profiles(
         if listing is not None:
             check.listing_status = "checked"
             check.listed = len(listing)
+        else:
+            check.listing_status = "unchecked"
 
     if adapter is None:
         check.scope_reason = check.schema_reason

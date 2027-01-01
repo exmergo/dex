@@ -2823,3 +2823,76 @@ def test_bigquery_in_scope_with_a_domain_scoped_project(fake_bq_client):
     adapter.project = "example.com:shop"
     assert adapter.in_scope("example.com:shop.raw") is True
     assert adapter.in_scope("example.com:shop2.raw") is False
+
+
+def test_bigquery_listing_covered_is_the_read_dataset_set(fake_bq_client):
+    """#1661: coverage names the datasets the listing read, in warehouse
+    spelling — a dataset the caller can no longer see is not covered, and
+    neither is one that differs only in case."""
+
+    adapter = make_adapter(fake_bq_client)
+    assert adapter.listing_covered("test-proj.shop") is True
+    assert adapter.listing_covered("shop") is True
+    assert adapter.listing_covered("test-proj.logs") is True
+    assert adapter.listing_covered("test-proj.hidden") is False
+    assert adapter.listing_covered("test-proj.Shop") is False
+
+
+def test_the_snapshot_listing_reads_names_and_not_each_table(fake_bq_client):
+    """Deciding what is gone needs only names (#2136): the snapshot's listing
+    asks BigQuery for the table names, so a 300-table dataset costs one
+    ``tables.list`` and no ``tables.get`` at all. The old path called
+    ``tables.get`` once per table, one after another, and a single table that
+    could not be read took the whole listing with it."""
+
+    from fakes.bigquery import FakeTable
+
+    from exmergo_dex_core.maintain import stale_profiles
+
+    wide = list(fake_bq_client.tables.values()) + [
+        FakeTable(
+            project="test-proj",
+            dataset_id="shop",
+            table_id=f"filler_{index:03d}",
+            schema=[],
+            num_rows=1,
+            num_bytes=1,
+        )
+        for index in range(297)
+    ]
+    fake_bq_client.tables = {table.identifier: table for table in wide}
+    fake_bq_client.empty_datasets = set()
+
+    adapter = make_adapter(fake_bq_client)
+    listing, reason = stale_profiles.scope_listing(adapter)
+    assert reason is None
+    assert listing is not None and len(listing) == 300
+    assert "test-proj.shop.customers" in listing
+    assert fake_bq_client.get_table_calls == []
+
+    # The path it replaces: one ``tables.get`` per table.
+    adapter.list_objects()
+    assert len(fake_bq_client.get_table_calls) == 300
+
+
+def test_the_snapshot_listing_survives_one_unreadable_table(fake_bq_client):
+    """One table that cannot be read does not take the listing with it: the
+    names are enough, so the other relations are still decidable. Where the
+    listing read each table's metadata, that one failure settled nothing."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.maintain import stale_profiles
+
+    def unreadable(ref: str):
+        fake_bq_client.get_table_calls.append(str(ref))
+        raise api_exceptions.NotFound(f"table not found: {ref}")
+
+    fake_bq_client.get_table = unreadable
+
+    adapter = make_adapter(fake_bq_client)
+    listing, reason = stale_profiles.scope_listing(adapter)
+    assert reason is None
+    assert listing is not None
+    assert "test-proj.shop.customers" in listing
+    assert fake_bq_client.get_table_calls == []

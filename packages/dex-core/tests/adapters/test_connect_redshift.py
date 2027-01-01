@@ -1760,3 +1760,44 @@ def test_a_boolean_column_gets_no_min_or_max(fake_redshift_connection):
     sql = fake_redshift_connection.data_statements[0].sql
     assert 'MIN("full_refresh")' not in sql
     assert 'MIN("threads")' in sql
+
+
+def test_redshift_listing_covered_is_the_read_scope_exactly(
+    fake_redshift_connection,
+):
+    """#1661: coverage names what the listing enumerated, in warehouse
+    spelling — a case-only difference is not coverage, and neither is a
+    schema outside the committed scope."""
+
+    fake_redshift_connection.empty_schemas.add("legacy")
+
+    adapter = make_adapter(fake_redshift_connection)
+    assert adapter.listing_covered("dexdb.shop") is True
+    assert adapter.listing_covered("dexdb.legacy") is True
+    assert adapter.listing_covered("other_db.shop") is False
+
+    scoped = make_adapter(
+        fake_redshift_connection, target=RedshiftTarget(schemas=["shop"])
+    )
+    assert scoped.listing_covered("dexdb.shop") is True
+    assert scoped.listing_covered("dexdb.legacy") is False
+    assert scoped.listing_covered("dexdb.Shop") is False
+
+
+def test_redshift_listing_covered_with_a_dot_in_the_database_name():
+    """#2229: a quoted database name can hold a dot (``shop.v2``), so the whole
+    current database name is the prefix and the schema is what follows it.
+    Splitting at the first dot instead read ``shop.v2.public`` as the database
+    ``shop`` and the schema ``v2.public``, so no schema counted as covered
+    and a dropped table stayed pinned."""
+
+    dotted = FakeRedshiftConnection(database="shop.v2", empty_schemas=["raw", "shop"])
+    adapter = make_adapter(dotted)
+    assert adapter.listing_covered("shop.v2.shop") is True
+    assert adapter.listing_covered("shop.v2.raw") is True
+    assert adapter.listing_covered("shop.shop") is False
+    assert adapter.listing_covered("shop.v3.shop") is False
+
+    scoped = make_adapter(dotted, target=RedshiftTarget(schemas=["shop"]))
+    assert scoped.listing_covered("shop.v2.shop") is True
+    assert scoped.listing_covered("shop.v2.raw") is False

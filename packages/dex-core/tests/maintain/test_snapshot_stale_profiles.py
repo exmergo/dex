@@ -1001,27 +1001,14 @@ def test_a_relation_outside_the_listings_scope_is_kept(maintain_repo, monkeypatc
 def _pinned(datasets, adapter, listing, *, connector="bigquery"):
     """``check_pinned``'s surviving identifiers for a stubbed adapter+listing."""
 
-    from exmergo_dex_core.adapters.base import ObjectMeta
     from exmergo_dex_core.cache import Dataset
     from exmergo_dex_core.maintain import stale_profiles
 
-    objects = [
-        ObjectMeta(
-            identifier=identifier,
-            object_type="table",
-            schema=identifier.rpartition(".")[0].rpartition(".")[2],
-            name=identifier.rpartition(".")[2],
-            row_count=None,
-            byte_size=None,
-            column_count=0,
-        )
-        for identifier in listing
-    ]
     check = stale_profiles.ProfileCheck()
     pinned = stale_profiles.check_pinned(
         [Dataset(identifier=identifier) for identifier in datasets],
         adapter=adapter,
-        listing=objects,
+        listing=list(listing),
         builds=None,
         connector=connector,
         check=check,
@@ -1135,3 +1122,20 @@ def test_a_caller_without_a_listing_keeps_every_entry():
     assert {d.identifier for d in pinned} == {"proj.ds.customers"}
     assert check.dropped == 0
     assert check.stale == []
+
+
+def test_the_advance_path_never_asks_the_listing(maintain_repo):
+    """``maintain snapshot --relation`` reads no listing, so it reports no
+    listing part at all — as it leaves ``scope`` out. A part that says
+    ``unchecked`` with no reason says a question nobody asked was not
+    answered."""
+
+    maintain_repo.snapshot()
+    rc, payload = maintain_repo.dex(
+        "maintain", "snapshot", "--relation", "warehouse.main.customers"
+    )
+    assert rc == 0 and payload["status"] == "ok", payload
+    check = payload["data"]["baseline"]["profile_check"]
+    assert "listing" not in check
+    assert "scope" not in check
+    assert check["schema"]["status"] == "checked"

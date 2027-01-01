@@ -135,14 +135,17 @@ class ProfileCheck:
     ``catalog_unreadable``), ``builds`` (``no_project``, ``not_dbt``,
     ``no_manifest``) and ``scope`` (the reasons of ``schema``,
     ``connection_narrowed``, ``scope_unreadable``).
-    ``scope`` is None where only named relations were pinned, which never asks it.
+    ``scope`` is None where only named relations were pinned, which never asks
+    it, and ``listing`` is None where the listing was never read, which the
+    advance path never does: both are left out of the result rather than
+    reported as an unchecked question nobody asked.
     """
 
     schema_status: str = "unchecked"
     schema_reason: str | None = None
     compared: int = 0
     unreadable: int = 0
-    listing_status: str = "unchecked"
+    listing_status: str | None = None
     listing_reason: str | None = None
     listed: int = 0
     dropped: int = 0
@@ -165,12 +168,6 @@ class ProfileCheck:
             schema["unreadable"] = self.unreadable
         else:
             schema["reason"] = self.schema_reason
-        listing: dict[str, Any] = {"status": self.listing_status}
-        if self.listing_status == "checked":
-            listing["listed"] = self.listed
-            listing["dropped"] = self.dropped
-        else:
-            listing["reason"] = self.listing_reason
         builds: dict[str, Any] = {"status": self.builds_status}
         if self.builds_status == "checked":
             builds["built_relations"] = self.built_relations
@@ -178,14 +175,19 @@ class ProfileCheck:
         else:
             builds["reason"] = self.builds_reason
         listed = self.stale[:STALE_LIST_CAP]
-        payload: dict[str, Any] = {
-            "schema": schema,
-            "listing": listing,
-            "builds": builds,
-            "stale_count": len(self.stale),
-            "stale": [entry.data() for entry in listed],
-            "elided": len(self.stale) - len(listed),
-        }
+        payload: dict[str, Any] = {"schema": schema}
+        if self.listing_status is not None:
+            listing: dict[str, Any] = {"status": self.listing_status}
+            if self.listing_status == "checked":
+                listing["listed"] = self.listed
+                listing["dropped"] = self.dropped
+            else:
+                listing["reason"] = self.listing_reason
+            payload["listing"] = listing
+        payload["builds"] = builds
+        payload["stale_count"] = len(self.stale)
+        payload["stale"] = [entry.data() for entry in listed]
+        payload["elided"] = len(self.stale) - len(listed)
         if self.scope_status is None:
             return payload
         scope: dict[str, Any] = {"status": self.scope_status}
@@ -503,41 +505,52 @@ def leave_out_of_scope(
     return kept
 
 
-def scope_listing(adapter: Any) -> tuple[list[Any] | None, str | None]:
+def scope_listing(adapter: Any) -> tuple[list[str] | None, str | None]:
     """The relations this connection lists, or why none could be read.
 
-    The same ``list_objects`` `maintain check`'s schema axis reads: one
-    metadata round-trip, free on every connector. A catalog that will not read
-    settles nothing, ``(None, "catalog_unreadable")``, and every cached entry
-    stays: absence of evidence is never a drop.
+    Deciding what is gone needs only names: a relation is in the listing or it
+    is not, and nothing about the relation itself is read to decide that. So
+    an adapter that lists names alone is asked for those (``list_identifiers``,
+    #2136) and one that does not is asked for its objects, the fallback
+    ``_resolve_identifiers`` uses. On BigQuery the difference is the whole
+    listing: ``list_objects`` calls ``tables.get`` once per table, so a
+    300-table dataset cost 300 calls to learn 300 names.
+
+    A catalog that will not read settles nothing, ``(None,
+    "catalog_unreadable")``, and every cached entry stays: absence of evidence
+    is never a drop.
     """
 
+    list_identifiers = getattr(adapter, "list_identifiers", None)
     try:
-        return adapter.list_objects(), None
+        if list_identifiers is not None:
+            return list(list_identifiers()), None
+        return [obj.identifier for obj in adapter.list_objects()], None
     except Exception:  # an unreadable catalog settles nothing
         logger.debug("relation listing unreadable", exc_info=True)
         return None, "catalog_unreadable"
 
 
-def _held_forms(listing: list[Any], connector: str | None) -> set[str]:
+def _held_forms(listing: list[str], connector: str | None) -> set[str]:
     """Every spelling a listed relation answers to, raw and folded.
 
     Cached identifiers are fully qualified, but a cache written by an older dex
     may carry the ``schema.name`` suffix or a bare name. Keeping every form
-    each listed object answers to (the same forms the adapter itself matches a
-    queried identifier by) means "not in the listing" is only said of a
-    relation the listing truly does not hold.
+    each listed relation answers to (the same forms the adapter itself matches
+    a queried identifier by, as :func:`~exmergo_dex_core.cache.match_identifier`
+    spells them: the identifier, its last two parts, and its last part) means
+    "not in the listing" is only said of a relation the listing truly does not
+    hold.
     """
 
     forms: set[str] = set()
-    for obj in listing:
-        spellings = {obj.identifier}
-        schema = getattr(obj, "schema", None)
-        name = getattr(obj, "name", None)
-        if schema and name:
-            spellings.add(f"{schema}.{name}")
-        if name:
-            spellings.add(name)
+    for identifier in listing:
+        spellings = {identifier}
+        parts = identifier.split(".")
+        if len(parts) >= 2:
+            spellings.add(".".join(parts[-2:]))
+        if parts:
+            spellings.add(parts[-1])
         for spelling in spellings:
             forms.add(spelling)
             forms.add(_key(connector, spelling))
@@ -548,7 +561,7 @@ def _in_listing(forms: set[str], connector: str | None, identifier: str) -> bool
     return identifier in forms or _key(connector, identifier) in forms
 
 
-def _held_namespaces(listing: list[Any]) -> set[str]:
+def _held_namespaces(listing: list[str]) -> set[str]:
     """Every namespace the listing placed at least one object in.
 
     Spelled the way identifiers carry it (the dotted prefix), plus the bare
@@ -558,12 +571,12 @@ def _held_namespaces(listing: list[Any]) -> set[str]:
     """
 
     out: set[str] = set()
-    for obj in listing:
-        if "." in obj.identifier:
-            out.add(obj.identifier.rpartition(".")[0])
-        schema = getattr(obj, "schema", None)
-        if schema:
-            out.add(schema)
+    for identifier in listing:
+        if "." in identifier:
+            out.add(identifier.rpartition(".")[0])
+            parts = identifier.split(".")
+            if len(parts) >= 3:
+                out.add(parts[-2])
     return out
 
 

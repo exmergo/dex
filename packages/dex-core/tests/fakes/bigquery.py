@@ -145,6 +145,9 @@ class FakeBigQueryClient:
         self.row_resolver = row_resolver
         self.default_query_bytes = default_query_bytes
         self.query_calls: list[FakeQueryCall] = []
+        # Every ``tables.get`` this client served, so a test can say what a
+        # names-only listing costs against a per-table one.
+        self.get_table_calls: list[str] = []
         self.cancelled_jobs: list[str] = []
         self.closed = False
         self._job_counter = 0
@@ -218,6 +221,7 @@ class FakeBigQueryClient:
 
     def get_table(self, ref: str) -> FakeTable:
         identifier = str(ref)
+        self.get_table_calls.append(identifier)
         if identifier not in self.tables:
             raise api_exceptions.NotFound(f"table not found: {identifier}")
         return self.tables[identifier]
