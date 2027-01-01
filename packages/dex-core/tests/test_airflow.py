@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -247,3 +248,84 @@ def test_a_dagster_project_cannot_be_loaded_as_airflow(tmp_path):
             profile_name="analytics",
             target_name="prod",
         )
+
+
+# --- what build_dags refuses before any DAG -----------------------------------------
+
+
+def _deployment(root, entries, nodes=None, project="dbt"):
+    """A repository whose manifest holds ``nodes``, the project named ``shop``."""
+
+    document = {"metadata": {"project_name": "shop"}, "nodes": nodes or {}}
+    for path, text in {
+        ".dex/config.yml": "dbt_project_dir: dbt\norchestration: {vendor: airflow}\n",
+        "orchestration/dex_schedule.yml": "version: 1\nentries:\n" + entries,
+        f"{project}/dbt_project.yml": "name: shop\nversion: '1.0'\nprofile: shop\n",
+        f"{project}/target/manifest.json": json.dumps(document),
+    }.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text, encoding="utf-8")
+    return root
+
+
+def _build(root, start_date=datetime(2026, 1, 1, tzinfo=UTC)):
+    return build_dags(
+        root, start_date=start_date, profile_name="shop", target_name="prod"
+    )
+
+
+def test_a_refusal_across_crons_names_both_models_and_their_crons(tmp_path):
+    nodes = {
+        "model.shop.stg": _model("stg"),
+        "model.shop.mart": _model("mart", "model.shop.stg"),
+    }
+    entries = _cron("stg", "0 */4 * * *") + _cron("mart")
+    with pytest.raises(ConfigurationError) as refused:
+        _build(_deployment(tmp_path, entries, nodes))
+    for said in ("mart runs on 0 5 * * * (UTC)", "stg on 0 */4 * * * (UTC)"):
+        assert said in str(refused.value)
+
+
+def test_a_package_model_with_no_entry_says_how_to_add_one(tmp_path):
+    nodes = {
+        "model.inbox.messages": _model("messages", package_name="inbox"),
+        "model.shop.stg": _model("stg", package_name="shop"),
+        "model.shop.mart": _model("mart", "model.inbox.messages", package_name="shop"),
+        "model.shop.other": _model("other", "model.shop.stg", package_name="shop"),
+    }
+    with pytest.raises(ConfigurationError) as refused:
+        _build(_deployment(tmp_path / "package", _cron("mart"), nodes))
+    assert "mart depends on unscheduled model messages" in str(refused.value)
+    assert "installed package inbox" in str(refused.value)
+    assert "trigger: downstream" in str(refused.value)
+
+    # The project's own model is no package's.
+    with pytest.raises(ConfigurationError) as refused:
+        _build(_deployment(tmp_path / "own", _cron("other"), nodes))
+    assert "trigger: downstream" in str(refused.value)
+    assert "package" not in str(refused.value)
+
+    # The entry the refusal asks for is enough.
+    groups = _groups(_schedule(_cron("mart") + _downstream("messages")), nodes, "shop")
+    assert _labels(groups, nodes) == {CLOCK: ["mart", "messages"]}
+
+
+def test_a_partitioned_model_is_refused(tmp_path):
+    entries = _cron("mart") + "    partitions: {grain: day, start: '2026-01-01'}\n"
+    nodes = {"model.shop.mart": _model("mart")}
+    with pytest.raises(ConfigurationError, match="cannot render partitions for mart"):
+        _build(_deployment(tmp_path, entries, nodes))
+
+
+def test_a_start_date_without_a_time_zone_is_refused(tmp_path):
+    root = _deployment(tmp_path, _cron("mart"), {"model.shop.mart": _model("mart")})
+    with pytest.raises(ConfigurationError, match="start_date must be timezone-aware"):
+        _build(root, start_date=datetime(2026, 1, 1))
+
+
+def test_a_dbt_project_outside_the_repository_is_refused(tmp_path):
+    nodes = {"model.shop.mart": _model("mart")}
+    root = _deployment(tmp_path / "repo", _cron("mart"), nodes, "../elsewhere")
+    (root / "dbt").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    with pytest.raises(ConfigurationError, match="must be inside the repository"):
+        _build(root)

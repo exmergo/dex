@@ -204,6 +204,14 @@ Copy that manifest to a path only the deployment writes, and name it as
 newest manifest in the project is read, so a later dbt or Dex run against
 another target can change the DAGs.
 
+**Install the project's packages before the DAGs run**, with `dbt deps`, when
+the deployment is built and before that manifest is. A task uses the packages
+already in the project and never runs `dbt deps`, so a run needs no package hub
+and builds with the versions the manifest was built with.
+
+Every task runs the dbt that `dbt_executable_path` names, as a separate
+process, even where the Airflow environment has a dbt of its own.
+
 Place a Python module like this in the Airflow DAG directory. The project
 and its profiles must also be available to workers. Use a different prefix
 for each project in the same Airflow deployment.
@@ -230,8 +238,25 @@ Each distinct cron and time zone gets a stable DAG ID. Its model tasks
 include the `downstream` parents needed by the scheduled models. A shared
 parent runs once in each DAG that needs it. Catchup is off. The renderer
 refuses ambiguous model names, partitions and model dependencies that would
-cross clocks or require an unscheduled model. Source observations, freshness
-policies, check jobs and run history are outside this renderer.
+cross clocks or require an unscheduled model. One refusal stops every DAG of
+the project, unrelated ones included: `maintain verify` names each refused
+dependency beforehand. Source observations, freshness policies, check jobs and
+run history are outside this renderer.
+
+**Dependencies across clocks.** A model and every model it reads run in one DAG,
+so on one cron and time zone. Declarations alone can split them: a
+`freshness.max_lag` with `basis: capture` on a staging model derives a cron of
+its own, and a model that reads it on another cron is refused. Give both one
+cron and time zone, or make the upstream model's entry `trigger: downstream`.
+
+**Installed packages.** Dex derives no entry for a package's model, so the
+derived schedule is refused where a scheduled model reads one. Add the entry by
+hand, and one for each package model it reads in turn. Later plans keep them:
+
+```yaml
+  - model: package_model
+    trigger: downstream
+```
 
 A version is scheduled by its label (`orders.v2`), and a versioned model's
 bare name is its `latest_version`. An ephemeral model, a seed and a snapshot
@@ -239,16 +264,30 @@ have no entry and get no task: a model below one waits for the models above
 it, and the refusals reach through it too. **The DAGs do not run snapshots or
 seeds**, so run them separately.
 
+**The DAGs run no dbt tests.** A model whose `unique` test would fail is still
+built, and so is every model that reads it. Run `dbt test` separately.
+
+**DuckDB allows one writer.** Where two tasks run at once, in one DAG or in two,
+the second fails with a lock error. On DuckDB, run one task at a time across the
+project's DAGs: for example, give Airflow's `default_pool` a single slot.
+
 The Dagster scaffolding, the `dg check defs` load check and builds through
 Dagster apply only to Dagster projects. On an Airflow project:
 
 - `maintain verify` holds the schedule to the project and names
   `orchestration_load` under `suppressed`, since Dex does not load the DAGs.
+  Each dependency the renderer refuses is an `airflow_dependency_refused`
+  finding, with both models and their crons. Without a dbt manifest, it cannot
+  tell whether a package's model needs an entry, and a warning says so.
 - `maintain coverage` reads reach from the schedule file, and notes that
   whether Airflow loads it was not checked.
 - `maintain check`, `reconcile` and `incidents` read no Dagster run history,
   even where `orchestration.instance` still names an instance from before a
   cutover. Deadlines are not held to run durations, and a warning says so.
+- `maintain diagnose` answers a source that arrived late with a later cron or a
+  declared deadline, never with an observation, since the DAGs ignore source
+  entries.
+- `transform plan` shows no Dagster+ credit estimate.
 
 ## Scaffolding the orchestration project
 
@@ -724,7 +763,8 @@ its `status` (`added`, `changed`, `unchanged`, `hand_edit_stands`,
 
 ### Dagster+ credit estimate
 
-When the plan can read the schedule it leaves, `data.orchestration.credits`
+On a Dagster project, when the plan can read the schedule it leaves,
+`data.orchestration.credits`
 shows `materializations_per_month` for the 30 days after the plan time. Each
 cron runs in its own time zone. For example, 50 models running once a day
 give 1,500 materializations. Source observations and asset checks add none.
@@ -1120,7 +1160,9 @@ its window (one listed under `not_carried` included, judged against the
 trigger that carries the other) or an `on_cron` entry whose ticks miss its own
 window is `deadline_unreachable`; a root model nothing triggers, above a model
 that declares freshness, is `root_untriggered`; an entry naming a model or
-source the project no longer defines is `schedule_entry_dangling`; and a code
+source the project no longer defines is `schedule_entry_dangling`; on an Airflow
+project, a dependency the DAG renderer refuses is `airflow_dependency_refused`
+("Rendering Airflow DAGs with Cosmos" above); and a code
 location that does not load is `orchestration_unloadable`. With no
 orchestration block, `data.suppressed.orchestration` says the contract was not
 checked. See `skills/maintain/references/axes.md`.

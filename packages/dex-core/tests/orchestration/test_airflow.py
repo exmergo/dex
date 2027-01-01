@@ -54,7 +54,9 @@ def _repository(root: Path, dbt: str) -> None:
     )
 
 
-def _load(root: Path, dbt: str, manifest_path: str | None = None) -> list[Any]:
+def _load(
+    root: Path, dbt: str, manifest_path: str | None = None, **options: Any
+) -> list[Any]:
     """The DAGs, as Airflow loads the module."""
 
     from airflow.dag_processing.dagbag import DagBag
@@ -68,7 +70,7 @@ from exmergo_dex_core.airflow import build_dags
 globals().update(build_dags(
     {str(root)!r}, start_date=datetime(2026, 1, 1, tzinfo=UTC),
     profile_name="analytics", target_name="prod", dbt_executable_path={dbt!r},
-    manifest_path={manifest_path!r},
+    manifest_path={manifest_path!r}, **{options!r},
 ))
 """
         },
@@ -161,13 +163,82 @@ def _built(root: Path, dbt: str) -> dict[tuple[str, str, str], list[str]]:
     return built
 
 
-def _entry(model: str, cron: str | None = None) -> str:
+def _entry(model: str, cron: str | None = None, tz: str = ROME) -> str:
     if cron is None:
         return f"  - model: {model}\n    trigger: downstream\n"
     return (
-        f"  - model: {model}\n    trigger: on_cron\n"
-        f'    cron: "{cron}"\n    tz: {ROME}\n'
+        f'  - model: {model}\n    trigger: on_cron\n    cron: "{cron}"\n    tz: {tz}\n'
     )
+
+
+def test_one_cron_in_two_time_zones_is_two_dags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    dbt = dbt_executable()
+    _repository(tmp_path, dbt)
+    _parse(tmp_path, dbt)
+    entries = _entry("stg_orders", "0 5 * * *") + _entry(
+        "stg_shipments", "0 5 * * *", "UTC"
+    )
+    _write(tmp_path / "orchestration", {SCHEDULE: "version: 1\nentries:\n" + entries})
+    assert _tasks(tmp_path, dbt) == {
+        ("0 5 * * *", ROME): {"models.stg_orders_run": set()},
+        ("0 5 * * *", "UTC"): {"models.stg_shipments_run": set()},
+    }
+
+    # The renderer's own choice, whatever the deployment's default is.
+    monkeypatch.setenv("AIRFLOW__SCHEDULER__CATCHUP_BY_DEFAULT", "True")
+    plain = {dag.dag_id for dag in _load(tmp_path, dbt)}
+    dags = _load(tmp_path, dbt, dag_id_prefix="sales")
+    assert [dag.catchup for dag in dags] == [False, False]
+    assert all(dag_id.startswith("dex_") for dag_id in plain)
+    assert {dag.dag_id for dag in dags} == {
+        "sales_" + dag_id.removeprefix("dex_") for dag_id in plain
+    }
+
+
+class _RanError(Exception):
+    """The task reached its own dbt command: nothing is run."""
+
+
+def test_a_task_runs_the_named_dbt_with_the_installed_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from cosmos.dbt import runner
+    from cosmos.operators.local import DbtLocalBaseOperator
+
+    dbt = dbt_executable()
+    _repository(tmp_path, dbt)
+    _parse(tmp_path, dbt)
+    _write(
+        tmp_path / "dbt",
+        {
+            "packages.yml": "packages:\n  - package: acme/inbox\n    version: 1.0.0\n",
+            "dbt_packages/inbox/dbt_project.yml": "name: inbox\n",
+        },
+    )
+    commands: list[list[str]] = []
+
+    def run(self: Any, command: list[str], *, cwd: str, **_: Any) -> None:
+        commands.append(command)
+        if "run" in command:
+            installed = Path(cwd) / "dbt_packages/inbox/dbt_project.yml"
+            assert installed.is_file()
+            raise _RanError
+
+    def in_process(*_: Any, **__: Any) -> None:
+        pytest.fail("the dbt in Airflow's own environment ran")
+
+    # Airflow's own environment has a dbt too, which Cosmos prefers by default.
+    monkeypatch.setattr(runner, "is_available", lambda: True)
+    monkeypatch.setattr(DbtLocalBaseOperator, "run_subprocess", run)
+    monkeypatch.setattr(DbtLocalBaseOperator, "run_dbt_runner", in_process)
+    tasks = [task for dag in _load(tmp_path, dbt) for task in dag.tasks]
+    for task in tasks:
+        with pytest.raises(_RanError):
+            task.build_and_run_cmd({"run_id": "manual"})
+    assert len(commands) == len(tasks) == 4
+    assert {(command[0], command[1]) for command in commands} == {(dbt, "run")}
 
 
 @pytest.mark.parametrize("latest", [1, 2])

@@ -215,7 +215,8 @@ the project edits, migrations and dev builds described below.
    `refused` is a history not read, never a clean one. With
    `orchestration.vendor` set, `maintain verify` holds the schedule to the
    project (`deadline_unreachable`, `root_untriggered`,
-   `schedule_entry_dangling`, `orchestration_unloadable`) and `maintain check`
+   `schedule_entry_dangling`, `airflow_dependency_refused`,
+   `orchestration_unloadable`) and `maintain check`
    adds `orchestration_stale` and `deadline_at_risk`. Their repairs, like a
    diagnosis's schedule steps, are plans for the transform workflow
    (`maintain reconcile orchestration`); Dex never starts a production run.
@@ -812,8 +813,8 @@ a field, flag, or macro you need is not described here.
 - Relay from `data.orchestration`: each changed entry (its `trigger`, cron, zone
   and policy), the `orphans`, the divergences, `probe_cost.per_day`, the
   production price of observing sources, with each `unknown` said as unknown,
-  and `credits`, the Dagster+ materializations a month, with any
-  `estimated_cost` and the note that it leaves ops out.
+  and, on a Dagster project, `credits`, the Dagster+ materializations a month,
+  with any `estimated_cost` and the note that it leaves ops out.
   A refused load names the file and the line or the component's code: fix that
   and plan again.
 - Build an orchestration plan with

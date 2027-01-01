@@ -104,8 +104,25 @@ def _parents(name: str, key: str, nodes: Mapping[str, Any]) -> set[str]:
     return found
 
 
+def _unscheduled(name: str, label: str, node: Mapping[str, Any], project: Any) -> str:
+    """Why a model with no trigger of its own stops ``name``, and the entry that
+    would schedule it. ``project`` is the dbt project's own package name."""
+
+    message = f"{name} depends on unscheduled model {label}"
+    package = node.get("package_name")
+    if project and package and package != project:
+        message += (
+            f", which the installed package {package} defines: Dex derives no "
+            "entry for a package's model"
+        )
+    return (
+        f"{message}. Give {label} an entry in {SCHEDULE_FILE} with `trigger: "
+        "downstream`; later plans keep it"
+    )
+
+
 def _groups(
-    schedule: ScheduleFile, nodes: Mapping[str, Any]
+    schedule: ScheduleFile, nodes: Mapping[str, Any], project: str | None = None
 ) -> dict[tuple[str, str], _Selected]:
     """Follow each clock back through its downstream-triggered parents.
 
@@ -133,14 +150,18 @@ def _groups(
                 upstream = entries.get(parent)
                 if upstream is None or upstream.trigger == "none":
                     raise ConfigurationError(
-                        f"{name} depends on unscheduled model {label}"
+                        _unscheduled(name, label, nodes[parent], project)
                     )
                 if (
                     upstream.trigger == "on_cron"
                     and (upstream.cron, upstream.tz) != clock
                 ):
                     raise ConfigurationError(
-                        f"{name} depends on {label} across Airflow schedules"
+                        f"{name} depends on {label} across Airflow schedules: "
+                        f"{name} runs on {entry.cron} ({entry.tz}) and {label} on "
+                        f"{upstream.cron} ({upstream.tz}). Give both one cron and "
+                        f"time zone, or {label} `trigger: downstream`; `dex "
+                        "maintain verify` names every such pair"
                     )
                 pending.append(parent)
     return dict(sorted(groups.items()))
@@ -161,6 +182,9 @@ def build_dags(
     Use an aware start date and a manifest built for the named dbt target.
     Only the scheduled model graph is rendered, with no tests or probes.
 
+    Each task runs ``dbt_executable_path``, never a dbt installed beside Airflow,
+    with the packages already installed in the project: no task runs ``dbt deps``.
+
     ``manifest_path`` (relative to ``repo_root``, or absolute) names the
     deployment's own manifest. Without it the newest one in the project is read,
     so a later dbt or Dex run against another target can change the DAGs.
@@ -180,8 +204,11 @@ def build_dags(
         raise ConfigurationError("The dbt project must be inside the repository")
     manifest = manifest_file(project) if manifest_path is None else root / manifest_path
     try:
-        nodes = json.loads(manifest.read_text(encoding="utf-8"))["nodes"]
-        groups = _groups(schedule, nodes)
+        document = json.loads(manifest.read_text(encoding="utf-8"))
+        nodes = document["nodes"]
+        groups = _groups(
+            schedule, nodes, (document.get("metadata") or {}).get("project_name")
+        )
         chosen = {key for selected in groups.values() for key in selected}
         rendered = {key: f"fqn:{'.'.join(nodes[key]['fqn'])}" for key in chosen}
         built = {key: exact_node_selector(nodes[key]) for key in chosen}
@@ -206,7 +233,7 @@ def build_dags(
             ProjectConfig,
             RenderConfig,
         )
-        from cosmos.constants import LoadMode, TestBehavior
+        from cosmos.constants import InvocationMode, LoadMode, TestBehavior
     except ModuleNotFoundError as exc:
         if exc.name not in {"airflow", "cosmos"}:
             raise
@@ -227,7 +254,11 @@ def build_dags(
             group = DbtTaskGroup(
                 group_id="models",
                 project_config=ProjectConfig(
-                    dbt_project_path=project, manifest_path=manifest
+                    dbt_project_path=project,
+                    manifest_path=manifest,
+                    # A task runs the packages the manifest was built with. By
+                    # default Cosmos reinstalls them before every model.
+                    install_dbt_deps=False,
                 ),
                 profile_config=ProfileConfig(
                     profile_name=profile_name,
@@ -235,7 +266,10 @@ def build_dags(
                     profiles_yml_filepath=profiles_dir(project) / "profiles.yml",
                 ),
                 execution_config=ExecutionConfig(
-                    dbt_executable_path=str(dbt_executable_path)
+                    dbt_executable_path=str(dbt_executable_path),
+                    # By default Cosmos imports the dbt in Airflow's own
+                    # environment, where there is one, and ignores the path.
+                    invocation_mode=InvocationMode.SUBPROCESS,
                 ),
                 render_config=RenderConfig(
                     load_method=LoadMode.DBT_MANIFEST,

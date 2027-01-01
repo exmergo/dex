@@ -774,7 +774,8 @@ and takes each open incident to a cause, or to none.
     the consumer's last build, and the plan prices the probe under
     `data.orchestration.probe_cost`. A source already observed, or any source
     while `orchestration.observation.enabled` is false (the component then
-    observes nothing), gets `schedule_after_arrival`, which names the
+    observes nothing) or `orchestration.vendor` is `airflow` (the DAGs ignore
+    source entries), gets `schedule_after_arrival`, which names the
     consumer's entry and the two remaining routes, a later cron or a declared
     `freshness.deadline`, with no payload: the time is the person's to choose.
 

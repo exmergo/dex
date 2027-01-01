@@ -764,6 +764,12 @@ Needs no baseline. The classes of finding:
   - `schedule_entry_dangling` (medium): an entry naming a model or source the
     project no longer defines (a disabled or ephemeral model still exists; a
     bare name matches a versioned model).
+  - `airflow_dependency_refused` (high, `orchestration.vendor: airflow` alone): a
+    scheduled model that reads one on another cron or time zone
+    (`data.reason: other_schedule`), or one with no trigger, an installed
+    package's included (`unscheduled`). The DAG renderer refuses it, and one
+    refusal stops every DAG. `data` names both models (`model`, `upstream`) and
+    their crons (`clocks`, `upstream_cron`, `upstream_tz`). One per dependency.
   - `orchestration_unloadable` (high): the code location does not load (`dg
     check defs` on a copy of the tree, as before a plan is stored).
 

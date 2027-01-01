@@ -216,7 +216,8 @@ the project edits, migrations and dev builds described below.
    `refused` is a history not read, never a clean one. With
    `orchestration.vendor` set, `maintain verify` holds the schedule to the
    project (`deadline_unreachable`, `root_untriggered`,
-   `schedule_entry_dangling`, `orchestration_unloadable`) and `maintain check`
+   `schedule_entry_dangling`, `airflow_dependency_refused`,
+   `orchestration_unloadable`) and `maintain check`
    adds `orchestration_stale` and `deadline_at_risk`. Their repairs, like a
    diagnosis's schedule steps, are plans for the transform workflow
    (`maintain reconcile orchestration`); Dex never starts a production run.
@@ -762,6 +763,8 @@ history is evidence.
   declared deadline in its window. `root_untriggered` means a root model above a
   freshness declaration has no trigger. `schedule_entry_dangling` means an entry
   names a model or source the project no longer defines.
+  `airflow_dependency_refused` means a model reads one on another cron, or one
+  nothing schedules, so no Airflow DAG loads.
   `orchestration_unloadable` means the code location does not load.
   `data.suppressed.orchestration` says when the contract was not checked.
 - **Drift.** After `maintain snapshot`, `maintain check` re-derives the schedule

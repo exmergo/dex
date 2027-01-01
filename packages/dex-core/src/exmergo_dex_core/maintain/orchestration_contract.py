@@ -18,6 +18,9 @@ from the repository alone (no warehouse, no run history):
   nothing runs.
 - ``schedule_entry_dangling`` (medium): an entry naming a model or source the
   project no longer defines.
+- ``airflow_dependency_refused`` (high, Airflow alone): a scheduled model that
+  reads one on another cron or time zone, or one nothing schedules. The renderer
+  refuses it, and one refusal stops every DAG.
 - ``orchestration_unloadable`` (high): the code location does not load
   (``dg check defs`` on a copy of the tree).
 
@@ -105,6 +108,8 @@ class ScheduleRead:
     derivation: Any = None
     settings: Any = None
     known_models: frozenset[str] = frozenset()
+    #: The whole project read, installed packages' models included.
+    project: Any = None
     reason_code: str | None = None
     reason: str | None = None
 
@@ -182,7 +187,9 @@ def read_schedule(engine: DexEngine) -> ScheduleRead:
         graph=read.graph,
         derivation=derivation,
         settings=settings,
-        known_models=read.known_models,
+        # A package's model that only another package's model reads is one too.
+        known_models=read.known_models | read.package_models,
+        project=read,
     )
 
 
@@ -205,6 +212,10 @@ def _schedule(engine: DexEngine, out: Contract) -> None:
     out.findings.extend(deadlines)
     out.findings.extend(_entry_windows(schedule, read.settings.now, path, judged, out))
     out.findings.extend(_roots(schedule, graph, derivation, path))
+    if engine.config.orchestration.vendor == "airflow":
+        out.findings.extend(
+            _airflow_refusals(schedule, read.project, read.known_models, path, out)
+        )
 
 
 def _dangling(
@@ -504,6 +515,138 @@ def _held_up(name: str, consumers: list[str]) -> str:
             + " for a model nothing runs"
         )
     return ", and ".join(parts)
+
+
+# --- the Airflow renderer's refusals ------------------------------------------------
+
+
+def _airflow_refusals(
+    schedule: Any, project: Any, known: frozenset[str], path: str, out: Contract
+) -> list[DriftFinding]:
+    """Each dependency :func:`exmergo_dex_core.airflow.build_dags` refuses, all of
+    them at once: it stops at the first, and no DAG of the project loads.
+
+    Walked as it walks the manifest: from each ``on_cron`` entry back through the
+    models it reads, straight through a node with no entry of its own (an
+    ephemeral model, a snapshot, a seed)."""
+
+    models = set(project.graph.models)
+    others = known - models
+    parents: dict[str, set[str]] = {}
+    for parent, children in project.run_children.items():
+        for child in children:
+            parents.setdefault(child, set()).add(parent)
+    entries: dict[str, Any] = {}
+    for entry in schedule.models():
+        entries.setdefault(project.version_of(entry.name) or entry.name, entry)
+
+    def built(name: str) -> bool:
+        return name in models or (
+            name in others and name.lower() not in project.ephemeral
+        )
+
+    def read_by(name: str) -> set[str]:
+        found: set[str] = set()
+        seen = {name}
+        pending = list(parents.get(name, ()))
+        while pending:
+            parent = pending.pop()
+            if parent in seen:
+                continue
+            seen.add(parent)
+            if built(parent):
+                found.add(parent)
+            else:
+                pending.extend(parents.get(parent, ()))
+        return found
+
+    visited: set[tuple[str, tuple[str, str]]] = set()
+    refused: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    unknown: set[str] = set()
+    for root, entry in entries.items():
+        if entry.trigger != "on_cron" or not built(root):
+            continue
+        clock = _clock(entry)
+        pending = [root]
+        while pending:
+            name = pending.pop()
+            if (name, clock) in visited:
+                continue
+            visited.add((name, clock))
+            for parent in read_by(name):
+                upstream = entries.get(parent)
+                if upstream is not None and upstream.trigger == "on_cron":
+                    if _clock(upstream) != clock:
+                        refused.setdefault((name, parent), set()).add(clock)
+                        continue
+                elif upstream is None or upstream.trigger == "none":
+                    if parent in project.package_models and not project.manifest_read:
+                        # Only a manifest says whether a package builds it.
+                        unknown.add(parent)
+                        continue
+                    refused.setdefault((name, parent), set()).add(clock)
+                # Past an unscheduled model too, so every missing entry is named.
+                pending.append(parent)
+    if unknown:
+        out.warnings.append(
+            f"{path}: whether the Airflow DAGs load was not fully checked: with no "
+            "dbt manifest, Dex cannot tell whether these installed package models "
+            "are built and need an entry: " + ", ".join(sorted(unknown))
+        )
+    return [
+        _refusal(name, parent, sorted(clocks), entries, project, path)
+        for (name, parent), clocks in sorted(refused.items())
+    ]
+
+
+def _clock(entry: Any) -> tuple[str, str]:
+    return str(entry.cron), str(entry.tz or "UTC")
+
+
+def _refusal(
+    name: str,
+    parent: str,
+    clocks: list[tuple[str, str]],
+    entries: dict[str, Any],
+    project: Any,
+    path: str,
+) -> DriftFinding:
+    entry, upstream = entries.get(name), entries.get(parent)
+    crosses = upstream is not None and upstream.trigger == "on_cron"
+    runs = ", ".join(f"{cron} ({tz})" for cron, tz in clocks)
+    detail = f"{path}: model {name} runs on {runs} and reads {parent}, "
+    data: dict[str, Any] = {
+        "model": name,
+        "clocks": [{"cron": cron, "tz": tz} for cron, tz in clocks],
+        "upstream": parent,
+        "schedule": path,
+    }
+    if crosses:
+        cron, tz = _clock(upstream)
+        detail += f"which runs on {cron} ({tz})"
+        fix = f"give both one cron and time zone, or {parent} the trigger `downstream`"
+        data.update(reason="other_schedule", upstream_cron=cron, upstream_tz=tz)
+    else:
+        detail += (
+            "which has no entry" if upstream is None else "whose trigger is `none`"
+        )
+        if parent in project.package_models:
+            detail += " (an installed package's model: Dex derives no entry for one)"
+        fix = f"give {parent} an entry with `trigger: downstream`"
+        data["reason"] = "unscheduled"
+    if entry is not None:
+        data["line"] = entry.line
+    return DriftFinding.builtin(
+        axis=AXIS,
+        code=DriftCode.AIRFLOW_DEPENDENCY_REFUSED,
+        identifier=name,
+        severity="high",
+        detail=(
+            f"{detail}. Airflow gets one DAG per cron and time zone, holding every "
+            f"model its models read, so this is refused and no DAG loads; {fix}"
+        ),
+        data=data,
+    )
 
 
 # --- the code location -------------------------------------------------------------

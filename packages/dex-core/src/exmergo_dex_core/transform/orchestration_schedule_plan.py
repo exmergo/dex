@@ -462,6 +462,10 @@ class _Read:
     #: derivation's own graph leaves out: a ``downstream`` entry's condition
     #: reaches a project model below a package's model too.
     run_children: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    #: The models that build nothing, case-folded. A package's are known only
+    #: from a manifest, so ``manifest_read`` says whether there was one.
+    ephemeral: frozenset[str] = frozenset()
+    manifest_read: bool = False
     #: The version label an entry's model name builds once the plan lands
     #: (a versioned model's bare name, its default version), or ``None``.
     version_of: Callable[[str], str | None] = lambda _name: None
@@ -557,6 +561,8 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
             if (node := index.package_node_kind(name)) and node[0] == "model"
         ),
         run_children={k: frozenset(v) for k, v in run_children.items()},
+        ephemeral=frozenset(ephemeral),
+        manifest_read=manifest is not None,
         version_of=_version_of(files),
     )
 

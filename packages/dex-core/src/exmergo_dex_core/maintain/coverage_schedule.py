@@ -158,7 +158,8 @@ def schedule_section(
     if engine.config.orchestration.vendor == "airflow":
         notes.append(
             f"reach is read from {path} alone: whether Airflow loads it as DAGs "
-            "was not checked, and a dependency across two crons is refused there"
+            "was not checked. A dependency across two crons is refused there, and "
+            "`maintain verify` names each"
         )
     if elided:
         notes.append(

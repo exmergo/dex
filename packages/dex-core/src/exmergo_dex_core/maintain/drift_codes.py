@@ -561,6 +561,12 @@ class DriftCode(StrEnum):
         "A root asset lacks a trigger.",
         ("identifier",),
     )
+    AIRFLOW_DEPENDENCY_REFUSED = (
+        "airflow_dependency_refused",
+        "Orchestration",
+        "A dependency the Airflow renderer refuses, so no DAG loads.",
+        ("identifier", "data.upstream"),
+    )
     SCHEDULE_ENTRY_DANGLING = (
         "schedule_entry_dangling",
         "Orchestration",

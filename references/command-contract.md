@@ -4274,6 +4274,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Orchestration | `deadline_unreachable` | The schedule cannot meet a declared deadline. | `identifier` |
 | Orchestration | `orchestration_unloadable` | The orchestration code location failed to load. | `identifier` |
 | Orchestration | `root_untriggered` | A root asset lacks a trigger. | `identifier` |
+| Orchestration | `airflow_dependency_refused` | A dependency the Airflow renderer refuses, so no DAG loads. | `identifier`, `data.upstream` |
 | Orchestration | `schedule_entry_dangling` | A schedule entry references a missing target. | `identifier`, `data.kind` |
 | Orchestration | `deadline_at_risk` | The observed timing puts a deadline at risk. | `identifier` |
 | Orchestration | `deadline_unchecked` | A deadline risk assessment could not be completed. | `identifier` |

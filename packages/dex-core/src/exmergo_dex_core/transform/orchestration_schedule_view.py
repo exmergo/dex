@@ -196,7 +196,7 @@ def complete(
     )
     divergences.extend(late)
     warnings.extend(said)
-    if schedule is not None:
+    if schedule is not None and engine.config.orchestration.vendor == "dagster":
         triggers = _triggers(graph, schedule, version_of, package_models)
         omitted = sorted(
             entry.name
@@ -236,6 +236,7 @@ def complete(
                     "the plan reports only the materialization count"
                 )
         report["credits"] = output
+    if schedule is not None:
         observed = [
             e
             for e in schedule.sources()

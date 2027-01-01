@@ -42,6 +42,7 @@ from .schedule_helpers import (
     NOW,
     ROME,
     SCHEDULE,
+    airflow,
     apply,
     deadline,
     graph,
@@ -1548,6 +1549,29 @@ def test_plan_estimates_credits_for_fifty_daily_models(tmp_path, monkeypatch):
     (note,) = (n for n in report["notes"] if "estimated_cost" in n)
     assert "each op executed" in note
     assert "not included" in note
+
+
+def test_an_airflow_plan_estimates_no_dagster_credits(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {"orders": "select 1 as id\n"},
+        orchestration={"dagster_credit_price_usd": 0.5},
+    )
+    schedule = """version: 1
+entries:
+  - model: orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    assert "credits" in plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    airflow(root)
+    result = plan(root, _schedule_edit(schedule))
+    report = result.data()["orchestration"]
+    assert "credits" not in report
+    said = [*report.get("notes", []), *result.warnings]
+    assert not [line for line in said if "Dagster" in line]
 
 
 @pytest.mark.parametrize("with_schedule", [False, True])
