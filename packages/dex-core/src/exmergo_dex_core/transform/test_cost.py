@@ -777,14 +777,25 @@ class _Resolver:
             node.get("source_name"),
             node.get("name"),
         )
-        parts = self.source_changes.get(
-            key,
-            (
-                node.get("database"),
-                node.get("schema"),
-                node.get("identifier") or node.get("name"),
-            ),
-        )
+        if key in self.source_changes:
+            parts = self.source_changes[key]
+        elif isinstance(node.get("relation_name"), str) and node["relation_name"]:
+            # The manifest's own spelling, quoting included (#1848): a quoted
+            # mixed-case part is that exact table, not its upper-case twin.
+            named = _split_relation(node["relation_name"])
+            parts = tuple([None] * (3 - len(named)) + named[-3:])
+        else:
+            quoting = node.get("quoting") or {}
+            parts = tuple(
+                _quoted(part)
+                if part and isinstance(quoting, Mapping) and quoting.get(field)
+                else part
+                for field, part in (
+                    ("database", node.get("database")),
+                    ("schema", node.get("schema")),
+                    ("identifier", node.get("identifier") or node.get("name")),
+                )
+            )
         if parts is None:
             return Relation(
                 label, kind="source", reason=PLACEMENT_CHANGED, detail=UNRESOLVED
@@ -1167,19 +1178,64 @@ def _container(adapter: Any) -> str | None:
     return None
 
 
+def _quoted(part: Any) -> str:
+    return '"' + str(part).replace('"', '""') + '"'
+
+
+def _split_relation(relation: str) -> list[str]:
+    """A dotted relation's parts, a dot inside a quoted part kept in it."""
+
+    parts: list[str] = []
+    current: list[str] = []
+    quote = ""
+    index = 0
+    while index < len(relation):
+        char = relation[index]
+        if quote:
+            current.append(char)
+            if char == quote:
+                if relation[index + 1 : index + 2] == quote:
+                    current.append(quote)
+                    index += 1
+                else:
+                    quote = ""
+        elif char in '"`':
+            quote = char
+            current.append(char)
+        elif char == ".":
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+        index += 1
+    parts.append("".join(current).strip())
+    return [part for part in parts if part]
+
+
 def _identifier(connector: str, container: Any, schema: Any, name: Any) -> str:
     """A relation spelled as the connector's adapter keys it: ``database.table``
-    on ClickHouse, three parts elsewhere (two where no container is known)."""
+    on ClickHouse, three parts elsewhere (two where no container is known).
+
+    A quoted part keeps its exact case (#1848): on Snowflake ``"Orders"`` is a
+    different table from ``ORDERS``, so only an unquoted part is upper-cased,
+    as Snowflake itself resolves one. The quotes come off, as the adapter keys
+    the relation unquoted and the probe's statement re-quotes each part."""
 
     parts = [str(p) for p in (container, schema, name) if p not in (None, "")]
     if connector == "clickhouse":
         parts = parts[-2:]
-    text = ".".join(parts)
-    if connector == "snowflake":
-        return text.upper()
-    if connector == "databricks":
-        return text.lower()
-    return text
+    spelled = []
+    for part in parts:
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in '"`':
+            inner = part[1:-1].replace(part[0] * 2, part[0])
+            spelled.append(inner.lower() if connector == "databricks" else inner)
+        elif connector == "snowflake":
+            spelled.append(part.upper())
+        elif connector == "databricks":
+            spelled.append(part.lower())
+        else:
+            spelled.append(part)
+    return ".".join(spelled)
 
 
 def _nodes_by_name(manifest: Mapping[str, Any]) -> dict[tuple[str, str | None], Any]:
