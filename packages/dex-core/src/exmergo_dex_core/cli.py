@@ -844,6 +844,11 @@ def _build_parser() -> argparse.ArgumentParser:
                 default=None,
                 help="report whether FILE carries the current procedure (repeatable)",
             )
+            gp.add_argument(
+                "--against-latest",
+                action="store_true",
+                help="with --check, also compare with the latest release (goes online)",
+            )
         if group == "feedback":
             gp.add_argument(
                 "--command",

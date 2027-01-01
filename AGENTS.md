@@ -495,7 +495,7 @@ meaning from its name.
 | `config validate` | every problem in `.dex/config.yml` by setting and line; any problem is `status: error`, so it gates CI |
 | `config set <key> <value> [<key> <value>...]` | an in-place edit that keeps comments; returns the diff as `needs_confirmation`, writes on `--confirm` |
 | `config unset <key> [<key>...]` | removes settings with the same in-place edit and the same handshake |
-| `procedure [--block] [--check <file>...]` | the agent procedure above, its digest, the block to paste, and a stale check on pasted copies |
+| `procedure [--block] [--check <file>... [--against-latest]]` | the agent procedure above, its digest, the block to paste, and a stale check on pasted copies, optionally against the latest release |
 | `feedback [--command <subcommand>]` | what a bug report needs and prefilled issue links; nothing is sent |
 | `explore inventory [--rank] [--limit N] [--all] [--include-elementary]` | ranked object summary (counts, sizes; no rows), and each table recognized as a raw log |
 | `explore profile <objects> [--columns all] [--target dev]` | column profiles, PII flags, ranked candidate keys, grain, key evidence, data-quality findings |

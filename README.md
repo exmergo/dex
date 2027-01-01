@@ -453,6 +453,7 @@ and treat these scores as guide posts. ([evaluation](https://docs.exmergo.com/de
 - **Your connected database, data warehouse, or SQL endpoint** gets SELECT-only SQL from Dex, plus the dbt builds you confirm on a dev target, with credentials from your existing credential chain.
 - **dbt Cloud** is contacted only if you enable the hosted semantic layer.
 - **dbt-core**, when Dex runs it, sends dbt Labs no usage statistics: Dex sets `DO_NOT_TRACK=1` for every dbt process it starts. `transform deps` downloads the packages your `packages.yml` declares.
+- **PyPI and GitHub** are asked for the latest release's procedure only when you run `dex procedure --check <file> --against-latest`; the requests carry nothing about your project.
 - **Your repository** holds Dex's state in `.dex/`. dbt writes its usual `target/` and `logs/`.
 
 > [!IMPORTANT]
