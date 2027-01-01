@@ -1417,8 +1417,25 @@ def _unnest_source(
     inner expressions' taints.
     """
 
+    if type(node).__name__ in {"GenerateSeries", "GenerateSeriesInt"}:
+        name = type(node).__name__
+        raise QueryRefusedError(
+            f"table function {name} is not permitted: it returns rows the "
+            "exploration cache never profiled. Query a cached model or calendar "
+            "table instead."
+        )
     if isinstance(node, exp.Unnest):
         inner = list(node.expressions)
+        if any(
+            type(item).__name__ in {"GenerateSeries", "GenerateSeriesInt"}
+            for item in inner
+        ):
+            name = next(type(item).__name__ for item in inner)
+            raise QueryRefusedError(
+                f"table function {name} is not permitted: it returns rows the "
+                "exploration cache never profiled. Query a cached model or "
+                "calendar table instead."
+            )
         table_alias = node.args.get("alias")
         offset = node.args.get("offset")
     elif isinstance(node, (exp.Lateral, exp.TableFromRows)):
@@ -1508,6 +1525,24 @@ def _refuse_table_function(node: exp.Table, dialect: str) -> None:
     """
 
     body = node.this
+    if type(body).__name__ in {"GenerateSeries", "GenerateSeriesInt"}:
+        name = type(body).__name__
+        raise QueryRefusedError(
+            f"table function {name} is not permitted: it returns rows the "
+            "exploration cache never profiled. Query a cached model or calendar "
+            "table instead."
+        )
+    if isinstance(body, exp.Anonymous) and str(body.this).upper() != "TABLE":
+        name = str(body.this)
+        hint = (
+            " Use `explore inventory` or `explore map` for catalog information."
+            if name.lower() in {"duckdb_tables", "duckdb_columns"}
+            else " Query a cached model or calendar table instead."
+        )
+        raise QueryRefusedError(
+            f"table function {name} is not permitted: it returns rows the "
+            f"exploration cache never profiled.{hint}"
+        )
     if not (isinstance(body, exp.Anonymous) and str(body.this).upper() == "TABLE"):
         return
     called = body.expressions[0].sql(dialect=dialect) if body.expressions else ""
