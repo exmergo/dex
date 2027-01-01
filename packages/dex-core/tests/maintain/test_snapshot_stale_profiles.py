@@ -1139,3 +1139,87 @@ def test_the_advance_path_never_asks_the_listing(maintain_repo):
     assert "listing" not in check
     assert "scope" not in check
     assert check["schema"]["status"] == "checked"
+
+
+def test_a_reused_engine_forgets_the_inventory_it_read_before_a_drop(
+    fake_pg_connection,
+):
+    """An engine reused across commands must not read its own earlier inventory.
+
+    The snapshot's check reads the listing to decide what is gone. A reused
+    engine's adapter can still hold the inventory an earlier command read, and
+    a relation created since then is missing from it: the listing would not
+    hold a table the warehouse does hold, and the baseline would drop it. The
+    step that forgets that inventory is what keeps the drop honest, and it is
+    easy to break by accident (#1786).
+    """
+
+    from types import SimpleNamespace
+
+    from fakes.postgres import FakePostgresTable
+
+    from exmergo_dex_core.adapters.postgres import PostgresAdapter
+    from exmergo_dex_core.cache import Dataset
+    from exmergo_dex_core.config import DexConfig, PostgresTarget
+    from exmergo_dex_core.envelope import Paradigm
+    from exmergo_dex_core.guards.cost_guard import CostGate
+    from exmergo_dex_core.maintain import commands
+    from exmergo_dex_core.maintain.snapshot import WarehouseBaseline
+
+    adapter = PostgresAdapter(
+        connection=fake_pg_connection,
+        cost_gate=CostGate(
+            paradigm=Paradigm.DB_LOAD,
+            ceiling=600.0,
+            session_ceiling=None,
+            session_spent=0.0,
+            confirmed=True,
+            connector="postgres",
+            command="maintain snapshot",
+        ),
+        target=PostgresTarget(),
+        auth_method="host_supplied",
+        clock=fake_pg_connection.clock,
+    )
+
+    # An earlier command read the catalog; the adapter still holds that read.
+    assert [o.identifier for o in adapter.list_objects()] == [
+        "dexdb.shop.customers",
+        "dexdb.shop.events",
+    ]
+
+    # The warehouse gained a table since that read.
+    fake_pg_connection.tables.append(
+        FakePostgresTable(
+            schema="shop",
+            name="orders",
+            columns=[("id", "bigint", False)],
+        )
+    )
+
+    class _Engine:
+        """Just what the snapshot's check reads off an engine."""
+
+        config = DexConfig(connector="postgres")
+        connector = "postgres"
+        scopes = None
+        datasets = None
+        project = None
+
+        def _adapter(self, command):
+            return adapter
+
+        def maintain_project(self):
+            return SimpleNamespace(name="not-dbt")
+
+    baseline = WarehouseBaseline(datasets=[Dataset(identifier="dexdb.shop.orders")])
+
+    check = commands._check_pinned_profiles(_Engine(), baseline, "postgres")
+
+    # The baseline keeps the relation the warehouse still has.
+    assert {d.identifier for d in baseline.datasets} == {"dexdb.shop.orders"}
+    assert check.dropped == 0
+    assert check.stale == []
+    # And the listing it read again holds the table the warehouse holds.
+    assert check.listing_status == "checked"
+    assert check.listed == 3
