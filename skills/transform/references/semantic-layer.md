@@ -259,8 +259,12 @@ opens a Snowflake connection.
 metrics from the roles and aggregations, a relationship per foreign key to a
 parent table keyed on that column) and splices it into the configured file that
 holds the tables its foreign keys reference, as a second plan beside the mart's.
-Where none does, it is a view of its own, `<dir>/<mart>.yaml`, proposed with the
-`dex config set` that adopts it. `base_table` needs the database and schema, so
+Related marts of one plan are kept together: parents come before the marts that
+reference them, and new ones go into the configured file that holds the group's
+existing parents, or share one new view where none does, `<dir>/<mart>.yaml` named
+after the first of them, proposed with the `dex config set` that adopts it. The
+only configured file is created where it does not exist yet and takes every mart
+of the plan. `base_table` needs the database and schema, so
 build or compile the project (or give a sibling model a logical table) before
 planning a mart. `semantic snowflake define|update|plan` also take
 `declarations`, which annotate the table they name, splicing only what changes.

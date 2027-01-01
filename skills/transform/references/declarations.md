@@ -2728,15 +2728,31 @@ never written into `custom_instructions` (Cortex Analyst's prompt).
 | `unit`, `null_rule`, `assumptions`, any other `additivity` | not carried |
 
 Relationships join the tables of one view, so where it goes follows the foreign
-keys: the configured file holding the tables they reference, or, with no foreign
-key and one configured file, that one. It is spliced in, so every other byte
-stays, and stored as a plan of its own (`plan_id`; apply both). Where the parents
-span files or none holds them, it is a view of its own, `<dir>/<mart>.yaml` (the
-directory and suffix the configured files share, `semantic_views/` and `.yaml`
-where they share none), included where that path is configured and `proposed`
-otherwise. A table already on the mart's relation is `skipped`; a table or view
-of the mart's name is `failed`. Declarations carry no label, so no `synonyms` are
-derived.
+keys, parents before the marts that reference them:
+
+- **Its parents were in the layer before the plan.** Where one configured file
+  holds them it goes there, whatever else the plan adds. Where several do, it is a
+  view of its own with no relationship.
+- **Otherwise it goes with its group**, the marts of the plan linked to it by
+  foreign keys. Where the group's existing parents are all in one configured file,
+  the whole group goes there, so a fact keeps its relationships to old and new
+  dimensions alike. With no existing parent and one configured file, the group goes
+  into that one, provided one of its marts has no foreign key. In any other case it
+  goes to the file the plan put its parents in, or the group shares one new view.
+  An unresolved reference does not take a mart out of its group.
+- **A configured file does not exist yet.** One named after the mart is created for
+  it, wherever its parents are, because a plan that leaves a configured file missing
+  is refused. The only configured file is created under any name and takes every mart
+  of the plan. The view has the file's name as a plain identifier:
+  `sales-orders.yaml` holds the view `sales_orders`.
+
+A table added to a file is spliced in, so every other byte stays, and stored as a
+plan of its own (`plan_id`; apply both). A new view is `<dir>/<mart>.yaml`, named
+after the first mart in it (the directory and suffix the configured files share,
+`semantic_views/` and `.yaml` where they share none), included where that path is
+configured and `proposed` otherwise. A table already on the mart's relation is
+`skipped`; a table or view of the mart's name is `failed`. Declarations carry no
+label, so no `synonyms` are derived.
 
 ### Ossie (`semantic.vendor: ossie`)
 
