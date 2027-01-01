@@ -16,7 +16,8 @@ against it, and both are held here:
 
 A third thing is held here since CI holds it: the time a group takes. Every
 group's report says how long its run took, and a step of its job has the same
-script warn past five minutes and fail the job past ten.
+script warn past five minutes. The gate reads every report, so it is what fails a
+group past ten minutes on two or more Pythons; on one Python that is a warning.
 """
 
 from __future__ import annotations
@@ -182,14 +183,14 @@ def test_the_matrix_comes_from_ci_groups_rather_than_a_list_of_its_own(jobs):
     assert len(parts) == len(set(parts)) == len(ci_groups.PARTS)
 
 
-def test_every_test_job_has_a_time_limit_over_the_one_a_group_fails_at(jobs):
+def test_every_test_job_has_a_time_limit_a_slow_runner_finishes_under(jobs):
     # The limit is for a run that hangs: far under GitHub's 360-minute default,
-    # so it fails in minutes. A slow group is failed by name once its tests
-    # have run past FAIL_AFTER, so the job outlasts that, with three minutes
-    # for a checkout and a sync on a cold cache.
-    fail_after = runpy.run_path(str(CHECKER))["FAIL_AFTER"] / 60
+    # so it fails in minutes. A slow runner has to finish under it, or the job
+    # is cancelled before the gate can judge its time: the slow runs in #2247
+    # took about five times as long as usual, so a group that takes four minutes
+    # needs about twenty, and three more for a checkout and a cold-cache sync.
     for name, job in _grouped_jobs(jobs):
-        assert fail_after + 3 <= job.get("timeout-minutes", 360) <= 30, name
+        assert 4 * 5 + 3 <= job.get("timeout-minutes", 360) <= 30, name
 
 
 def test_every_group_is_timed_after_its_tests_whatever_their_result(jobs):
@@ -206,6 +207,8 @@ def test_every_group_is_timed_after_its_tests_whatever_their_result(jobs):
         written = steps[tests]["run"].split("--ci-group-report ", 1)[1].split()[0]
         read = timed["run"].split("check_test_groups.py time ", 1)[1].split()[0]
         assert read == written, name
+        # Held as an engine group, which the gate judges: a slow one passes here.
+        assert "--suite" not in timed["run"], name
 
 
 def test_each_part_fits_one_matrix_and_together_they_hold_every_group():
@@ -298,6 +301,10 @@ def test_every_group_writes_a_report_and_a_gate_verifies_them(jobs):
         )
         assert '--event "$EVENT"' in step["run"]
         assert step["env"]["EVENT"] == "${{ github.event_name }}"
+        # A failed group is still named after this step fails: GitHub skips a
+        # later step then, unless its condition says otherwise.
+        passed = gate["steps"][gate["steps"].index(step) + 1]
+        assert passed["if"].startswith("${{ !cancelled() && (")
 
 
 def test_a_failed_report_upload_is_tried_once_more(jobs):
@@ -346,6 +353,7 @@ def _report(tmp_path: Path, group: str, selected: list[str], **overrides) -> Non
         "collected": SUITE,
         "selected": selected,
         "ran": selected,
+        "seconds": 60.0,
         **overrides,
     }
     (tmp_path / f"{group}-{len(list(tmp_path.iterdir()))}.json").write_text(
@@ -500,18 +508,36 @@ def test_a_group_past_five_minutes_is_warned_and_still_passes(timed, checker):
     assert "evals/tests/eval_groups.py" in timed(480.0, "evals")[1]
 
 
-def test_a_group_past_ten_minutes_fails_its_job(timed, checker):
+def test_each_suites_line_says_what_a_slow_group_fails(timed):
+    for seconds in (180.0, 480.0):
+        assert "past 10m00s on two or more Pythons" in timed(seconds)[1]
+        assert "two or more Pythons" not in timed(seconds, "evals")[1]
+    assert "past 10m00s its job fails" in timed(480.0, "evals")[1]
+
+
+def test_an_engine_group_past_ten_minutes_is_warned_and_its_job_passes(timed, checker):
     code, line = timed(checker["FAIL_AFTER"] + 0.1)
+    assert code == 0
+    assert line.startswith(
+        "::warning title=Test group over its time limit::one ran for 10m00s on"
+    )
+    # One slow runner is no reason to cut the group, so the line names no file.
+    assert "ci_groups.py" not in line
+
+
+def test_an_eval_group_past_ten_minutes_fails_its_job(timed, checker):
+    code, line = timed(checker["FAIL_AFTER"] + 0.1, "evals")
     assert code == 1
     assert line.startswith("::error title=Test group over its time limit::one ran for ")
-    assert "packages/dex-core/tests/ci_groups.py" in line
+    assert "Cut it in evals/tests/eval_groups.py" in line
 
 
 def test_a_run_that_left_no_time_fails_its_job(timed, tmp_path, checker):
     # A report with no time, and no report at all: nothing says the group was
     # under the limit, so neither passes.
-    code, line = timed(None)
-    assert code == 1 and line.startswith("::error ")
+    for suite in ("engine", "evals"):
+        code, line = timed(None, suite)
+        assert code == 1 and line.startswith("::error ")
     code, line = checker["group_time"](tmp_path / "never-written.json")
     assert code == 1 and line.startswith("::error ")
 
@@ -521,11 +547,102 @@ def test_the_command_prints_the_verdict_and_exits_with_it(
 ):
     timed(checker["FAIL_AFTER"] + 60.0)
     report = str(tmp_path / "ci-group-3.13-one.json")
-    assert checker["main"](["time", report]) == 1
+    assert checker["main"](["time", report]) == 0
+    assert capsys.readouterr().out.startswith("::warning ")
+    assert checker["main"](["time", report, "--suite", "evals"]) == 1
     assert capsys.readouterr().out.startswith("::error ")
     timed(60.0)
     assert checker["main"](["time", report, "--suite", "evals"]) == 0
     assert "one ran for 1m00s" in capsys.readouterr().out
+
+
+@pytest.fixture
+def gate(tmp_path, checked, capsys):
+    """The gate's own command, over both groups on every Python of ``event``:
+    its exit code, its warnings and its errors. ``slow`` gives the seconds of a
+    ``(group, python)``, and ``lost`` names those that sent no report."""
+
+    def _gate(slow: dict, *, event: str = "merge_group", lost=()):
+        for python in ci_groups.pythons_for(event):
+            for group, selected in (("one", SUITE[:2]), ("two", SUITE[2:])):
+                if (group, python) not in lost:
+                    seconds = slow.get((group, python), 60.0)
+                    _report(tmp_path, group, selected, python=python, seconds=seconds)
+        code = checked.__globals__["main"](["verify", str(tmp_path), "--event", event])
+        out, err = capsys.readouterr()
+        return code, [x for x in out.splitlines() if x.startswith("::")], err
+
+    return _gate
+
+
+@pytest.mark.parametrize("event", ["pull_request", "merge_group"])
+def test_a_group_slow_on_one_python_passes_the_gate_with_a_warning(gate, event):
+    code, warnings, errors = gate({("one", "3.11"): 706.0}, event=event)
+    assert (code, errors) == (0, "")
+    (warning,) = warnings
+    assert warning.startswith(
+        "::warning title=Test group slow on one Python::one ran for 11m46s on"
+        " Python 3.11,"
+    )
+    assert "ci_groups.py" not in warning
+
+
+@pytest.mark.parametrize("event", ["pull_request", "merge_group"])
+def test_a_group_slow_on_two_pythons_fails_the_gate(gate, event):
+    slow = {("one", "3.11"): 706.0, ("one", "3.14"): 600.1}
+    code, warnings, errors = gate(slow, event=event)
+    assert (code, warnings) == (1, [])
+    assert "group 'one' ran past the 10m00s a group may take on 2 Pythons" in errors
+    assert "(11m46s on 3.11, 10m00s on 3.14)" in errors
+    assert "Cut it in packages/dex-core/tests/ci_groups.py" in errors
+    assert "re-run all jobs" in errors
+
+
+def test_exactly_ten_minutes_is_not_past_the_limit(gate):
+    everywhere = {("one", python): 600.0 for python in ci_groups.PYTHONS}
+    assert gate(everywhere) == (0, [], "")
+
+
+def test_two_groups_slow_on_one_python_each_are_two_warnings(gate):
+    code, warnings, errors = gate({("one", "3.11"): 700.0, ("two", "3.14"): 700.0})
+    assert (code, errors) == (0, "")
+    assert len(warnings) == 2
+
+
+def test_two_reports_from_one_python_are_one_python(tmp_path, gate):
+    # A group that reported twice fails for that, and is not slow on two Pythons.
+    _report(tmp_path, "one", SUITE[:2], python="3.11", seconds=700.0)
+    code, warnings, errors = gate({("one", "3.11"): 700.0})
+    assert code == 1 and len(warnings) == 1
+    assert "reported 2 times" in errors and "Pythons" not in errors
+
+
+def test_a_slow_group_and_a_missing_one_are_both_named(gate):
+    slow = {("one", "3.11"): 700.0, ("one", "3.12"): 700.0}
+    code, _, errors = gate(slow, lost=[("two", "3.13")])
+    assert code == 1
+    assert "Python 3.13: group 'two' reported 0 times" in errors
+    assert "group 'one' ran past the 10m00s" in errors
+
+
+def test_a_report_with_no_time_is_not_counted_as_quick(gate):
+    code, warnings, errors = gate({("one", "3.11"): None, ("one", "3.12"): 700.0})
+    assert code == 1 and len(warnings) == 1
+    assert "Python 3.11: group 'one' reported no time" in errors
+
+
+@pytest.mark.parametrize(
+    ("suite", "event"), [("engine", None), ("evals", None), ("evals", "merge_group")]
+)
+def test_only_the_engines_gate_judges_time(tmp_path, checked, capsys, suite, event):
+    # os-canaries.yml runs on machines of their own speed, and an eval group's
+    # own job has judged it.
+    for python in ("3.13", "3.14"):
+        _report(tmp_path, "one", SUITE[:2], python=python, seconds=700.0)
+        _report(tmp_path, "two", SUITE[2:], python=python, seconds=None)
+    problems = checked(tmp_path, suite, event)
+    assert [p for p in problems if "names no collected test" not in p] == []
+    assert "::warning" not in capsys.readouterr().out
 
 
 def test_a_groups_report_says_how_long_its_run_took(tmp_path, checker):

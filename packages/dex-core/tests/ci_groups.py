@@ -29,10 +29,11 @@ a pull request, and on every supported Python in the merge queue (``PYTHONS``,
 A group's time is its pytest run, from collection to the last teardown, which
 its report records as ``seconds``. Checkout and sync are not counted: a cold
 cache adds minutes to a job and says nothing about how a group is cut. CI holds
-that time to two limits (``scripts/check_test_groups.py time``, a step of every
-group's job): past five minutes the job carries a warning naming the group, and
-past ten it fails. ``timeout-minutes`` in ci.yml is over both, and is there to
-stop a job that hangs.
+that time to two limits (``scripts/check_test_groups.py``): past five minutes the
+group's job carries a warning naming it, and past ten on two or more Pythons the
+``tests`` gate fails. Past ten on one Python is a warning, since a slow runner
+can cause it. ``timeout-minutes`` in ci.yml is over both, and is there to stop a
+job that hangs.
 
 One runner is a third slower than the next, so a group is cut to about three
 minutes, and cut again once its slowest run passes four. The figures beside the

@@ -78,9 +78,9 @@ jobs:
     needs: test-groups
     runs-on: ubuntu-latest
     # For a run that hangs, so it fails in minutes, not at GitHub's 360-minute
-    # default. A slow group is failed by name, by the "Group time" step, once
-    # its tests have run past ten minutes; a group is cut to about three.
-    timeout-minutes: 15
+    # default. A slow group is judged by the `tests` gate, so its job has to
+    # finish: one that takes four minutes needs about twenty on a slow runner.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -131,8 +131,9 @@ jobs:
           --ci-group-report "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
           --junitxml "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml"
       # The group's time is its pytest run, which the report states: a warning
-      # on this job past five minutes, a failure past ten. always(), so a
-      # group whose tests failed is timed too.
+      # on this job past five minutes and past ten, where the `tests` gate fails
+      # a group that two Pythons ran that long. A report with no time fails here.
+      # always(), so a group whose tests failed is timed too.
       - name: Group time
         if: always()
         run: python3 ../../scripts/check_test_groups.py time "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
@@ -173,9 +174,9 @@ jobs:
     needs: test-groups
     runs-on: ubuntu-latest
     # For a run that hangs, so it fails in minutes, not at GitHub's 360-minute
-    # default. A slow group is failed by name, by the "Group time" step, once
-    # its tests have run past ten minutes; a group is cut to about three.
-    timeout-minutes: 15
+    # default. A slow group is judged by the `tests` gate, so its job has to
+    # finish: one that takes four minutes needs about twenty on a slow runner.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -226,8 +227,9 @@ jobs:
           --ci-group-report "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
           --junitxml "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml"
       # The group's time is its pytest run, which the report states: a warning
-      # on this job past five minutes, a failure past ten. always(), so a
-      # group whose tests failed is timed too.
+      # on this job past five minutes and past ten, where the `tests` gate fails
+      # a group that two Pythons ran that long. A report with no time fails here.
+      # always(), so a group whose tests failed is timed too.
       - name: Group time
         if: always()
         run: python3 ../../scripts/check_test_groups.py time "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
@@ -271,7 +273,7 @@ jobs:
     # For a run that hangs, as in `test`. The demo chain's groups no longer
     # wait for a UTC midnight to pass: their runs read a controlled clock
     # (#1927).
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -323,8 +325,9 @@ jobs:
           --ci-group-report "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
           --junitxml "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.xml"
       # The group's time is its pytest run, which the report states: a warning
-      # on this job past five minutes, a failure past ten. always(), so a
-      # group whose tests failed is timed too.
+      # on this job past five minutes and past ten, where the `tests` gate fails
+      # a group that two Pythons ran that long. A report with no time fails here.
+      # always(), so a group whose tests failed is timed too.
       - name: Group time
         if: always()
         run: python3 ../../scripts/check_test_groups.py time "$RUNNER_TEMP/ci-group-${{ matrix.python-version }}-${{ matrix.group }}.json"
@@ -367,6 +370,9 @@ jobs:
   # run that replaces it. When the run is cancelled, this reports cancelled,
   # which does not read as passing. The event tells the check which Pythons the
   # matrices ran, so a Python they dropped fails it rather than going unseen.
+  # It also judges each group's time, since only here are its Pythons side by
+  # side: past ten minutes on two or more fails, and on one is a warning, because
+  # a slow runner looks the same as a group that has grown too big (#2247).
   tests:
     needs: [test, test-transform, test-orchestration]
     if: ${{ !cancelled() }}
@@ -378,12 +384,13 @@ jobs:
         with:
           pattern: ci-group-*
           path: ci-group-reports
-      - name: Every group ran, and together they ran the whole suite
+      - name: Every group ran in time, and together they ran the whole suite
         env:
           EVENT: ${{ github.event_name }}
         run: python3 scripts/check_test_groups.py verify ci-group-reports --event "$EVENT"
+      # !cancelled(), so a failure above does not hide a failed group.
       - name: Every group passed
-        if: needs.test.result != 'success' || needs.test-transform.result != 'success' || needs.test-orchestration.result != 'success'
+        if: ${{ !cancelled() && (needs.test.result != 'success' || needs.test-transform.result != 'success' || needs.test-orchestration.result != 'success') }}
         run: |
           echo "test groups finished with: ${{ needs.test.result }}, transform: ${{ needs.test-transform.result }}, orchestration: ${{ needs.test-orchestration.result }}"
           exit 1
