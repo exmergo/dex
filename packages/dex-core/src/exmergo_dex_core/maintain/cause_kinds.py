@@ -59,7 +59,7 @@ LOCK_FILE = "package-lock.yml"
 #: The most changed files a candidate's evidence lists.
 _MAX_FILES = 20
 
-#: The most parent pairs one test's schedule is checked for.
+#: Limit stored and live parents separately, even when the child is live.
 MAX_PAIRS = 10
 
 #: The packages every project reads that no project installs: dbt's own
@@ -193,6 +193,16 @@ def _norm(path: str) -> str:
 
 
 @dataclass(frozen=True)
+class LivePair:
+    """A pair with a view or ephemeral model in the current manifest."""
+
+    child: str
+    parent: str
+    parent_materialization: str | None
+    child_materialization: str | None
+
+
+@dataclass(frozen=True)
 class Lineage:
     """What one failing test reads, from the manifest.
 
@@ -200,7 +210,8 @@ class Lineage:
     of them (models, seeds, snapshots, sources). ``files`` maps each project
     file those nodes are built or patched from to the nodes it defines.
     ``packages`` names every package the lineage reads, through a node or a
-    macro. ``pairs`` are the (child, parent) models a schedule can order.
+    macro. ``pairs`` link a tested model to each model or seed whose build
+    times can establish a change in order.
     """
 
     test: str
@@ -213,6 +224,8 @@ class Lineage:
     files: dict[str, tuple[str, ...]] = field(default_factory=dict)
     packages: tuple[str, ...] = ()
     pairs: tuple[tuple[str, str], ...] = ()
+    live_pairs: tuple[LivePair, ...] = ()
+    live_children: dict[str, str] = field(default_factory=dict)
     code: tuple[str, ...] = ()
     columns: tuple[str, ...] = ()
     #: The code of the models that read each source directly, so a retyped
@@ -224,6 +237,16 @@ class Lineage:
     #: Whether the walk stopped at its limit with nodes left unvisited: an
     #: absence (no seed, no package, no file) then proves nothing.
     truncated: bool = False
+
+    def timed_pairs(self) -> Iterable[tuple[tuple[str, str], LivePair | None]]:
+        """Pairs requiring the bounded build-history read."""
+
+        for pair in self.pairs:
+            child, parent = pair
+            current = self.live_children.get(child)
+            yield pair, LivePair(child, parent, None, current) if current else None
+        for live in self.live_pairs:
+            yield (live.child, live.parent), live
 
 
 def _patch(path: Any) -> str | None:
@@ -237,6 +260,28 @@ def _patch(path: Any) -> str | None:
 def _macro_package(uid: str) -> str | None:
     parts = uid.split(".")
     return parts[1] if len(parts) >= 3 and parts[0] == "macro" else None
+
+
+def stored_pairs(
+    pairs: Iterable[tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    """Keep model checks first when space runs out, preserving encounter order."""
+    unique = tuple(dict.fromkeys(pairs))
+    if len(unique) <= MAX_PAIRS:
+        return unique
+
+    models = sum(parent.startswith("model.") for _, parent in unique)
+    seed_slots = MAX_PAIRS - models
+    kept = []
+    for pair in unique:
+        if pair[1].startswith("seed."):
+            if seed_slots <= 0:
+                continue
+            seed_slots -= 1
+        kept.append(pair)
+        if len(kept) == MAX_PAIRS:
+            break
+    return tuple(kept)
 
 
 def lineage(
@@ -370,22 +415,36 @@ def lineage(
             # dbt_utils, dbt_expectations: a package, not dbt's or an adapter's.
             packages.append(package)
 
-    # A schedule can only stale a model through a model it reads: each pair is
-    # the tested model and a model parent it depends on directly. A model a
-    # test reads beside it (a relationships test's other side) is a pair only
-    # where the tested model reads it.
+    # A relationships test's other side is a pair only if the tested model
+    # reads it directly.
     pairs: list[tuple[str, str]] = []
+    live_pairs: list[LivePair] = []
+    live_children: dict[str, str] = {}
     if model is not None:
         held = nodes.get(model)
         if isinstance(held, Mapping):
+            child_materialized = (held.get("config") or {}).get("materialized")
+            if child_materialized in ("view", "ephemeral"):
+                live_children[model] = child_materialized
             parents = (held.get("depends_on") or {}).get("nodes") or ()
-            pairs.extend(
-                (model, str(p))
-                for p in parents
-                if str(p).startswith("model.")
-                and (nodes.get(str(p)) or {}).get("config", {}).get("materialized")
-                != "ephemeral"
-            )
+            for dep in parents:
+                parent = str(dep)
+                if not parent.startswith(("model.", "seed.")):
+                    continue
+                config = (nodes.get(parent) or {}).get("config") or {}
+                materialized = config.get("materialized")
+                parent_live = (
+                    materialized
+                    if materialized in ("view", "ephemeral")
+                    and parent.startswith("model.")
+                    else None
+                )
+                if parent_live:
+                    live_pairs.append(
+                        LivePair(model, parent, parent_live, live_children.get(model))
+                    )
+                else:
+                    pairs.append((model, parent))
 
     return Lineage(
         test=test,
@@ -397,7 +456,9 @@ def lineage(
         sources=tuple(found_sources),
         files={path: tuple(dict.fromkeys(uids)) for path, uids in files.items()},
         packages=tuple(dict.fromkeys(p for p in packages if p)),
-        pairs=tuple(dict.fromkeys(pairs))[:MAX_PAIRS],
+        pairs=stored_pairs(pairs),
+        live_pairs=tuple(dict.fromkeys(live_pairs))[:MAX_PAIRS],
+        live_children=live_children,
         code=tuple(code),
         columns=tuple(columns),
         readers={uid: tuple(texts) for uid, texts in readers.items()},
@@ -1029,6 +1090,7 @@ class Build:
     invocation: str
     started: datetime | None
     completed: datetime | None
+    materialization: str | None = None
 
 
 def last_build(
@@ -1073,15 +1135,25 @@ def _build(build: Build) -> dict[str, Any]:
     }
 
 
+def _materialization(
+    build: Build | None, run: str, current_live: str | None
+) -> str | None:
+    # An ephemeral model has no build of its own. An older table build can
+    # remain after the model was inlined, so it cannot establish what ran.
+    if build is None or (current_live == "ephemeral" and build.invocation != run):
+        return None
+    return build.materialization
+
+
 def schedule_candidate(
     pair: tuple[str, str],
     names: Mapping[str, str],
     builds: Sequence[Build],
     span: DiagnosisRange,
+    current: LivePair | None = None,
+    manifest_run: str | None = None,
 ) -> Candidate:
-    """The schedule candidate for one (child, parent) pair: the order of the
-    two models' last builds at the last passing run and at the first failing
-    one."""
+    """Compare the pair's build order at the last passing and first failing runs."""
 
     child, parent = pair
     child_name = names.get(child, child.split(".")[-1])
@@ -1111,6 +1183,74 @@ def schedule_candidate(
         last_build(builds, child, good.run, good.at),
         last_build(builds, parent, good.run, good.at),
     )
+    bad_child, bad_parent = at_bad
+    good_child, good_parent = at_good
+    live = ("view", "ephemeral")
+    known = (*live, "table", "incremental", "materialized_view")
+    unavailable = None
+    for role, name, current_live, passing, failing in (
+        (
+            "parent",
+            parent_name,
+            current.parent_materialization if current else None,
+            good_parent,
+            bad_parent,
+        ),
+        (
+            "child",
+            child_name,
+            current.child_materialization if current else None,
+            good_child,
+            bad_child,
+        ),
+    ):
+        at_failure = _materialization(failing, bad.run, current_live)
+        at_pass = _materialization(passing, good.run, current_live)
+        invocation = failing.invocation if failing else None
+        # dbt inlines an ephemeral relation into its consumer. A test-only
+        # manifest cannot show what a previously built child read.
+        if (
+            current_live == "ephemeral"
+            and manifest_run == bad.run
+            and invocation != bad.run
+            and (role == "child" or (bad_child and bad_child.invocation == bad.run))
+        ):
+            at_failure, invocation = "ephemeral", bad.run
+        if at_failure in live:
+            return Candidate(
+                **base,
+                status="ruled_out",
+                reason=f"{role}_reads_live",
+                detail=f"{name} used the {at_failure} materialization at the failing "
+                "run and stored no rows of its own",
+                evidence={
+                    **pair_evidence,
+                    "materialized": at_failure,
+                    "invocation_id": invocation,
+                },
+            )
+        if unavailable is not None:
+            continue
+        if current_live and (at_failure not in known or at_pass not in known):
+            unavailable = Candidate(
+                **base,
+                status="not_checked",
+                reason=f"{role}_materialization_unknown",
+                detail=f"{name} is {current_live} in the current manifest, but its "
+                "materialization at both bounding runs could not be established",
+                evidence={**pair_evidence, "current_materialization": current_live},
+            )
+        elif passing and at_pass in live:
+            unavailable = Candidate(
+                **base,
+                status="not_checked",
+                reason=f"{role}_materialization_changed",
+                detail=f"{name} read live at the last passing run, so its build "
+                "order cannot establish a change",
+                evidence={**pair_evidence, "invocation_id": passing.invocation},
+            )
+    if unavailable is not None:
+        return unavailable
     if None in at_bad or None in at_good:
         missing = [
             f"{name} at the {when} run"
@@ -1122,12 +1262,10 @@ def schedule_candidate(
             **base,
             status="not_checked",
             reason="no_build_recorded",
-            detail="dbt_run_results records no successful build of "
+            detail="the rows read from dbt_run_results contain no successful build of "
             + "; ".join(missing),
             evidence=pair_evidence,
         )
-    bad_child, bad_parent = at_bad
-    good_child, good_parent = at_good
     assert bad_child and bad_parent and good_child and good_parent  # noqa: S101
     flipped_bad = _flipped(bad_child, bad_parent)
     flipped_good = _flipped(good_child, good_parent)
@@ -1200,7 +1338,7 @@ def no_pairs() -> Candidate:
         status="ruled_out",
         check=SCHEDULE_CHECK,
         reason="no_parent_model",
-        detail="the failing test reads no model built from another model, so no "
+        detail="the failing test reads no model built from a model or seed, so no "
         "build order can break it",
     )
 
@@ -1461,6 +1599,7 @@ __all__ = [
     "schedule_candidate",
     "schedule_unread",
     "seed_candidates",
+    "stored_pairs",
     "unknown_range",
     "unproven",
 ]

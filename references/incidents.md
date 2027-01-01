@@ -637,11 +637,33 @@ and takes each open incident to a cause, or to none.
     content a passing commit already held never counts; ruled out on
     `same_hash` or `no_seed_in_lineage`. Hashes only, never a row.
   - *The schedule built a parent after its child* (`built_before_parent`):
-    for the tested model and each model it reads directly (a model a test
-    reads beside it, such as a `relationships` test's other side, is a pair
-    only where the tested model reads it), both models' last successful
-    builds, read from
-    Elementary's `dbt_run_results`. The build a run's test read is the one
+    Dex pairs the tested model with the models and seeds it reads directly.
+    Each test and the incident as a whole keep up to ten stored parent pairs
+    and ten live parent pairs. Stored models take priority over seeds. With
+    ten stored model pairs, no seed load is checked for that schedule.
+    A `relationships` test's other side is a pair only where the tested model
+    reads it. A view or ephemeral model stores no rows of its own. When the
+    failing run only tested an existing table, the test's manifest can call
+    it a view even though it has not been rebuilt. Dex therefore uses the
+    builds recorded by Elementary to establish which materialization was
+    deployed. For an ephemeral parent, a matching manifest and a child built
+    in that invocation establish it was inlined. An ephemeral tested model
+    is inlined into the test itself. Without an observed pass before the
+    failure, Dex returns `not_checked` with `after_unknown` before checking
+    materialization. When the build history is available and shows a live
+    parent or child at failure, Dex rules out stale rows in that model with
+    `parent_reads_live` or `child_reads_live`. Build times alone cannot tell
+    whether a stored child read an earlier view definition.
+    A table at both runs keeps its
+    build-order comparison even if the current manifest now calls it a view.
+    If a currently live model lacks sufficient historical materialization,
+    the result is `not_checked` (`parent_materialization_unknown` or
+    `child_materialization_unknown`). An older table build can remain after
+    a model became ephemeral. A model that read live at the passing run has
+    no stored build order to compare (`parent_materialization_changed` or
+    `child_materialization_changed`).
+    For other pairs, Dex reads the last successful model build or seed load
+    from Elementary's `dbt_run_results`. The build a run's test read is the one
     that run made itself, else the newest that completed before the run
     started. Confirmed where, at the last passing run, the parent's build
     completed before the child's started, and at the first failing run it
@@ -650,9 +672,12 @@ and takes each open incident to a cause, or to none.
     (`parent_first`) or the order was already reversed at the last pass
     (`order_unchanged`). `not_checked` where Elementary's tables were not
     read or `dbt_run_results` does not hold build times Dex can read
-    (`no_run_times`), or a model has no recorded build (`no_build_recorded`).
-    The read is one bounded statement (ids and execution times of successful
-    model rows, never `compiled_code`, `message` or `adapter_response`, which
+    (`no_run_times`), or the rows read contain no matching build of a model
+    or seed (`no_build_recorded`). All selected incidents share a limit of
+    2,000 rows, newest first. Newer builds of other resources can leave
+    an older build outside that window.
+    The read is one bounded statement (ids, execution times and materializations of successful
+    model or seed rows, never `compiled_code`, `message` or `adapter_response`, which
     a profile withholds), through the query firewall and priced into the
     checks' one handshake. Where the grain checks fit what the ceiling has
     left and the two together do not, the grain checks run and the read alone
@@ -749,8 +774,8 @@ and takes each open incident to a cause, or to none.
   `orchestration_yml` edit rewriting the one entry the repair moves, every
   other byte of the file kept) and the entry under `entry` (`path:line`, or
   the path for an entry the file does not hold yet):
-  - `built_before_parent`: `schedule_parent_downstream`, where the parent has
-    no entry, is triggered `none`, or runs on a cron no declaration set
+  - `built_before_parent`: `schedule_parent_downstream`, where the parent model
+    has no entry, is triggered `none`, or runs on a cron no declaration set
     (evidence other than `declaration`) and the child runs on a cron of its
     own (a `downstream` child is requested by a consumer the edit could leave
     with no cron at all). The parent's entry becomes `downstream`, keeping its
@@ -760,7 +785,9 @@ and takes each open incident to a cause, or to none.
     cron in the entry's zone, and a `downstream` entry takes none), or one
     already `downstream` keeps its trigger: the step stays
     `order_parent_before_child`, saying why no edit is proposed and keeping
-    the advice to order the jobs. A parent the file names by its bare name
+    the advice to order the jobs. A seed has no model entry, so the step
+    also stays `order_parent_before_child` for a seed parent.
+    A parent the file names by its bare name
     while the incident names a version is not given a second entry, since
     the component reads the bare name as the latest version. Where the edit
     would order them but cannot be written, the step says so and why.

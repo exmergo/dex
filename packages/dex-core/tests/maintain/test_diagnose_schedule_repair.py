@@ -31,7 +31,7 @@ from exmergo_dex_core.orchestration_schedule import load_schedule
 from exmergo_dex_core.results import to_envelope
 
 from .test_diagnose_arrival import _arrive
-from .test_diagnose_kinds import Shop, _build, _one, _split
+from .test_diagnose_kinds import Shop, _build, _late_seed, _one, _split
 
 pytest.importorskip("duckdb")
 
@@ -554,6 +554,17 @@ def test_base_sha256_is_refused_on_any_other_edit_kind(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="only an orchestration_yml edit takes"):
         edits_from_payload(str(payload))
+
+
+def test_a_late_seed_is_not_added_as_a_model(tmp_path: Path):
+    root, warehouse = _late_seed(tmp_path, "table", "table", "table")
+    _orchestrate(root, warehouse, SPLIT_SCHEDULE)
+    diagnosis = _one(_diagnose(root, warehouse))
+
+    assert not _steps(diagnosis, "schedule_parent_downstream")
+    [step] = _steps(diagnosis, "order_parent_before_child")
+    assert step["parent"] == "status_codes"
+    assert "edits" not in step
 
 
 def test_a_downstream_child_does_not_lose_the_only_cron(tmp_path: Path):
