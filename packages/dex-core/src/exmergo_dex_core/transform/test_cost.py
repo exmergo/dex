@@ -614,9 +614,18 @@ class _Resolver:
         self.target = target
         self.prod = prod
         self.prod_target = getattr(engine.config, "dbt_prod_target", None)
+        # Where a bare BigQuery allowlist dataset is qualified from when the
+        # open connection names no project (#1849): the same discovery the
+        # connection runs, except that a host-supplied connection carries its
+        # own credential, so no ambient ADC is read for one.
+        self.repo_root = getattr(engine, "repo_root", None)
+        self.read_adc = getattr(engine, "connection", None) is None
         if view is None:
             view = _load_view(engine)
         self.view = view
+        if not self.repo_root:
+            self.repo_root = getattr(view, "root", None)
+        self._allowlist_checker: _Allowlist | None = None
         manifest = getattr(view, "manifest", None) or {}
         self.nodes = _nodes_by_name(manifest)
         self.packaged = {
@@ -790,7 +799,8 @@ class _Resolver:
                 label, kind="source", reason=PLACEMENT_CHANGED, detail=UNRESOLVED
             )
         identifier = _identifier(self.connector, *parts)
-        if not self._in_allowlist(identifier):
+        inside, refusal = self._allowlist(identifier)
+        if not inside:
             return Relation(
                 label,
                 kind="source",
@@ -798,6 +808,7 @@ class _Resolver:
                 detail=(
                     "the source lies outside the source allowlist, and prod "
                     "authorizes reading only where the project's models build"
+                    + (f"; {refusal}" if refusal else "")
                 ),
             )
         return Relation(label, identifier=identifier, kind="source", node_id=node_id)
@@ -927,7 +938,8 @@ class _Resolver:
         """A relation outside prod's namespaces, read only where the source
         allowlist reaches it, as a source is."""
 
-        if not self._in_allowlist(identifier):
+        inside, refusal = self._allowlist(identifier)
+        if not inside:
             return Relation(
                 label,
                 kind="literal",
@@ -935,35 +947,173 @@ class _Resolver:
                 detail=(
                     "it builds outside prod's namespaces and the source allowlist, "
                     "and prod authorizes reading only where the project's models "
-                    "build there"
+                    "build there" + (f"; {refusal}" if refusal else "")
                 ),
             )
         return Relation(label, identifier=identifier, kind="literal")
 
-    def _in_allowlist(self, identifier: str) -> bool:
-        return in_allowlist(self.connector, self.target, identifier)
+    def _allowlist(self, identifier: str) -> tuple[bool, str | None]:
+        checker = self._allowlist_checker
+        if checker is None:
+            checker = self._allowlist_checker = _Allowlist(
+                self.connector,
+                self.target,
+                # The open connection's own project, where it keys relations
+                # with one: what a bare BigQuery dataset is qualified with
+                # (#1849).
+                project=self.container if self.connector == "bigquery" else None,
+                repo_root=self.repo_root,
+                read_adc=self.read_adc,
+            )
+        return checker.check(identifier)
 
 
-def in_allowlist(connector: str, target: Any, identifier: str) -> bool:
+def in_allowlist(
+    connector: str,
+    target: Any,
+    identifier: str,
+    *,
+    project: str | None = None,
+    repo_root: str | Path | None = None,
+    read_adc: bool = True,
+) -> bool:
     """Whether the committed source allowlist reaches ``identifier``, a
     relation spelled as :func:`_identifier` spells it; an empty allowlist
     reaches everything. The probe's price reads it too (#1724)."""
 
-    from ..connect import source_scope
+    inside, _refusal = _allowlist_check(
+        connector,
+        target,
+        identifier,
+        project=project,
+        repo_root=repo_root,
+        read_adc=read_adc,
+    )
+    return inside
 
-    committed = source_scope(connector, target)
-    if not committed:
-        return True
-    from ..adapters.base import scope_within
 
-    namespace = _namespace(connector, identifier)
-    if connector == "bigquery":
-        project = getattr(target, "project", None)
-        committed = [
-            entry if "." in entry or not project else f"{project}.{entry}"
-            for entry in committed
-        ]
-    return scope_within(namespace, committed)
+def _allowlist_check(
+    connector: str,
+    target: Any,
+    identifier: str,
+    *,
+    project: str | None = None,
+    repo_root: str | Path | None = None,
+    read_adc: bool = True,
+) -> tuple[bool, str | None]:
+    """One :class:`_Allowlist` check, for a caller pricing a single relation."""
+
+    return _Allowlist(
+        connector, target, project=project, repo_root=repo_root, read_adc=read_adc
+    ).check(identifier)
+
+
+class _Allowlist:
+    """The committed source allowlist, checked relation by relation for one
+    price. A bare BigQuery dataset is qualified with the project the
+    connection resolves (#1849): ``project`` is the open connection's own,
+    where the caller already holds one, and otherwise the project is resolved
+    the way the connection resolves it, without opening it, at most once for
+    the price and only where a bare entry names the relation's dataset.
+    Where no project resolves, the bare entry matches no project, nothing is
+    read for it, and the check says so."""
+
+    def __init__(
+        self,
+        connector: str,
+        target: Any,
+        *,
+        project: str | None = None,
+        repo_root: str | Path | None = None,
+        read_adc: bool = True,
+    ) -> None:
+        self.connector = connector
+        self.target = target
+        self.repo_root = repo_root
+        self.read_adc = read_adc
+        self._project = project
+        self._project_resolved = project is not None
+
+    def check(self, identifier: str) -> tuple[bool, str | None]:
+        from ..connect import source_scope
+
+        committed = source_scope(self.connector, self.target)
+        if not committed:
+            return True, None
+        from ..adapters.base import scope_within
+
+        namespace = _namespace(self.connector, identifier)
+        unqualified = False
+        if self.connector == "bigquery":
+            dataset = namespace.rsplit(".", 1)[-1].lower()
+            bare = [entry.strip() for entry in committed if "." not in entry]
+            if any(entry.lower() == dataset for entry in bare):
+                resolved = self._resolved_project()
+                if resolved:
+                    committed = [
+                        entry if "." in entry else f"{resolved}.{entry}"
+                        for entry in committed
+                    ]
+                else:
+                    # A bare dataset never matches an arbitrary project: only
+                    # the entries that name their project can still reach a
+                    # relation.
+                    unqualified = True
+                    committed = [entry for entry in committed if "." in entry]
+        inside = bool(committed) and scope_within(namespace, committed)
+        refusal = (
+            "no BigQuery project resolves, so the bare allowlist dataset "
+            "cannot be qualified and matches no project; set bigquery.project "
+            "in .dex/config.yml or GOOGLE_CLOUD_PROJECT in the environment"
+            if unqualified and not inside
+            else None
+        )
+        return inside, refusal
+
+    def _resolved_project(self) -> str | None:
+        if not self._project_resolved:
+            self._project = _bigquery_project(
+                self.target, self.repo_root, self.read_adc
+            )
+            self._project_resolved = True
+        return self._project
+
+
+def _bigquery_project(
+    target: Any, repo_root: str | Path | None, read_adc: bool
+) -> str | None:
+    """The project the BigQuery connection resolves, read without opening it:
+    ``bigquery.project``, then the environment, then the ADC default, then a
+    dbt profile's bigquery target, as :func:`..connect._open_bigquery`
+    resolves it. A project the config or the environment names settles it
+    before any credential lookup, and ``read_adc`` is false where a host
+    supplies the credential, whose project no ambient ADC may stand in for.
+    Any failure means no project resolves, never a guess."""
+
+    configured = getattr(target, "project", None)
+    if configured:
+        return str(configured)
+    from_environment = os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get(
+        "GCLOUD_PROJECT"
+    )
+    if from_environment:
+        return from_environment
+    adc_project = None
+    if read_adc:
+        from ..connect import _default_credentials
+
+        try:
+            _credentials, adc_project, _principal = _default_credentials()
+        except Exception:
+            adc_project = None
+    from ..connect import resolve_bigquery_project
+
+    try:
+        return resolve_bigquery_project(
+            target, os.environ, adc_project, repo_root=repo_root or "."
+        )
+    except Exception:
+        return None
 
 
 def _bare(relation: str) -> str:

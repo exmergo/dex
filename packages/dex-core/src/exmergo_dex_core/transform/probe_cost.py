@@ -248,13 +248,24 @@ def _price_scans(
     from ..orchestration_probe import probe_read
 
     readable: list[tuple[Any, str]] = []
+    # Decided before any connection opens: a bare BigQuery dataset is
+    # qualified with the project the connection resolves, read without
+    # opening it, and a host-supplied credential reads no ambient ADC (#1849).
+    allowlist = test_cost._Allowlist(
+        connector,
+        target,
+        repo_root=getattr(engine, "repo_root", None),
+        read_adc=getattr(engine, "connection", None) is None,
+    )
     for entry, identifier in pending:
-        if not test_cost.in_allowlist(connector, target, identifier):
+        inside, refusal = allowlist.check(identifier)
+        if not inside:
             records[entry.name] = _unknown(
                 entry,
                 OUTSIDE_ALLOWLIST,
                 "the source lies outside the source allowlist, which is a cost "
-                "boundary: its catalog is not read",
+                "boundary: its catalog is not read"
+                + (f"; {refusal}" if refusal else ""),
                 identifier,
             )
         else:
