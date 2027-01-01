@@ -40,8 +40,9 @@ trusted to agent frugality) and records which cache tables the query touches.
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import sqlglot
 from sqlglot import expressions as exp
@@ -863,6 +864,151 @@ def _bound_dimension_values(
 # --- taint analysis ------------------------------------------------------------
 
 
+def _shadowed_by_inner_cte(table: exp.Table, cte: exp.CTE, name: str) -> bool:
+    """True when ``table`` names an inner CTE called ``name``, not ``cte`` itself.
+
+    A ``WITH`` inside the body can reuse the outer name, and a reference under
+    it binds to that inner CTE. A CTE sees the ones before it, and itself only
+    under ``WITH RECURSIVE``; the query a ``WITH`` is attached to sees them all.
+    """
+
+    child: exp.Expression = table
+    while child is not cte.this and child.parent is not None:
+        parent = child.parent
+        visible: list[exp.CTE] = []
+        if isinstance(parent, exp.With):
+            siblings = parent.expressions
+            visible = siblings[: siblings.index(child) + bool(parent.recursive)]
+        elif isinstance(parent, _QUERY_ROOTS) and not isinstance(child, exp.With):
+            visible = parent.ctes
+        if any(c.alias_or_name.lower() == name for c in visible):
+            return True
+        child = parent
+    return False
+
+
+def _cte_is_recursive(cte: exp.CTE) -> bool:
+    """True when this CTE's body refers to its own name under WITH RECURSIVE.
+
+    A reference that an inner CTE of the same name shadows does not count.
+    """
+
+    parent = cte.parent
+    if not isinstance(parent, exp.With) or not parent.args.get("recursive"):
+        return False
+    # Only a UNION body can recurse: its right side is the recursive member.
+    # Any other body (a plain SELECT, EXCEPT, INTERSECT) does not recurse, so a
+    # reference to the CTE's own name there reads a table of that name, and the
+    # CTE takes the ordinary path, which resolves that table.
+    body = cte.this
+    while isinstance(body, exp.Subquery):
+        body = body.this
+    if not isinstance(body, exp.Union):
+        return False
+    name = cte.alias_or_name.lower()
+    return any(
+        (table.name or "").lower() == name
+        and not _shadowed_by_inner_cte(table, cte, name)
+        for table in cte.this.find_all(exp.Table)
+    )
+
+
+def _declared_columns(cte: exp.CTE, outputs: _Outputs) -> _Outputs:
+    """``outputs`` under the CTE's declared column list, if it has one.
+
+    ``WITH t(b, a) AS (SELECT x AS a, y AS b ...)`` names the columns by
+    position, so ``t.a`` holds what the body's first column holds. A list whose
+    length differs from the body's (or a body with duplicate output names, where
+    positions cannot be told apart) is invalid or ambiguous SQL, so every column
+    then carries every taint.
+    """
+
+    return cast(_Outputs, _rename_columns(_alias_columns(cte), outputs))
+
+
+#: How many times one statement may evaluate a recursive CTE's anchor or body.
+#: Each evaluation of an outer recursive CTE evaluates the ones nested in it
+#: again, so nesting multiplies the work; past this the query is refused
+#: rather than inspected for an unbounded time.
+_RECURSIVE_EVALUATION_BUDGET = 1000
+
+_recursive_evaluations: ContextVar[list[int] | None] = ContextVar(
+    "_recursive_evaluations", default=None
+)
+
+
+def _spend_recursive_evaluation() -> None:
+    counter = _recursive_evaluations.get()
+    if counter is None:
+        return
+    counter[0] += 1
+    if counter[0] > _RECURSIVE_EVALUATION_BUDGET:
+        raise QueryRefusedError(
+            "the query nests recursive CTEs too deeply to inspect; flatten the "
+            "nesting or split the query"
+        )
+
+
+def _refuse_forward_cte_references(ctes: list[exp.CTE]) -> None:
+    """Refuse a CTE that names a sibling defined later in the same WITH RECURSIVE.
+
+    Under ``WITH RECURSIVE`` a CTE may read a later sibling (PostgreSQL allows
+    it), but CTEs here are resolved in order, so such a reference would bind
+    to an outer CTE or a cached table of the same name and miss the sibling's
+    taint. It is refused instead of guessed at.
+    """
+
+    if not ctes:
+        return
+    parent = ctes[0].parent
+    if not isinstance(parent, exp.With) or not parent.args.get("recursive"):
+        return
+    for index, cte in enumerate(ctes):
+        own = cte.alias_or_name.lower()
+        later = {c.alias_or_name.lower() for c in ctes[index + 1 :]} - {own}
+        for table in cte.this.find_all(exp.Table):
+            name = (table.name or "").lower()
+            if (
+                name in later
+                and not (table.catalog or table.db)
+                and not _shadowed_by_inner_cte(table, cte, name)
+            ):
+                raise QueryRefusedError(
+                    f"CTE '{cte.alias_or_name}' reads '{table.name}', which is "
+                    "defined later in the same WITH RECURSIVE; define it first"
+                )
+
+
+def _recursive_cte_seed(
+    cte: exp.CTE,
+    env: dict[str, _Source],
+    known: dict[str, Dataset],
+    tables: set[str],
+    dialect: str,
+) -> _Outputs:
+    """A derived-source placeholder so the recursive member can resolve the
+    CTE name before the body has been fully evaluated.
+
+    Column names and initial taint come from the UNION's whole left side, the
+    non-recursive term, evaluated while the CTE's name is still unbound. A
+    reference to the CTE's own name there reads a table of that name, not the
+    CTE, so it is resolved (and refused or tainted) as that table. The
+    placeholder is then replaced by a fixpoint of the body: the body is
+    re-evaluated until no column's taint grows, so a value moved from one
+    column to another on a later iteration is still flagged.
+    """
+
+    body = cte.this
+    while isinstance(body, exp.Subquery):
+        body = body.this
+    # A WITH on the body is in scope for its left side, so register it as the
+    # full evaluation of the body will.
+    scope = _register_ctes(body, env, known, tables, dialect)
+    return _declared_columns(
+        cte, _query_outputs(body.left, scope, known, tables, dialect)
+    )
+
+
 def _everything(*outputs: _Outputs) -> set[_Taint]:
     """Every taint any of these outputs carries."""
 
@@ -922,17 +1068,7 @@ def _query_outputs(
     """
 
     _require_query_shape(node)
-    # sqlglot attaches a WITH clause to the query root. For a plain query that
-    # root is a Select, but for UNION/INTERSECT/EXCEPT it is the set operation.
-    # Register CTEs here so both sides of any query shape resolve the same local
-    # relations. Process them in order because later CTEs may reference earlier
-    # ones.
-    local_env = dict(env)
-    for cte in node.ctes:
-        local_env[cte.alias_or_name.lower()] = _rename_columns(
-            _alias_columns(cte),
-            _query_outputs(cte.this, local_env, known, tables, dialect),
-        )
+    local_env = _register_ctes(node, env, known, tables, dialect)
 
     if isinstance(node, exp.Select):
         return _select_outputs(node, local_env, known, tables, dialect, correlated)
@@ -965,6 +1101,80 @@ def _query_outputs(
         return merged
     if isinstance(node, exp.Subquery):
         return _query_outputs(node.this, local_env, known, tables, dialect, correlated)
+
+
+def _register_ctes(
+    node: exp.Expression,
+    env: dict[str, _Source],
+    known: dict[str, Dataset],
+    tables: set[str],
+    dialect: str,
+) -> dict[str, _Source]:
+    """``env`` with the CTEs of the WITH attached to ``node`` resolved.
+
+    sqlglot attaches a WITH clause to the query root. For a plain query that
+    root is a Select, but for UNION/INTERSECT/EXCEPT it is the set operation.
+    Register CTEs here so both sides of any query shape resolve the same local
+    relations. Process them in order because later CTEs may reference earlier
+    ones.
+    """
+
+    local_env = dict(env)
+    _refuse_forward_cte_references(node.ctes)
+    for cte in node.ctes:
+        name = cte.alias_or_name.lower()
+        if _cte_is_recursive(cte):
+            # Pre-bind the name as a derived source so the recursive member's
+            # self-reference does not fall through to _resolve_dataset and get
+            # refused as an unprofiled warehouse relation. Then re-evaluate the
+            # body until no column's taint grows: a recursive member can move a
+            # value from one column to another on each iteration, so one pass
+            # can miss taint that reaches a column only on a later row.
+            counter = _recursive_evaluations.get()
+            token = _recursive_evaluations.set([0]) if counter is None else None
+            try:
+                _spend_recursive_evaluation()
+                seed = _recursive_cte_seed(cte, local_env, known, tables, dialect)
+                while True:
+                    _spend_recursive_evaluation()
+                    local_env[name] = seed
+                    outputs = _declared_columns(
+                        cte,
+                        _query_outputs(cte.this, local_env, known, tables, dialect),
+                    )
+                    combined = {
+                        column: seed.get(column, set()) | taint
+                        for column, taint in outputs.items()
+                    }
+                    grown: _Outputs = combined
+                    if isinstance(seed, _Projected) or isinstance(outputs, _Projected):
+                        # Keep whether the columns can be renamed by position:
+                        # a * over a cached table does not fix their order.
+                        projected = _Projected(combined)
+                        projected.width = (
+                            len(combined)
+                            if all(
+                                getattr(side, "width", len(side)) == len(combined)
+                                for side in (seed, outputs)
+                            )
+                            else _UNKNOWN_WIDTH
+                        )
+                        projected.starred = any(
+                            getattr(side, "starred", False) for side in (seed, outputs)
+                        )
+                        grown = projected
+                    if grown == seed:
+                        break
+                    seed = grown
+            finally:
+                if token is not None:
+                    _recursive_evaluations.reset(token)
+            local_env[name] = grown
+            continue
+        local_env[name] = _declared_columns(
+            cte, _query_outputs(cte.this, local_env, known, tables, dialect)
+        )
+    return local_env
 
 
 #: Select arguments that hold the query's own sources or projections, which the

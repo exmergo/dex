@@ -205,6 +205,564 @@ def test_multiple_ctes_resolve_across_set_operations(
     assert inspected.tables == expected_tables
 
 
+_RECURSIVE_SPINE = """
+WITH RECURSIVE chain(id) AS (
+  SELECT ID FROM RAW_LISTINGS WHERE ID = 1
+  UNION ALL
+  SELECT l.ID FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = c.id
+)
+SELECT * FROM chain
+"""
+
+
+def test_recursive_cte_self_reference_is_a_derived_source(cache: DexCache):
+    """A WITH RECURSIVE self-reference is a derived source, not a warehouse
+    relation, so the firewall no longer refuses it as missing from the cache."""
+
+    inspected = inspect_query(_RECURSIVE_SPINE, cache, LIMITS)
+    assert inspected.tables == ["db.main.RAW_LISTINGS"]
+    assert inspected.sql
+
+
+def test_ordinary_cte_beside_the_recursive_case_is_unchanged(cache: DexCache):
+    """An ordinary (non-recursive) CTE still resolves only the tables it reads."""
+
+    inspected = inspect_query(
+        "WITH chain AS (SELECT ID FROM RAW_LISTINGS WHERE ID = 1) SELECT * FROM chain",
+        cache,
+        LIMITS,
+    )
+    assert inspected.tables == ["db.main.RAW_LISTINGS"]
+
+
+def test_recursive_cte_taint_includes_the_recursive_member(cache: DexCache):
+    """PII that enters only through the recursive member still taints the CTE."""
+
+    sql = """
+    WITH RECURSIVE chain(id) AS (
+      SELECT ID FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT h.NAME FROM chain c JOIN RAW_HOSTS h ON h.ID = c.id
+    )
+    SELECT * FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+def test_recursive_cte_taint_includes_the_anchor(cache: DexCache):
+    """PII that enters only through the anchor still taints a self-reference."""
+
+    sql = """
+    WITH RECURSIVE chain(name) AS (
+      SELECT NAME FROM RAW_HOSTS WHERE ID = 1
+      UNION ALL
+      SELECT c.name FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = 1
+    )
+    SELECT * FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+def test_recursive_cte_still_refuses_an_unprofiled_relation(cache: DexCache):
+    """A recursive member that reads a genuinely unprofiled relation is refused."""
+
+    sql = """
+    WITH RECURSIVE chain(id) AS (
+      SELECT ID FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT u.ID FROM chain c JOIN UNPROFILED u ON u.ID = c.id
+    )
+    SELECT * FROM chain
+    """
+    assert "not profiled" in _refusal(sql, cache).lower()
+
+
+def test_recursive_cte_taint_follows_a_value_moved_between_columns(cache: DexCache):
+    """PII that reaches a column only on a later iteration still taints it."""
+
+    sql = """
+    WITH RECURSIVE chain(a, b) AS (
+      SELECT ID AS a, ID AS b FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT c.b AS a, h.NAME AS b FROM chain c JOIN RAW_HOSTS h ON h.ID = c.a
+    )
+    SELECT a FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+_REORDERED_CHAIN = """
+WITH RECURSIVE chain(b, a) AS (
+  SELECT CAST(ID AS VARCHAR) AS a, NAME AS b FROM RAW_HOSTS
+  UNION ALL
+  SELECT '' AS x, '' AS y FROM chain WHERE FALSE
+)
+SELECT {column} FROM chain
+"""
+
+
+def test_recursive_cte_declared_columns_rename_by_position(cache: DexCache):
+    """The declared list names the body's columns by position, so `a` holds
+    NAME here and `b` holds the cleared id."""
+
+    assert "PII-flagged" in _refusal(_REORDERED_CHAIN.format(column="a"), cache)
+    inspected = inspect_query(_REORDERED_CHAIN.format(column="b"), cache, LIMITS)
+    assert inspected.tables == ["db.main.RAW_HOSTS"]
+
+
+def test_recursive_cte_declared_columns_follow_the_recursive_member(
+    cache: DexCache,
+):
+    """A declared list combined with a recursive member that moves NAME into the
+    second declared column: that column is refused, the other is allowed."""
+
+    sql = """
+    WITH RECURSIVE chain(b, a) AS (
+      SELECT ID AS x, ID AS y FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT h.ID, h.NAME FROM chain c JOIN RAW_HOSTS h ON h.ID = c.b
+    )
+    SELECT {column} FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql.format(column="a"), cache)
+    assert inspect_query(sql.format(column="b"), cache, LIMITS).sql
+
+
+def test_recursive_cte_declared_list_of_a_different_length_is_conservative(
+    cache: DexCache,
+):
+    """A list that does not match the body's width cannot be paired by position,
+    so every column carries every taint."""
+
+    sql = """
+    WITH RECURSIVE chain(a) AS (
+      SELECT ID, NAME FROM RAW_HOSTS
+      UNION ALL
+      SELECT '', '' FROM chain WHERE FALSE
+    )
+    SELECT a FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+def test_ordinary_cte_declared_columns_rename_by_position(cache: DexCache):
+    """The same positional rename holds for a CTE that is not recursive."""
+
+    sql = """
+    WITH t(b, a) AS (
+      SELECT CAST(ID AS VARCHAR) AS a, NAME AS b FROM RAW_HOSTS
+    )
+    SELECT {column} FROM t
+    """
+    assert "PII-flagged" in _refusal(sql.format(column="a"), cache)
+    assert inspect_query(sql.format(column="b"), cache, LIMITS).sql
+
+
+def test_recursive_reference_applies_its_column_alias_list(cache: DexCache):
+    """`chain AS c(b, a, n)` renames the CTE's columns by position, so `c.a`
+    holds `chain.b`, which holds NAME, and PII reaches `a` on the next pass."""
+
+    sql = """
+    WITH RECURSIVE chain(a, b, n) AS (
+      SELECT CAST(ID AS VARCHAR) AS a, NAME AS b, 0 AS n FROM RAW_HOSTS
+      UNION ALL
+      SELECT c.a, c.b, c.n + 1 FROM chain AS c(b, a, n) WHERE c.n < 1
+    )
+    SELECT {column} FROM chain
+    """
+    assert "PII-flagged" in _refusal(sql.format(column="a"), cache)
+    assert "PII-flagged" in _refusal(sql.format(column="b"), cache)
+    assert inspect_query(sql.format(column="n"), cache, LIMITS).sql
+
+
+def test_recursive_reference_with_an_identity_alias_list_keeps_clean_columns(
+    cache: DexCache,
+):
+    """An alias list that keeps the order moves no taint, so `a` stays clear."""
+
+    sql = """
+    WITH RECURSIVE chain(a, b) AS (
+      SELECT CAST(ID AS VARCHAR) AS a, NAME AS b FROM RAW_HOSTS
+      UNION ALL
+      SELECT c.a, c.b FROM chain AS c(a, b) WHERE FALSE
+    )
+    SELECT a FROM chain
+    """
+    assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_HOSTS"]
+
+
+def test_cte_reference_applies_its_column_alias_list(cache: DexCache):
+    """`FROM t AS r(b, a)` names t's columns by position, so `r.a` holds `t.b`."""
+
+    sql = """
+    WITH t(a, b) AS (
+      SELECT CAST(ID AS VARCHAR) AS a, NAME AS b FROM RAW_HOSTS
+    )
+    SELECT r.{column} FROM t AS r(b, a)
+    """
+    assert "PII-flagged" in _refusal(sql.format(column="a"), cache)
+    assert inspect_query(sql.format(column="b"), cache, LIMITS).sql
+
+
+def test_cte_reference_alias_list_of_a_different_length_is_conservative(
+    cache: DexCache,
+):
+    """A list that does not match the CTE's width cannot be paired by position,
+    so every column carries every taint."""
+
+    sql = """
+    WITH t(a, b) AS (
+      SELECT CAST(ID AS VARCHAR) AS a, NAME AS b FROM RAW_HOSTS
+    )
+    SELECT r.x FROM t AS r(x)
+    """
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+def test_table_reference_alias_list_keeps_pii_held_under_any_name(cache: DexCache):
+    """The cache does not record a table's column order, so a reordered list on
+    a table cannot be paired by position: each name, new or old, stays held."""
+
+    for column in ("name", "id"):
+        sql = "SELECT t.{column} FROM RAW_HOSTS AS t(name, id)"
+        assert "PII-flagged" in _refusal(sql.format(column=column), cache)
+    assert "PII-flagged" in _refusal("SELECT NAME FROM RAW_HOSTS AS t(id, name)", cache)
+
+
+def test_table_reference_alias_list_on_a_cleared_table_is_allowed(cache: DexCache):
+    inspected = inspect_query("SELECT t.a FROM RAW_LISTINGS AS t(a, b)", cache, LIMITS)
+    assert inspected.tables == ["db.main.RAW_LISTINGS"]
+
+
+def test_inner_cte_shadowing_the_recursive_name_is_not_a_self_reference(
+    cache: DexCache,
+):
+    """A reference bound to an inner CTE of the same name is not recursion, so
+    the query takes the ordinary path, as it did before the recursive path."""
+
+    sql = """
+    WITH RECURSIVE chain AS (
+      WITH chain AS (SELECT ID FROM RAW_LISTINGS)
+      SELECT ID FROM chain
+      UNION ALL
+      SELECT ID FROM RAW_LISTINGS
+    )
+    SELECT ID FROM chain
+    """
+    inspected = inspect_query(sql, cache, LIMITS)
+    assert inspected.tables == ["db.main.RAW_LISTINGS"]
+
+
+def test_recursive_reference_beside_a_shadowed_one_is_still_recursive(
+    cache: DexCache,
+):
+    """An inner CTE shadows the name only under its own WITH: a self-reference
+    elsewhere in the body still resolves as the recursive source."""
+
+    sql = """
+    WITH RECURSIVE chain(id) AS (
+      SELECT ID FROM RAW_LISTINGS
+      UNION ALL
+      SELECT x.id FROM (
+        WITH chain AS (SELECT ID FROM RAW_LISTINGS) SELECT ID AS id FROM chain
+      ) x JOIN chain c ON c.id = x.id
+    )
+    SELECT id FROM chain
+    """
+    assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+
+
+def test_recursive_cte_body_in_redundant_parentheses_finds_its_anchor(
+    cache: DexCache,
+):
+    """Extra parentheses around the body and no declared list: the anchor
+    still names the columns the recursive member reads through the CTE."""
+
+    sql = """
+    WITH RECURSIVE chain AS ((
+      SELECT ID AS id FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT l.ID FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = c.id
+    ))
+    SELECT * FROM chain
+    """
+    assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+
+
+def test_recursive_cte_body_in_redundant_parentheses_keeps_taint(
+    cache: DexCache,
+):
+    """The parenthesized body is still tainted by PII in either member."""
+
+    anchor = """
+    WITH RECURSIVE chain AS ((
+      SELECT NAME AS name FROM RAW_HOSTS WHERE ID = 1
+      UNION ALL
+      SELECT c.name FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = 1
+    ))
+    SELECT * FROM chain
+    """
+    member = """
+    WITH RECURSIVE chain AS ((
+      SELECT ID AS id FROM RAW_LISTINGS WHERE ID = 1
+      UNION ALL
+      SELECT h.NAME FROM chain c JOIN RAW_HOSTS h ON h.ID = c.id
+    ))
+    SELECT * FROM chain
+    """
+    assert "PII-flagged" in _refusal(anchor, cache)
+    assert "PII-flagged" in _refusal(member, cache)
+
+
+def test_recursive_cte_anchor_sees_the_body_with_scope(cache: DexCache):
+    """A WITH inside the recursive body is in scope for its anchor."""
+
+    sql = """
+    WITH RECURSIVE chain(id) AS (
+      WITH base AS (SELECT ID FROM RAW_LISTINGS)
+      SELECT ID FROM base WHERE ID = 1
+      UNION ALL
+      SELECT l.ID FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = c.id
+    )
+    SELECT * FROM chain
+    """
+    assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+
+
+def test_recursive_cte_anchor_through_the_body_with_keeps_taint(
+    cache: DexCache,
+):
+    """PII that reaches the anchor through the body's WITH still taints the CTE,
+    and a body CTE that reads an unprofiled relation is still refused."""
+
+    tainted = """
+    WITH RECURSIVE chain(name) AS (
+      WITH base AS (SELECT NAME FROM RAW_HOSTS)
+      SELECT NAME FROM base
+      UNION ALL
+      SELECT c.name FROM chain c WHERE FALSE
+    )
+    SELECT name FROM chain
+    """
+    unprofiled = """
+    WITH RECURSIVE chain(id) AS (
+      WITH base AS (SELECT ID FROM UNPROFILED)
+      SELECT ID FROM base
+      UNION ALL
+      SELECT c.id FROM chain c WHERE FALSE
+    )
+    SELECT id FROM chain
+    """
+    assert "PII-flagged" in _refusal(tainted, cache)
+    assert "not profiled" in _refusal(unprofiled, cache).lower()
+
+
+def test_recursive_with_reading_a_later_sibling_is_refused(cache: DexCache):
+    """Under WITH RECURSIVE a CTE may read a sibling defined after it. CTEs are
+    resolved in order here, so ``a`` would read the outer ``chain`` and miss
+    the inner one's NAME. The forward reference is refused instead, while
+    ``FROM chain c`` still binds to the outer recursive CTE."""
+
+    sql = """
+    WITH RECURSIVE chain(x, n) AS (
+      SELECT CAST(ID AS TEXT), 0 FROM RAW_LISTINGS
+      UNION ALL
+      SELECT s.x, c.n + 1
+      FROM chain c
+      CROSS JOIN (
+        WITH RECURSIVE
+          a AS (SELECT x FROM chain),
+          chain(x) AS (SELECT NAME FROM RAW_HOSTS)
+        SELECT x FROM a
+      ) s
+      WHERE c.n < 1
+    )
+    SELECT x FROM chain
+    """
+    with pytest.raises(QueryRefusedError) as excinfo:
+        inspect_query(sql, cache, LIMITS, dialect="postgres")
+    assert "defined later" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH RECURSIVE a AS (SELECT x FROM b), b(x) AS (SELECT NAME FROM RAW_HOSTS) "
+        "SELECT x FROM a",
+        # The later sibling shadows a cached table of the same name.
+        "WITH RECURSIVE a AS (SELECT ID FROM RAW_LISTINGS), "
+        "RAW_LISTINGS(ID) AS (SELECT NAME FROM RAW_HOSTS) SELECT ID FROM a",
+    ],
+)
+def test_forward_sibling_reference_under_with_recursive_is_refused(
+    sql: str, cache: DexCache
+):
+    assert "defined later" in _refusal(sql, cache)
+
+
+def test_earlier_sibling_reference_under_with_recursive_is_allowed(
+    cache: DexCache,
+):
+    sql = """
+    WITH RECURSIVE base AS (SELECT ID FROM RAW_LISTINGS),
+      chain(id) AS (
+        SELECT ID FROM base
+        UNION ALL
+        SELECT c.id FROM chain c WHERE FALSE
+      )
+    SELECT id FROM chain
+    """
+    assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+
+
+def _nested_recursive(levels: int, leaf: str) -> str:
+    query = leaf
+    for i in range(1, levels + 1):
+        query = (
+            f"WITH RECURSIVE c{i}(id) AS (({query}) "  # noqa: S608
+            f"UNION ALL SELECT id FROM c{i} WHERE FALSE) SELECT id FROM c{i}"
+        )
+    return query
+
+
+def test_shallow_nested_recursive_ctes_are_inspected(cache: DexCache):
+    clear = _nested_recursive(3, "SELECT ID AS id FROM RAW_LISTINGS")
+    tainted = _nested_recursive(3, "SELECT NAME AS id FROM RAW_HOSTS")
+    assert inspect_query(clear, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+    assert "PII-flagged" in _refusal(tainted, cache)
+
+
+def test_deeply_nested_recursive_ctes_are_refused_not_inspected_forever(
+    cache: DexCache,
+):
+    """Each evaluation of an outer recursive CTE evaluates the nested ones
+    again, so the work doubles per level. Past a budget the query is refused."""
+
+    sql = _nested_recursive(28, "SELECT ID AS id FROM RAW_LISTINGS")
+    assert "too deeply" in _refusal(sql, cache)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # A plain SELECT body does not recurse, so the inner name is the table.
+        "WITH RECURSIVE RAW_HOSTS AS (SELECT * FROM RAW_HOSTS) SELECT * FROM RAW_HOSTS",
+        "WITH RECURSIVE RAW_HOSTS AS ((SELECT * FROM RAW_HOSTS)) "
+        "SELECT * FROM RAW_HOSTS",
+        # Neither does an EXCEPT or INTERSECT body.
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "SELECT 9, 'y' EXCEPT SELECT id, name FROM RAW_HOSTS"
+        ") SELECT name FROM RAW_HOSTS",
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "SELECT 9, 'y' INTERSECT SELECT id, name FROM RAW_HOSTS"
+        ") SELECT name FROM RAW_HOSTS",
+    ],
+)
+def test_non_union_recursive_cte_named_like_a_pii_table_is_refused(
+    sql: str, cache: DexCache
+):
+    """Under WITH RECURSIVE a body that is not a UNION does not recurse, so a
+    reference to the CTE's own name reads the table of that name."""
+
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # The table is read by the middle branch, on the left of the outer UNION.
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "SELECT 0, 'x' UNION ALL SELECT id, name FROM RAW_HOSTS UNION ALL "
+        "SELECT 9, 'y') SELECT name FROM RAW_HOSTS",
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "SELECT 0, 'x' UNION SELECT id, name FROM RAW_HOSTS UNION "
+        "SELECT 9, 'y') SELECT name FROM RAW_HOSTS",
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "(SELECT 0, 'x' UNION ALL SELECT id, name FROM RAW_HOSTS) UNION ALL "
+        "SELECT 9, 'y') SELECT name FROM RAW_HOSTS",
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS (("
+        "SELECT 0, 'x' UNION ALL SELECT id, name FROM RAW_HOSTS UNION ALL "
+        "SELECT 9, 'y')) SELECT name FROM RAW_HOSTS",
+        # The table is read by the leftmost branch.
+        "WITH RECURSIVE RAW_HOSTS(id, name) AS ("
+        "SELECT id, name FROM RAW_HOSTS UNION ALL SELECT 9, 'y' UNION ALL "
+        "SELECT 8, 'z') SELECT name FROM RAW_HOSTS",
+    ],
+)
+def test_same_name_table_on_the_unions_left_side_is_refused(sql: str, cache: DexCache):
+    """The UNION's left side is the non-recursive term, so a reference to the
+    CTE's own name there reads the table of that name, wherever on that left
+    side it sits."""
+
+    assert "PII-flagged" in _refusal(sql, cache)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH RECURSIVE customers AS (SELECT * FROM customers) SELECT * FROM customers",
+        "WITH RECURSIVE customers AS (SELECT 1 AS id EXCEPT SELECT * FROM customers) "
+        "SELECT * FROM customers",
+        "WITH RECURSIVE customers(id, name) AS ("
+        "SELECT 0, 'x' UNION ALL SELECT id, name FROM customers UNION ALL "
+        "SELECT 9, 'y') SELECT name FROM customers",
+    ],
+)
+def test_same_name_table_missing_from_the_cache_is_refused(sql: str, cache: DexCache):
+    """A table that is not in the cache is refused the same way when a CTE of
+    the same name under WITH RECURSIVE reads it."""
+
+    assert "not in the exploration cache" in _refusal(sql, cache)
+
+
+def test_legitimate_recursive_ctes_still_resolve_as_derived_sources(
+    cache: DexCache,
+):
+    """A self-reference in the recursive member still binds to the CTE, for
+    UNION ALL, UNION, a parenthesized body, and a three-branch UNION ALL."""
+
+    queries = [
+        _RECURSIVE_SPINE,
+        """
+        WITH RECURSIVE chain(id) AS (
+          SELECT ID FROM RAW_LISTINGS WHERE ID = 1
+          UNION
+          SELECT l.ID FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = c.id
+        )
+        SELECT * FROM chain
+        """,
+        """
+        WITH RECURSIVE chain AS ((
+          SELECT ID AS id FROM RAW_LISTINGS WHERE ID = 1
+          UNION ALL
+          SELECT l.ID FROM chain c JOIN RAW_LISTINGS l ON l.HOST_ID = c.id
+        ))
+        SELECT * FROM chain
+        """,
+        """
+        WITH RECURSIVE chain(id) AS (
+          SELECT ID FROM RAW_LISTINGS WHERE ID = 1
+          UNION ALL
+          SELECT ID FROM RAW_LISTINGS WHERE ID = 2
+          UNION ALL
+          SELECT c.id + 1 FROM chain c WHERE c.id < 3
+        )
+        SELECT * FROM chain
+        """,
+    ]
+    for sql in queries:
+        assert inspect_query(sql, cache, LIMITS).tables == ["db.main.RAW_LISTINGS"]
+    tainted = """
+    WITH RECURSIVE chain(name) AS (
+      SELECT NAME FROM RAW_HOSTS WHERE ID = 1
+      UNION ALL
+      SELECT c.name FROM chain c
+    )
+    SELECT * FROM chain
+    """
+    assert "PII-flagged" in _refusal(tainted, cache)
+
+
 # --- refused: value-carrying paths from flagged columns -------------------------
 
 
@@ -1284,3 +1842,16 @@ def test_a_quoted_cte_that_may_not_shadow_the_table_is_refused(sql, cache: DexCa
 )
 def test_a_cte_whose_name_is_not_in_doubt_is_read(sql: str, cache: DexCache):
     assert inspect_query(sql, cache, LIMITS, dialect="postgres")
+
+
+def test_recursive_cte_star_keeps_alias_renaming_conservative(
+    clear_twin_cache: DexCache,
+):
+    """A recursive CTE does not lose track that its columns came from a star,
+    whose order in the cache is not promised to be the table's."""
+
+    sql = (
+        "WITH RECURSIVE c AS (SELECT * FROM {t} UNION ALL SELECT ID, NAME FROM c) "
+        "SELECT r.a FROM c AS r(a, b)"
+    )
+    _assert_only_the_flag_decides(sql, clear_twin_cache, "duckdb")
