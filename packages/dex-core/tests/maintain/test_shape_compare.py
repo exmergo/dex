@@ -264,6 +264,55 @@ def test_a_sampled_read_says_nothing_of_the_added_rows(side):
         assert _changes(one, two, append_only=True) == {}
 
 
+@pytest.mark.parametrize("sampled", [False, True])
+def test_a_sampled_snapshot_keeps_an_accepted_type_stop(sampled):
+    full = _typed(number=1000, null=20)
+    pinned = sd.repinned(_typed(number=1000), full, append_only=True)
+    accepted = pinned.paths["$.a"]
+    assert accepted.stopped == ["number"]
+    if sampled:
+        sample = _typed(number=100, null=2)
+        sample.sample_percent = 10.0
+        assert _changes(pinned, sample, append_only=True) == {}
+        pinned = sd.repinned(pinned, sample, append_only=True)
+        assert pinned.paths["$.a"].stopped == ["number"]
+    pinned = sd.repinned(pinned, full, append_only=True)
+    entry = pinned.paths["$.a"]
+    assert entry.stopped == ["number"]
+    assert (entry.arrived_of, entry.arrived) == (20, {"null": 20})
+    assert entry.arrived_of == accepted.arrived_of
+    later = _typed(number=1000, null=40)
+    assert _changes(pinned, later, append_only=True) == {}
+
+    # Two full readings still say that the type came back.
+    back = sd.repinned(pinned, _typed(number=1100, null=20), append_only=True)
+    assert back.paths["$.a"].stopped == []
+
+
+def test_a_sampled_snapshot_keeps_an_accepted_field_stop():
+    full = _typed(1200, number=1000)
+    pinned = sd.repinned(_typed(number=1000), full, append_only=True)
+    sample = _typed(120, number=100)
+    sample.sample_percent = 10.0
+    for reading in (sample, full):
+        pinned = sd.repinned(pinned, reading, append_only=True)
+        assert pinned.paths["$.a"].rate == 0
+    assert _changes(pinned, _typed(1300, number=1000), append_only=True) == {}
+
+
+def test_a_type_a_sampled_reading_no_longer_holds_leaves_the_accepted_stops():
+    pinned = sd.repinned(
+        _typed(number=1000), _typed(number=1000, null=20), append_only=True
+    )
+    sample = _typed(string=100)
+    sample.sample_percent = 10.0
+    for moved in (
+        sd.repinned(pinned, sample, append_only=True),
+        sd.accept(pinned, sample, ["$.a"], append_only=True),
+    ):
+        assert moved.paths["$.a"].stopped == []
+
+
 def test_a_baseline_with_no_word_of_stopped_types_is_judged_the_same():
     document = _typed(number=1000).model_dump()
     for entry in document["paths"].values():

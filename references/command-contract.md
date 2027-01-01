@@ -3874,8 +3874,9 @@ What the counts of added rows cannot say:
 - **A whole snapshot starts the count of added rows again.** `maintain snapshot` pins the
   counts as they are now, so rows added before it, too few to be reported then, are not
   added to those after it. A stop the snapshot accepts, whole or with `--finding`, is
-  not reported again as more rows arrive. A type that comes back after its stop was
-  accepted is no finding.
+  not reported again as more rows arrive. A snapshot read as a sample keeps a stop
+  already accepted, so the next full read does not report it again. A type that comes
+  back after its stop was accepted is no finding.
 - **A stop from before the first pin is reported as one since it.** The first baseline
   holds counts and no dates, so the finding comes once enough rows are added after the
   pin.

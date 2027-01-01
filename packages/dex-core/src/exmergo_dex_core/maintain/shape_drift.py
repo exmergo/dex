@@ -373,6 +373,13 @@ def _could_miss(
     )
 
 
+def _sampled(pinned: PayloadShape, current: PayloadShape) -> bool:
+    """Whether either reading is a sample, so that a count that moved between them does
+    not say how many rows were added."""
+
+    return pinned.sample_percent is not None or current.sample_percent is not None
+
+
 def compare(
     pinned: PayloadShape, current: PayloadShape, *, append_only: bool = False
 ) -> Comparison:
@@ -380,7 +387,7 @@ def compare(
 
     before, after = _merged(pinned, current), current.tree()
     out = Comparison([], became_maps=sorted(set(current.maps) - set(pinned.maps)))
-    sampled = pinned.sample_percent is not None or current.sample_percent is not None
+    sampled = _sampled(pinned, current)
 
     def share(shape: PayloadShape, tree: dict[Path, PathShape], path: Path) -> float:
         holders = _holders(shape, tree, path)
@@ -684,12 +691,22 @@ def _carry(
     added: _Added | None,
     *,
     in_map: bool,
+    sampled: bool,
 ) -> None:
     """Put on ``kept``, the new entry of one path, what the earlier baseline and the
     rows added since say of the rows to come. Its counts alone would say that what
     stopped stopped again as soon as the table grew. ``rows`` is how many could hold
-    the path, then and now."""
+    the path, then and now. Where either reading is ``sampled``, the counts do not say
+    what was added, and what was accepted is kept as it was."""
 
+    if sampled:
+        if was.rate is not None:
+            # No more than the share of the whole column, or a fall accepted from a
+            # sample would be reported again.
+            kept.rate = min(was.rate, now.present / max(rows[1], 1))
+        kept.stopped = sorted(set(was.stopped) & _kinds(now))
+        kept.arrived_of, kept.arrived = was.arrived_of, dict(was.arrived)
+        return
     more, held = rows[1] - rows[0], now.present - was.present
     if added is not None and (added.dropped or added.fell):
         kept.rate = held / more
@@ -761,6 +778,7 @@ def repinned(
             (_holders(pinned, before, path), _holders(current, now, path)),
             change.added if change is not None else None,
             in_map=path[-1:] == (MAP_VALUES,),
+            sampled=_sampled(pinned, current),
         )
     return new
 
@@ -823,6 +841,7 @@ def accept(
                     (change.rows_before, change.rows_after),
                     change.added,
                     in_map=path[-1:] == (MAP_VALUES,),
+                    sampled=_sampled(pinned, current),
                 )
     new.maps = sorted({*pinned.maps, *maps})
     new.paths = {render_path(p): tree[p] for p in sorted(tree)}

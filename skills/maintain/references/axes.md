@@ -335,9 +335,10 @@ with the shape the snapshot pinned.
     Back with a new non-null type, it is a `payload_path_retyped` instead.
 - The added rows are not judged on a sampled read (`scan.mode: sample`): never relay that
   as nothing having stopped. A whole `maintain snapshot` starts their count again, and a
-  stop from before the first pin is reported as one since it, so do not date a stop by
-  the pin. A type that stops partway through the added rows is not reported, since some of
-  them hold it: no finding does not say that the latest rows still do.
+  snapshot read as a sample keeps a stop already accepted. A stop from before the first
+  pin is reported as one since it, so do not date a stop by the pin. A type that stops
+  partway through the added rows is not reported, since some of them hold it: no finding
+  does not say that the latest rows still do.
 - Map keys are never compared. An object listed under `became_maps` crossed the cap on
   keys: its fields are no longer compared one by one. If they are field names, declare a
   higher `map_keys` and pin again.
