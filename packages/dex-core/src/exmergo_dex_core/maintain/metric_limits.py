@@ -406,8 +406,8 @@ class LimitCheck:
     def _say_period_value(self, check: _Check, request: Any) -> None:
         """Say which value of the period a cumulative metric's limit is held to.
 
-        The layer's definition decides the value; one taken on the period's first day
-        reads like the period's total, so it is named on the record and in a warning.
+        The layer's definition decides the value; one taken at the period's start reads
+        like the period's total, so it is named on the record and in a warning.
         """
 
         from ..explore.semantic.period import cumulative_period_values
@@ -426,15 +426,20 @@ class LimitCheck:
                 if own
                 else f"{name} reads the cumulative metric {value.metric}"
             )
-            on = (
-                f" ({value.day}, or the next day with data)"
-                if value.day is not None
-                else ""
-            )
+            on = ""
+            if value.day is not None:
+                starts = {
+                    "day": f"{value.day}",
+                    "week": f"the week starting {value.day}",
+                    "month": f"{value.day:%Y-%m}",
+                    "quarter": f"the quarter starting {value.day}",
+                }.get(value.grain, f"{value.day} 00:00")
+                on = f" ({starts}, or the next {value.grain} with data)"
             warning = (
                 f"{subject} with period_agg: first, so its declared limit is held to "
-                f"the first daily value of the {request.grain}{on}, not to its closing "
-                f"value. Set period_agg: last on {value.metric} for that one"
+                f"the value for the first {value.grain} of the {request.grain}{on}, "
+                "not to its closing value. Set period_agg: last on "
+                f"{value.metric} for that one"
             )
             if warning not in self.result.warnings:
                 self.result.warnings.append(warning)

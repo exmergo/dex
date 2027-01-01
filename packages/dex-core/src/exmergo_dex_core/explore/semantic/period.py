@@ -68,15 +68,17 @@ class PeriodRequest:
 
 @dataclass(frozen=True)
 class PeriodValue:
-    """Which of its daily values a cumulative metric reports for a whole period.
+    """Which of its values a cumulative metric reports for a whole period.
 
-    ``day`` is the period's first day where ``period_agg`` is ``first``, and None where
-    an offset moves the value out of the period. MetricFlow has no value for a day its
-    window holds no row for, so the value is then the next day's that has one.
+    ``grain`` is the metric's finest, so it has one value per ``grain``. ``day`` is the
+    day the first of them starts on where ``period_agg`` is ``first``, and None where an
+    offset moves the value out of the period. MetricFlow has no value for a ``grain``
+    its window holds no row for, so the value is then the next one's that has a row.
     """
 
     metric: str
     period_agg: str
+    grain: str
     day: datetime.date | None = None
 
 
@@ -183,12 +185,13 @@ def cumulative_period_values(metric: Any, request: PeriodRequest) -> list[Period
 
     That is ``metric`` itself or every cumulative input it is built from. MetricFlow
     computes one at its finest grain and then keeps one value per period by
-    ``period_agg``, which defaults to ``first``. A period of that grain, or of a day,
-    has a single value, so nothing is picked and nothing is returned.
+    ``period_agg``, which defaults to ``first``. A period no coarser than that grain has
+    a single value, so nothing is picked and nothing is returned.
     """
 
-    if request.start is None or request.grain in (None, "day"):
+    if request.start is None or request.grain is None:
         return []
+    finer = STANDARD_GRAINS[: STANDARD_GRAINS.index(request.grain)]
     found: list[PeriodValue] = []
     pending, seen = [(metric, False)], set()
     while pending:
@@ -199,16 +202,17 @@ def cumulative_period_values(metric: Any, request: PeriodRequest) -> list[Period
         params = current.vendor_params or {}
         if current.type == "cumulative":
             finest = next(iter(current.queryable_granularities or ()), "day")
-            if finest == request.grain:
+            if finest not in finer:
                 continue
             period_agg = params.get("period_agg") or "first"
             day = None
             if period_agg == "first" and not offset:
                 day = request.start
                 if finest == "week":
-                    # The first week that starts inside the period.
-                    day += datetime.timedelta(days=-day.weekday() % 7)
-            found.append(PeriodValue(current.name, period_agg, day))
+                    # The time spine is grouped by week and period together, so the
+                    # first week is the one the period's first day falls in.
+                    day -= datetime.timedelta(days=day.weekday())
+            found.append(PeriodValue(current.name, period_agg, finest, day))
             continue
         composition = current.composition
         if composition is None:

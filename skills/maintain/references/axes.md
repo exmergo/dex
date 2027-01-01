@@ -1224,17 +1224,18 @@ limit and the period. It runs in every layer, with or without a dbt project.
 - With `group_by`, `groups_outside` lists up to 20 groups and
   `groups_outside_count` counts them all. With `complete: false` the result was
   cut, so both cover only the groups that came back.
-- A cumulative dbt metric has one value per day, or per its finest grain when that is
-  coarser, and MetricFlow reports one of them for a longer period by its
-  `period_agg`: the first unless the metric says otherwise. The record carries that
-  `period_agg`, and `value_day`, the period's first day, where it is `first`; when no
-  data falls on that day the value is the next day's that has some. A warning then
-  names the metric, or the cumulative input a derived metric reads, and the day.
-  Relay it with the verdict: a month-to-date total was judged on the month's first
-  day, and `period_agg: last` gives the closing value. An offset input is warned
-  about without a date. A limit whose period is already that finest grain, such as a
-  monthly limit on a metric that starts at month, has a single value to judge, so the
-  record has neither field and there is no warning.
+- A cumulative dbt metric has one value for each hour, day or week of its finest grain,
+  and MetricFlow reports one of them for a longer period by its `period_agg`: the first
+  unless the metric says otherwise. The record carries that `period_agg`, and
+  `value_day` where it is `first`: the day that hour, day or week starts on. A weekly
+  metric's first week is the one the period's first day falls in, so it can start
+  before the period. When no data falls in it, the value is the next one's that has
+  some. A warning then names the metric, or the cumulative input a derived or ratio
+  metric reads, and the hour, day or week. Relay it with the verdict: a month-to-date
+  total was judged on the month's first day, and `period_agg: last` gives the closing
+  value. An offset input is warned about without a date. A limit whose period is
+  already that finest grain, such as a daily limit on a daily metric, has a single
+  value to judge, so the record has neither field and there is no warning.
 - On a billed connector the queries join the one `data.offer` verify makes.
 - `transform build --verify` does not run this check, because dev often holds only
   part of the data. It names `metric_limit` under `suppressed`.

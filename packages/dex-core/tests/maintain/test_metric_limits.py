@@ -453,7 +453,8 @@ def _running(name="late", *, period_agg=None, grain="month", **fields) -> Metric
 
 
 def _bucket(grain="month", value=100) -> Layer:
-    return Layer((f"metric_time__{grain}", "late"), [["2026-11-01", value]])
+    start = "2026-12-23" if grain == "day" else "2026-11-01"
+    return Layer((f"metric_time__{grain}", "late"), [[start, value]])
 
 
 @pytest.mark.parametrize("period_agg", [None, "first"])
@@ -484,7 +485,7 @@ def test_a_stated_period_agg_is_recorded_without_a_warning(monkeypatch, period_a
 
 
 @pytest.mark.parametrize(
-    ("grain", "finest"), [("day", "day"), ("day", "hour"), ("month", "month")]
+    ("grain", "finest"), [("day", "day"), ("week", "week"), ("month", "month")]
 )
 def test_a_period_with_one_value_has_nothing_to_say(monkeypatch, grain, finest):
     """MetricFlow applies ``period_agg`` to a grain coarser than the metric's own."""
@@ -495,10 +496,55 @@ def test_a_period_with_one_value_has_nothing_to_say(monkeypatch, grain, finest):
     assert result.warnings == []
 
 
-def test_a_weekly_metric_is_taken_on_the_first_week_inside_the_period(monkeypatch):
+# The values below are MetricFlow 0.214's, on DuckDB with dbt 1.12.5: 100 orders a day
+# from 2026-09-25, 5 of them in the first hour, and the clock at TODAY.
+
+
+def test_a_weekly_metric_is_held_to_the_week_the_period_starts_in(monkeypatch):
+    """An all-time total by week: 3,800 orders up to the week of 2026-10-26, whose last
+    day is the period's first. The first week inside the period has 4,500."""
+
     metric = _running(queryable_granularities=["week", "month"])
-    record = _run(_check(monkeypatch, _bucket(), metric)).records[0]
-    assert record["value_day"] == "2026-11-02"
+    result = _run(_check(monkeypatch, _bucket(value=3800), metric))
+    assert result.records[0]["value_day"] == "2026-10-26"
+    (warning,) = result.warnings
+    assert "the value for the first week of the month" in warning
+    assert "the week starting 2026-10-26, or the next week with data" in warning
+
+
+@pytest.mark.parametrize(
+    ("grain", "value", "day"),
+    [("day", 8905, "2026-12-23"), ("month", 3705, "2026-11-01")],
+)
+def test_an_hourly_metric_is_held_to_the_first_hour(monkeypatch, grain, value, day):
+    """An all-time total by hour. The day closed at 9,000 and the month at 6,700."""
+
+    metric = _running(grain=grain, queryable_granularities=["hour", "day", "month"])
+    result = _run(_check(monkeypatch, _bucket(grain, value), metric))
+    record = result.records[0]
+    assert (record["period_agg"], record["value_day"]) == ("first", day)
+    (warning,) = result.warnings
+    assert f"the value for the first hour of the {grain}" in warning
+    assert f"{day} 00:00, or the next hour with data" in warning
+
+
+@pytest.mark.parametrize(
+    ("numerator", "denominator", "value"),
+    [("to_date", "total", 0.03333333333333333), ("total", "to_date", 30)],
+)
+def test_a_ratio_names_its_cumulative_input(monkeypatch, numerator, denominator, value):
+    """The month's first 100 orders against its 3,000, either way up."""
+
+    ratio = _metric(
+        type="ratio",
+        composition=MetricComposition(numerator=numerator, denominator=denominator),
+    )
+    inputs = [MetricInfo("to_date", "cumulative"), MetricInfo("total", "simple")]
+    result = _run(_check(monkeypatch, _bucket(value=value), ratio, *inputs))
+    assert "period_agg" not in result.records[0]
+    (warning,) = result.warnings
+    assert warning.startswith("late reads the cumulative metric to_date with")
+    assert "2026-11-01" in warning
 
 
 def test_a_metric_that_is_not_cumulative_has_the_record_it_had(monkeypatch):

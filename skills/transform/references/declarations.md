@@ -2863,8 +2863,8 @@ limit:
   default one.
 - A cumulative, rolling or offset metric has one value per period. On dbt it takes
   a single period (`last` left out); the other layers report it as unchecked.
-  Over a period longer than a day, a cumulative dbt metric gives the value its
-  `period_agg` picks: `first`, the default, `last` or `average`.
+  Over a period coarser than its finest grain, a cumulative dbt metric gives the
+  value its `period_agg` picks: `first`, the default, `last` or `average`.
 
 | `semantic.vendor` | Where `limit` goes | `time` |
 | --- | --- | --- |
