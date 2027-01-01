@@ -156,6 +156,7 @@ def complete(
     version_of: Callable[[str], str | None] = lambda _name: None,
     package_models: frozenset[str] = frozenset(),
     run_children: Mapping[str, frozenset[str]] | None = None,
+    snapshots: frozenset[str] = frozenset(),
     hand_kept: set[tuple[str, str]] | None = None,
 ) -> list[str]:
     """Order ``report``'s rows, and add its orphans, its outside-window
@@ -164,7 +165,8 @@ def complete(
     entries judged against their windows, by default those ``report``'s
     divergences keep as hand edits. ``run_children`` is each node's children
     as a ``downstream`` entry's condition reaches them, installed packages'
-    models included, by default ``graph``'s. Returns the warnings."""
+    models included, by default ``graph``'s, and ``snapshots`` the nodes among
+    them that run with the models below them. Returns the warnings."""
 
     from ..orchestration_schedule import ScheduleFileError, load_schedule
     from . import probe_cost
@@ -218,7 +220,9 @@ def complete(
             )
         price = engine.config.orchestration.dagster_credit_price_usd
         credits = estimate_credits(
-            _materialization_jobs(graph, schedule, version_of, children, triggers),
+            _materialization_jobs(
+                graph, schedule, version_of, children, triggers, snapshots
+            ),
             start=now,
             unit_price=Decimal(str(price)) if price is not None else None,
         )
@@ -349,6 +353,7 @@ def written_by_payload(
         version_of=after.version_of,
         package_models=after.package_models,
         run_children=after.run_children,
+        snapshots=after.snapshots,
         hand_kept=hand_kept,
     )
     # Not derived over, so the file's job stands as written: one the settings
@@ -502,11 +507,14 @@ def _materialization_jobs(
     version_of: Callable[[str], str | None],
     children: Mapping[str, frozenset[str]],
     triggers: Mapping[str, tuple[str, str]],
+    snapshots: frozenset[str],
 ) -> list[ScheduledJob]:
-    """Group project model runs by cron and zone, excluding the file's check jobs.
+    """Group project model and snapshot runs by cron and zone, excluding the
+    file's check jobs.
 
-    A downstream model follows the schedules of its consumers, so it is listed
-    under each; the estimate counts it once where several fire together.
+    A downstream model, and a snapshot, which has no entry (#2257), follows the
+    schedules of its consumers, so it is listed under each; the estimate counts
+    it once where several fire together.
     """
     # Unlike orphan detection, a bare name binds only the default version.
     entries = {}
@@ -515,13 +523,16 @@ def _materialization_jobs(
         if name in graph.models:
             entries[name] = entry
     groups: dict[tuple[str, str], set[str]] = {}
+    with_consumers = set(snapshots)
     for name, entry in entries.items():
         if entry.trigger == "on_cron":
             groups.setdefault(triggers[name], set()).add(name)
         elif entry.trigger == "downstream":
-            for child in od._descendants(name, children):
-                if child in triggers:
-                    groups.setdefault(triggers[child], set()).add(name)
+            with_consumers.add(name)
+    for name in with_consumers:
+        for child in od._descendants(name, children):
+            if child in triggers:
+                groups.setdefault(triggers[child], set()).add(name)
     return [
         ScheduledJob(cron, tz, tuple(sorted(models)))
         for (cron, tz), models in sorted(groups.items())

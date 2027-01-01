@@ -16,8 +16,8 @@ What it applies, per entry the schedule file holds
 
 - ``on_cron``: ``AutomationCondition.on_cron(cron, cron_timezone=tz) &
   AutomationCondition.all_deps_blocking_checks_passed()``, which ignores every
-  dbt source no ``observation`` entry names. Nothing materializes
-  or observes such a source, so it is never newly updated, and
+  dbt source no ``observation`` entry names and every seed. Nothing materializes
+  or observes either, so neither is newly updated, and
   ``all_deps_updated_since_cron`` would never be true for the model reading it.
   The keys ignored are recorded in the graph file. An observed source, and a
   parent on another cron that waits on one, are read against the model's own
@@ -39,6 +39,10 @@ What it applies, per entry the schedule file holds
   ``dex_scheduled`` test) never blocks, whatever its severity, since its
   latest result never targets the parent's latest materialization once the
   parent rebuilds; its failure is a failed check in the job's run (#1725).
+
+A snapshot has no entry, and runs with the models that read it: it carries
+``AutomationCondition.any_downstream_conditions()``, as a ``downstream`` model
+does (#2257). One that no scheduled model reads never runs.
 
 Per ``jobs:`` entry (#1725, :mod:`.ejected`): a Dagster job of the
 held-out checks its ``select`` reaches (``dex_scheduled`` tests and monitors,
@@ -151,12 +155,14 @@ from .ejected import (
     build_jobs,
     cron_inputs,
     materialization_args,
+    never_updated,
     partition_groups,
     partitioned_dbt_assets,
     placement,
     refresh_args,
     refuse_partitions_with_selector,
     selected_ids,
+    snapshot_condition,
     window_vars,
     with_window,
     without_partitioned,
@@ -710,10 +716,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
     def _source_key(
         self, manifest: Mapping[str, Any], unique_id: str, project: DbtProject | None
     ) -> dg.AssetKey:
-        """A source's key as the models' dependencies carry it: through the
-        component's translator, so a ``translation`` that changes keys (a
-        ``key_prefix``) changes this one too, and a mapped source's key is the
-        key of the asset that loads it (#1747)."""
+        """A source's or a seed's key as the models' dependencies carry it:
+        through the component's translator, so a ``translation`` that changes
+        keys (a ``key_prefix``) changes this one too, and a mapped source's key
+        is the key of the asset that loads it (#1747)."""
 
         return self.translator.get_asset_spec(manifest, unique_id, project).key
 
@@ -761,20 +767,21 @@ class DexDbtProjectComponent(DbtProjectComponent):
             if entry.trigger == "observation" and enabled:
                 observed.add(unique_id)
                 self._observed_entries.append((entry, unique_id))
-        # Every unobserved source, not only a model's own parents: a downstream
-        # entry's any_downstream_conditions() evaluates this condition against
-        # the upstream model's parents, which may read a source this model does
-        # not.
         unobserved = {
             unique_id: self._source_key(manifest, unique_id, project)
-            for unique_id in manifest.get("sources", {})
-            if unique_id not in observed
+            for unique_id in never_updated(manifest, observed)
         }
+        ordered = sorted(
+            unobserved.items(), key=lambda found: found[1].to_user_string()
+        )
+        # The graph file lists the sources alone: a seed is an asset of its own.
         self._unobserved = tuple(
-            sorted(unobserved.values(), key=lambda key: key.to_user_string())
+            key
+            for unique_id, key in ordered
+            if unique_id in manifest.get("sources", {})
         )
         selection = (
-            dg.AssetSelection.assets(*self._unobserved) if self._unobserved else None
+            dg.AssetSelection.assets(*(key for _, key in ordered)) if ordered else None
         )
 
         named: dict[str, ScheduleEntry] = {}
@@ -882,6 +889,10 @@ class DexDbtProjectComponent(DbtProjectComponent):
             # that loads it, exactly, with no `translation` prefix (#1747).
             mapped = self._mapped_sources(manifest).get(unique_id)
             return spec if mapped is None else spec.replace_attributes(key=mapped)
+        if props is not None and props.get("resource_type") != "model":
+            # No entry names a seed or a snapshot, and a seed's key is read
+            # through here while the entries are applied (_source_key).
+            return snapshot_condition(spec, props)
         found = self._applied_for(manifest, project).get(unique_id)
         if found is None:
             return spec

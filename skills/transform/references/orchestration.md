@@ -73,7 +73,9 @@ Further rules on entries:
 
 - **One entry per model and per source.** A version is named by its label
   (`orders.v2`). Ephemeral models, seeds, snapshots, disabled models and
-  package models get no entry.
+  package models get no entry. On Dagster, a snapshot runs with the scheduled
+  models that read it, so it needs no job of its own, and no schedule loads a
+  seed: load it once, and again when its CSV changes.
 - **One policy per asset.** Several freshness declarations on one model carry
   the highest-ranked one: capture deadline, then business deadline, then capture
   lag, then business lag. The rest are listed under `not_carried`, with a

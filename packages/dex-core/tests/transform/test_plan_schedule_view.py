@@ -1657,6 +1657,61 @@ entries:
     assert report["credits"] == {"materializations_per_month": total}
 
 
+_SNAPSHOT = (
+    "{{% snapshot {name} %}}\nselect * from {{{{ ref('{parent}') }}}}\n"
+    "{{% endsnapshot %}}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("second", "total"),
+    [
+        # Meets the other mart's schedule every 12 hours: the staging model and
+        # the snapshot 180 times each, and the marts 60 and 180.
+        ("0 */4 * * *", 600),
+        # Never meets it: 90 each, and the marts 60 and 30.
+        ("30 5 * * *", 270),
+    ],
+)
+def test_a_snapshot_counts_once_at_each_moment_a_model_below_it_runs(
+    tmp_path, monkeypatch, second, total
+):
+    pin_clock(monkeypatch)
+    models = {
+        "stg": "select 1 as id\n",
+        "a": "select * from {{ ref('snap') }}\n",
+        "b": "select * from {{ ref('snap') }}\n",
+    }
+    root = repo(tmp_path, models)
+    snapshots = root / "analytics/snapshots"
+    snapshots.mkdir()
+    # No model reads `unread`, so Dagster never runs it.
+    for name in ("snap", "unread"):
+        (snapshots / f"{name}.sql").write_text(
+            _SNAPSHOT.format(name=name, parent="stg"), encoding="utf-8"
+        )
+    schedule = f"""version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: a
+    trigger: on_cron
+    cron: "0 */12 * * *"
+    tz: UTC
+  - model: b
+    trigger: on_cron
+    cron: "{second}"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": total}
+    # The plan that derives the schedule counts it too.
+    (root / SCHEDULE).write_text(schedule, encoding="utf-8")
+    report = plan(root, sql("stg", "select 2 as id\n")).data()["orchestration"]
+    assert report["derived"] is True
+    assert report["credits"] == {"materializations_per_month": total}
+
+
 def test_a_derived_plan_counts_a_shared_model_once_where_two_lags_meet(
     tmp_path, monkeypatch
 ):
@@ -1844,7 +1899,8 @@ entries:
     tz: UTC
 """
     report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
-    assert report["credits"] == {"materializations_per_month": 60}
+    # The snapshot runs with the mart too (#2257).
+    assert report["credits"] == {"materializations_per_month": 90}
     assert report["orphans"] == []
 
 
