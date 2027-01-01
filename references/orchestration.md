@@ -1321,9 +1321,9 @@ give each one rule:
 - **No schedule loads a seed**, and no model waits for one. Load it once (`dbt
   seed`, or materialize it in Dagster), and again when its CSV changes. Until
   then, each tick's run of a model that reads it fails, because its table does
-  not exist. An `error` test on a seed runs when the seed is loaded. Its failure
-  does not stop the models that read the seed at their later ticks, unlike a
-  failed test on a model.
+  not exist. An `error` test on a seed runs when Dagster materializes the seed
+  (`dbt seed` alone runs no test). Its failure does not stop the models that
+  read the seed at their later ticks, unlike a failed test on a model.
 - **A snapshot runs with the models that read it**, as a `downstream` model
   does: at each tick of an `on_cron` model below it, at any depth, in one run
   with that model and the `downstream` models between them (a partitioned model
@@ -1336,7 +1336,10 @@ give each one rule:
   (`exclude`) instead: a model that reads one then waits until something else
   materializes the snapshot's asset after the model's tick.
 - A snapshot whose own `meta.dagster` gives it a condition
-  (`auto_materialize_policy`) keeps that one.
+  (`auto_materialize_policy`) keeps that one, and does not run with its readers.
+  A model on a cron that reads it waits until that condition updates the
+  snapshot after the model's tick, which may be never. Remove the policy to have
+  the snapshot run with the model.
 
 **Time partitions** (#1738). Each model whose entry carries `partitions` is
 built apart from the rest of the project: one dbt assets per `grain` and

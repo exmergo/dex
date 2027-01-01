@@ -1664,17 +1664,17 @@ _SNAPSHOT = (
 
 
 @pytest.mark.parametrize(
-    ("second", "total"),
+    ("second", "total", "written"),
     [
         # Meets the other mart's schedule every 12 hours: the staging model and
         # the snapshot 180 times each, and the marts 60 and 180.
-        ("0 */4 * * *", 600),
+        ("0 */4 * * *", 600, "sql"),
         # Never meets it: 90 each, and the marts 60 and 30.
-        ("30 5 * * *", 270),
+        ("30 5 * * *", 270, "yaml"),
     ],
 )
 def test_a_snapshot_counts_once_at_each_moment_a_model_below_it_runs(
-    tmp_path, monkeypatch, second, total
+    tmp_path, monkeypatch, second, total, written
 ):
     pin_clock(monkeypatch)
     models = {
@@ -1687,9 +1687,11 @@ def test_a_snapshot_counts_once_at_each_moment_a_model_below_it_runs(
     snapshots.mkdir()
     # No model reads `unread`, so Dagster never runs it.
     for name in ("snap", "unread"):
-        (snapshots / f"{name}.sql").write_text(
-            _SNAPSHOT.format(name=name, parent="stg"), encoding="utf-8"
-        )
+        text = _SNAPSHOT.format(name=name, parent="stg")
+        if written == "yaml":
+            text = f"snapshots:\n  - name: {name}\n    relation: ref('stg')\n"
+        suffix = "yml" if written == "yaml" else "sql"
+        (snapshots / f"{name}.{suffix}").write_text(text, encoding="utf-8")
     schedule = f"""version: 1
 entries:
   - model: stg
