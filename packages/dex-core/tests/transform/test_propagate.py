@@ -776,6 +776,19 @@ class TestNestedSemanticRename:
             _propagate(project, "column", "stg_orders.amount", "total")
 
 
+def test_a_shared_model_column_alias_refuses_an_out_of_scope_rewrite(project: Path):
+    _write(
+        project / "models/staging/shared.yml",
+        "version: 2\nmodels:\n"
+        "  - name: stg_orders\n    columns: &cols\n"
+        "      - name: order_id\n      - name: amount\n"
+        "  - name: stg_customers\n    columns: *cols\n",
+    )
+
+    with pytest.raises(PropagationRefusedError, match="shared by models"):
+        _propagate(project, "column", "stg_orders.amount", "total")
+
+
 class TestSameNameInAnotherInput:
     """A rename is made by name, so every use has to be the renamed column."""
 

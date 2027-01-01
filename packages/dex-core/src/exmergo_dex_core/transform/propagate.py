@@ -1007,6 +1007,7 @@ class _Builder:
                     self._partial(path, content, name)
                     continue
             if name.kind == "column":
+                self._refuse_shared_column(path, content, name)
                 self._refuse_declared_twice(path, content, name)
             self.sites[name.form] += 1
             span = self._replacement_span(name, content)
@@ -1028,6 +1029,7 @@ class _Builder:
             if not self._matches(block.name, block.kind):
                 continue
             if block.kind == "column":
+                self._refuse_shared_column(path, content, block)
                 if block.versions is not None:
                     # Only the entry of the versioned model being changed
                     # defines the column; any other is a read, refused below.
@@ -1312,6 +1314,29 @@ class _Builder:
         if owner is None:
             return False
         return owner in self.roots if defining else owner in self.scope.carriers
+
+    def _refuse_shared_column(self, path: str, content: str, found: Any) -> None:
+        """Do not rewrite one owner of a YAML-aliased column list.
+
+        PyYAML gives aliases the same scalar span. Seeing that span under two
+        model owners means one textual edit would silently change both models.
+        It is safe only when every owner is in the requested change scope.
+        """
+
+        if found.form not in ("yaml_column", "yaml_block"):
+            return
+        owners = {
+            other.owner
+            for other in yaml_names(content, self.index.versions)
+            if other.kind == "column" and other.span == found.span and other.owner
+        }
+        outside = sorted(owner for owner in owners if not self._owned(owner))
+        if len(owners) > 1 and outside:
+            raise PropagationRefusedError(
+                f"{path}: column '{found.name}' is shared by models "
+                f"{', '.join(sorted(owners))}; refusing to change "
+                f"{', '.join(outside)} outside this plan"
+            )
 
     def _replacement_span(
         self, name: Any, content: str | None = None
