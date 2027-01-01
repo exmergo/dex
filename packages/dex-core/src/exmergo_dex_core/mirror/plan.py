@@ -60,19 +60,26 @@ def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def inventory(connection: Any, database: str, schemas: list[str]) -> MirrorInventory:
-    """The allowlisted tables of the attached source, with the views skipped."""
+def inventory(
+    connection: Any, database: str, schemas: list[str], catalog: str = SOURCE_ALIAS
+) -> MirrorInventory:
+    """The allowlisted tables of the attached source, with the views skipped.
+
+    ``catalog`` is the catalog the source's tables live under: the source's
+    attach alias, or the name the workspace gives a share attached under an
+    alias.
+    """
 
     hidden = list(pricing.HIDDEN_SCHEMAS)
     where = (
         "database_name = ? AND NOT internal AND schema_name NOT IN "
         f"({', '.join('?' for _ in hidden)})"
     )
-    params: list[Any] = [SOURCE_ALIAS, *hidden]
+    params: list[Any] = [catalog, *hidden]
     result = MirrorInventory()
     for (name,) in connection.execute(
         "SELECT schema_name FROM duckdb_schemas() WHERE database_name = ?",
-        [SOURCE_ALIAS],
+        [catalog],
     ).fetchall():
         result.schemas_present[str(name).lower()] = str(name)
     if schemas:
@@ -90,7 +97,7 @@ def inventory(connection: Any, database: str, schemas: list[str]) -> MirrorInven
                 schema=str(schema),
                 name=str(name),
                 row_count=None if rows_estimate is None else int(rows_estimate),
-                bytes=_storage_bytes(connection, str(schema), str(name)),
+                bytes=_storage_bytes(connection, str(schema), str(name), catalog),
                 column_count=int(column_count or 0),
             )
         )
@@ -111,8 +118,10 @@ def inventory(connection: Any, database: str, schemas: list[str]) -> MirrorInven
     return result
 
 
-def _storage_bytes(connection: Any, schema: str, name: str) -> int | None:
-    qualified = ".".join(_quote(part) for part in (SOURCE_ALIAS, schema, name))
+def _storage_bytes(
+    connection: Any, schema: str, name: str, catalog: str = SOURCE_ALIAS
+) -> int | None:
+    qualified = ".".join(_quote(part) for part in (catalog, schema, name))
     try:
         row = connection.execute(pricing.STORAGE_BYTES_SQL, [qualified]).fetchone()
     except Exception:
@@ -122,7 +131,9 @@ def _storage_bytes(connection: Any, schema: str, name: str) -> int | None:
     return int(row[0]) * pricing.BLOCK_SIZE_BYTES
 
 
-def copy_statement(table: MirrorTable, local: str) -> tuple[str, str]:
+def copy_statement(
+    table: MirrorTable, local: str, catalog: str = SOURCE_ALIAS
+) -> tuple[str, str]:
     """The copy for one table, and the SELECT inside it, checked SELECT-only.
 
     Both sides are fully qualified: the SELECT reads the attached source by
@@ -132,7 +143,7 @@ def copy_statement(table: MirrorTable, local: str) -> tuple[str, str]:
     """
 
     select = (
-        f"SELECT * FROM {_quote(SOURCE_ALIAS)}.{_quote(table.schema)}."  # noqa: S608
+        f"SELECT * FROM {_quote(catalog)}.{_quote(table.schema)}."  # noqa: S608
         f"{_quote(table.name)}"
     )
     assert_select_only(select, dialect="duckdb")
