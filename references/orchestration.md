@@ -776,14 +776,15 @@ On a Dagster project, when the plan can read the schedule it leaves,
 `data.orchestration.credits`
 shows `materializations_per_month` for the 30 days after the plan time. Each
 cron runs in its own time zone. For example, 50 models running once a day
-give 1,500 materializations. Source observations and asset checks add none.
+give 1,500 materializations. Source observations, asset checks and seeds add
+none.
 
 A downstream model follows the schedules of the models that depend on it, and
 so does a snapshot, which Dagster runs with them ("When seeds and snapshots
-run" below). It counts once at each distinct moment any of them runs, however many paths or
-schedules meet there, since Dagster builds it once. For example, a staging
-model read by one mart on `0 */12 * * *` and another on `0 */4 * * *` counts 6
-times a day, not 8.
+run" below). It counts once at each distinct moment any of them runs, however
+many paths or schedules meet there, since Dagster builds it once. For example, a
+staging model read by one mart on `0 */12 * * *` and another on `0 */4 * * *`
+counts 6 times a day, not 8.
 
 Set `orchestration.dagster_credit_price_usd` in `.dex/config.yml` to your
 non-negative price per credit to include `estimated_cost` in USD. Without
@@ -1217,18 +1218,18 @@ What it applies to each model an entry names:
 
 - `on_cron`: `AutomationCondition.on_cron(cron, cron_timezone=tz) &
   AutomationCondition.all_deps_blocking_checks_passed()`, with `.ignore()` over
-  every dbt source that no `observation` entry names and every seed. Nothing
-  materializes or observes either, so neither is newly updated, and
+  every dbt source that no `observation` entry names and every seed. No
+  schedule materializes or observes either, so neither is newly updated, and
   `on_cron`'s `all_deps_updated_since_cron` would never be true for a model
   reading one. An observed source, and a parent on another cron that waits on
   one, are read against the model's own last build instead of the tick, and a
   parent on another cron that waits on none against its own latest tick (see
   "What a model reads at its tick", below). Every unobserved source and every
-  seed is ignored, not only the model's
-  own parents, because a `downstream` parent evaluates this condition against
-  its own parents. A key is read through the component's translator,
-  as the models' dependencies are, so a `translation` that changes keys (a
-  `key_prefix`) changes the ignored keys alike.
+  seed is ignored, not only the model's own parents, because a `downstream`
+  parent evaluates this condition against its own parents. A key is read through
+  the component's translator, as the models' dependencies are, so a
+  `translation` that changes keys (a `key_prefix`) changes the ignored keys
+  alike.
 - `downstream`: `AutomationCondition.any_downstream_conditions()` (beta in
   Dagster; the `[dagster]` extra pins its floor). `none`: no condition. A model
   with no entry keeps the stock component's spec. A snapshot, which no entry
@@ -1325,10 +1326,11 @@ give each one rule:
   failed test on a model.
 - **A snapshot runs with the models that read it**, as a `downstream` model
   does: at each tick of an `on_cron` model below it, at any depth, in one run
-  with that model and the `downstream` models between them, and once more where
-  a late load builds that model again. A failed `error` test on it stops the
-  models below it, as one on a `downstream` model does. A snapshot that no
-  scheduled model reads never runs.
+  with that model and the `downstream` models between them (a partitioned model
+  has a run of its own, after it), and once more where a late load builds that
+  model again. A failed `error` test on it stops the models below it, as one on
+  a `downstream` model does. A snapshot that no scheduled model reads never
+  runs.
 - **A project that also runs its snapshots in a job of its own runs them
   twice**, so drop that job. Do not leave the snapshots out of the component
   (`exclude`) instead: a model that reads one then waits until something else

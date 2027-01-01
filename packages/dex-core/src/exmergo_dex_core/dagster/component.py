@@ -16,8 +16,8 @@ What it applies, per entry the schedule file holds
 
 - ``on_cron``: ``AutomationCondition.on_cron(cron, cron_timezone=tz) &
   AutomationCondition.all_deps_blocking_checks_passed()``, which ignores every
-  dbt source no ``observation`` entry names and every seed. Nothing materializes
-  or observes either, so neither is newly updated, and
+  dbt source no ``observation`` entry names and every seed. No schedule
+  materializes or observes either, so neither is newly updated, and
   ``all_deps_updated_since_cron`` would never be true for the model reading it.
   The keys ignored are recorded in the graph file. An observed source, and a
   parent on another cron that waits on one, are read against the model's own

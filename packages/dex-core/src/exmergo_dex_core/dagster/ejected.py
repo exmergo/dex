@@ -456,8 +456,8 @@ def _source_id(
 
 def never_updated(manifest: Mapping[str, Any], observed: "set[str]") -> list[str]:
     """What an `on_cron` model never waits for, by `unique_id`: each source no
-    `observation` entry names, and each seed (#2257). Nothing materializes or
-    observes either, so neither is ever newly updated. Every one in the project,
+    `observation` entry names, and each seed (#2257). No schedule materializes
+    or observes either, so neither is newly updated. Every one in the project,
     not only a model's own parents: a `downstream` parent evaluates the model's
     condition against its own parents."""
 
