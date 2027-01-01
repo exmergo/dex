@@ -1365,7 +1365,7 @@ _SHAPE_DATA = tuple(
         "paths_below[]",
         *(
             f"types_{side}.{name}"
-            for side in ("before", "after")
+            for side in ("before", "after", "stopped")
             for name in ("object", "array", "string", "number", "boolean", "null")
         ),
         "readers",
