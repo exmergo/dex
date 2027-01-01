@@ -378,6 +378,20 @@ _RAW_LOG = (
     ".withheld_fields",
     ".withheld_fields[]",
 )
+
+# When an object runs, from `dex_schedule.yml` (#1750): what the file states.
+_SCHEDULE = (
+    "",
+    ".trigger",
+    ".cron",
+    ".tz",
+    ".freshness",
+    ".probe",
+    ".evidence",
+    ".evidence.kind",
+    ".evidence.field",
+    ".evidence.basis",
+)
 _DECLARATION = (
     "",
     ".model",
@@ -958,6 +972,7 @@ KNOWN_FIELDS: dict[str, frozenset[str]] = {
         "[].semantic_models[]",
         *(f"[].declaration{p}" for p in _DECLARATION),
         *(f"[].raw_log{p}" for p in _RAW_LOG),
+        *(f"[].schedule{p}" for p in _SCHEDULE),
         "[].columns",
         "[].columns[]",
         "[].columns[].name",

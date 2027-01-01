@@ -3437,7 +3437,9 @@ def _semantic_from_manifest(payload: dict[str, Any], defs: ProjectDefinitions) -
         if isinstance(relation, str) and relation:
             physical = strip_relation_quoting(relation)
             owner = owner_of.get(physical, model)
-            defs.model_relations.setdefault(owner, physical)
+            if owner not in defs.model_relations:
+                defs.model_relations[owner] = physical
+                defs.relation_aliases.add(owner)
         grain = _primary_entity_column(entry.get("entities"))
         if grain:
             defs.primary_entities[owner] = grain
