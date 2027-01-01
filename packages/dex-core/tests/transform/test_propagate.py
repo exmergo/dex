@@ -1859,3 +1859,204 @@ def test_a_sole_entry_makes_way_for_the_exclude_added_beside_it(tmp_path: Path):
     written = next(e for e in result.edits if e.path == "models/schema.yml")
     version = yaml.safe_load(written.new_content)["models"][0]["versions"][0]
     assert version["columns"] == [{"include": "all", "exclude": ["extra"]}]
+
+
+def _shared_column_schema(kind: str, first: str, second: str) -> str:
+    if kind == "alias":
+        return (
+            f"models:\n"
+            f"  - name: {first}\n"
+            f"    columns: &cols\n"
+            f"      - name: id\n"
+            f"      - name: extra\n"
+            f"        description: about extra\n"
+            f"  - name: {second}\n"
+            f"    columns: *cols\n"
+        )
+    return (
+        f"models:\n"
+        f"  - &base\n"
+        f"    name: {first}\n"
+        f"    columns:\n"
+        f"      - name: id\n"
+        f"      - name: extra\n"
+        f"        description: about extra\n"
+        f"  - <<: *base\n"
+        f"    name: {second}\n"
+    )
+
+
+@pytest.mark.parametrize("kind", ["alias", "merge"])
+@pytest.mark.parametrize("order", [("dim", "other"), ("other", "dim")])
+def test_removing_a_shared_column_refuses_when_other_model_is_outside_change(
+    tmp_path: Path, kind: str, order: tuple[str, str]
+):
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(tmp_path / "models/dim.sql", "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/other.sql", "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/schema.yml", _shared_column_schema(kind, *order))
+    new_sql = PlanEdit(
+        path="models/dim.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+
+    with pytest.raises(PropagationRefusedError, match=r"dim.*other"):
+        _propagate(tmp_path, "column", "dim.extra", extra_edits=[new_sql])
+
+
+@pytest.mark.parametrize("kind", ["alias", "merge"])
+@pytest.mark.parametrize("order", [("dim", "other"), ("other", "dim")])
+def test_renaming_a_shared_column_refuses_when_other_model_is_outside_change(
+    tmp_path: Path, kind: str, order: tuple[str, str]
+):
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(tmp_path / "models/dim.sql", "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/other.sql", "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/schema.yml", _shared_column_schema(kind, *order))
+
+    with pytest.raises(PropagationRefusedError, match=r"dim.*other"):
+        _propagate(tmp_path, "column", "dim.extra", "total")
+
+
+@pytest.mark.parametrize("kind", ["alias", "merge"])
+@pytest.mark.parametrize("order", [("dim", "other"), ("other", "dim")])
+def test_renaming_a_shared_column_succeeds_when_all_sharing_models_are_in_scope(
+    tmp_path: Path, kind: str, order: tuple[str, str]
+):
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(tmp_path / "models/dim.sql", "select 1 as id, 2 as extra\n")
+    _write(
+        tmp_path / "models/other.sql",
+        "select id, extra from {{ ref('dim') }}\n",
+    )
+    _write(tmp_path / "models/schema.yml", _shared_column_schema(kind, *order))
+
+    result = _propagate(tmp_path, "column", "dim.extra", "total")
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    models = {m["name"]: m for m in yaml.safe_load(written.new_content)["models"]}
+    assert [c["name"] for c in models["dim"]["columns"]] == ["id", "total"]
+    assert [c["name"] for c in models["other"]["columns"]] == ["id", "total"]
+
+
+def test_merge_key_with_own_columns_is_not_treated_as_sharing(tmp_path: Path):
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(tmp_path / "models/dim.sql", "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/other.sql", "select 1 as id, 2 as extra\n")
+    _write(
+        tmp_path / "models/schema.yml",
+        "models:\n"
+        "  - &base\n"
+        "    name: dim\n"
+        "    columns:\n"
+        "      - name: id\n"
+        "      - name: extra\n"
+        "  - <<: *base\n"
+        "    name: other\n"
+        "    columns:\n"
+        "      - name: id\n"
+        "      - name: extra\n",
+    )
+
+    renamed = _propagate(tmp_path, "column", "dim.extra", "total")
+    written = next(e for e in renamed.edits if e.path == "models/schema.yml")
+    models = {m["name"]: m for m in yaml.safe_load(written.new_content)["models"]}
+    assert [c["name"] for c in models["dim"]["columns"]] == ["id", "total"]
+    assert [c["name"] for c in models["other"]["columns"]] == ["id", "extra"]
+
+    new_sql = PlanEdit(
+        path="models/dim.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+    removed = _propagate(tmp_path, "column", "dim.extra", extra_edits=[new_sql])
+    written_rm = next(e for e in removed.edits if e.path == "models/schema.yml")
+    models_rm = {m["name"]: m for m in yaml.safe_load(written_rm.new_content)["models"]}
+    assert [c["name"] for c in models_rm["dim"]["columns"]] == ["id"]
+    assert [c["name"] for c in models_rm["other"]["columns"]] == ["id", "extra"]
+
+
+def test_renaming_model_referenced_in_merged_relationship_test_edits_once(
+    tmp_path: Path,
+):
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(tmp_path / "models/parent.sql", "select 1 as id\n")
+    _write(tmp_path / "models/dim.sql", "select 1 as parent_id\n")
+    _write(tmp_path / "models/other.sql", "select 1 as parent_id\n")
+    _write(
+        tmp_path / "models/schema.yml",
+        "models:\n"
+        "  - name: parent\n"
+        "  - &dim_base\n"
+        "    name: dim\n"
+        "    columns:\n"
+        "      - name: parent_id\n"
+        "        tests:\n"
+        "          - relationships:\n"
+        "              to: ref('parent')\n"
+        "              field: id\n"
+        "  - <<: *dim_base\n"
+        "    name: other\n",
+    )
+
+    result = _propagate(tmp_path, "model", "parent", "parent2")
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    assert "ref('parent2')" in written.new_content
+    assert "ref('parent')" not in written.new_content
+
+
+def test_renaming_unrelated_model_tolerates_merged_semantic_dimension_name(
+    tmp_path: Path,
+):
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(tmp_path / "models/dim.sql", "select 1 as id, current_date as ds\n")
+    _write(tmp_path / "models/other.sql", "select 1 as id\n")
+    _write(
+        tmp_path / "models/schema.yml",
+        "x-dim-name: &dim_name\n"
+        "  name: ds\n"
+        "models:\n"
+        "  - name: dim\n"
+        "  - name: other\n"
+        "semantic_models:\n"
+        "  - name: sm_dim\n"
+        "    model: ref('dim')\n"
+        "    dimensions:\n"
+        "      - <<: *dim_name\n"
+        "        type: time\n",
+    )
+
+    result = _propagate(tmp_path, "model", "other", "other2")
+
+    written = next(e for e in result.edits if e.path == "models/schema.yml")
+    assert "name: other2" in written.new_content
+
+
+def test_removing_shared_column_between_two_versions_of_same_model_refuses(
+    tmp_path: Path,
+):
+    _write(tmp_path / "dbt_project.yml", 'name: shop\nprofile: shop\nversion: "1.0"\n')
+    _write(tmp_path / "models/dim_v1.sql", "select 1 as id, 2 as extra\n")
+    _write(tmp_path / "models/dim_v2.sql", "select 1 as id, 2 as extra\n")
+    _write(
+        tmp_path / "models/schema.yml",
+        "models:\n"
+        "  - name: dim\n"
+        "    versions:\n"
+        "      - v: 1\n"
+        "        columns: &vcols\n"
+        "          - name: id\n"
+        "          - name: extra\n"
+        "      - v: 2\n"
+        "        columns: *vcols\n",
+    )
+    new_sql = PlanEdit(
+        path="models/dim_v1.sql",
+        kind=EditKind.MODEL_SQL,
+        new_content="select 1 as id\n",
+    )
+
+    with pytest.raises(PropagationRefusedError, match=r"dim\.v1.*dim\.v2"):
+        _propagate(tmp_path, "column", "dim.v1.extra", extra_edits=[new_sql])

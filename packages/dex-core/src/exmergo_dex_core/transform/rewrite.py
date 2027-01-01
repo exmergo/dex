@@ -841,7 +841,7 @@ def _walk_unit_test(entry: Any, found: list[YamlName]) -> None:
 def _walk_node_entry(
     entry: Any, found: list[YamlName], content: str, shared: set[int]
 ) -> None:
-    fields = dict(_mapping(entry))
+    fields = dict(_mapping(entry, merged_keys=True))
     owner = _scalar_value(fields.get("name"))
     parsed = _construct(entry)
     if owner and isinstance(parsed, dict) and mv.version_items(parsed):
@@ -1729,16 +1729,57 @@ def _null_tagged(node: Any) -> bool:
     return getattr(node, "tag", None) == "tag:yaml.org,2002:null"
 
 
-def _mapping(node: Any, *, spans: bool = False) -> list[Any]:
-    """A mapping node's pairs. ``spans`` keys each pair by ``(name, span)``."""
+def _mapping(
+    node: Any,
+    *,
+    spans: bool = False,
+    merged_keys: bool = False,
+    _seen: frozenset[int] = frozenset(),
+) -> list[Any]:
+    """A mapping node's pairs, optionally following ``<<`` merge keys.
 
-    if not isinstance(node, yaml.MappingNode):
+    ``spans`` keys each pair by ``(name, span)``. When ``merged_keys`` is set,
+    keys written directly on ``node`` win over merged ones, matching
+    ``yaml.safe_load``.
+    """
+
+    if not isinstance(node, yaml.MappingNode) or id(node) in _seen:
         return []
-    pairs = []
+    if not merged_keys:
+        return [
+            ((key.value, _span(key)) if spans else key.value, value)
+            for key, value in node.value
+            if isinstance(key, yaml.ScalarNode)
+        ]
+    seen = _seen | {id(node)}
+    explicit: list[tuple[yaml.ScalarNode, Any]] = []
+    merges: list[Any] = []
     for key, value in node.value:
         if not isinstance(key, yaml.ScalarNode):
             continue
-        pairs.append(((key.value, _span(key)) if spans else key.value, value))
+        if key.tag == "tag:yaml.org,2002:merge":
+            if isinstance(value, yaml.MappingNode):
+                merges.append(value)
+            elif isinstance(value, yaml.SequenceNode):
+                merges.extend(
+                    item for item in value.value if isinstance(item, yaml.MappingNode)
+                )
+            continue
+        explicit.append((key, value))
+    present = {key.value for key, _ in explicit}
+    pairs = [
+        ((key.value, _span(key)) if spans else key.value, value)
+        for key, value in explicit
+    ]
+    for merged in merges:
+        for item_key, value in _mapping(
+            merged, spans=spans, merged_keys=True, _seen=seen
+        ):
+            name = item_key[0] if spans else item_key
+            if name in present:
+                continue
+            present.add(name)
+            pairs.append((item_key, value))
     return pairs
 
 
@@ -1817,7 +1858,7 @@ def yaml_blocks(content: str, *, versions: bool = False) -> list[YamlBlock]:
     for key, node in _mapping(root):
         if key in ("models", "seeds", "snapshots"):
             for entry, span in _entries(content, node):
-                fields = dict(_mapping(entry))
+                fields = dict(_mapping(entry, merged_keys=True))
                 name = _scalar_value(fields.get("name"))
                 if name:
                     found.append(YamlBlock(name, "yaml_model_entry", "model", span))
