@@ -246,6 +246,9 @@ keeps every entry edited by hand and reports it under
 no trigger reaches under `data.orchestration.orphans`, a hand-kept trigger
 outside its freshness window as an `outside_window` divergence, and each
 observed source's probe priced under `data.orchestration.probe_cost`, #1724,
+the Dagster+ materializations of the next 30 days under
+`data.orchestration.credits`, with an `estimated_cost`, ops not included, where
+`orchestration.dagster_credit_price_usd` is set, #1749,
 and a model's declared `partitions` (`{grain: day | hour, start, column?}`,
 refused naming the field on a model not materialized `incremental` or with no
 `role: time` column, #1738) carried onto its entry, which the Dex component

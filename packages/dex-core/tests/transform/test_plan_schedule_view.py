@@ -1545,6 +1545,88 @@ def test_plan_estimates_credits_for_fifty_daily_models(tmp_path, monkeypatch):
         "materializations_per_month": 1500,
         "estimated_cost": 75.0,
     }
+    (note,) = (n for n in report["notes"] if "estimated_cost" in n)
+    assert "each op executed" in note
+    assert "not included" in note
+
+
+@pytest.mark.parametrize("with_schedule", [False, True])
+def test_a_plan_without_a_credit_price_has_no_note_on_ops(
+    tmp_path, monkeypatch, with_schedule
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"orders": "select 1 as id\n"})
+    edit = sql("orders", "select 2 as id\n")
+    if with_schedule:
+        edit = _schedule_edit(
+            """version: 1
+entries:
+  - model: orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+        )
+    report = plan(root, edit).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": 30}
+    assert not [n for n in report.get("notes", []) if "estimated_cost" in n]
+
+
+_TWO_MARTS = {
+    "stg": "select 1 as id\n",
+    "a": "select * from {{ ref('stg') }}\n",
+    "b": "select * from {{ ref('stg') }}\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("second", "total"),
+    [
+        # Meets the other mart's schedule every 12 hours: 180 + 60 + 180.
+        ("0 */4 * * *", 420),
+        # Never meets it: 30 + 60 + 90.
+        ("30 5 * * *", 180),
+    ],
+)
+def test_a_downstream_model_under_two_schedules_counts_each_moment_once(
+    tmp_path, monkeypatch, second, total
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, _TWO_MARTS)
+    schedule = f"""version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: a
+    trigger: on_cron
+    cron: "0 */12 * * *"
+    tz: UTC
+  - model: b
+    trigger: on_cron
+    cron: "{second}"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": total}
+
+
+def test_a_derived_plan_counts_a_shared_model_once_where_two_lags_meet(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, _TWO_MARTS)
+    declared = {
+        name: {"loaded_at": {"max_lag": lag, "basis": "capture"}}
+        for name, lag in (("a", "1d"), ("b", "6h"))
+    }
+    report = plan(root, yml(schema(declared))).data()["orchestration"]
+    rows = {r["model"]: (r["trigger"], r.get("cron")) for r in report["entries"]}
+    assert rows == {
+        "a": ("on_cron", "0 */12 * * *"),
+        "b": ("on_cron", "0 */4 * * *"),
+        "stg": ("downstream", None),
+    }
+    assert report["credits"] == {"materializations_per_month": 60 + 180 + 180}
 
 
 def test_plan_keeps_valid_json_when_the_credit_cost_overflows(tmp_path, monkeypatch):
@@ -1782,6 +1864,40 @@ entries:
     assert [o["model"] for o in report["orphans"]] == ([] if scheduled else ["stg"])
     partial = [w for w in result.warnings if "credit estimate is partial" in w]
     assert len(partial) == scheduled
+
+
+def test_a_sql_edit_keeps_a_package_models_schedule_already_in_the_file(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"stg": "select 1 as id\n"})
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+    )
+    (package / "models/bridge.sql").write_text(
+        "select * from {{ ref('stg') }}", encoding="utf-8"
+    )
+    (root / SCHEDULE).write_text(
+        """version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: bridge
+    trigger: on_cron
+    cron: "0 */12 * * *"
+    tz: UTC
+""",
+        encoding="utf-8",
+    )
+    result = plan(root, sql("stg", "select 2 as id\n"))
+    report = result.data()["orchestration"]
+    assert report["derived"] is True
+    assert report["credits"] == {"materializations_per_month": 60}
+    assert report["orphans"] == []
+    (warning,) = (w for w in result.warnings if "credit estimate is partial" in w)
+    assert "bridge" in warning
 
 
 def test_plan_counts_a_shared_downstream_model_once_and_ignores_checks(

@@ -96,6 +96,13 @@ _LOOKBACK = timedelta(days=8)
 #: cannot find a tick and avoids date underflow on very large windows (#1851).
 _MAX_CRON_GAP = timedelta(days=8 * 366)
 
+#: Said beside every ``estimated_cost``: Dagster+ bills ops as well.
+_OPS_NOT_INCLUDED = (
+    "credits.estimated_cost prices model materializations only: Dagster+ also "
+    "bills a credit for each op executed, at least one per run, which is not "
+    "included, so the actual cost is higher for the same materializations"
+)
+
 _CRON_FIELDS = (
     (0, 59, {}),
     (0, 23, {}),
@@ -222,6 +229,7 @@ def complete(
             cost = float(credits["estimated_cost"])
             if math.isfinite(cost):
                 output["estimated_cost"] = cost
+                report.setdefault("notes", []).append(_OPS_NOT_INCLUDED)
             else:
                 warnings.append(
                     "Dagster+ credit cost exceeds the JSON number range; "
@@ -496,8 +504,8 @@ def _materialization_jobs(
 ) -> list[ScheduledJob]:
     """Group project model runs by cron and zone, excluding the file's check jobs.
 
-    A downstream model follows the schedules of its consumers. Count it once
-    per distinct schedule even when several paths reach the same consumer.
+    A downstream model follows the schedules of its consumers, so it is listed
+    under each; the estimate counts it once where several fire together.
     """
     # Unlike orphan detection, a bare name binds only the default version.
     entries = {}

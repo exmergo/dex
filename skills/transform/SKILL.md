@@ -810,8 +810,10 @@ a field, flag, or macro you need is not described here.
   `orchestration_yml` edit, to schedule a model. An entry a person edited
   stands: relay `data.orchestration.divergences` and never overwrite it.
 - Relay from `data.orchestration`: each changed entry (its `trigger`, cron, zone
-  and policy), the `orphans`, the divergences, and `probe_cost.per_day`, the
-  production price of observing sources, with each `unknown` said as unknown.
+  and policy), the `orphans`, the divergences, `probe_cost.per_day`, the
+  production price of observing sources, with each `unknown` said as unknown,
+  and `credits`, the Dagster+ materializations a month, with any
+  `estimated_cost` and the note that it leaves ops out.
   A refused load names the file and the line or the component's code: fix that
   and plan again.
 - Build an orchestration plan with

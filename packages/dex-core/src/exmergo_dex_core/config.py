@@ -1456,7 +1456,7 @@ class OrchestrationConfig(BaseModel):
     deadline_lead: str = "2h"
     lag_margin: str = "2h"
     scheduled_checks_cron: str = "0 3 * * *"
-    # Optional contract price per Dagster+ materialization, in USD.
+    # Optional contract price per Dagster+ credit, in USD.
     dagster_credit_price_usd: float | None = Field(
         default=None, ge=0, allow_inf_nan=False
     )

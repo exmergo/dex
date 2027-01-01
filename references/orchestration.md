@@ -118,6 +118,7 @@ orchestration:
 | `deadline_lead` | `2h` | How long before a declared freshness deadline its build is triggered, and the deadline policy's `lower_bound_delta`. |
 | `lag_margin` | `2h` | The room a capture lag's cadence leaves for a run's delay: the largest gap between its ticks plus the margin is at most the lag. Under a day, as `deadline_lead` is. |
 | `scheduled_checks_cron` | `"0 3 * * *"` | When the `dex_scheduled_checks` job runs: the `dex_scheduled` tests and the monitors every materialization leaves out (see "Scheduled checks" below). The job's zone is `default_schedule.tz`. |
+| `dagster_credit_price_usd` | unset | Your contract price per Dagster+ credit, in USD, zero or more. Set, a plan shows `estimated_cost` beside its count of materializations (see "Dagster+ credit estimate" below). |
 | `instance` | `{url: null, token_env: null}` | The orchestrator's API, and the environment variable its token is read from. |
 | `observation` | `{enabled: true, minimum_interval: 15m}` | Whether observed sources are probed, and no more often than how often. A day divided by the interval is the probes a day a plan prices. |
 | `source_keys` | `{}` | The asset key each dbt source takes in Dagster, keyed `source_name.table`, so a model reading a source depends on the asset an ingestion tool already defines (see "Source asset keys" below). A key is `a/b/c` or a list of parts. |
@@ -669,17 +670,33 @@ cron runs in its own time zone. For example, 50 models running once a day
 give 1,500 materializations. Source observations and asset checks add none.
 
 A downstream model follows the schedules of the models that depend on it.
-Several paths to the same cron and time zone count the model once. Distinct
-schedules count separately, even when their runs coincide.
+It counts once at each distinct moment any of them runs, however many paths or
+schedules meet there, since Dagster builds it once. For example, a staging
+model read by one mart on `0 */12 * * *` and another on `0 */4 * * *` counts 6
+times a day, not 8.
 
 Set `orchestration.dagster_credit_price_usd` in `.dex/config.yml` to your
 non-negative price per credit to include `estimated_cost` in USD. Without
-a price, the plan reports only the count. This estimate assumes one credit
-per materialization. The plan warns when the count and cost omit scheduled
-models from installed packages. If the USD estimate exceeds the numeric range of the
-plan, it reports the count and a warning. The `probe_cost` field covers
-source observation probes only. It excludes warehouse costs for model
-materializations, even when no sources are observed.
+a price, the plan reports only the count. The plan warns when the count and
+cost omit scheduled models from installed packages. If the USD estimate exceeds
+the numeric range of the plan, it reports the count and a warning. The
+`probe_cost` field covers source observation probes only. It excludes warehouse
+costs for model materializations, even when no sources are observed.
+
+What the estimate leaves out:
+
+- **Ops.** Dagster+ [defines a credit](https://dagster.io/pricing) as an asset
+  materialization or an op executed, and every run executes at least one op.
+  `estimated_cost` prices the materializations alone, so it is too low, most of
+  all for small, frequent runs. A note under `data.orchestration.notes` says so
+  whenever the plan shows `estimated_cost`.
+- **Ticks that build nothing.** The count takes every tick as a build. A model
+  that reads an observed source is skipped at a tick where the source has no new
+  data ("What a model reads at its tick" below), so the count is too high where
+  the source loads less often than the model's cron ticks.
+- **Builds between ticks.** A model with a deadline is built once more when its
+  source loads after the tick and before the deadline. The count leaves these
+  builds out, so it is too low where a source often loads late.
 
 ### What the plan shows of the schedule it leaves
 
