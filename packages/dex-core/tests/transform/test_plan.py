@@ -2048,6 +2048,7 @@ def _install(project: Path, directory: str, name: str) -> None:
     (package / "dbt_project.yml").write_text(
         f"name: {name}\nversion: '1.0.0'\nconfig-version: 2\n", encoding="utf-8"
     )
+    (package / "macros").mkdir()
 
 
 def _parse_passes(monkeypatch) -> list[list]:

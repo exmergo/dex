@@ -2595,7 +2595,9 @@ def test_public_build_refuses_partial_installation_before_pricing(
     (dbt_project_dir / "packages.yml").write_text(
         "packages:\n  - package: a/installed\n  - package: a/missing\n"
     )
-    (dbt_project_dir / "dbt_packages/installed").mkdir(parents=True)
+    installed = dbt_project_dir / "dbt_packages/installed"
+    (installed / "macros").mkdir(parents=True)
+    (installed / "dbt_project.yml").write_text("name: installed\n")
     monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
 
     def forbidden(*a, **k):

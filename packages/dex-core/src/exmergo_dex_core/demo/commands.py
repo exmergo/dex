@@ -589,10 +589,10 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
                         "views and its semantic layer's time spine were not "
                         "built, so `dex maintain verify` reports them as "
                         "no_relation until a build makes them. Run `dex "
-                        "transform deps` before `dex transform build --target "
-                        "dev`: the demo's dbt_packages/elementary/ holds only "
-                        "the recorded release, which the build reads as "
-                        "installed, so it would not install the package itself"
+                        "transform deps` before planning from this demo, or let "
+                        "`dex transform build --target dev` install it on the "
+                        "first build: dbt_packages/elementary/ holds only the "
+                        "recorded release, not the package code"
                     ]
                     if rooted is not None
                     else []

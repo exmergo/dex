@@ -1550,7 +1550,9 @@ def declared_packages(
                 DeclaredPackage(
                     source="local",
                     name=local,
-                    install_name=Path(local).name or None,
+                    install_name=_project_name(project / local)
+                    or Path(local).name
+                    or None,
                 )
             )
         elif isinstance(entry.get("tarball"), str):
@@ -1560,6 +1562,17 @@ def declared_packages(
                 )
             )
     return packages
+
+
+def _project_name(folder: Path) -> str | None:
+    """The name a dbt project gives itself, which is where dbt installs it."""
+
+    try:
+        parsed = yaml.safe_load((folder / "dbt_project.yml").read_text("utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    name = parsed.get("name") if isinstance(parsed, dict) else None
+    return name if isinstance(name, str) else None
 
 
 def _version_text(value: Any) -> str | None:
@@ -1623,16 +1636,9 @@ def installed_packages(
             continue
         if not isinstance(parsed, dict):
             continue
-        paths: list[str] = []
-        for key, default in (("macro-paths", "macros"), ("model-paths", "models")):
-            configured = parsed.get(key, [default])
-            if isinstance(configured, list):
-                paths.extend(path for path in configured if isinstance(path, str))
-        if not any(
-            (child / path).is_dir()
-            and any(entry.is_file() for entry in (child / path).rglob("*"))
-            for path in paths
-        ):
+        # A release record alone is incomplete, while a package may hold only
+        # seeds, tests or snapshots rather than models or macros.
+        if not any(entry.name != "dbt_project.yml" for entry in child.iterdir()):
             continue
         installed.add(child.name)
         if isinstance(parsed.get("name"), str):
@@ -1903,6 +1909,9 @@ def needs_deps(
     project = Path(project_dir)
     if not has_package_spec(project, overlay=overlay):
         return False
+    install_dir = package_install_dir(project, overlay=overlay)
+    if not install_dir.is_dir() or not any(install_dir.iterdir()):
+        return True
     return bool(missing_packages(project, overlay=overlay)) or has_package_shortfall(
         project, overlay=overlay
     )

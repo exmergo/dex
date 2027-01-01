@@ -340,3 +340,47 @@ def test_a_fully_installed_project_has_no_shortfall(dbt_project_dir: Path):
 
     assert has_package_shortfall(dbt_project_dir) is False
     assert_packages_installed(dbt_project_dir, unverifiable_is_fatal=False)
+
+
+@pytest.mark.parametrize("folder", ["seeds", "tests", "snapshots"])
+def test_a_package_with_no_models_or_macros_is_installed(
+    dbt_project_dir: Path, folder: str
+):
+    from exmergo_dex_core.transform.build import needs_deps
+
+    (dbt_project_dir / "packages.yml").write_text(
+        "packages:\n  - package: a/b\n    version: 1.0.0\n", encoding="utf-8"
+    )
+    package = dbt_project_dir / "dbt_packages" / "b"
+    (package / folder).mkdir(parents=True)
+    (package / "dbt_project.yml").write_text("name: b\n", encoding="utf-8")
+
+    assert missing_packages(dbt_project_dir) == []
+    assert not needs_deps(dbt_project_dir)
+
+
+def test_a_local_package_uses_its_project_name(dbt_project_dir: Path):
+    from exmergo_dex_core.transform.build import needs_deps
+
+    (dbt_project_dir / "packages.yml").write_text(
+        "packages:\n  - local: ../pkg\n", encoding="utf-8"
+    )
+    _installed_package(dbt_project_dir.parent / "pkg")
+    (dbt_project_dir.parent / "pkg/dbt_project.yml").write_text(
+        "name: tiny_pkg\n", encoding="utf-8"
+    )
+    _installed_package(dbt_project_dir / "dbt_packages" / "tiny_pkg")
+
+    assert missing_packages(dbt_project_dir) == []
+    assert not needs_deps(dbt_project_dir)
+
+
+def test_a_private_package_requires_the_first_install(dbt_project_dir: Path):
+    from exmergo_dex_core.transform.build import needs_deps
+
+    (dbt_project_dir / "packages.yml").write_text(
+        "packages:\n  - private: org/repo\n", encoding="utf-8"
+    )
+    assert needs_deps(dbt_project_dir)
+    _installed_package(dbt_project_dir / "dbt_packages" / "repo")
+    assert not needs_deps(dbt_project_dir)
