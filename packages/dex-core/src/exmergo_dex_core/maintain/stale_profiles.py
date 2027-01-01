@@ -33,7 +33,13 @@ Two questions are asked of every pinned profile with column detail, both free:
   estimate rarely equals the profiled count and ``maintain check`` does not
   report that difference. A byte-size change alone is not that reason.
 
-Neither question can refuse a snapshot. A connection that cannot be opened, or
+A whole snapshot asks one more first, of every cached relation: **would a plain
+`maintain check` list it?** The cache also holds what `explore profile --target dev`
+read and what a since-narrowed allowlist reached. Pinned, each of those was
+``table_dropped`` on every later check (#2204), so it stays in the cache and out of
+the baseline.
+
+No question can refuse a snapshot. A connection that cannot be opened, or
 a project with no manifest, leaves that question ``unchecked`` with a reason, so
 a snapshot that could not look is never read as one that looked and found
 nothing.
@@ -51,7 +57,8 @@ from ..cache import ColumnProfile, Dataset
 
 logger = logging.getLogger(__name__)
 
-#: How many stale profiles an envelope lists; the rest are counted.
+#: How many stale profiles, and how many relations left out, an envelope lists; the
+#: rest are counted.
 STALE_LIST_CAP = 25
 
 #: The resource types whose build replaces a relation a profile may describe.
@@ -101,9 +108,11 @@ class StaleProfile:
 class ProfileCheck:
     """What the snapshot checked about the profiles it pinned, and what it found.
 
-    Each half is ``checked`` or ``unchecked`` with a ``reason`` code:
-    ``schema`` (``connection_unavailable``, ``metadata_read_billed``) and
-    ``builds`` (``no_project``, ``not_dbt``, ``no_manifest``).
+    Each part is ``checked`` or ``unchecked`` with a ``reason`` code:
+    ``schema`` (``connection_unavailable``, ``metadata_read_billed``),
+    ``builds`` (``no_project``, ``not_dbt``, ``no_manifest``) and ``scope`` (the
+    reasons of ``schema``, ``connection_narrowed``, ``scope_unreadable``).
+    ``scope`` is None where only named relations were pinned, which never asks it.
     """
 
     schema_status: str = "unchecked"
@@ -117,6 +126,10 @@ class ProfileCheck:
     #: not write the manifest read: left out rather than guessed at.
     unattributed_builds: int = 0
     stale: list[StaleProfile] = field(default_factory=list)
+    scope_status: str | None = None
+    scope_reason: str | None = None
+    #: The cached relations a plain `maintain check` does not list, by identifier.
+    left_out: list[str] = field(default_factory=list)
 
     def data(self) -> dict[str, Any]:
         schema: dict[str, Any] = {"status": self.schema_status}
@@ -132,13 +145,27 @@ class ProfileCheck:
         else:
             builds["reason"] = self.builds_reason
         listed = self.stale[:STALE_LIST_CAP]
-        return {
+        payload: dict[str, Any] = {
             "schema": schema,
             "builds": builds,
             "stale_count": len(self.stale),
             "stale": [entry.data() for entry in listed],
             "elided": len(self.stale) - len(listed),
         }
+        if self.scope_status is None:
+            return payload
+        scope: dict[str, Any] = {"status": self.scope_status}
+        if self.scope_status == "checked":
+            named = self.left_out[:STALE_LIST_CAP]
+            scope["left_out_count"] = len(self.left_out)
+            scope["left_out"] = [
+                {"identifier": identifier, "reason": "outside_source_scope"}
+                for identifier in named
+            ]
+            scope["elided"] = len(self.left_out) - len(named)
+        else:
+            scope["reason"] = self.scope_reason
+        return {**payload, "scope": scope}
 
     def warnings(self, advancing: bool = False) -> list[str]:
         """What the check found, in words. ``advancing`` where only named relations
@@ -151,6 +178,13 @@ class ProfileCheck:
             return f"`maintain snapshot {flags}`"
 
         out: list[str] = []
+        if self.left_out:
+            out.append(
+                f"{len(self.left_out)} cached relation(s) are outside the source scope "
+                f"`maintain check` lists ({_names(self.left_out)}): left out of the "
+                "baseline, where each would be reported as dropped on every check, and "
+                "kept in the cache"
+            )
         changed = [s.identifier for s in self.stale if s.reason == "schema_changed"]
         rebuilt_entries = [s for s in self.stale if s.reason == "rebuilt_after_profile"]
         rebuilt = [s.identifier for s in rebuilt_entries]
@@ -368,6 +402,47 @@ def _later(left: str, right: str) -> bool:
     if a is None or b is None:
         return left > right
     return a > b
+
+
+def leave_out_of_scope(
+    datasets: list[Dataset], *, adapter: Any, check: ProfileCheck
+) -> list[Dataset]:
+    """The datasets a plain `maintain check` on ``adapter`` would list.
+
+    ``check`` receives the rest. The scope is the adapter's own answer, so a dev
+    schema the allowlist reaches is a source like any other, and a relation in scope
+    that cannot be read is kept: whether it is gone is another question. A scope that
+    does not resolve settles nothing, and every dataset is kept.
+
+    An identifier does not quote its parts, so a table named ``orders.archive`` reads
+    like one schema more, and a database named ``wh.prod`` like two. A name with more
+    than two namespace parts is in scope where any shorter reading of it is.
+    """
+
+    reached: dict[str, bool] = {}
+    kept: list[Dataset] = []
+    left_out: list[str] = []
+    for dataset in datasets:
+        namespace = dataset.identifier.rpartition(".")[0]
+        if namespace and namespace not in reached:
+            try:
+                parts = namespace.split(".")
+                reached[namespace] = adapter.in_scope(namespace) or any(
+                    adapter.in_scope(".".join(parts[:depth]))
+                    for depth in range(len(parts) - 1, 1, -1)
+                )
+            except Exception:
+                logger.debug("source scope unreadable", exc_info=True)
+                check.scope_status = "unchecked"
+                check.scope_reason = "scope_unreadable"
+                return datasets
+        if reached.get(namespace, True):
+            kept.append(dataset)
+        else:
+            left_out.append(dataset.identifier)
+    check.scope_status = "checked"
+    check.left_out = sorted(left_out)
+    return kept
 
 
 def check_pinned(

@@ -128,6 +128,7 @@ def test_composite_grain_with_and_without_combination_test() -> None:
     a = _fact(out, "grain", model="a")
     assert a["checked_by"] == "both"
     assert a["tests"] == ["dbt_utils.unique_combination_of_columns"]
+    assert a["matched_by"] == "kind_and_column"
     assert a["verify"] == ["grain_broken"]
     assert _fact(out, "grain", model="b")["checked_by"] == "dex_verify"
 
@@ -1274,6 +1275,45 @@ def test_tests_rendered_with_claims_are_matched_by_claim() -> None:
     assert _fact(out, "null_rule", "placed_at")["tests"] == ["not_null"]
     assert out["stale_claims"] == []
     assert out["summary"]["stale_claims"] == 0
+
+
+def test_versioned_models_match_both_shared_and_version_specific_claims() -> None:
+    models = {}
+    tests = {}
+    for version, claim_name in ((1, "orders"), (2, "orders.v2")):
+        uid = f"model.shop.orders.v{version}"
+        node = _model("orders", dex={"grain": ["order_id"]})
+        node.update(version=version, latest_version=2)
+        models[uid] = node
+        claim = claim_id(claim_name, "grain", ["order_id"], {"check": "unique"})
+        test = _test("unique", "orders", "different_column", claim=claim)
+        test["attached_node"] = uid
+        test["depends_on"]["nodes"] = [uid]
+        tests[f"test.shop.unique_v{version}"] = test
+    manifest = _manifest([])
+    manifest["nodes"] = {**models, **tests}
+    out = _run(manifest)
+    grains = [fact for fact in out["facts"] if fact["fact"] == "grain"]
+    assert {fact["model"] for fact in grains} == {"orders.v1", "orders.v2"}
+    assert all(fact["matched_by"] == "claim" for fact in grains)
+    assert out["stale_claims"] == []
+
+
+def test_stale_claims_are_capped_with_a_full_escape_hatch() -> None:
+    manifest = _manifest([_model("orders")])
+    for index in range(FACT_CAP + 3):
+        claim = claim_id(
+            "orders", "null_rule", [f"missing_{index}"], {"null_rule": "never"}
+        )
+        manifest["nodes"][f"test.shop.stale_{index}"] = _test(
+            "not_null", "orders", f"missing_{index}", claim=claim
+        )
+    capped = _run(manifest)
+    assert capped["summary"]["stale_claims"] == FACT_CAP + 3
+    assert len(capped["stale_claims"]) == FACT_CAP
+    assert any("--full" in note and "stale_claims" in note for note in capped["notes"])
+    full = _run(manifest, full=True)
+    assert len(full["stale_claims"]) == FACT_CAP + 3
 
 
 def test_a_hand_written_unique_on_the_grain_is_matched_by_kind_and_column() -> None:

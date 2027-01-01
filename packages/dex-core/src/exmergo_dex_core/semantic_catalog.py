@@ -26,11 +26,11 @@ they mean rather than for what one vendor calls them.
 which measures a metric draws on, a ratio's two sides, a derived metric's
 expression. Every format worth supporting has all of that, so it lives in the
 shared shape. Detail that only means something under one vendor's semantics
-(MetricFlow's cumulative ``window``, its ``grain_to_date``, a derived metric's
-``offset_window``) goes under ``vendor_params``: one declared key, so a consumer
-can tell the portable half from the local dialect without a lookup table, and so
-promoting a vendor's vocabulary into the core is a visible decision rather than a
-drift.
+(MetricFlow's cumulative ``window``, its ``grain_to_date`` and ``period_agg``, a
+derived metric's ``offset_window``) goes under ``vendor_params``: one declared key,
+so a consumer can tell the portable half from the local dialect without a lookup
+table, and so promoting a vendor's vocabulary into the core is a visible decision
+rather than a drift.
 
 The flat lists are deliberate. Nesting each element inside its semantic model
 would read better and break the flat lookup the PII gate and every existing

@@ -39,7 +39,9 @@ found the way every command finds it, by walking up to the git root.
 - `set` refuses a change that would add a problem stopping commands, and a
   credential-like name in the key or anywhere inside the value. A problem already
   in the file is a warning, not a refusal, so a broken file can be repaired one
-  key at a time. Per-run flags (`--connector`, `--budget`, `--scope`, ...) are
+  key at a time. A `.dex/config.yml` that is a symbolic link is refused, by `unset`
+  too: whether to change the shared file or stop sharing it is the person's to
+  decide. Per-run flags (`--connector`, `--budget`, `--scope`, ...) are
   refused, because they would change nothing in the file.
 - `set --comment "<text>"` (one pair only) writes `#` lines saying why the value
   is there, since the file carries its reasoning: above the first item a list
@@ -690,7 +692,8 @@ and says so in `unavailable`; use `--local` for the physical side.
 Narrowing composes: `--metric <m>` keeps those metrics and what they reach;
 `--for-dimension <d>` returns the metrics groupable by all the named tokens (also
 the cheapest way to find metrics that share one chart axis); `--search <t>`
-matches a word against every element's name, label, and description. Each names
+matches a word against every element's name, label, and description;
+`--undocumented` keeps only elements with no label or no description. Each names
 its scope in the payload (`scoped_to`, `for_dimensions`, `searched_for`). An
 unknown metric or dimension is refused by name; a search term that matched
 nothing comes back as a note. The catalog is capped, with every cut counted in

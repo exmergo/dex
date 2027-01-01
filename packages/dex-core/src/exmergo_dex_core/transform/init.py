@@ -27,6 +27,7 @@ import secrets
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,7 @@ from ..config import (
     SnowflakeTarget,
     load_config,
 )
-from ..config_document import ABSENT, ConfigDocument, remove_temporary
+from ..config_document import ABSENT, ConfigDocument, refuse_linked_config
 from ..dbt_project import (
     PROFILES_FILE,
     PROJECT_FILE,
@@ -51,6 +52,7 @@ from ..dbt_project import (
 )
 from ..diffs import file_diff
 from ..errors import DexError
+from ..file_writes import remove_temporary
 from ..storage import DEX_DIR
 from .interrupts import note_second_interrupt, run_rollback_steps
 
@@ -90,9 +92,8 @@ _BIGQUERY_PROJECT_ID = re.compile(
 )
 
 
-def sanitize_project_name(raw: str) -> str:
-    """Reduce free-form input to a valid dbt project name (lowercase,
-    underscores, no leading digit)."""
+def normalize_project_name(raw: str) -> str:
+    """Normalize an identifier without applying dbt package-name restrictions."""
 
     name = re.sub(r"[^a-z0-9_]+", "_", (raw or "").lower()).strip("_")
     if not name:
@@ -101,6 +102,34 @@ def sanitize_project_name(raw: str) -> str:
         )
     if name[0].isdigit():
         name = f"_{name}"
+    return name
+
+
+def sanitize_project_name(raw: str) -> str:
+    """Normalize a new dbt project name and refuse installed package names."""
+    name = normalize_project_name(raw)
+    reserved = {"dbt"}
+    try:
+        includes = resources.files("dbt.include")
+    except ModuleNotFoundError:
+        # dbt is optional until a connector is installed, but its own package
+        # name is always reserved.
+        includes = None
+    if includes is not None:
+        for directory in includes.iterdir():
+            project = directory.joinpath(PROJECT_FILE)
+            if project.is_file():
+                # Read only the name node: dbt also ships a starter template
+                # whose Jinja mapping keys cannot be constructed by safe_load.
+                metadata = yaml.compose(project.read_text(encoding="utf-8"))
+                if isinstance(metadata, yaml.MappingNode):
+                    for key, value in metadata.value:
+                        if key.value == "name" and isinstance(value, yaml.ScalarNode):
+                            reserved.add(value.value)
+    if name in reserved:
+        raise InitError(
+            f"reserved dbt project name '{name}'; choose another project name"
+        )
     return name
 
 
@@ -168,9 +197,14 @@ def prepare_project(
     if name.strip() in {".", "./"}:
         in_place = True
         name = root.resolve().name
-    project_name = sanitize_project_name(name)
+    project_name = normalize_project_name(name)
     project_prefix = "" if in_place else f"{project_name}/"
     project_dir = "." if in_place else project_name
+    # A resumed, authored project may have a historical reserved directory/name
+    # in setup.json after its YAML has already been corrected. Never regenerate
+    # a reserved name when the project file itself is missing.
+    if not (resume and (root / project_dir / PROJECT_FILE).is_file()):
+        project_name = sanitize_project_name(name)
     existing = discover_projects(root)
     if existing and not resume:
         raise InitError(
@@ -311,14 +345,15 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
     """Write the files :func:`prepare_project` rendered, the config through the
     in-place editor, or none: a write that fails or is interrupted part way puts
     back each file it replaced, removes each file and folder it made, and
-    raises as it came."""
+    raises as it came. A config that is a symbolic link is refused before any
+    of them is written."""
 
     root = Path(repo_root)
-    # Per destination: whether anything was there (a link included, dangling
-    # or not), the bytes of a regular file that was, and a link's target as
-    # the link spells it (a Path would drop a trailing slash, which decides
-    # whether the link resolves).
-    replaced: list[tuple[Path, bool, bytes | None, str | None]] = []
+    refuse_linked_config(root / DEX_DIR / CONFIG_FILE)
+    # Per destination: whether anything was there, and the bytes of a file
+    # that was. Nothing here makes, replaces or removes a link, so the rollback
+    # leaves any it finds and needs no record of one.
+    replaced: list[tuple[Path, bool, bytes | None]] = []
     made_dirs: list[Path] = []
     try:
         for rel, content in scaffold.files.items():
@@ -344,9 +379,6 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
                     destination,
                     os.path.lexists(destination),
                     destination.read_bytes() if destination.is_file() else None,
-                    os.readlink(destination)  # noqa: PTH115 (its text, not a Path)
-                    if destination.is_symlink()
-                    else None,
                 )
             )
             if rel == f"{DEX_DIR}/{CONFIG_FILE}":
@@ -376,18 +408,19 @@ def _take_back(
     destination: Path,
     existed: bool,
     previous: bytes | None,
-    link: str | None,
 ) -> None:
     """One rollback step of :func:`write_scaffold`: remove a file the write
-    made, or put back the file or link that was there before it."""
+    made, or put back the file that was there before it. A link is left as it
+    is: the write makes none, so it is one init found or one that appeared
+    since, and either is another's."""
 
-    if not existed:
-        with contextlib.suppress(OSError):
-            destination.unlink(missing_ok=True)
-        return
     try:
-        if link is not None:
-            _restore_link(destination, link)
+        if destination.is_symlink():
+            if previous is not None:
+                raise FileExistsError(destination)
+        elif not existed:
+            with contextlib.suppress(OSError):
+                destination.unlink(missing_ok=True)
         elif previous is not None:
             _restore(destination, previous)
     except OSError as failure:
@@ -449,34 +482,6 @@ def _restore(destination: Path, previous: bytes) -> None:
         # where an interrupt landed before the create.
         if temporary is not None:
             remove_temporary(temporary)
-
-
-def _restore_link(destination: Path, target: str) -> None:
-    """Put back the link init found at ``destination``, pointing where it did,
-    unless it is still there. ``target`` is the link's text, kept exactly."""
-
-    if destination.is_symlink() and os.readlink(destination) == target:  # noqa: PTH115
-        return
-    temporary = destination.with_name(
-        f".{destination.name}.{secrets.token_hex(8)}.dex-restore"
-    )
-    # The name is recorded before the link is made: an interrupt between
-    # the two would otherwise leave the temporary link behind (#1823). A
-    # name already taken is another process's entry, and is left alone.
-    name_taken = False
-    try:
-        try:
-            # The text as recorded, and a name already taken is refused.
-            os.symlink(target, temporary)  # noqa: PTH211
-        except FileExistsError:
-            name_taken = True
-            raise
-        temporary.replace(destination)
-    except BaseException:
-        if not name_taken:
-            with contextlib.suppress(OSError):
-                temporary.unlink(missing_ok=True)
-        raise
 
 
 # Attributes init writes back onto an existing connector block. A model

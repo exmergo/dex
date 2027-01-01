@@ -42,10 +42,11 @@ from ..transform.rewrite import (
     column_tests,
     column_tests_span,
     prevailing_test_key,
+    removal_start,
     splice,
     yaml_blocks,
 )
-from ..yaml_spans import uses_anchors_or_aliases, with_leading_comments
+from ..yaml_spans import uses_anchors_or_aliases
 
 #: Structures a span splice cannot be trusted through. Tabs make indentation
 #: ambiguous, and a second document makes "which one" unanswerable. An anchor or
@@ -107,6 +108,23 @@ class _Staged:
     dropped: set[str] = field(default_factory=set)
     columns: dict[str, list[str]] = field(default_factory=dict)
     tests: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+
+
+def _joined(spans: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    """``spans`` with removals that overlap made one.
+
+    Two neighbours dropped from a one-line list can both claim the comma between
+    them. Two that start at one place are the same entry twice, left for
+    ``splice`` to refuse.
+    """
+
+    out: list[tuple[int, int, str]] = []
+    for start, end, text in sorted(spans, key=lambda span: span[:2]):
+        if out and not text and out[-1][0] < start < out[-1][1]:
+            out[-1] = (out[-1][0], max(end, out[-1][1]), "")
+        else:
+            out.append((start, end, text))
+    return out
 
 
 #: A ``config(alias=...)`` call in a model's SQL. It is a text match, so an
@@ -448,7 +466,7 @@ class DeclarationEdits:
         entry = self._staged.setdefault(placed.path, _Staged())
         entry.spans.append(
             (
-                with_leading_comments(content, block.span[0]),
+                removal_start(content, block),
                 before_trailing_blanks(content, block.span[1]),
                 "",
             )
@@ -527,7 +545,7 @@ class DeclarationEdits:
                 base = self.content_for(path)
             if base is None:
                 continue
-            spans = list(staged.spans)
+            spans = _joined(staged.spans)
             try:
                 spans.extend(self._test_spans(base, staged))
                 content = splice(base, spans) if spans else base

@@ -1281,6 +1281,24 @@ def test_postgres_in_scope_respects_schemas_and_database(fake_pg_connection):
     assert scoped.in_scope("dexdb.legacy") is False
 
 
+def test_postgres_in_scope_with_a_dot_in_the_database_name():
+    """#2229: a quoted database name can hold a dot (``"shop.v2"``), so the
+    whole current database name is matched, not just up to the first dot."""
+
+    connection = FakePostgresConnection(
+        database="shop.v2", empty_schemas=["raw", "shop"]
+    )
+    adapter = make_adapter(connection)
+    assert adapter.in_scope("shop.v2.raw") is True
+    assert adapter.in_scope("shop.raw") is False
+    assert adapter.in_scope("shop.v3.raw") is False
+    assert adapter.in_scope("shop.v22.raw") is False
+
+    scoped = make_adapter(connection, target=PostgresTarget(schemas=["shop"]))
+    assert scoped.in_scope("shop.v2.raw") is False
+    assert scoped.in_scope("shop.v2.shop") is True
+
+
 def test_a_boolean_column_gets_no_min_or_max(fake_pg_connection):
     """Postgres has no MIN(boolean), so asking for one refused the whole profile
     of Elementary's dbt_invocations (its full_refresh column, #1470)."""

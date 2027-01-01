@@ -1427,6 +1427,15 @@ KNOWN_FIELDS["snapshot"] = (
                 ".builds.reason",
                 ".builds.built_relations",
                 ".builds.unattributed",
+                ".scope",
+                ".scope.status",
+                ".scope.reason",
+                ".scope.left_out_count",
+                ".scope.left_out",
+                ".scope.left_out[]",
+                ".scope.left_out[].identifier",
+                ".scope.left_out[].reason",
+                ".scope.elided",
                 ".stale_count",
                 ".elided",
                 ".stale",
@@ -2982,6 +2991,23 @@ class ValuesFreeContract:
         }
         from . import dbt_tests
         from .maintain.coverage_declarations import declarations
+        from .transform.claims import claim_id
+
+        grain_claim = claim_id("orders", "grain", ["status"], {"check": "unique"})
+        manifest["nodes"]["test.shop.unique"] = {
+            "resource_type": "test",
+            "name": "unique_orders_status",
+            "package_name": "shop",
+            "attached_node": model,
+            "column_name": "status",
+            "test_metadata": {"name": "unique", "kwargs": {}},
+            "config": {
+                "severity": "ERROR",
+                "enabled": True,
+                "meta": {"dex": {"claim": grain_claim}},
+            },
+            "depends_on": {"nodes": [model]},
+        }
 
         record = {
             "model_id": model,
@@ -3022,6 +3048,11 @@ class ValuesFreeContract:
         )
         declared = declarations(manifest, selected={model}, values_free=True)
         assert {"range", "date_format"} <= set(declared["summary"]["facts"]["by_kind"])
+        assert (
+            next(f for f in declared["facts"] if f["fact"] == "grain")["matched_by"]
+            == "claim"
+        )
+        assert declared["stale_claims"] == []
         result = CoverageResult(
             summary=found.summary,
             scope=found.scope,
@@ -3029,6 +3060,7 @@ class ValuesFreeContract:
             declarations={
                 "summary": declared["summary"],
                 "facts": declared["facts"],
+                "stale_claims": declared["stale_claims"],
             },
             last_run={
                 "invocation_id": "00000000-0000-0000-0000-000000000000",

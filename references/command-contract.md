@@ -169,7 +169,9 @@ dex config set <key> <value>      -> an in-place edit that keeps every comment, 
                                      already in the file is a warning, so a broken file
                                      is repaired one key at a time. Refuses a
                                      credential-like name in the key or inside the
-                                     value. data.changes is one row per value (key,
+                                     value. A config that is a symbolic link is refused
+                                     (reason configuration), by unset too: the link and
+                                     its target stay as they are. data.changes is one row per value (key,
                                      before, after, or withheld). --comment "<text>"
                                      (one pair only) writes # lines saying why the
                                      value is there: above the first item a list gains
@@ -319,6 +321,10 @@ dex explore semantic list         -> the semantic layer as the object graph it i
                                      resolves to the metrics it touches, or in a layer with no metrics to the
                                      elements that match. A search term that matches nothing is
                                      named in a note rather than refusing, unlike an unknown metric name.
+                                     --undocumented then keeps the elements with no label or no
+                                     description, and `documentation` counts both per kind. A field the
+                                     backend cannot supply, or a label it fills in itself, is named
+                                     under `unavailable` there and has no count.
                                      Budgeted like `explore map`: 50 semantic models, 60 metrics, 150
                                      dimension rows, 50 entities, 60 measures, 40 groupable tokens per metric.
                                      Every cut is counted in `elided` and named in `notes`, `elided` is present
@@ -917,7 +923,9 @@ dex maintain snapshot [--project-only] [--finding <id>...] [--relation <name>...
                                      --project-only re-fingerprints only project layers and carries the
                                      existing warehouse baseline and its timestamps forward without opening
                                      a warehouse connection, reporting data.baseline.carried_forward: true;
-                                     a cache-pinned snapshot first checks each cached profile against the
+                                     a cache-pinned snapshot first leaves out each cached relation the
+                                     source scope does not reach, which maintain check never lists, then
+                                     checks each cached profile against the
                                      relation's free table metadata and its last successful dbt build:
                                      a changed schema is pinned from metadata, a profile older than the
                                      build is pinned with refreshed counts, both reported under
@@ -1067,7 +1075,8 @@ dex maintain verify [<models>]    -> is the project correct right now, no .dex/s
                                      raw_log_column_missing, raw_log_key_null and raw_log_load_stale
                                      (a source table declared an append-only raw log: a column either
                                      relation lacks, rows with no record key, and a latest complete
-                                     load older than the declared limit or absent, counted in the
+                                     load older than the declared limit or absent (one starting
+                                     ahead of the warehouse's clock does not count), counted in the
                                      loads relation alone; one data.declared_logs record per log, its
                                      raw_log and load_freshness halves each satisfied, contradicted
                                      or unchecked with a reason_code; high; #2112),
@@ -2360,7 +2369,13 @@ default, or a filter or operator after it is refused. A key naming a location
   the refusal. On a billed connector the cost gate is priced upfront: dex runs a
   free `dbt compile` and dry-runs each compiled node through the connector's own
   estimator (the same one `explore` uses), summing the result into the
-  `needs_confirmation` estimate. It is a partial floor when a cold dev target has
+  `needs_confirmation` estimate. Where the Elementary package is installed, that
+  compile passes `edr_cli_run` and `disable_dbt_invocation_autoupload`, so it
+  adds no row to the package's tables. With `guards.approved_functions`, a project
+  whose own SQL or YAML reads one of the two is refused, since the build runs
+  without them. The YAML files of a package are not read where
+  `packages-install-path` is templated, as only dbt knows their directory.
+  It is a partial floor when a cold dev target has
   not built a node's inputs yet, and degrades to no estimate (with a note) when
   dex cannot open its own connection; the ceiling and the server-side
   per-statement cap bind regardless. On BigQuery, an incremental node whose
@@ -2449,7 +2464,9 @@ default, or a filter or operator after it is refused. A key naming a location
   `data.outcome` and `data.completion.outcome`;
   `data.evidence.outcome` keeps `validated`, since a host recomputes that one
   from the evidence alone. `data.evidence` is where the
-  reasoning lives: the dbt invocation, per-node status and materialization and
+  reasoning lives: the dbt invocation, per-node status, materialization, the
+  warehouse's own id for the node's main statement (`provider_operation_id`,
+  where the dbt adapter reports one) and
   relation, what the selection asked for against what it matched, the manifest
   and run-results digests, the relations the run's successful nodes generated
   (a skipped node's surviving relation is not one), and the principal errors. `data.completion` leads the payload with
@@ -3017,6 +3034,19 @@ never woke the workgroup before), or a project with no manifest, leaves that hal
 `unchecked` with a `reason`, and a profile only that half would have caught is
 pinned as it was: a snapshot that could not look never reads as one that found
 nothing.
+
+**A cached relation `maintain check` does not list is not pinned**
+([#2204](https://github.com/exmergo/dex/issues/2204)). The cache can hold a relation
+the source allowlist does not reach: a dev build profiled with `--target dev`, or a
+schema that has since left the allowlist. A whole snapshot leaves it, and any join
+measured on it, out of the baseline, where it would be reported as `table_dropped`
+on every check. The cache keeps it. `data.baseline.profile_check.scope` lists each
+one under `left_out` (25 at most, the rest counted in `elided`) with `reason`
+`outside_source_scope`, and a warning names them. `scope` is `unchecked`, and the
+whole cache is pinned, where the catalog was not read (`connection_unavailable`,
+`metadata_read_billed`), where `--scope`, `--project` or `--dataset` narrowed the
+connection (`connection_narrowed`), and where the allowlist does not resolve
+(`scope_unreadable`). `--finding` and `--relation` do not ask, and carry no `scope`.
 
 **A changed declaration is drift, even with the SQL untouched.** A model's
 declaration ([#491](https://github.com/exmergo/dex/issues/491)) records which
@@ -4205,7 +4235,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Declared facts and history | `future_values` | Values are later than the warehouse's clock in a column declared `not_future`. | `identifier`, `column` |
 | Declared facts and history | `raw_log_column_missing` | A declared raw log names a column its relation does not have. | `identifier`, `column`, `data.field` |
 | Declared facts and history | `raw_log_key_null` | Rows of a declared raw log have no record key. | `identifier`, `column` |
-| Declared facts and history | `raw_log_load_stale` | A raw log's latest complete load is older than its declared limit, or it has none. | `identifier` |
+| Declared facts and history | `raw_log_load_stale` | A raw log's latest complete load is older than its declared limit, or it has none. A load that starts ahead of the clock does not count. | `identifier` |
 | Declared facts and history | `temporal_transition_count_mismatch` | A transition count disagrees with the declared history. | `identifier` |
 | Declared facts and history | `temporal_latest_transition_mismatch` | The latest target transition time disagrees with history. | `identifier` |
 | Declared facts and history | `temporal_first_attainment_mismatch` | The first target attainment time disagrees with history. | `identifier` |

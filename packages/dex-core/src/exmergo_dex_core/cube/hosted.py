@@ -40,6 +40,7 @@ from .validator import PREDEFINED_GRANULARITIES
 
 __all__ = [
     "CUBE_CLOUD_DISCLOSURE",
+    "CUBE_CLOUD_FILLED_LABELS",
     "CUBE_HOSTED_CATALOG_GAPS",
     "CUBE_VENDOR_COST_WARNING",
     "decode_load",
@@ -77,6 +78,10 @@ CUBE_HOSTED_CATALOG_GAPS: dict[str, list[str]] = {
     "measures": ["column", "expr"],
     "entities": ["name", "type", "label", "description", "roles"],
 }
+
+#: ``/v1/meta`` has a title for each of these: the model's own, or one that Cube
+#: derives from the name, and the response does not say which.
+CUBE_CLOUD_FILLED_LABELS = ("semantic_models", "metrics", "dimensions", "measures")
 
 _RELATIONSHIPS = {
     "belongsto": "many_to_one",

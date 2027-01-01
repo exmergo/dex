@@ -26,6 +26,8 @@ class BackendDescriptor:
     ``execution`` is the load-bearing axis: it decides whether dex owns a
     statement it can price and cap.  Catalog gaps and dimension scope live here
     as capability declarations rather than being inferred from missing fields.
+    ``filled_labels`` names the element kinds whose label is there even where the
+    project wrote none, so its presence says nothing about the project (#542).
     """
 
     name: str
@@ -35,6 +37,7 @@ class BackendDescriptor:
     catalog_gaps: dict[str, list[str]] = field(default_factory=dict)
     dimension_scope: str = DIMENSIONS_PER_DECLARATION
     cost_guard_warning: str | None = None
+    filled_labels: tuple[str, ...] = ()
 
 
 class SemanticLayerError(DexError):

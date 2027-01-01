@@ -1744,6 +1744,98 @@ def test_emptying_a_shared_column_list_is_refused(
         _remove_extra(tmp_path, schema)
 
 
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        (
+            "models:\n  - name: dim\n    columns: "
+            "[{name: id, data_tests: [unique]}, {name: extra}]\n",
+            "models:\n  - name: dim\n    columns: [{name: id, data_tests: [unique]}]\n",
+        ),
+        (
+            "models:\n  - {name: dim, columns: [{name: id}, {name: extra}]}\n",
+            "models:\n  - {name: dim, columns: [{name: id}]}\n",
+        ),
+        (
+            "models: [{name: dim, columns: [{name: id}, {name: extra}]}]\n",
+            "models: [{name: dim, columns: [{name: id}]}]\n",
+        ),
+        (
+            "models:\n  - name: dim\n    # about the columns\n"
+            "    columns: [{name: id}, {name: extra}]\n",
+            "models:\n  - name: dim\n    # about the columns\n"
+            "    columns: [{name: id}]\n",
+        ),
+        (
+            "models:\n  - name: dim\n    columns:\n"
+            "      - {name: id}\n      - {name: extra}\n",
+            "models:\n  - name: dim\n    columns:\n      - {name: id}\n",
+        ),
+        (
+            "models:\n  - {name: dim, columns: [{name: extra}]}\n"
+            "  - {name: other, columns: [{name: extra}]}\n",
+            "models:\n  - {name: dim, columns: []}\n"
+            "  - {name: other, columns: [{name: extra}]}\n",
+        ),
+    ],
+    ids=[
+        "one-line-list",
+        "one-line-entry",
+        "one-line-models",
+        "comment-above-the-list",
+        "one-line-entry-in-a-block-list",
+        "only-column",
+    ],
+)
+def test_a_column_that_shares_its_line_is_removed_alone(
+    tmp_path: Path, schema: str, expected: str
+):
+    assert _remove_extra(tmp_path, schema) == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "path", "before", "after"),
+    [
+        (
+            "var",
+            "b",
+            "dbt_project.yml",
+            "# about the vars\nvars: {a: 1, b: 2}\n",
+            "# about the vars\nvars: {a: 1}\n",
+        ),
+        (
+            "source",
+            "raw.b",
+            "models/sources.yml",
+            "sources:\n  - name: raw\n    tables: [{name: a}, {name: b}]\n",
+            "sources:\n  - name: raw\n    tables: [{name: a}]\n",
+        ),
+        (
+            "model",
+            "later",
+            "models/schema.yml",
+            "models: [{name: dim}, {name: later}]\n",
+            "models: [{name: dim}]\n",
+        ),
+    ],
+    ids=["var", "source", "model"],
+)
+def test_a_definition_that_shares_its_line_is_removed_alone(
+    tmp_path: Path, kind: str, name: str, path: str, before: str, after: str
+):
+    project = 'name: shop\nprofile: shop\nversion: "1.0"\n'
+    _write(tmp_path / "dbt_project.yml", project)
+    _write(tmp_path / "models/dim.sql", "select {{ var('a', 0) }} as id\n")
+    _write(tmp_path / "models/later.sql", "select 1 as id\n")
+    head = project if path == "dbt_project.yml" else ""
+    _write(tmp_path / path, head + before)
+
+    result = _propagate(tmp_path, kind, name)
+
+    written = next(e for e in result.edits if e.path == path)
+    assert written.new_content == head + after
+
+
 def test_a_sole_entry_makes_way_for_the_exclude_added_beside_it(tmp_path: Path):
     """`dim.v1` also runs the shared entry's test, so it gains an `exclude`."""
 

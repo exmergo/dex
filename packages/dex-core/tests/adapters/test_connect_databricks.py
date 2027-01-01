@@ -446,6 +446,144 @@ def test_wake_time_is_billed_to_the_first_statement(fake_databricks):
     assert entries[0]["billed_seconds"] == pytest.approx(11.0)
 
 
+def test_startup_floor_is_settled_when_statement_time_excludes_the_wake(
+    fake_databricks,
+):
+    # #663: the warehouse was stopped, so the estimate carried the wake floor, but
+    # the statement's own wall-clock time did not include it.
+    entries: list[dict] = []
+    fake_databricks.connection.startup_pending = False
+    fake_databricks.connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n": 1}], seconds=1.0
+    )
+    adapter = make_adapter(fake_databricks, record=entries.append)
+    adapter.run_query(
+        "SELECT COUNT(*) AS n FROM `shop`.`core`.`customers`",
+        max_rows=10,
+        timeout_seconds=200,
+    )
+    adapter.cost_gate.settle()
+    billed = sum(e["billed_seconds"] for e in entries)
+    assert billed == pytest.approx(_STARTUP_SERVERLESS_SECONDS)
+    assert adapter.cost_gate.settlement_notes
+
+
+def test_delayed_settlement_does_not_bill_the_idle_gap(fake_databricks):
+    # The command's gate may settle on the next command or at shutdown, long
+    # after the warehouse auto-stopped: the gap is not warehouse uptime.
+    entries: list[dict] = []
+    fake_databricks.connection.startup_pending = False
+    fake_databricks.connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n": 1}], seconds=1.0
+    )
+    adapter = make_adapter(fake_databricks, record=entries.append)
+    adapter.run_query(
+        "SELECT COUNT(*) AS n FROM `shop`.`core`.`customers`",
+        max_rows=10,
+        timeout_seconds=200,
+    )
+    fake_databricks.clock.now += 3600.0
+    adapter.cost_gate.settle()
+    billed = sum(e["billed_seconds"] for e in entries)
+    assert billed == pytest.approx(_STARTUP_SERVERLESS_SECONDS)
+
+
+def test_ceiling_refusal_on_a_stopped_warehouse_settles_nothing(fake_databricks):
+    # The refused statement never ran, so the wake it would have carried must
+    # not be marked and settled as spend.
+    entries: list[dict] = []
+    adapter = make_adapter(fake_databricks, ceiling=1.0, record=entries.append)
+    with pytest.raises(OverCeilingError):
+        adapter.run_query(
+            "SELECT COUNT(*) AS n FROM `shop`.`core`.`customers`",
+            max_rows=10,
+            timeout_seconds=200,
+        )
+    adapter.cost_gate.settle()
+    assert sum(e["billed_seconds"] for e in entries) == 0
+    assert not adapter.cost_gate.settlement_notes
+
+
+def test_failed_connection_settles_no_startup_floor(fake_databricks):
+    # The session never opened, so the warehouse was not reached: no wake to book.
+    entries: list[dict] = []
+    adapter = make_adapter(fake_databricks, record=entries.append)
+
+    def refuse():
+        raise RuntimeError("connector unavailable")
+
+    adapter._sql_connect = refuse
+    with pytest.raises(RuntimeError):
+        adapter.run_query(
+            "SELECT COUNT(*) AS n FROM `shop`.`core`.`customers`",
+            max_rows=10,
+            timeout_seconds=200,
+        )
+    adapter.cost_gate.settle()
+    assert sum(e["billed_seconds"] for e in entries) == 0
+
+
+def test_describe_query_on_a_replacement_gate_is_not_settled_twice(fake_databricks):
+    # A held engine opens the adapter with a free command, then a replacement gate
+    # runs the schema probes before its first run_query: their time is billed once.
+    entries: list[dict] = []
+    fake_databricks.connection.startup_pending = False
+    fake_databricks.connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"col_name": "n", "data_type": "int"}],
+        seconds=13.0 if sql.startswith("DESCRIBE") else 1.0,
+    )
+    adapter = make_adapter(fake_databricks, record=entries.append)
+    adapter.cost_gate = CostGate(
+        paradigm=Paradigm.COMPUTE_TIME,
+        ceiling=600.0,
+        session_ceiling=None,
+        session_spent=0.0,
+        confirmed=True,
+        connector="databricks",
+        command="compare",
+        record=entries.append,
+    )
+    adapter.describe_query("SELECT 1 AS n")
+    adapter.run_query("SELECT 1 AS n", max_rows=10, timeout_seconds=200)
+    adapter.cost_gate.settle()
+    # 13 s of probe (the wake included) plus 1 s of statement: nothing left to add.
+    assert sum(e["billed_seconds"] for e in entries) == pytest.approx(14.0)
+
+
+def test_each_new_cost_gate_receives_the_wake_settlement(fake_databricks):
+    adapter = make_adapter(fake_databricks)
+    adapter._wake_seconds = 1.0
+    fresh = CostGate(
+        paradigm=Paradigm.COMPUTE_TIME,
+        ceiling=600.0,
+        session_ceiling=None,
+        session_spent=0.0,
+        confirmed=True,
+        connector="databricks",
+        command="explore profile",
+    )
+    adapter.cost_gate = fresh
+    adapter.query_estimate("SELECT 1 AS n")
+    assert fresh.settle_overhead == adapter._settle_wake
+    assert adapter._wake_seconds == 0.0
+
+
+def test_no_overhead_is_settled_on_a_running_warehouse(fake_databricks):
+    entries: list[dict] = []
+    warm(fake_databricks)
+    fake_databricks.connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n": 1}], seconds=1.0
+    )
+    adapter = make_adapter(fake_databricks, record=entries.append)
+    adapter.run_query(
+        "SELECT COUNT(*) AS n FROM `shop`.`core`.`customers`",
+        max_rows=10,
+        timeout_seconds=200,
+    )
+    adapter.cost_gate.settle()
+    assert sum(e["billed_seconds"] for e in entries) == pytest.approx(1.0)
+
+
 def test_session_remainder_binds_across_commands(fake_databricks):
     adapter = make_adapter(
         fake_databricks,
@@ -1241,3 +1379,127 @@ def test_a_committed_entry_that_names_nothing_is_still_refused(fake_databricks):
     adapter.read_dev_target("shop.dbt_dev")
     with pytest.raises(DatabricksConnectionError, match="does not exist"):
         adapter.list_objects()
+
+
+_COUNT = "SELECT COUNT(*) AS n FROM `shop`.`core`.`customers`"
+
+
+def _wakes_on_connect(fake, adapter, seconds: float, statement: float = 1.0) -> None:
+    """Opening the session starts the warehouse and returns once it is up, which
+    is where the real connector waits; the statement itself carries no wake."""
+
+    fake.connection.startup_pending = False
+    fake.connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n": 1, "type": "int"}], seconds=statement
+    )
+
+    def connect():
+        fake.clock.now += seconds
+        return fake.connection
+
+    adapter._sql_connect = connect
+
+
+def _next_gate(record, ceiling: float = 600.0) -> CostGate:
+    return CostGate(
+        paradigm=Paradigm.COMPUTE_TIME,
+        ceiling=ceiling,
+        session_ceiling=None,
+        session_spent=0.0,
+        confirmed=True,
+        connector="databricks",
+        command="explore query",
+        record=record,
+    )
+
+
+def _billed(entries: list[dict]) -> float:
+    return sum(e["billed_seconds"] for e in entries)
+
+
+@pytest.mark.parametrize(
+    ("wake", "statement", "billed"),
+    [(8.0, 1.0, 10.0), (8.0, 30.0, 38.0), (0.0, 30.0, 30.0)],
+)
+def test_a_wake_spent_opening_the_session_is_settled(
+    fake_databricks, wake, statement, billed
+):
+    entries: list[dict] = []
+    adapter = make_adapter(fake_databricks, record=entries.append)
+    _wakes_on_connect(fake_databricks, adapter, wake, statement)
+    adapter.run_query(_COUNT, max_rows=10, timeout_seconds=200)
+    adapter.cost_gate.settle()
+    assert _billed(entries) == pytest.approx(billed)
+
+
+def test_the_statement_timeout_holds_back_the_wake(fake_databricks):
+    entries: list[dict] = []
+    adapter = make_adapter(fake_databricks, ceiling=20.0, record=entries.append)
+    _wakes_on_connect(fake_databricks, adapter, 8.0, statement=60.0)
+    with pytest.raises(OverCeilingError):
+        adapter.run_query(_COUNT, max_rows=10, timeout_seconds=200)
+    adapter.cost_gate.settle()
+    assert _billed(entries) == pytest.approx(20.0)
+
+
+def test_time_between_statements_is_not_settled(fake_databricks):
+    entries: list[dict] = []
+    adapter = make_adapter(fake_databricks, record=entries.append)
+    _wakes_on_connect(fake_databricks, adapter, 8.0)
+    adapter.run_query(_COUNT, max_rows=10, timeout_seconds=200)
+    fake_databricks.clock.now += 40.0
+    adapter.run_query(_COUNT, max_rows=10, timeout_seconds=200)
+    adapter.cost_gate.settle()
+    assert _billed(entries) == pytest.approx(10.0)
+
+
+def test_a_failed_connection_is_reported_rather_than_the_budget(fake_databricks):
+    # The size probe swallows its own failure, so the statement after it is what
+    # reports the connection: it must not be refused for a second wake charge.
+    quote, _ = make_adapter(fake_databricks).profile_estimate(["shop.core.customers"])
+    adapter = make_adapter(fake_databricks, ceiling=quote)
+    _, columns = adapter.table_metadata("shop.core.customers")
+
+    def refuse():
+        raise RuntimeError("could not reach the workspace")
+
+    adapter._sql_connect = refuse
+    with pytest.raises(RuntimeError, match="could not reach the workspace"):
+        adapter.column_aggregates("shop.core.customers", columns, safe_min_max=set())
+
+
+def test_a_schema_read_that_wakes_the_warehouse_settles_it(fake_databricks):
+    first: list[dict] = []
+    second: list[dict] = []
+    adapter = make_adapter(fake_databricks, record=first.append)
+    _wakes_on_connect(fake_databricks, adapter, 0.0)
+    adapter.describe_query("SELECT 1 AS n")
+    fake_databricks.workspace.warehouse.state = "RUNNING"
+    adapter.cost_gate.settle()
+    adapter.cost_gate = _next_gate(second.append)
+    adapter.run_query(_COUNT, max_rows=10, timeout_seconds=200)
+    adapter.cost_gate.settle()
+    assert _billed(first) == pytest.approx(_STARTUP_SERVERLESS_SECONDS)
+    assert _billed(second) == pytest.approx(1.0)
+
+
+def test_each_command_reads_the_warehouse_state_again(fake_databricks):
+    woken: list[dict] = []
+    stopped: list[dict] = []
+    adapter = make_adapter(fake_databricks, confirmed=False)
+    adapter.query_estimate(_COUNT)
+    _wakes_on_connect(fake_databricks, adapter, 0.0)
+    fake_databricks.workspace.warehouse.state = "RUNNING"
+    adapter.cost_gate = _next_gate(woken.append)
+    adapter.run_query(_COUNT, max_rows=10, timeout_seconds=200)
+    adapter.cost_gate.settle()
+    assert _billed(woken) == pytest.approx(1.0)
+
+    fake_databricks.workspace.warehouse.state = "STOPPED"
+    adapter.cost_gate = _next_gate(stopped.append)
+    assert adapter.query_estimate(_COUNT) == pytest.approx(
+        _MIN_STATEMENT_SECONDS + _STARTUP_SERVERLESS_SECONDS
+    )
+    adapter.run_query(_COUNT, max_rows=10, timeout_seconds=200)
+    adapter.cost_gate.settle()
+    assert _billed(stopped) == pytest.approx(_STARTUP_SERVERLESS_SECONDS)

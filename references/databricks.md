@@ -129,7 +129,9 @@ build, and dex lists it after dbt has run. How that read is bounded is under
 billed statement the session's `STATEMENT_TIMEOUT` is set to the remaining
 budget, so a weak floor cannot overrun the ceiling: Databricks kills the
 statement and dex reports the over-ceiling refusal. Actual spend is
-wall-clock seconds per statement (including any wake the statement caused),
+wall-clock seconds per statement, plus the part of a warehouse startup that
+statement time did not include (the time the session took to open, or the rest of
+the startup floor when that is more),
 recorded as `billed_seconds` in the ledger. Connections identify themselves with a `dex` user-agent for
 attribution.
 
