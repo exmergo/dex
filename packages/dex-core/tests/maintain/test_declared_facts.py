@@ -716,7 +716,8 @@ def test_a_stepped_flat_fee_and_a_zero_one_flag_declared_additive_are_not_contra
         table_sql,
     )
     assert not any(f.code == "additivity_contradicted" for f in result.findings)
-    assert "additivity" not in result.suppressed
+    assert "additivity" in result.suppressed
+    assert "cannot tell" in result.suppressed["additivity"]
 
 
 def test_too_few_observations_is_unchecked_not_clean(tmp_path: Path):

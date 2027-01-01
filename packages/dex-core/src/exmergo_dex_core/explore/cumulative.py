@@ -65,17 +65,20 @@ class CumulativeFraction(NamedTuple):
     """One measure's probe result: the decrease fraction and how many
     within-entity changes it was measured over, plus the accumulation
     evidence :func:`reads_cumulative` judges beside them (#1862) -- how often
-    the value rose, and, within the entity where it rose most, over how many
-    distinct values and with how many increases. The evidence fields are
-    ``None`` where a caller supplied only a fraction and an observation count
-    (the shape this module returned before the accumulation check), so such
-    a result is judged on the fraction alone, as it always was."""
+    the value rose, and, within a single entity, how many distinct values it
+    took and how many increases it showed there (``max_increases_per_entity``
+    keeps its name, now read as the increases of the qualifying entity). The
+    evidence fields are ``None`` where a caller supplied only a fraction and
+    an observation count (the shape this module returned before the
+    accumulation check), so such a result is judged on the fraction alone, as
+    it always was."""
 
     fraction: float
     observations: int
     increases: int | None = None
     max_distinct_per_entity: int | None = None
     max_increases_per_entity: int | None = None
+    accumulates_per_entity: int | None = None
 
 
 class CumulativeCandidate(NamedTuple):
@@ -210,7 +213,9 @@ def probe_sql(identifier: str, candidate: CumulativeCandidate) -> str:
     often it rose, and the most increases and distinct values any one entity
     shows. The per-entity grouping is what separates a running total, which
     builds up step by step inside an entity, from a flat amount that stepped
-    once or a 0/1 flag, which no entity ever accumulates. Never projects a
+    once or a 0/1 flag, which no entity ever accumulates; the per-entity
+    columns carry an ``e_`` prefix so the outer ``SUM``/``MAX`` never read a
+    same-named alias as a nested aggregate on ClickHouse. Never projects a
     measure's own value: each is only compared, inside a ``CASE WHEN``, to
     its own lag, or counted distinct."""
 
@@ -234,13 +239,18 @@ def probe_sql(identifier: str, candidate: CumulativeCandidate) -> str:
             f"COUNT(CASE WHEN {prev} IS NOT NULL AND {cur} IS NOT NULL "
             f"AND {cur} < {prev} THEN 1 END) AS dec_{i}, "
             f"COUNT(CASE WHEN {prev} IS NOT NULL AND {cur} IS NOT NULL "
-            f"AND {cur} > {prev} THEN 1 END) AS inc_{i}, "
-            f"COUNT(DISTINCT {cur}) AS distinct_{i}"
+            f"AND {cur} > {prev} THEN 1 END) AS e_inc_{i}, "
+            f"COUNT(DISTINCT {cur}) AS e_distinct_{i}, "
+            f"CASE WHEN COUNT(CASE WHEN {prev} IS NOT NULL AND {cur} IS NOT NULL "
+            f"AND {cur} > {prev} THEN 1 END) >= {_MIN_INCREASES_PER_ENTITY} "
+            f"AND COUNT(DISTINCT {cur}) >= {_MIN_DISTINCT_PER_ENTITY} "
+            f"THEN 1 ELSE 0 END AS e_accum_{i}"
         )
         totals.append(
             f"SUM(obs_{i}) AS obs_{i}, SUM(dec_{i}) AS dec_{i}, "
-            f"SUM(inc_{i}) AS inc_{i}, MAX(inc_{i}) AS max_inc_{i}, "
-            f"MAX(distinct_{i}) AS max_distinct_{i}"
+            f"SUM(inc_{i}) AS inc_{i}, MAX(e_inc_{i}) AS max_inc_{i}, "
+            f"MAX(e_distinct_{i}) AS max_distinct_{i}, "
+            f"SUM(e_accum_{i}) AS accumulates_{i}"
         )
 
     return (
@@ -307,6 +317,7 @@ def measure_fractions(
             increases=_count_or_none(values, f"inc_{i}"),
             max_distinct_per_entity=_count_or_none(values, f"max_distinct_{i}"),
             max_increases_per_entity=_count_or_none(values, f"max_inc_{i}"),
+            accumulates_per_entity=_count_or_none(values, f"accumulates_{i}"),
         )
     return fractions
 
@@ -333,6 +344,7 @@ def reads_cumulative(
     increases: int | None = None,
     max_distinct_per_entity: int | None = None,
     max_increases_per_entity: int | None = None,
+    accumulates_per_entity: int | None = None,
 ) -> bool | None:
     """The detector's verdict on one measure's probe result: ``True`` for a
     running total or snapshot, ``False`` for a per-row increment, and ``None``
@@ -341,27 +353,46 @@ def reads_cumulative(
     (#496) can never disagree about what the same fractions mean.
 
     Barely decreasing is necessary but no longer sufficient (#1862): where
-    the accumulation evidence was measured, no single entity may show fewer
-    than :data:`MIN_INCREASES_PER_ENTITY` increases or
+    the accumulation evidence was measured, some one entity must show at
+    least :data:`MIN_INCREASES_PER_ENTITY` increases over at least
     :data:`MIN_DISTINCT_PER_ENTITY` distinct values, however many entities
-    each stepped once. A caller that measured only a fraction and a count
-    passes no evidence and is judged on the fraction alone, as before."""
+    each stepped once. Where no entity does, the evidence cannot tell a
+    stepped flat amount or a seldom-changing balance from a running total,
+    so the verdict is ``None`` rather than ``False``: the caller leaves the
+    claim unchecked instead of counting it as passed. A caller that measured
+    only a fraction and a count passes no evidence and is judged on the
+    fraction alone, as before.
+
+    The qualifying entity is the one the probe counted in
+    ``accumulates_per_entity`` (both thresholds met in that same entity);
+    when a caller supplies only the older maxima, a lone entity can be the
+    witness only if its own ``increases`` clears the bar, so split maxima
+    from different entities cannot combine into a verdict."""
 
     if observations < _MIN_OBSERVATIONS:
         return None
     if fraction > _DECREASE_FRACTION_CEILING:
         return False
-    return not (
-        (
-            max_increases_per_entity is not None
-            and max_increases_per_entity < _MIN_INCREASES_PER_ENTITY
-        )
-        or (
-            max_distinct_per_entity is not None
-            and max_distinct_per_entity < _MIN_DISTINCT_PER_ENTITY
-        )
-        or (increases is not None and increases < _MIN_INCREASES_PER_ENTITY)
+    accumulation_measured = (
+        accumulates_per_entity is not None
+        or increases is not None
+        or max_distinct_per_entity is not None
+        or max_increases_per_entity is not None
     )
+    if not accumulation_measured:
+        return True
+    if accumulates_per_entity is not None:
+        return True if accumulates_per_entity > 0 else None
+    if (
+        max_increases_per_entity is not None
+        and max_increases_per_entity >= _MIN_INCREASES_PER_ENTITY
+        and max_distinct_per_entity is not None
+        and max_distinct_per_entity >= _MIN_DISTINCT_PER_ENTITY
+        and increases is not None
+        and increases >= max_increases_per_entity
+    ):
+        return True
+    return None
 
 
 def _probe_parts(
@@ -385,6 +416,9 @@ def _probe_parts(
         max_increases_per_entity=(
             int(values[4]) if len(values) > 4 and values[4] is not None else None
         ),
+        accumulates_per_entity=(
+            int(values[5]) if len(values) > 5 and values[5] is not None else None
+        ),
     )
 
 
@@ -399,6 +433,7 @@ def cumulative_verdict(result: CumulativeFraction | tuple[Any, ...]) -> bool | N
         increases=parts.increases,
         max_distinct_per_entity=parts.max_distinct_per_entity,
         max_increases_per_entity=parts.max_increases_per_entity,
+        accumulates_per_entity=parts.accumulates_per_entity,
     )
 
 

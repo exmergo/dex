@@ -220,8 +220,15 @@ def test_probe_sql_never_projects_a_measure_value_only_lag_and_compare():
     assert "LAG(" in sql
     assert "PARTITION BY" in sql and "ORDER BY" in sql
     # Only COUNT/CASE WHEN comparisons leave the WITH clause; no bare SELECT
-    # of a measure column outside the lag computation.
-    assert sql.count("COUNT(") == 8  # obs + dec + inc + distinct, per measure
+    # of a measure column outside the lag computation. obs + dec + inc +
+    # distinct, plus the two threshold COUNTs of the same-entity check.
+    assert sql.count("COUNT(") == 12
+    # ClickHouse reads a same-named alias before the column, so the outer
+    # MAX must never nest inside SUM(inc_0) AS inc_0 (#1869).
+    assert "MAX(e_inc_0)" in sql
+    assert "MAX(e_distinct_0)" in sql
+    assert "SUM(e_accum_0)" in sql
+    assert "AS inc_0" not in sql
     assert '"balance"' in sql and '"mrr"' in sql
 
 
@@ -254,6 +261,7 @@ def test_probe_statements_use_lag_in_frame_on_clickhouse():
     assert "LAG(" not in sql.upper().replace("LAGINFRAME(", "")
     assert 'lagInFrame(toNullable("balance"), 1, NULL)' in sql
     assert "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" in sql
+    assert " AS inc_0" not in sql.upper()
     assert_select_only(sql, dialect="clickhouse")
 
 
@@ -296,13 +304,15 @@ def test_measure_fractions_omits_a_measure_with_zero_observations():
             "inc_0",
             "max_inc_0",
             "max_distinct_0",
+            "accumulates_0",
             "obs_1",
             "dec_1",
             "inc_1",
             "max_inc_1",
             "max_distinct_1",
+            "accumulates_1",
         ],
-        row=[100, 3, 97, 40, 41, 0, 0, 0, 0, 0],
+        row=[100, 3, 97, 40, 41, 2, 0, 0, 0, 0, 0, 0],
     )
     fractions = measure_fractions(adapter, "db.main.balances", candidate)
     assert set(fractions) == {"balance"}
@@ -312,6 +322,7 @@ def test_measure_fractions_omits_a_measure_with_zero_observations():
         increases=97,
         max_distinct_per_entity=41,
         max_increases_per_entity=40,
+        accumulates_per_entity=2,
     )
 
 
@@ -323,8 +334,15 @@ def test_measure_fractions_reads_case_folded_probe_columns():
 
     candidate = CumulativeCandidate("account_id", "snapshot_date", ["balance"])
     adapter = _StubAdapter(
-        columns=["OBS_0", "DEC_0", "INC_0", "MAX_INC_0", "MAX_DISTINCT_0"],
-        row=[100, 0, 100, 40, 41],
+        columns=[
+            "OBS_0",
+            "DEC_0",
+            "INC_0",
+            "MAX_INC_0",
+            "MAX_DISTINCT_0",
+            "ACCUMULATES_0",
+        ],
+        row=[100, 0, 100, 40, 41, 3],
     )
     fractions = measure_fractions(adapter, "db.main.balances", candidate)
     assert fractions["balance"] == CumulativeFraction(
@@ -333,6 +351,7 @@ def test_measure_fractions_reads_case_folded_probe_columns():
         increases=100,
         max_distinct_per_entity=41,
         max_increases_per_entity=40,
+        accumulates_per_entity=3,
     )
 
 
@@ -404,8 +423,9 @@ def test_a_measure_that_never_accumulates_within_an_entity_is_not_cumulative(res
             increases=result.increases,
             max_distinct_per_entity=result.max_distinct_per_entity,
             max_increases_per_entity=result.max_increases_per_entity,
+            accumulates_per_entity=result.accumulates_per_entity,
         )
-        is False
+        is None
     )
 
 
@@ -427,6 +447,45 @@ def test_a_measure_that_accumulates_within_an_entity_is_cumulative():
             increases=result.increases,
             max_distinct_per_entity=result.max_distinct_per_entity,
             max_increases_per_entity=result.max_increases_per_entity,
+            accumulates_per_entity=result.accumulates_per_entity,
+        )
+        is True
+    )
+
+
+def test_maxima_from_different_entities_do_not_combine_into_a_verdict():
+    # One entity rises three times over two values; twenty rise twice over
+    # three values. The maxima meet both bars, but no entity meets both.
+    assert (
+        reads_cumulative(
+            0.0,
+            45,
+            increases=45,
+            max_distinct_per_entity=3,
+            max_increases_per_entity=3,
+            accumulates_per_entity=0,
+        )
+        is None
+    )
+    assert (
+        reads_cumulative(
+            0.0,
+            45,
+            increases=45,
+            max_distinct_per_entity=3,
+            max_increases_per_entity=3,
+        )
+        is None
+    )
+    # The same evidence gathered by one entity does accumulate.
+    assert (
+        reads_cumulative(
+            0.0,
+            45,
+            increases=45,
+            max_distinct_per_entity=3,
+            max_increases_per_entity=3,
+            accumulates_per_entity=1,
         )
         is True
     )

@@ -1975,17 +1975,29 @@ def _judge_additivity(
     entity = probe.spellings.get(candidate.entity, candidate.entity)
     temporal = probe.spellings.get(candidate.temporal, candidate.temporal)
     any_verdict = False
+    inconclusive: list[str] = []
     for probed in candidate.measures:
         measure = probe.spellings.get(probed, probed)
         probed_result = fractions.get(probed, (0.0, 0))
         fraction, observations = probed_result[0], probed_result[1]
         verdict = cumulative_verdict(probed_result)
         if verdict is None:
+            if observations < MIN_OBSERVATIONS:
+                reason = (
+                    f"only {observations} consecutive observation(s) within "
+                    f"{entity} ordered by {temporal}, and the "
+                    f"cumulative detector needs {MIN_OBSERVATIONS}"
+                )
+            else:
+                reason = (
+                    "no single entity rises at least three times over at least "
+                    "three distinct values, so the data cannot tell a stepped "
+                    "amount or a seldom-changing balance from a running total"
+                )
+                inconclusive.append(measure)
             result.notes.append(
                 f"the declared additivity of {model}.{measure} was not checked: "
-                f"only {observations} consecutive observation(s) within "
-                f"{entity} ordered by {temporal}, and the "
-                f"cumulative detector needs {MIN_OBSERVATIONS}"
+                f"{reason}"
             )
             continue
         any_verdict = True
@@ -2003,6 +2015,7 @@ def _judge_additivity(
             "increases",
             "max_distinct_per_entity",
             "max_increases_per_entity",
+            "accumulates_per_entity",
         ):
             value = getattr(probed_result, evidence, None)
             if value is not None:
@@ -2028,6 +2041,13 @@ def _judge_additivity(
         )
     if any_verdict:
         checked["additivity"] += 1
+    elif inconclusive:
+        for measure in inconclusive:
+            prepared.dropped["additivity"].append(
+                f"{model}: '{measure}' never falls, but no entity builds it up "
+                "within itself, so the data cannot tell a stepped amount or a "
+                "seldom-changing balance from a running total"
+            )
     else:
         prepared.dropped["additivity"].append(
             f"{model}: too few observations for the cumulative detector"
