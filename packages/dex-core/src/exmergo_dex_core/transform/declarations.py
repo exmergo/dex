@@ -2040,7 +2040,7 @@ def render(
             missing = sorted(
                 {
                     str(column)
-                    for column in row.get("reads", ())
+                    for column in row.get("required_columns", ())
                     if isinstance(column, str)
                     and (outputs is None or column.lower() not in outputs)
                 }
@@ -3092,6 +3092,7 @@ def _generated(
                     "variant": instance.variant,
                     "enabled": renders,
                     "off_reason": reason,
+                    "required_columns": reads,
                     # The relations the test's SQL reads (#1462): the model
                     # it sits on, as itself, and each relation argument as the
                     # ref()/source() text it renders (None where unnamed).
