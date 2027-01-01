@@ -140,6 +140,82 @@ def test_no_auto_profile_refuses_a_cold_start_without_touching_anything(
     assert not (repo / ".dex").exists(), "a refused gate writes nothing"
 
 
+@pytest.mark.parametrize("no_auto_profile", [False, True])
+def test_values_free_count_uses_catalog_without_a_profile(
+    airbnb_duckdb: Path, tmp_path: Path, capsys, monkeypatch, no_auto_profile: bool
+):
+    from exmergo_dex_core.explore import commands as explore_commands
+
+    def unexpected_profile(*args, **kwargs):
+        pytest.fail("an aggregate-only query must not profile the relation")
+
+    monkeypatch.setattr(explore_commands.profile_mod, "profile", unexpected_profile)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    args = [
+        "explore",
+        "query",
+        "--values-free",
+        "SELECT COUNT(*) AS n FROM RAW_LISTINGS",
+        "--path",
+        str(airbnb_duckdb),
+        "--repo-root",
+        str(repo),
+    ]
+    if no_auto_profile:
+        args.append("--no-auto-profile")
+    payload = _run(args, capsys)
+    assert payload["data"]["cells"] == [[2]]
+    assert payload["data"]["profiled_on_demand"] == []
+    assert not (repo / ".dex" / "cache.json").exists()
+
+
+def test_values_free_unknown_column_is_refused_before_pricing(
+    airbnb_duckdb: Path, tmp_path: Path, capsys, monkeypatch
+):
+    from exmergo_dex_core.explore import commands as explore_commands
+
+    def unexpected_price(*args, **kwargs):
+        pytest.fail("an unknown column must not be priced")
+
+    monkeypatch.setattr(explore_commands, "_price_statements", unexpected_price)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    payload = _run(
+        [
+            "explore",
+            "query",
+            "--values-free",
+            "SELECT COUNT(missing_column) FROM RAW_LISTINGS",
+            "--path",
+            str(airbnb_duckdb),
+            "--repo-root",
+            str(repo),
+        ],
+        capsys,
+        expect_error=True,
+    )
+    assert "missing_column" in str(payload)
+    assert not (repo / ".dex" / "cache.json").exists()
+
+
+def test_python_api_uses_the_same_values_free_catalog_path(
+    airbnb_duckdb: Path, tmp_path: Path
+):
+    from exmergo_dex_core.engine import DexEngine
+
+    config = DexConfig(connector="duckdb", duckdb={"path": str(airbnb_duckdb)})
+    with DexEngine.from_repo(tmp_path, config=config) as engine:
+        result = engine.query(
+            "SELECT COUNT(*) AS n FROM RAW_LISTINGS",
+            result_mode="values_free",
+            auto_profile=False,
+        )
+    assert result.cells == [[2]]
+    assert result.profiled_on_demand == []
+    assert not (tmp_path / ".dex" / "cache.json").exists()
+
+
 # --- profiling on demand ---------------------------------------------------------
 
 

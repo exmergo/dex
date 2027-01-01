@@ -1970,6 +1970,69 @@ def _uncached(names: list[str], cache: DexCache | None) -> bool:
     return any(len(match_identifier(name, profiled)) != 1 for name in names)
 
 
+def _catalog_query_cache(
+    adapter: Adapter, prior: DexCache | None, resolved: dict[str, str]
+) -> tuple[DexCache, set[str]]:
+    """Build an in-memory firewall schema from free catalog metadata.
+
+    Values-free output cannot carry a row value, so it needs column names to
+    resolve the SQL but not profile statistics or PII flags. This cache is never
+    written to the store and never served to a full-mode query.
+    """
+
+    cache = prior.model_copy(deep=True) if prior is not None else DexCache()
+    datasets = {dataset.identifier: dataset for dataset in cache.datasets}
+    unreadable: set[str] = set()
+    for identifier in sorted(set(resolved.values())):
+        try:
+            meta, columns = adapter.table_metadata(identifier)
+        except Exception:
+            unreadable.add(identifier)
+            datasets.pop(identifier, None)
+            continue
+        if not columns:
+            unreadable.add(identifier)
+            datasets.pop(identifier, None)
+            continue
+        datasets[identifier] = Dataset(
+            identifier=identifier,
+            object_type=meta.object_type,
+            columns=[
+                ColumnProfile(
+                    name=col.name, data_type=col.data_type, nullable=col.nullable
+                )
+                for col in columns
+            ],
+            values_withheld=True,
+        )
+    cache.datasets = list(datasets.values())
+    return cache, unreadable
+
+
+def _validate_values_free_columns(sql: str, cache: DexCache, dialect: str) -> None:
+    """Resolve columns even inside aggregates, whose taint does not escape."""
+
+    from sqlglot.errors import OptimizeError
+    from sqlglot.optimizer.qualify import qualify
+    from sqlglot.schema import MappingSchema
+
+    schema = MappingSchema(dialect=dialect)
+    for dataset in cache.datasets:
+        schema.add_table(
+            dataset.identifier,
+            {column.name: column.data_type for column in dataset.columns},
+            dialect=dialect,
+        )
+    try:
+        qualify(
+            assert_query_shape(sql, dialect=dialect).copy(),
+            dialect=dialect,
+            schema=schema,
+        )
+    except OptimizeError as exc:
+        raise QueryRefusedError(str(exc)) from exc
+
+
 def _run_statements(
     engine: DexEngine,
     statements: list[tuple[str, int | None]],
@@ -2007,10 +2070,11 @@ def _run_statements(
 
     In values-free mode (#591) each statement must also have the aggregate-only
     shape :func:`~..guards.values_free_shape.assert_values_free_shape` accepts,
-    checked first, before anything is opened, priced or profiled. What comes back
-    is held to that shape again (one row of numbers, untruncated), every error a
-    statement ends with carries a code in place of anyone else's words, and the
-    ledger records that code rather than the words.
+    checked first, before anything is opened or priced. Catalog metadata gives
+    the firewall its schema without a profile scan or cache write. What comes
+    back is held to that shape again (one row of numbers, untruncated), every
+    error a statement ends with carries a code in place of anyone else's words,
+    and the ledger records that code rather than the words.
     """
 
     store = engine.store
@@ -2096,7 +2160,7 @@ def _run_statements(
                 {"sql": statement.sql, "decision": "refused", "reason": str(exc)},
             )
 
-    if auto:
+    if auto or values_free:
         # Read-only first, before anything reaches the warehouse. Resolving a
         # relation introspects the live connection, and no agent-authored
         # statement earns that until it is proven to be a single SELECT.
@@ -2173,7 +2237,32 @@ def _run_statements(
                 for identifier in gap.to_profile
                 if not wanted.isdisjoint(_names_for(identifier, gap.resolved))
             ]
-            if to_profile and live:
+            if values_free:
+                cache, unreadable = _catalog_query_cache(
+                    shared.adapter,
+                    None if cache is None else visible_cache(cache),
+                    gap.resolved,
+                )
+                for statement in live:
+                    if not unreadable.intersection(
+                        gap.resolved[name]
+                        for name in reads[statement.index]
+                        if name in gap.resolved
+                    ):
+                        continue
+                    exc = QueryRefusedError(
+                        "catalog columns could not be read for a queried relation"
+                    )
+                    statement.stop(exc, "refused")
+                    ledger(
+                        statement,
+                        {
+                            "sql": statement.sql,
+                            "decision": "refused",
+                            "reason": str(exc),
+                        },
+                    )
+            elif to_profile and live:
                 cache, shared.profiled, shared.warnings = _profile_for_statements(
                     engine,
                     shared.adapter,
@@ -2187,6 +2276,13 @@ def _run_statements(
                     handshake=handshake,
                 )
 
+    if (
+        values_free
+        and cache is None
+        and unreachable is None
+        and any(statement.live for statement in batch)
+    ):
+        cache = DexCache()
     if cache is None and any(statement.live for statement in batch):
         if unreachable is not None:
             raise CacheRequiredError(
@@ -2211,6 +2307,8 @@ def _run_statements(
         if not statement.live:
             continue
         try:
+            if values_free:
+                _validate_values_free_columns(statement.sql, cache, dialect)
             statement.inspected = inspect_query(
                 statement.sql, cache, limits, dialect=dialect
             )
