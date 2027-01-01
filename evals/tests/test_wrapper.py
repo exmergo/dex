@@ -355,7 +355,9 @@ def test_warm_materializes_the_environment_and_runs_no_command(monkeypatch, caps
 
     assert code == 0
     assert cmd[:3] == ["uv", "run", "--no-project"]
-    assert cmd[-3:] == ["python", "-c", "import exmergo_dex_core"]
+    # -P: the warm-up, like every command, starts Python without the working
+    # directory on its import path.
+    assert cmd[-4:] == ["python", "-P", "-c", "import exmergo_dex_core"]
     assert "-m" not in cmd, "warm-up must not reach the engine's command surface"
     assert capsys.readouterr().out.count("\n") == 1
 

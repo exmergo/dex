@@ -67,6 +67,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "diagram",
         "lineage",
         "query",
+        "shape",
         "cluster",
         "semantic",
     ],
@@ -110,7 +111,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
     "semantic": ["define", "update", "plan", *SEMANTIC_DOCUMENT_AUTHORING],
     # maintain: keep the dbt project correct as the world drifts. `snapshot`
     # captures the known-good baseline; `check` sweeps every axis against it;
-    # `schema`/`volume`/`grain`/`semantic` are the per-axis deep detectors;
+    # `schema`/`volume`/`grain`/`shape`/`semantic` are the per-axis deep detectors;
     # `reconcile` proposes the fixing diffs. Detection is read-only; only
     # reconcile emits diffs.
     "maintain": [
@@ -119,6 +120,7 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "schema",
         "volume",
         "grain",
+        "shape",
         "semantic",
         "reconcile",
         # verify: is the project correct right now, no baseline required
@@ -182,6 +184,7 @@ def _rewrite_unambiguous_bare_subcommand(argv: list[str]) -> list[str]:
             "--project",
             "--dataset",
             "--repo-root",
+            "--config-root",
             "--cache-backend",
             "--project-format",
             "--budget",
@@ -228,6 +231,7 @@ _CONNECTION_OPTION_HELP: dict[str, str] = {
     "--project": "BigQuery project (the older spelling of --scope)",
     "--dataset": "BigQuery dataset, repeatable (the older spelling of --scope)",
     "--repo-root": "directory to resolve .dex/config.yml from, walking up (default: .)",
+    "--config-root": "read .dex/config.yml from DIR; its relative paths resolve there",
     "--confirm": "run a billed command after its cost was quoted",
     "--budget": "spend this command may use, in the connector's cost unit",
     "--session-ceiling": (
@@ -262,6 +266,10 @@ def _add_connection_options(parser: argparse.ArgumentParser, *, suppress: bool) 
     add("--project", metavar="PROJECT")
     add("--dataset", action="append", metavar="DATASET")
     add("--repo-root", default=".", metavar="DIR")
+    # The configuration from another tree, for a host comparing two checkouts
+    # under one warehouse, allowlist and budget (#2143). Nothing of the
+    # configuration is then read from --repo-root.
+    add("--config-root", metavar="DIR")
     add("--confirm", default=False, action="store_true")
     add("--budget", type=float, metavar="AMOUNT")
     # The two answers to the one-time cumulative-ceiling ask (issue #283). Both
@@ -330,7 +338,8 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("explore", "inventory"): (
         "list warehouse objects with counts and sizes, no rows",
         "Summarize the objects in scope from metadata. --rank orders them by "
-        "what matters and caps the list. Free metadata on every connector.",
+        "what matters and caps the list. Free metadata on every connector; a raw "
+        "log's contract is offered with its price where reading it bills.",
     ),
     ("explore", "profile"): (
         "profile columns: grain, keys, PII flags, data quality",
@@ -359,7 +368,8 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "Read the dbt manifest's graph: sources, models, seeds, snapshots, "
         "semantic models and metrics, with typed edges, declarations, PII flags "
         "and attached tests. With --for-plan, mark each node edited, reached or "
-        "outside, with the comparison and build evidence for each. Free and "
+        "outside, with the comparison and build evidence for each. --columns "
+        "adds the columns each edge carries, read from compiled SQL. Free and "
         "connectionless: it reads the manifest and the .dex/ store only.",
     ),
     ("explore", "query"): (
@@ -367,6 +377,13 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "Run one or more SELECT statements through the query firewall, which "
         "returns values only from profiled columns cleared of PII. Billed on "
         "metered connectors.",
+    ),
+    ("explore", "shape"): (
+        "structure of a JSON column: paths, types, presence",
+        "Read one text or JSON column that holds JSON and report every path, its "
+        "types and how many rows hold it. No value is returned, and an object used "
+        "as a map is reported without its keys. DuckDB and BigQuery; billed on "
+        "BigQuery, so it quotes the cost first.",
     ),
     ("explore", "cluster"): (
         "k-means over a sampled scan of numeric columns",
@@ -587,6 +604,13 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "detect lost key uniqueness and changed grain",
         "Re-measure key uniqueness, grain and join fanout, plus declared "
         "grains. Scans the data, so it is billed on metered connectors.",
+    ),
+    ("maintain", "shape"): (
+        "detect paths added, dropped or retyped in a JSON column",
+        "Compare the shape of each JSON column the project declares as a payload "
+        "(meta.dex.payload, or a raw log's payload) with the one the snapshot pinned: "
+        "paths, types and presence, never a value. Scans the column, so it is billed "
+        "on metered connectors.",
     ),
     ("maintain", "semantic"): (
         "detect semantic definition drift and dangling references",
@@ -983,6 +1007,43 @@ def _build_parser() -> argparse.ArgumentParser:
                             "prod-looking targets are refused"
                         ),
                     )
+                if group == "explore" and name == "shape":
+                    sp.add_argument("relation", help="table or view to read")
+                    sp.add_argument(
+                        "--column",
+                        required=True,
+                        metavar="COLUMN",
+                        help="the text or JSON column that holds the documents",
+                    )
+                    sp.add_argument(
+                        "--depth",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="levels to walk below the root (default 6, at most 12)",
+                    )
+                    sp.add_argument(
+                        "--max-paths",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="paths to list (default 500, at most 5000)",
+                    )
+                    sp.add_argument(
+                        "--map-keys",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="distinct keys that make an object a map (default 100)",
+                    )
+                    sp.add_argument(
+                        "--target",
+                        default=None,
+                        help=(
+                            "also read this dbt dev target's namespace; "
+                            "prod-looking targets are refused"
+                        ),
+                    )
                 if group == "explore" and name == "cluster":
                     sp.add_argument("object", help="table or view to cluster")
                 # An off switch only. Profiling an object the connection has but
@@ -1077,6 +1138,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=None,
                         metavar="TERM",
                         help="list mode: match names, labels and descriptions",
+                    )
+                    # The worklist of a documentation pass: what has no words yet.
+                    sp.add_argument(
+                        "--undocumented",
+                        action="store_true",
+                        default=False,
+                        help="list mode: only elements with no label or description",
                     )
                     # Lifts the catalog's payload caps. Deliberately `--full`
                     # rather than `--detail`: nothing here scans, so the word
@@ -1191,6 +1259,24 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="store_true",
                         default=False,
                         help="with --compare: compare what each feeds instead",
+                    )
+                    sp.add_argument(
+                        "--columns",
+                        action="store_true",
+                        default=False,
+                        help="add the columns each edge carries, from compiled SQL",
+                    )
+                    sp.add_argument(
+                        "--column",
+                        default=None,
+                        metavar="MODEL.COLUMN",
+                        help="follow one column to its sources (or --downstream)",
+                    )
+                    sp.add_argument(
+                        "--json-paths",
+                        action="store_true",
+                        default=False,
+                        help="with --column on a JSON column: each path read, by what",
                     )
                     sp.add_argument(
                         "--full",
@@ -1922,6 +2008,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     "schema",
                     "volume",
                     "grain",
+                    "shape",
                     "semantic",
                     "verify",
                     "coverage",
@@ -2010,6 +2097,7 @@ def _build_parser() -> argparse.ArgumentParser:
                             "schema",
                             "volume",
                             "grain",
+                            "shape",
                             "semantic",
                             "orchestration",
                         ],
@@ -2177,7 +2265,8 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
 
             return cmd_semantic(args, engine)
         # `lineage` reads the manifest and parses no SQL, so it runs on a base
-        # install too, ahead of the dialect gate.
+        # install too, ahead of the dialect gate. Its `--columns` and `--column` do
+        # parse SQL, and ask for the dialect engine themselves.
         if args.subcommand == "lineage":
             from .explore.lineage import cmd_lineage
 
@@ -2193,6 +2282,7 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             "map": explore_cmds.cmd_map,
             "diagram": explore_cmds.cmd_diagram,
             "query": explore_cmds.cmd_query,
+            "shape": explore_cmds.cmd_shape,
             "cluster": explore_cmds.cmd_cluster,
         }
         return handlers[args.subcommand](args, engine)
@@ -2221,6 +2311,7 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             "schema": maintain_cmds.cmd_schema,
             "volume": maintain_cmds.cmd_volume,
             "grain": maintain_cmds.cmd_grain,
+            "shape": maintain_cmds.cmd_shape,
             "semantic": maintain_cmds.cmd_semantic,
             "reconcile": maintain_cmds.cmd_reconcile,
             "verify": maintain_cmds.cmd_verify,
@@ -2369,6 +2460,26 @@ def _asks_values_free(parser: argparse.ArgumentParser, raw: list[str]) -> bool:
     return False
 
 
+def _supplied_config(config_root: str | None) -> dict:
+    """The ``config=`` and ``config_root=`` that ``--config-root`` stands for, or
+    nothing. A directory without a configuration is an error, not a fallback to
+    the project's own: the caller asked for that tree's configuration."""
+
+    if config_root is None:
+        return {}
+    from .config import load_config
+    from .errors import ConfigurationError
+
+    if not config_root.strip():
+        raise ConfigurationError("--config-root needs a directory")
+    config = load_config(config_root)
+    if config is None:
+        raise ConfigurationError(
+            f"--config-root {config_root}: no .dex/config.yml in that directory"
+        )
+    return {"config": config, "config_root": config_root}
+
+
 def main(argv: list[str] | None = None) -> int:
     from .command_args import repo_root
     from .connect import paradigm_for
@@ -2399,6 +2510,7 @@ def main(argv: list[str] | None = None) -> int:
                     "--project",
                     "--dataset",
                     "--repo-root",
+                    "--config-root",
                     "--cache-backend",
                     "--project-format",
                     "--budget",
@@ -2511,8 +2623,32 @@ def main(argv: list[str] | None = None) -> int:
                     "dex init does not set spending limits; use the "
                     "cost-confirmation flow when running exploration or builds"
                 )
+            if getattr(args, "config_root", None) is not None and (
+                args.group in {"init", "demo"}
+                # Naming a sample scaffolds a dbt project and amends the
+                # project's config; the bare, orchestrator-only form does not.
+                or (
+                    args.group == "transform"
+                    and args.subcommand == "init"
+                    and bool((getattr(args, "argument", None) or "").strip())
+                )
+                or getattr(args, "session_ceiling", None) is not None
+                or getattr(args, "no_session_ceiling", False)
+            ):
+                from .errors import RequestError
+
+                # Each writes the project's own .dex/config.yml, which a supplied
+                # configuration is not.
+                raise RequestError(
+                    "--config-root reads a configuration from another tree and "
+                    "writes none; dex init, dex demo, transform init <name> and "
+                    "the session-ceiling answers write the project's own "
+                    ".dex/config.yml, so run them without it"
+                )
+            supplied = _supplied_config(getattr(args, "config_root", None))
             engine = DexEngine.from_repo(
                 repo_root(args),
+                **supplied,
                 cache_backend=getattr(args, "cache_backend", None),
                 project_format_name=getattr(args, "project_format", None),
                 connector=getattr(args, "connector", None),

@@ -118,6 +118,7 @@ orchestration:
 | `deadline_lead` | `2h` | How long before a declared freshness deadline its build is triggered, and the deadline policy's `lower_bound_delta`. |
 | `lag_margin` | `2h` | The room a capture lag's cadence leaves for a run's delay: the largest gap between its ticks plus the margin is at most the lag. Under a day, as `deadline_lead` is. |
 | `scheduled_checks_cron` | `"0 3 * * *"` | When the `dex_scheduled_checks` job runs: the `dex_scheduled` tests and the monitors every materialization leaves out (see "Scheduled checks" below). The job's zone is `default_schedule.tz`. |
+| `dagster_credit_price_usd` | unset | Your contract price per Dagster+ credit, in USD, zero or more. Set, a plan shows `estimated_cost` beside its count of materializations (see "Dagster+ credit estimate" below). |
 | `instance` | `{url: null, token_env: null}` | The orchestrator's API, and the environment variable its token is read from. |
 | `observation` | `{enabled: true, minimum_interval: 15m}` | Whether observed sources are probed, and no more often than how often. A day divided by the interval is the probes a day a plan prices. |
 | `source_keys` | `{}` | The asset key each dbt source takes in Dagster, keyed `source_name.table`, so a model reading a source depends on the asset an ingestion tool already defines (see "Source asset keys" below). A key is `a/b/c` or a list of parts. |
@@ -316,19 +317,22 @@ not a `dg` project's (another Python project's `pyproject.toml`) is refused as
 that, committed or not, and so is a defs module that is a file. Adoption does
 not write `dex_schedule.yml`; where it is absent, a warning says the component
 refuses to load until it exists. The next `transform plan` that edits the dbt
-project writes it, derived from the declarations.
+project writes it, derived from the declarations, except where nothing derives,
+as in a project with only ephemeral or disabled models and no observable
+sources: a plan writes no empty schedule, so write a minimal version 1 file
+(`version: 1` and `entries: []`) by hand.
 
 **What it proposes.** The orchestration settings are never written. The
 `orchestration.vendor` and `orchestration.path` the project needs are proposed
 as one `dex config set` under `data.orchestration.config.command`, which
 writes only once run with `--confirm`. A key the file already writes is shown
 under `written` and left out of the proposal. With the flag alone, which edits
-no config, a file holding a YAML anchor or alias, which `dex config set` does
-not edit, gets no command: `by_hand` is true and a warning names the keys to
-add. With a name, init writes the new dbt project's keys into
-`.dex/config.yml`, as plain `transform init` does, and refuses a file holding
-an anchor or alias before anything is written; write the anchored values out
-in full, then run it again.
+no config, a file that is a symbolic link or holds a YAML anchor or alias, which
+`dex config set` does not edit, gets no command: `by_hand` is true and a warning
+names the keys to add. With a name, init writes the new dbt project's keys into
+`.dex/config.yml`, as plain `transform init` does, and refuses such a file before
+anything is written. For an anchor or alias, write the anchored values out in
+full; for a link, put a regular file in its place. Then run it again.
 
 `dex init` lists the same command as an optional next step, under
 `data.orchestration` (`offer: listed`), beside the Elementary install, and
@@ -549,8 +553,8 @@ that writes `dex_schedule.yml` itself is not derived over
 | a column's `freshness.deadline`, with `timezone` and `days` | `trigger: on_cron` at the deadline less `deadline_lead` (or the deadline's own `lead`), in the deadline's zone; `freshness: {kind: materialized_by, deadline_cron, lower_bound_delta}` |
 | `freshness.max_lag`, capture basis | `trigger: on_cron` at a cadence whose largest gap plus `lag_margin` is at most the lag, in `default_schedule`'s zone; `freshness: {kind: materialized_within, fail_window: <max_lag>, margin}` |
 | `freshness.max_lag`, business basis | `freshness: {kind: materialized_within, fail_window: <twice the lag>, warn_window: <max_lag>}`, and no trigger of its own: `downstream` where a model below it has a trigger, else `on_cron` from `default_schedule` with `evidence: {kind: default}` |
-| nothing, and a model below declares a trigger | `trigger: downstream`, `evidence: {kind: consumer}` |
-| nothing, and nothing below declares one | `trigger: on_cron` from `default_schedule`, `evidence: {kind: default}` |
+| nothing, and a model below has a trigger, one from `default_schedule` included | `trigger: downstream`, `evidence: {kind: consumer}` |
+| nothing, and no model below has a trigger | `trigger: on_cron` from `default_schedule`, `evidence: {kind: default}` |
 | a source with `loaded_at_field` (the table's, else the source's) | `trigger: observation` with `probe: {rung, column: <loaded_at_field>}` |
 | a source without one | no entry, and a note naming the cron its nearest consumer runs on |
 | a model's `partitions`, on a model dbt materializes `incremental` | `partitions: {grain, start, column}` on its entry, whatever its trigger |
@@ -718,6 +722,42 @@ its `status` (`added`, `changed`, `unchanged`, `hand_edit_stands`,
 `hand_removal_stands`) and its `notes` and `warnings`, the `divergences`, the
 `orphans` and the `probe_cost` (below).
 
+### Dagster+ credit estimate
+
+When the plan can read the schedule it leaves, `data.orchestration.credits`
+shows `materializations_per_month` for the 30 days after the plan time. Each
+cron runs in its own time zone. For example, 50 models running once a day
+give 1,500 materializations. Source observations and asset checks add none.
+
+A downstream model follows the schedules of the models that depend on it.
+It counts once at each distinct moment any of them runs, however many paths or
+schedules meet there, since Dagster builds it once. For example, a staging
+model read by one mart on `0 */12 * * *` and another on `0 */4 * * *` counts 6
+times a day, not 8.
+
+Set `orchestration.dagster_credit_price_usd` in `.dex/config.yml` to your
+non-negative price per credit to include `estimated_cost` in USD. Without
+a price, the plan reports only the count. The plan warns when the count and
+cost omit scheduled models from installed packages. If the USD estimate exceeds
+the numeric range of the plan, it reports the count and a warning. The
+`probe_cost` field covers source observation probes only. It excludes warehouse
+costs for model materializations, even when no sources are observed.
+
+What the estimate leaves out:
+
+- **Ops.** Dagster+ [defines a credit](https://dagster.io/pricing) as an asset
+  materialization or an op executed, and every run executes at least one op.
+  `estimated_cost` prices the materializations alone, so it is too low, most of
+  all for small, frequent runs. A note under `data.orchestration.notes` says so
+  whenever the plan shows `estimated_cost`.
+- **Ticks that build nothing.** The count takes every tick as a build. A model
+  that reads an observed source is skipped at a tick where the source has no new
+  data ("What a model reads at its tick" below), so the count is too high where
+  the source loads less often than the model's cron ticks.
+- **Builds between ticks.** A model with a deadline is built once more when its
+  source loads after the tick and before the deadline. The count leaves these
+  builds out, so it is too low where a source often loads late.
+
 ### What the plan shows of the schedule it leaves
 
 Read from the file as the plan leaves it: the derived file, or, where the
@@ -765,9 +805,10 @@ and each probe's cost is under `probe_cost.sources`.
   year's last tick, each only where the window passes within the coming
   year. The `day` is the one on which the window passes. A deadline's
   triggers are read back its whole `lower_bound_delta`, a monthly one's
-  included. An entry whose `fail_window` or `lower_bound_delta` is longer
-  than a year is not judged, and a warning names it and says why; any other entry the judge cannot read is said in a warning
-  as not judged. Neither is a refusal. Ticks are placed as
+  included. A `fail_window` longer than a year is judged the same way (#1851);
+  an entry whose `lower_bound_delta` is longer than a year is not judged, and a
+  warning names it and says why; any other entry the judge cannot read is said
+  in a warning as not judged. Neither is a refusal. Ticks are placed as
   Dagster places them ("Deadlines", above), and a cron that ticks every
   hour, however written (`*`, `0-23`, `*/1`), ticks at both passes of a
   repeated hour. The two day fields combine as Dagster's iterator combines
@@ -905,9 +946,11 @@ before it is stored (#1724). With orchestration off, no `dg` runs.
   load parses the packages `dbt_packages/` holds. A declared package that is
   not installed refuses the plan with dbt's count of what it expects and
   finds, and `dex transform deps` installs it. An ejected module prepares
-  its project in its own code, which the copy does not rewrite: one that
-  leaves `install_deps` unset reaches for the package hub, and the plan is
-  refused saying so. Give its `DbtProject` `install_deps=False`.
+  its project in its own code, which the copy does not rewrite. The eject
+  writes `install_deps=False` when the component leaves it unset, so the load
+  runs no `dbt deps`. A module that sets it to `True`, or leaves it unset (as
+  one ejected by an earlier version may), reaches for the package hub, and the
+  plan is refused saying so. Give its `DbtProject` `install_deps=False`.
 - **A file that moves while the load runs.** Each file the plan edits is
   hashed before the copy is built, again after the load, and again after
   the second load the held-out cases may run (below). One that changed
@@ -1295,7 +1338,11 @@ builds:
   the moment Dagster created the run, so a run queued past a partition
   boundary keeps the range it was launched over. A narrower range with the flag fails before any dbt
   runs, naming the range it selected and the range to select
-  (`2026-01-01...2026-12-13`). The unpartitioned assets take no such run config,
+  (`2026-01-01...2026-12-13`). For a selected already-built model whose
+  manifest config sets `full_refresh: false`, the run proceeds as written and
+  logs a warning naming the model, since dbt ignores `--full-refresh` and runs
+  it incrementally over the range instead of rebuilding it from scratch (a
+  never-built model still builds from scratch). The unpartitioned assets take no such run config,
   and the rest of the project is not changed.
 - **A never-built model.** The run reads whether each of its selected models'
   relations exists with one
@@ -1314,18 +1361,18 @@ builds:
   resolves as the build's does, and it runs at info log level whatever
   `DBT_LOG_LEVEL` or `DBT_QUIET` the deployment sets. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST
   <JSON object>`, holds a boolean for each model asked about and nothing else;
-  any other answer fails the run, and the failure message repeats none of the
-  macro's text (dagster-dbt still writes each dbt event of the read, the
-  macro's log lines included, to the step's stdout, as it does for a build). A
+  the read collects dbt's JSON log from the process directly without echoing
+  dbt's events or unparsed lines to the step's stdout (#1913). Any other answer
+  fails the run, and neither the failure message nor the step's stdout repeats
+  the macro's text. A
   missing relation without the flag fails the run before dbt builds, naming
   the flag and the whole range; with the flag over the whole range the run
   goes on; a present relation runs as before. It costs one more dbt invocation
   per partitioned run.
 - **dbt failing inside the read** (an adapter's approximate match on a relation
   written in another case, say) fails the run before dbt builds, naming the
-  `dbt run-operation` command that shows dbt's error. dbt's own words are not
-  carried into the failure message, though the step's stdout holds them, as
-  dagster-dbt writes every dbt event there.
+  `dbt run-operation` command that shows dbt's error. dbt's own words are
+  carried into neither the failure message nor the step's stdout.
 - **The macro.** The plan that writes a `partitions` entry into
   `dex_schedule.yml` writes `dex_relations_exist` into the dbt project's macro
   paths where the project defines none, as a plan writes a generated test's
@@ -2407,7 +2454,9 @@ the marker:
 A `store` attribute is read and named in `notes`: the module opens no Dex
 store. The `project` keys pass to `DbtProject` as the component passes them:
 only `project_dir` is resolved from the component's folder, and `target_path`,
-`profiles_dir`, `profile` and `install_deps` are written as they stand.
+`profiles_dir`, `profile` and `install_deps` are written as they stand. An
+unset `install_deps` is written as `False` and named in `notes`: the component
+installed packages at load, and the module does not.
 
 **What it refuses**, each with `data.code`: anything the component would not
 load on (`no_target`, `target_twice`, `dev_target`, `no_schedule`, a `template_*`
@@ -2450,7 +2499,10 @@ imports no Dagster, runs no dbt and opens no connection.
 deployment builds it with
 `dagster-dbt project prepare-and-package --file <module>`, or with
 `dbt parse --target <target>` in the dbt project. `dg dev` prepares it on its
-own.
+own. With `install_deps=False`, none of these installs the packages the dbt
+project declares: run `dex transform deps` (or `dbt deps` in the component's dbt
+project, if Dex is configured for another) before `prepare-and-package` or
+`dbt parse`, and before `dg dev` on a fresh checkout or after changing packages.
 
 ### Verify schema compatibility
 

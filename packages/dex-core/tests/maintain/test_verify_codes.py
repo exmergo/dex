@@ -496,6 +496,24 @@ def test_a_not_future_is_its_own_claim_with_counts_only(tmp_path: Path):
     assert _claim(verify_claims(moved), kind, "loaded_at").claim != claim
 
 
+def test_an_exceeded_freshness_carries_its_limit_beside_its_lag(tmp_path: Path):
+    """An entry says by how much the limit was missed, not only that it was (#2220)."""
+
+    stated = _manifest(freshness={"max_lag": "6h", "basis": "capture"})
+    root, warehouse = _project(tmp_path, stated)
+    con = duckdb.connect(str(warehouse))
+    con.execute("UPDATE main.fct_items SET loaded_at = now() - INTERVAL 2 DAY")
+    con.close()
+
+    entry = _run(root, warehouse, stated, Cadence.SCHEDULED)[("freshness", "loaded_at")]
+
+    assert entry.status is vc.CheckStatus.FAILED
+    (finding,) = entry.findings
+    assert finding.code == "freshness_exceeded"
+    assert finding.counts["max_lag_seconds"] == 6 * 3600
+    assert finding.counts["lag_seconds"] > finding.counts["max_lag_seconds"]
+
+
 # --- the budget gate on a billed connector ----------------------------------------
 
 
@@ -1052,3 +1070,63 @@ def test_incompatible_live_type_does_not_pass(tmp_path):
     root, warehouse = _project(tmp_path, manifest)
     found = _run(root, warehouse, manifest, Cadence.SCHEDULED)
     assert found[("range", "share")].status is vc.CheckStatus.UNCHECKED
+
+
+# --- a source declared as a raw log (#2112) ------------------------------------------
+
+
+def test_a_logs_staleness_runs_alone_and_the_caller_reads_what_it_billed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from exmergo_dex_core.verify_claims import raw_log_claims
+
+    engine, root = _bq_engine(tmp_path, monkeypatch, ceiling=float(500 * MB))
+    declared = {
+        "key": "item_id",
+        "order": ["loaded_at"],
+        "load": "carrier",
+        "loads": {
+            "relation": "source('marts', 'fct_items')",
+            "id": "item_id",
+            "started_at": "loaded_at",
+            "complete": {"carrier": SENTINEL},
+        },
+        "deletes": "none",
+        "freshness": {"max_lag": "26h"},
+    }
+    manifest = _bq_manifest()
+    manifest["sources"] = {
+        f"source.{PROJECT}.{schema}.{table}": {
+            "source_name": schema,
+            "name": table,
+            "package_name": PROJECT,
+            "resource_type": "source",
+            "relation_name": f"`test-proj`.`{schema}`.`{table}`",
+            "meta": {"dex": {"raw_log": declared}} if schema == "raw" else {},
+        }
+        for schema, table in (("raw", "items"), ("marts", "fct_items"))
+    }
+    (root / "target" / "manifest.json").write_text(json.dumps(manifest))
+    [_contract, fresh] = raw_log_claims(manifest)
+
+    [entry] = engine.verify_codes([fresh], cadence=Cadence.SCHEDULED)
+
+    # The fake answers no `dex_complete_0`, so it reads as no complete load.
+    assert entry.status is vc.CheckStatus.FAILED, entry
+    assert [f.reason for f in entry.findings] == ["no_complete_load"]
+    assert SENTINEL not in json.dumps(entry.metadata())
+    [settled] = _settlements(root)
+    spend = engine.settled_spend()
+    assert spend is not None and spend["bytes_billed"] == settled["billed_bytes"] > 0
+    # The next call has nothing to run, and does not answer with this one's bill.
+    assert engine.verify_codes([fresh], cadence=Cadence.MATERIALIZATION) == []
+    assert engine.settled_spend() is None
+    # Nor with that of a command whose connection is still open.
+    engine.budget = float(500 * MB)
+    held = engine._adapter("explore query")
+    held.run_query(
+        "SELECT COUNT(*) FROM `test-proj`.`raw`.`items`", max_rows=1, timeout_seconds=5
+    )
+    assert engine.settled_spend() is not None
+    assert engine.verify_codes([fresh], cadence=Cadence.MATERIALIZATION) == []
+    assert engine.settled_spend() is None

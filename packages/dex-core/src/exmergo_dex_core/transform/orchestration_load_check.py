@@ -1421,6 +1421,8 @@ def _compare(
     copy: LoadCopy,
     schedule_path: str,
     cases_before: Callable[[], PrePlanCases] | None = None,
+    *,
+    not_before_ns: int | None = None,
 ) -> LoadCheck:
     """The comparison after a load that succeeded, or why it was not run, and
     the held-out cases the graph file records read against the plan
@@ -1474,7 +1476,9 @@ def _compare(
     held.report.update(reach.report)
     held.reach = reach.reach
 
-    manifest, reason, why = _copy_manifest(copy.dbt_dir, copy.orchestration_dir)
+    manifest, reason, why = _copy_manifest(
+        copy.dbt_dir, copy.orchestration_dir, not_before_ns=not_before_ns
+    )
     if manifest is None:
         # A disabled model is known from the manifest alone: comparing with
         # none would read an edge into it as one the graphs disagree on.
@@ -1560,11 +1564,11 @@ def manifest_folders(dbt_dir: Path, location: Path) -> list[str]:
 
 
 def _copy_manifest(
-    dbt_dir: Path, location: Path
+    dbt_dir: Path, location: Path, *, not_before_ns: int | None = None
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """The manifest this load wrote inside the copy, or ``None`` with a reason
-    code and why. The folders it can be written to are left out of the copy,
-    so a manifest found there is this load's."""
+    code and why. Pre-plan target folders are left out of the copy, and any
+    manifest whose modification time predates the load is ignored."""
 
     folders = manifest_folders(dbt_dir, location)
     if len(folders) > 1:
@@ -1587,6 +1591,20 @@ def _copy_manifest(
                 f"the manifest's folder ({folders[0]}) is outside the copy the load "
                 "ran in, so no manifest there is this load's"
             ),
+        )
+    try:
+        file_stat = path.stat()
+    except OSError:
+        return (
+            None,
+            "manifest_not_written",
+            (f"the load wrote no manifest the comparison can read in {folders[0]}"),
+        )
+    if not_before_ns is not None and file_stat.st_mtime_ns < not_before_ns:
+        return (
+            None,
+            "manifest_not_written",
+            (f"the load wrote no manifest the comparison can read in {folders[0]}"),
         )
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -1622,15 +1640,26 @@ COMPONENT_FILES = ("defs.yaml", "defs.yml", "component.yaml")
 
 
 def _component_files(location: Path) -> list[Path]:
-    return sorted({path for name in COMPONENT_FILES for path in location.rglob(name)})
+    found: list[Path] = []
+    wanted = {os.path.normcase(name) for name in COMPONENT_FILES}
+    for dirpath, dirnames, filenames in os.walk(location):
+        dirnames[:] = sorted(d for d in dirnames if not _skipped(d))
+        base = Path(dirpath)
+        found.extend(
+            base / name for name in filenames if os.path.normcase(name) in wanted
+        )
+    return sorted(found)
 
 
 def skip_package_install(location: Path) -> list[str]:
     """Give each dbt project component under ``location`` (in the copy)
     ``project.install_deps: false``, so its load parses the packages
     ``dbt_packages/`` holds and fetches none. Returns the files changed,
-    relative to ``location``. A file that does not read is left as it is,
-    for the load to refuse."""
+    relative to ``location``. A null ``install_deps`` counts as unset, because
+    dagster-dbt passes no value on for it. A string is turned off too, because
+    dagster-dbt passes it on and any non-empty string counts as on. A file that
+    does not read, or an ``install_deps`` that is not null, a boolean or a
+    string, is left as it is, for the load to refuse."""
 
     changed: list[str] = []
     if not location.is_dir():
@@ -1653,9 +1682,16 @@ def skip_package_install(location: Path) -> list[str]:
             if isinstance(project, str):
                 attributes["project"] = {"project_dir": project, "install_deps": False}
                 touched = True
-            elif isinstance(project, dict) and project.get("install_deps") is not False:
-                project["install_deps"] = False
-                touched = True
+            elif isinstance(project, dict):
+                # Only an absent, null, ``true`` or string value is turned
+                # off. A string can be a ``{{ env.DBT_* }}`` template. Any
+                # other value is left as written, so the load checks what apply
+                # will write and an invalid value fails with the load's own
+                # reason.
+                value = project.get("install_deps")
+                if value is None or value is True or isinstance(value, str):
+                    project["install_deps"] = False
+                    touched = True
         if touched:
             path.write_text(
                 yaml.safe_dump_all(documents, sort_keys=False),
@@ -1834,6 +1870,10 @@ def check_code_location(
         without_deps = skip_package_install(copy.orchestration_dir)
         scratch = copy.root.parent / "s"
         scratch.mkdir()
+        marker = scratch / ".load_started"
+        marker.write_bytes(b"")
+        started_ns = marker.stat().st_mtime_ns
+        marker.unlink()
         outcome = run_load(
             copy.orchestration_dir, scratch, timeout=LOAD_TIMEOUT_SECONDS
         )
@@ -1857,6 +1897,7 @@ def check_code_location(
             cases_before=lambda: pre_plan_cases(
                 repo_root, dbt_dir, path, schedule_path
             ),
+            not_before_ns=started_ns,
         )
         # The second load (`pre_plan_cases`, run where the graph records a
         # refusable case) opens the same window again: a save during it is

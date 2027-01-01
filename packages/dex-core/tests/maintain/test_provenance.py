@@ -562,6 +562,14 @@ def test_settings_that_change_nothing_a_check_reads_keep_the_digest():
     )
 
 
+def test_pricing_the_estimate_keeps_the_digest():
+    config = {"connector": "duckdb", "duckdb": {"path": "a.duckdb"}}
+    enabled = {"vendor": "dagster"}
+    assert digest({**config, "orchestration": enabled}) == digest(
+        {**config, "orchestration": {**enabled, "dagster_credit_price_usd": 0.5}}
+    )
+
+
 def test_a_yaml_comment_and_key_order_keep_the_digest(tmp_path):
     def written(name: str, text: str) -> str:
         root = tmp_path / name
@@ -671,6 +679,7 @@ def test_every_setting_is_covered_or_left_out_on_purpose():
 
     assert fields(config_mod.OrchestrationConfig) == {
         *provenance.ORCHESTRATION_SETTINGS,
+        "dagster_credit_price_usd",  # Only prices the estimate, not a check.
         "instance",
     }
     assert fields(config_mod.OrchestrationInstance) == {"url", "token_env"}

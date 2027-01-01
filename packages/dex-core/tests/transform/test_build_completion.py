@@ -69,7 +69,10 @@ def _evidence(
             undetermined=undetermined,
         )
     draft = BuildEvidence.model_construct(
-        invocation={"invocation_id": "inv-1"},
+        invocation={
+            "invocation_id": "inv-1",
+            "artifact_producer": {"project": "dex_test"},
+        },
         nodes=nodes,
         selection=BuildSelection(matched=[n.name for n in nodes], empty=not nodes),
         coverage=coverage,
@@ -78,7 +81,10 @@ def _evidence(
     )
     return BuildEvidence(
         outcome=recompute_outcome(draft),
-        invocation={"invocation_id": "inv-1"},
+        invocation={
+            "invocation_id": "inv-1",
+            "artifact_producer": {"project": "dex_test"},
+        },
         nodes=nodes,
         selection=draft.selection,
         coverage=coverage,
@@ -184,6 +190,73 @@ def test_no_plan_says_coverage_is_unknown_rather_than_empty():
     # Without a plan, assurance is over what built.
     assert completion.assurance.basis == "built_models"
     assert completion.assurance.build_only.count == 3
+
+
+def test_elementary_models_do_not_crowd_project_models_out_of_assurance_names():
+    """With Elementary enabled, a plain build's capped assurance lists name
+    the project's own models first (#1500); the counts still cover every
+    built model, Elementary's included."""
+
+    elementary_only = [
+        "data_monitoring_metrics",
+        "dbt_columns",
+        "dbt_models",
+        "dbt_run_results",
+        "dbt_sources",
+        "dbt_tests",
+    ]
+    nodes = [
+        BuildNode(unique_id=f"model.elementary.{name}", name=name, status="success")
+        for name in elementary_only
+    ] + [
+        BuildNode(
+            unique_id="model.elementary.alerts_anomaly_detection",
+            name="alerts_anomaly_detection",
+            status="success",
+        ),
+        BuildNode(unique_id=_uid("rpt_team_activity"), name=REPORT, status="success"),
+        BuildNode(unique_id=_uid("stg_orders"), name="stg_orders", status="success"),
+        BuildNode(
+            unique_id=_uid("checked_orders"),
+            name="checked_orders",
+            status="success",
+        ),
+        BuildNode(
+            unique_id="test.elementary.not_null_alerts.1",
+            name="not_null_alerts",
+            resource_type="test",
+            status="pass",
+        ),
+        BuildNode(
+            unique_id="test.dex_test.not_null_checked_orders.2",
+            name="not_null_checked_orders",
+            resource_type="test",
+            status="pass",
+        ),
+    ]
+    graph = {
+        "test.elementary.not_null_alerts.1": [
+            "model.elementary.alerts_anomaly_detection"
+        ],
+        "test.dex_test.not_null_checked_orders.2": [_uid("checked_orders")],
+    }
+    completion = summarize_completion(
+        _evidence(nodes), {"ran": False, "reason": "x"}, graph=graph
+    )
+    assurance = completion.assurance
+    assert assurance.basis == "built_models"
+    assert assurance.build_only.count == len(elementary_only) + 2
+    assert assurance.build_only.names == [
+        REPORT,
+        "stg_orders",
+        *elementary_only[:3],
+    ]
+    assert assurance.build_only.elided == 3
+    assert assurance.asserted.count == 2
+    assert assurance.asserted.names == [
+        "checked_orders",
+        "alerts_anomaly_detection",
+    ]
 
 
 def test_an_empty_selection_is_named_and_validates_nothing():
@@ -292,6 +365,44 @@ def test_findings_are_counted_including_the_ones_the_cap_dropped():
     assert completion.verification.findings_dropped == 12
     assert completion.verification.by_severity == {"high": 8}
     assert len(completion.verification.top) == 5
+
+
+def test_package_models_do_not_crowd_the_project_s_own_build_only_names():
+    package = [
+        BuildNode(unique_id=f"model.date_spine.{n}", name=n, status="success")
+        for n in (
+            "data_monitoring_metrics",
+            "dbt_columns",
+            "dbt_models",
+            "dbt_run_results",
+            "elementary_test_results",
+        )
+    ]
+    own = [
+        BuildNode(unique_id=_uid(n), name=n, status="success")
+        for n in ("only_volume", "fct")
+    ]
+    evidence = _evidence(package + own)
+    evidence.invocation = {
+        "invocation_id": "inv-1",
+        "artifact_producer": {"project": "dex_test"},
+    }
+    completion = summarize_completion(evidence, None)
+    # Count is honest, and the first two names shown are the project's own.
+    assert completion.assurance.build_only.count == 7
+    assert completion.assurance.build_only.names[:2] == ["only_volume", "fct"]
+    assert completion.assurance.build_only.elided == 2
+
+
+def test_unknown_project_preserves_evidence_order():
+    nodes = [
+        BuildNode(unique_id=_uid("only_volume"), name="only_volume", status="success"),
+        BuildNode(unique_id="model.custom_a.aaa", name="aaa", status="success"),
+    ]
+    evidence = _evidence(nodes)
+    evidence.invocation = {"invocation_id": "inv-1"}
+    completion = summarize_completion(evidence, None)
+    assert completion.assurance.build_only.names == ["only_volume", "aaa"]
 
 
 def test_long_lists_are_capped_and_every_cut_is_counted():

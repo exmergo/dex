@@ -338,6 +338,27 @@ _SQL_DEFECT_NAME = re.compile(
     re.IGNORECASE,
 )
 
+#: ClickHouse 24.3+ analyzer reports a missing relation as
+#: ``Unknown table expression identifier 'dev.stg' in scope SELECT ...``,
+#: placing ``unknown table`` more than 30 characters ahead of the name and
+#: echoing the query right after it. Anchoring to the identifier slot
+#: matches the missing table and ignores any parent named only in the
+#: ``in scope`` clause (#2097).
+_UNKNOWN_TABLE_EXPR = re.compile(
+    r"\bunknown\s+table\s+expression\s+identifier\s+"
+    r"(?:[\"'`\[]?[A-Za-z0-9_-]+[\"'`\]]?\s*[.:]\s*)*[\"'`\[]?$",
+    re.IGNORECASE,
+)
+
+#: dbt prefixes node failures with the failing node and its file path
+#: (``Database Error in model refunds (models/orders/refunds.sql)``).
+#: Drop that header before scanning so a parent-named folder in the path
+#: is not mistaken for the missing relation (#2097).
+_DBT_ERROR_HEADER = re.compile(
+    r"^\s*[A-Za-z][A-Za-z ]*Error\s+in\s+\w+\s+\S+\s+\([^)\r\n]+\)\s*",
+    re.IGNORECASE,
+)
+
 #: Every qualifier segment before the name, outermost first:
 #: ``RAW.DEV.stg``, ``proj:dev.stg`` and ``"raw"."stg"`` each carry theirs.
 _QUALIFIER_CHAIN = re.compile(
@@ -371,6 +392,7 @@ def _missing_parent(
 
     if not message:
         return None
+    message = _DBT_ERROR_HEADER.sub("", message, count=1)
     suggestion = _SUGGESTION.search(message)
     if suggestion is not None:
         message = message[: suggestion.start()]
@@ -392,7 +414,7 @@ def _missing_parent(
             for key in ("database", "schema")
         ]
         for match in re.finditer(
-            rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])",
+            rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])",
             message,
             re.IGNORECASE,
         ):
@@ -422,7 +444,7 @@ def _missing_parent(
                 ):
                     continue
             window = message[max(0, match.start() - 30) : match.end() + 50]
-            if _MISSING_RELATION.search(window):
+            if _UNKNOWN_TABLE_EXPR.search(prefix) or _MISSING_RELATION.search(window):
                 return _label(parent_id, parent)
     return None
 
@@ -459,9 +481,10 @@ def _dispatch_option(
         if not isinstance(macro, Mapping):
             continue
         package = macro.get("package_name")
-        if package == root or package in _INTERNAL_PACKAGES:
+        if package in _INTERNAL_PACKAGES:
             continue
-        if "adapter.dispatch" in str(macro.get("macro_sql") or ""):
+        # The project's own macro is edited directly, so it is only walked through.
+        if package != root and "adapter.dispatch" in str(macro.get("macro_sql") or ""):
             dispatching.append(f"{package}.{macro.get('name')}")
         stack.extend(
             nested

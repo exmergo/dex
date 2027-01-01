@@ -84,6 +84,7 @@ def test_with_no_block_orchestration_is_off_and_every_default_is_the_issues():
     assert orchestration.enabled is False
     assert orchestration.model_dump() == {
         "vendor": None,
+        "dagster_credit_price_usd": None,
         "path": "orchestration",
         "default_schedule": {"cron": "0 5 * * *", "tz": "UTC"},
         "deadline_lead": "2h",

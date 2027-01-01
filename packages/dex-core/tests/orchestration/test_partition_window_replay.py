@@ -97,8 +97,13 @@ def _replayed(
     day = _a_whole_day(fixture)
     # The model was never built, so its first run is its first full refresh:
     # the whole range with the run config's flag (#1740), the full program.
-    start, end = whole_range(definitions, INCREMENTAL_MODEL)
-    assert run(definitions, INCREMENTAL_MODEL, start, end, full_refresh=True).success
+    from .partition_runs import frozen_clock
+
+    with frozen_clock():
+        start, end = whole_range(definitions, INCREMENTAL_MODEL)
+        assert run(
+            definitions, INCREMENTAL_MODEL, start, end, full_refresh=True
+        ).success
     loaded = _in_day(fixture, MODEL, day)
     _land_late(fixture, day)
     first = _run_day(definitions, day)

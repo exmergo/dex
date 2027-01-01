@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from ..cache import Dataset, Relationship
 from ..errors import RequestError
 from . import drift as drift_mod
+from . import shape_drift as shape_mod
 from . import stale_profiles as stale_mod
 from .drift import DriftFinding
 from .drift_codes import DriftCode
@@ -45,7 +46,14 @@ CARRIED_LIST_CAP = 25
 #: How many findings a refusal names before counting the rest.
 _MAX_NAMED = 10
 
-PartKind = Literal["relation", "model", "definition", "orchestration_definition"]
+PartKind = Literal[
+    "relation",
+    "model",
+    "definition",
+    "orchestration_definition",
+    "source",
+    "payload_path",
+]
 StillReason = Literal[
     "not_measured_against_baseline", "whole_layer", "evidence_not_refreshed"
 ]
@@ -174,6 +182,13 @@ class Parts:
     models: set[str] = field(default_factory=set)
     definitions: set[tuple[str, str]] = field(default_factory=set)
     files: set[str] = field(default_factory=set)
+    #: Sources whose raw log declaration advances (#2112), by ``source.table``.
+    sources: set[str] = field(default_factory=set)
+    #: Paths of a watched JSON column (#2111), as (relation, column, path).
+    paths: set[tuple[str, str, str]] = field(default_factory=set)
+    #: The relations were named rather than reached through a finding, so the paths of
+    #: their watched columns are held with them.
+    whole: bool = False
 
     def holds(self, finding: DriftFinding) -> bool:
         part = part_of(finding)
@@ -185,7 +200,11 @@ class Parts:
             "model": self.models,
             "definition": self.definitions,
             "orchestration_definition": self.files,
+            "source": self.sources,
+            "payload_path": self.paths,
         }
+        if kind == "payload_path" and self.whole:
+            return name[0] in self.relations
         return name in held[kind]
 
     def add(self, finding: DriftFinding) -> None:
@@ -199,6 +218,10 @@ class Parts:
             self.relations.add(name)
         elif kind == "model":
             self.models.add(name)
+        elif kind == "source":
+            self.sources.add(name)
+        elif kind == "payload_path":
+            self.paths.add(name)
         else:
             self.files.add(name)
 
@@ -216,6 +239,8 @@ def part_of(finding: DriftFinding) -> tuple[PartKind, Any] | None:
     if code in _DECLARATION_CODES and finding.identifier:
         if finding.data.get("layer") == "semantic":
             return "definition", ("semantic_model", finding.identifier)
+        if finding.data.get("layer") == "source":
+            return "source", finding.identifier
         return "model", finding.identifier
     if code in _DEFINITION_CODES:
         kind, name = finding.data.get("kind"), finding.data.get("name")
@@ -223,6 +248,12 @@ def part_of(finding: DriftFinding) -> tuple[PartKind, Any] | None:
             return "definition", (kind, name)
     if code == DriftCode.ORCHESTRATION_DEFINITION_CHANGED and finding.identifier:
         return "orchestration_definition", finding.identifier
+    if code in shape_mod.CODES and finding.identifier and finding.column:
+        return "payload_path", (
+            finding.identifier,
+            finding.column,
+            str(finding.data.get("path")),
+        )
     return None
 
 
@@ -424,16 +455,26 @@ def advance_models(
     before: TransformLayer | None,
     current: TransformLayer | None,
     names: Collection[str],
+    sources: Collection[str] = (),
 ) -> TransformLayer | None:
-    """``before`` with each named model, and its declaration, as ``current`` has it.
+    """``before`` with each named model, and its declaration, as ``current`` has it,
+    and each named source's raw log declaration.
 
     Only the file that builds the model moves with it. A YAML file's own hash is left
     as it was: no axis reads one, and the file can declare models that did not advance.
     """
 
-    if before is None or current is None or not names:
+    if before is None or current is None or not (names or sources):
         return before
     layer = before.model_copy(deep=True)
+    if (
+        layer.source_declarations is not None
+        and current.source_declarations is not None
+    ):
+        for label in sorted(sources):
+            layer.source_declarations = _with_key(
+                layer.source_declarations, current.source_declarations, label
+            )
     for name in sorted(names):
         layer.models = [m for m in layer.models if m != name]
         if name in current.models:

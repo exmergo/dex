@@ -318,6 +318,13 @@ Verification after a build (`--verify`) gets only what dbt left of the budget.
 Generated tests (`declarations.render_tests`) are priced per production run
 against the token's database, as on every connector.
 
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads the live table with DuckDB's own
+statement, priced in compute-seconds and confirmed
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)). Every row is read.
+Under `read_from: mirror` it reads the local copy instead, and is free.
+
 ## The mirror
 
 The mirror is optional. `dex mirror` copies the allowlisted **tables** of the

@@ -2480,6 +2480,84 @@ def test_a_valid_scope_still_bounds_the_inventory(fake_bq_client):
     assert fake_bq_client.query_calls == []
 
 
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("test-proj.shop.customers", "test-proj.shop.customers"),
+        ("shop.customers", "test-proj.shop.customers"),
+        ("events", "test-proj.shop.events"),
+        ("requests", None),
+        ("nope", None),
+    ],
+)
+def test_resolving_a_name_reads_the_table_listing_only(
+    fake_bq_client, monkeypatch, name, expected
+):
+    """A name resolves from ``tables.list``; ``tables.get`` runs for no table
+    (#2136). ``requests`` lives outside the configured dataset and is refused
+    like an unknown name."""
+
+    from exmergo_dex_core.errors import RequestError
+    from exmergo_dex_core.explore.commands import _resolve_identifiers
+
+    fetched: list[str] = []
+    get_table = fake_bq_client.get_table
+
+    def counting_get_table(ref):
+        fetched.append(str(ref))
+        return get_table(ref)
+
+    monkeypatch.setattr(fake_bq_client, "get_table", counting_get_table)
+    adapter = make_adapter(fake_bq_client, target=BigQueryTarget(datasets=["shop"]))
+    if expected is None:
+        with pytest.raises(
+            RequestError, match=f"no object named '{name}' in this connection"
+        ):
+            _resolve_identifiers(adapter, [name])
+    else:
+        assert _resolve_identifiers(adapter, [name]) == [expected]
+    assert fetched == []
+
+
+def test_an_ambiguous_bare_name_is_refused_with_both_identifiers(fake_bq_client):
+    from fakes.bigquery import FakeTable
+
+    from exmergo_dex_core.errors import RequestError
+    from exmergo_dex_core.explore.commands import _resolve_identifiers
+
+    twin = FakeTable(
+        project="test-proj",
+        dataset_id="logs",
+        table_id="customers",
+        schema=[bigquery.SchemaField("id", "INTEGER")],
+        num_rows=1,
+        num_bytes=1,
+    )
+    fake_bq_client.tables[twin.identifier] = twin
+    adapter = make_adapter(fake_bq_client)
+    with pytest.raises(
+        RequestError,
+        match=re.escape(
+            "'customers' is ambiguous: test-proj.logs.customers, "
+            "test-proj.shop.customers; qualify it"
+        ),
+    ):
+        _resolve_identifiers(adapter, ["customers"])
+
+
+def test_an_adapter_without_a_names_listing_resolves_from_list_objects(fake_bq_client):
+    """``list_identifiers`` is optional: an adapter a host supplies may lack it."""
+
+    from exmergo_dex_core.explore.commands import _resolve_identifiers
+
+    class HostAdapter:
+        def __init__(self, inner: BigQueryAdapter) -> None:
+            self.list_objects = inner.list_objects
+
+    adapter = HostAdapter(make_adapter(fake_bq_client))
+    assert _resolve_identifiers(adapter, ["requests"]) == ["test-proj.logs.requests"]
+
+
 # --- the dev-target preflight (free) --------------------------------------------------
 
 
@@ -2734,3 +2812,87 @@ def test_bigquery_in_scope_respects_datasets_and_project(fake_bq_client):
     scoped = make_adapter(fake_bq_client, target=BigQueryTarget(datasets=["shop"]))
     assert scoped.in_scope("test-proj.shop") is True
     assert scoped.in_scope("test-proj.legacy") is False
+
+
+def test_bigquery_in_scope_with_a_domain_scoped_project(fake_bq_client):
+    """#2229: a domain-scoped project name holds a dot
+    (``example.com:shop``), so with no datasets set the whole project name
+    is matched, not just up to the first dot."""
+
+    adapter = make_adapter(fake_bq_client)
+    adapter.project = "example.com:shop"
+    assert adapter.in_scope("example.com:shop.raw") is True
+    assert adapter.in_scope("example.com:shop2.raw") is False
+
+
+def test_bigquery_listing_covered_is_the_read_dataset_set(fake_bq_client):
+    """#1661: coverage names the datasets the listing read, in warehouse
+    spelling — a dataset the caller can no longer see is not covered, and
+    neither is one that differs only in case."""
+
+    adapter = make_adapter(fake_bq_client)
+    assert adapter.listing_covered("test-proj.shop") is True
+    assert adapter.listing_covered("shop") is True
+    assert adapter.listing_covered("test-proj.logs") is True
+    assert adapter.listing_covered("test-proj.hidden") is False
+    assert adapter.listing_covered("test-proj.Shop") is False
+
+
+def test_the_snapshot_listing_reads_names_and_not_each_table(fake_bq_client):
+    """Deciding what is gone needs only names (#2136): the snapshot's listing
+    asks BigQuery for the table names, so a 300-table dataset costs one
+    ``tables.list`` and no ``tables.get`` at all. The old path called
+    ``tables.get`` once per table, one after another, and a single table that
+    could not be read took the whole listing with it."""
+
+    from fakes.bigquery import FakeTable
+
+    from exmergo_dex_core.maintain import stale_profiles
+
+    wide = list(fake_bq_client.tables.values()) + [
+        FakeTable(
+            project="test-proj",
+            dataset_id="shop",
+            table_id=f"filler_{index:03d}",
+            schema=[],
+            num_rows=1,
+            num_bytes=1,
+        )
+        for index in range(297)
+    ]
+    fake_bq_client.tables = {table.identifier: table for table in wide}
+    fake_bq_client.empty_datasets = set()
+
+    adapter = make_adapter(fake_bq_client)
+    listing, reason = stale_profiles.scope_listing(adapter)
+    assert reason is None
+    assert listing is not None and len(listing) == 300
+    assert "test-proj.shop.customers" in listing
+    assert fake_bq_client.get_table_calls == []
+
+    # The path it replaces: one ``tables.get`` per table.
+    adapter.list_objects()
+    assert len(fake_bq_client.get_table_calls) == 300
+
+
+def test_the_snapshot_listing_survives_one_unreadable_table(fake_bq_client):
+    """One table that cannot be read does not take the listing with it: the
+    names are enough, so the other relations are still decidable. Where the
+    listing read each table's metadata, that one failure settled nothing."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.maintain import stale_profiles
+
+    def unreadable(ref: str):
+        fake_bq_client.get_table_calls.append(str(ref))
+        raise api_exceptions.NotFound(f"table not found: {ref}")
+
+    fake_bq_client.get_table = unreadable
+
+    adapter = make_adapter(fake_bq_client)
+    listing, reason = stale_profiles.scope_listing(adapter)
+    assert reason is None
+    assert listing is not None
+    assert "test-proj.shop.customers" in listing
+    assert fake_bq_client.get_table_calls == []

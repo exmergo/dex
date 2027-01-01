@@ -936,6 +936,10 @@ project:
 | dotted path | `mypkg.projects:my_project` | a factory reachable by import, with no packaging work |
 | entry point | `acme` | a name an installed distribution registered under `exmergo_dex_core.projects` |
 
+A dotted path names a module installed beside dex, or one in a directory the user
+put on `PYTHONPATH`. The repository dex runs in is not searched, so its committed
+configuration cannot by itself have dex import a file from it.
+
 A format published as its own package registers itself:
 
 ```toml

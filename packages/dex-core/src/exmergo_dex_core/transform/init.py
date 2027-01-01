@@ -25,9 +25,9 @@ import os
 import re
 import secrets
 import shutil
-import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +43,7 @@ from ..config import (
     SnowflakeTarget,
     load_config,
 )
-from ..config_document import ABSENT, ConfigDocument, remove_temporary
+from ..config_document import ABSENT, ConfigDocument, refuse_linked_config
 from ..dbt_project import (
     PROFILES_FILE,
     PROJECT_FILE,
@@ -52,7 +52,9 @@ from ..dbt_project import (
 )
 from ..diffs import file_diff
 from ..errors import DexError
+from ..file_writes import remove_temporary
 from ..storage import DEX_DIR
+from .interrupts import note_second_interrupt, run_rollback_steps
 
 VALID_CONNECTORS = (
     "duckdb",
@@ -90,9 +92,8 @@ _BIGQUERY_PROJECT_ID = re.compile(
 )
 
 
-def sanitize_project_name(raw: str) -> str:
-    """Reduce free-form input to a valid dbt project name (lowercase,
-    underscores, no leading digit)."""
+def normalize_project_name(raw: str) -> str:
+    """Normalize an identifier without applying dbt package-name restrictions."""
 
     name = re.sub(r"[^a-z0-9_]+", "_", (raw or "").lower()).strip("_")
     if not name:
@@ -101,6 +102,34 @@ def sanitize_project_name(raw: str) -> str:
         )
     if name[0].isdigit():
         name = f"_{name}"
+    return name
+
+
+def sanitize_project_name(raw: str) -> str:
+    """Normalize a new dbt project name and refuse installed package names."""
+    name = normalize_project_name(raw)
+    reserved = {"dbt"}
+    try:
+        includes = resources.files("dbt.include")
+    except ModuleNotFoundError:
+        # dbt is optional until a connector is installed, but its own package
+        # name is always reserved.
+        includes = None
+    if includes is not None:
+        for directory in includes.iterdir():
+            project = directory.joinpath(PROJECT_FILE)
+            if project.is_file():
+                # Read only the name node: dbt also ships a starter template
+                # whose Jinja mapping keys cannot be constructed by safe_load.
+                metadata = yaml.compose(project.read_text(encoding="utf-8"))
+                if isinstance(metadata, yaml.MappingNode):
+                    for key, value in metadata.value:
+                        if key.value == "name" and isinstance(value, yaml.ScalarNode):
+                            reserved.add(value.value)
+    if name in reserved:
+        raise InitError(
+            f"reserved dbt project name '{name}'; choose another project name"
+        )
     return name
 
 
@@ -168,9 +197,14 @@ def prepare_project(
     if name.strip() in {".", "./"}:
         in_place = True
         name = root.resolve().name
-    project_name = sanitize_project_name(name)
+    project_name = normalize_project_name(name)
     project_prefix = "" if in_place else f"{project_name}/"
     project_dir = "." if in_place else project_name
+    # A resumed, authored project may have a historical reserved directory/name
+    # in setup.json after its YAML has already been corrected. Never regenerate
+    # a reserved name when the project file itself is missing.
+    if not (resume and (root / project_dir / PROJECT_FILE).is_file()):
+        project_name = sanitize_project_name(name)
     existing = discover_projects(root)
     if existing and not resume:
         raise InitError(
@@ -311,14 +345,15 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
     """Write the files :func:`prepare_project` rendered, the config through the
     in-place editor, or none: a write that fails or is interrupted part way puts
     back each file it replaced, removes each file and folder it made, and
-    raises as it came."""
+    raises as it came. A config that is a symbolic link is refused before any
+    of them is written."""
 
     root = Path(repo_root)
-    # Per destination: whether anything was there (a link included, dangling
-    # or not), the bytes of a regular file that was, and a link's target as
-    # the link spells it (a Path would drop a trailing slash, which decides
-    # whether the link resolves).
-    replaced: list[tuple[Path, bool, bytes | None, str | None]] = []
+    refuse_linked_config(root / DEX_DIR / CONFIG_FILE)
+    # Per destination: whether anything was there, and the bytes of a file
+    # that was. Nothing here makes, replaces or removes a link, so the rollback
+    # leaves any it finds and needs no record of one.
+    replaced: list[tuple[Path, bool, bytes | None]] = []
     made_dirs: list[Path] = []
     try:
         for rel, content in scaffold.files.items():
@@ -329,16 +364,21 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
                 missing.append(parent)
                 parent = parent.parent
             for directory in reversed(missing):
-                directory.mkdir()
+                # Recorded before it is made: an interrupt between the two
+                # would otherwise leave a folder the rollback does not know
+                # it made (#1823). A folder another process made in the
+                # meantime is not this init's to remove, so its record is
+                # dropped and the write goes on into it.
                 made_dirs.append(directory)
+                try:
+                    directory.mkdir()
+                except FileExistsError:
+                    made_dirs.remove(directory)
             replaced.append(
                 (
                     destination,
                     os.path.lexists(destination),
                     destination.read_bytes() if destination.is_file() else None,
-                    os.readlink(destination)  # noqa: PTH115 (its text, not a Path)
-                    if destination.is_symlink()
-                    else None,
                 )
             )
             if rel == f"{DEX_DIR}/{CONFIG_FILE}":
@@ -346,28 +386,61 @@ def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
             else:
                 write_project_file(destination, content)
     except BaseException as exc:
-        for destination, existed, previous, link in reversed(replaced):
-            if not existed:
-                with contextlib.suppress(OSError):
-                    destination.unlink(missing_ok=True)
-                continue
-            try:
-                if link is not None:
-                    _restore_link(destination, link)
-                elif previous is not None:
-                    _restore(destination, previous)
-            except OSError as failure:
-                # The rest of the rollback goes on, and the error that started
-                # it is the one raised: this says what it could not put back.
-                exc.add_note(
-                    f"{destination.relative_to(root).as_posix()} could not be put "
-                    f"back as it was before this init ({type(failure).__name__}); "
-                    "check it before running init again"
-                )
-        for directory in reversed(made_dirs):
-            with contextlib.suppress(OSError):
-                directory.rmdir()
+        # Held off a second interrupt (#1823): the rollback finishes, and
+        # the error that started it is the one raised, noting the second
+        # interrupt where one arrived.
+        steps = [
+            lambda entry=entry, exc=exc: _take_back(root, exc, *entry)
+            for entry in reversed(replaced)
+        ]
+        steps += [
+            lambda directory=directory: _remove_made_dir(directory)
+            for directory in reversed(made_dirs)
+        ]
+        if run_rollback_steps(steps):
+            note_second_interrupt(exc)
         raise
+
+
+def _take_back(
+    root: Path,
+    exc: BaseException,
+    destination: Path,
+    existed: bool,
+    previous: bytes | None,
+) -> None:
+    """One rollback step of :func:`write_scaffold`: remove a file the write
+    made, or put back the file that was there before it. A link is left as it
+    is: the write makes none, so it is one init found or one that appeared
+    since, and either is another's."""
+
+    try:
+        if destination.is_symlink():
+            if previous is not None:
+                raise FileExistsError(destination)
+        elif not existed:
+            with contextlib.suppress(OSError):
+                destination.unlink(missing_ok=True)
+        elif previous is not None:
+            _restore(destination, previous)
+    except OSError as failure:
+        # The rest of the rollback goes on, and the error that started
+        # it is the one raised: this says what it could not put back.
+        exc.add_note(
+            f"{destination.relative_to(root).as_posix()} could not be put "
+            f"back as it was before this init ({type(failure).__name__}); "
+            "check it before running init again"
+        )
+
+
+def _remove_made_dir(directory: Path) -> None:
+    """Remove a folder the write recorded, where it is still there and
+    empty. A record can name a folder an interrupt stopped before it was
+    made, and a folder with anything left in it is not this rollback's to
+    clear out."""
+
+    with contextlib.suppress(OSError):
+        directory.rmdir()
 
 
 def _restore(destination: Path, previous: bytes) -> None:
@@ -379,46 +452,36 @@ def _restore(destination: Path, previous: bytes) -> None:
     with contextlib.suppress(OSError):
         if destination.read_bytes() == previous:
             return
+    # Named and recorded before it is created, under a name of its own: an
+    # interrupt between creating and recording would leave the temporary
+    # file behind (#1823), and a name already taken is another process's
+    # file, never removed here. Created owner-only, as `mkstemp` made it,
+    # so the bytes are never briefly readable by every account.
     temporary: Path | None = None
     try:
-        handle, name = tempfile.mkstemp(
-            dir=destination.parent,
-            prefix=f".{destination.name}.",
-            suffix=".dex-restore",
-        )
-        temporary = Path(name)
-        # Through the handle mkstemp opened, never the name again.
+        for _attempt in range(16):
+            temporary = destination.with_name(
+                f".{destination.name}.{secrets.token_hex(8)}.dex-restore"
+            )
+            try:
+                handle = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                temporary = None
+                continue
+            break
+        else:
+            raise FileExistsError(f"no free restore name beside {destination.name}")
+        # Through the handle the create opened, never the name again.
         with os.fdopen(handle, "wb") as out:
             out.write(previous)
         if destination.exists():
             shutil.copymode(destination, temporary)
         temporary.replace(destination)
     finally:
-        # Gone already where the replace went through.
+        # Gone already where the replace went through, and never created
+        # where an interrupt landed before the create.
         if temporary is not None:
             remove_temporary(temporary)
-
-
-def _restore_link(destination: Path, target: str) -> None:
-    """Put back the link init found at ``destination``, pointing where it did,
-    unless it is still there. ``target`` is the link's text, kept exactly."""
-
-    if destination.is_symlink() and os.readlink(destination) == target:  # noqa: PTH115
-        return
-    temporary = destination.with_name(
-        f".{destination.name}.{secrets.token_hex(8)}.dex-restore"
-    )
-    made = False
-    try:
-        # The text as recorded, and a name already taken is refused.
-        os.symlink(target, temporary)  # noqa: PTH211
-        made = True
-        temporary.replace(destination)
-    except BaseException:
-        if made:
-            with contextlib.suppress(OSError):
-                temporary.unlink()
-        raise
 
 
 # Attributes init writes back onto an existing connector block. A model

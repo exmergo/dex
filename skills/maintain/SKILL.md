@@ -479,8 +479,12 @@ fetches the engine's dependencies from PyPI or your configured index.
    never in `findings`.
 3. **Drill into one axis** when a finding needs depth: `maintain schema`
    (structure), `maintain volume` (row counts), `maintain grain` (key uniqueness,
-   declared grains, fanout), or `maintain semantic` (definitions, dangling
+   declared grains, fanout), `maintain shape` (the paths inside a JSON column
+   declared a payload), or `maintain semantic` (definitions, dangling
    references, and changed model declarations). Each takes optional `<objects>`.
+   Relay each `data.shape_coverage` entry that is not `compared`: `not_pinned` and
+   `unchecked` are never "unchanged". A shape finding's `data.readers` names the models
+   that read the path: relay it, and never `not_determined` as unread.
 4. **Reconcile.** `maintain reconcile [<class>]` stores the proposed edits as a
    plan and prints a `plan_id`. Read each proposal's `kind` (rules below), then
    apply with `transform apply <plan-id>`. A human edit made since detection
@@ -784,8 +788,8 @@ Codes and fields: `${CLAUDE_SKILL_DIR}/references/axes.md`.
 ### Cost
 
 - Schema, volume, and the definition half of `semantic` read metadata and are
-  free everywhere. Grain and the dimension-cardinality half of `semantic` scan.
-- Asked for directly on a metered connector, `maintain grain` returns
+  free everywhere. Grain, `shape` and the dimension-cardinality half of `semantic` scan.
+- Asked for directly on a metered connector, `maintain grain` or `maintain shape` returns
   `needs_confirmation` with an estimate, in the connector's unit: bytes on
   BigQuery, warehouse-seconds on Snowflake and Databricks, compute-seconds on
   Redshift, database-seconds on Postgres and ClickHouse, cluster-seconds on

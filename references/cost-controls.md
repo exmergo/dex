@@ -42,7 +42,7 @@ says so.
 command's free half is a complete answer in its own right, the envelope is `ok`
 and the price of the optional half sits in `data.offer`, carrying the same
 estimate, breakdown and hint a refusal would. `maintain check` and
-`maintain semantic` are the two. `cost.estimate` stays unset on an offer, so a
+`maintain semantic` are two, and `maintain snapshot` with a watched JSON column a third. `cost.estimate` stays unset on an offer, so a
 populated `cost.estimate` on an `ok` still means settled preflight for work that
 ran, and `needs_confirmation` stays reserved for work the caller asked for and
 has not authorized.
@@ -81,7 +81,7 @@ engine was built for: `--confirm` with no `--budget` falls back to
 | `suggested_session_ceiling` (the one-time ask) | Always the person's to answer; with no person present it is a stop |
 | The project recorded `--no-session-ceiling` | With no person present, confirms no billed work and reports the estimate |
 | An over-ceiling refusal | Never retries with a raised budget without asking |
-| `data.offer` from `maintain check` or `maintain semantic` | Takes it unattended only when it fits the committed limits and the task needs it |
+| `data.offer` from `maintain check`, `maintain semantic` or `maintain snapshot` | Takes it unattended only when it fits the committed limits and the task needs it |
 
 That is a rule the skills carry, and an agent follows it rather than the engine
 enforcing it: the engine cannot tell an agent from a person, so every route that
@@ -153,6 +153,58 @@ reads the inventory uses. `explore cluster` prices its profile first and gates
 its sample mid-command, so a budget too small for the sample returns
 `needs_confirmation` with the profile already saved rather than discarding it.
 
+## Pricing the shape of a JSON column
+
+`explore shape` prices one read of the column and confirms it up front. An object with
+more keys than `--map-keys`, those that read as identifiers not counted, is only known to be a map once that read is done,
+and the shape of its values takes one more read of the same size per nested level of
+such maps. Those reads run inside the confirmed budget. One that does not fit returns
+`needs_confirmation` (`data.phase: map_values`) with the budget the whole command needs,
+and with no paths, because what was read is not yet the column's shape. Nothing is
+cached, so the re-run reads from the start. Maps whose keys read as identifiers need no
+further read.
+
+On BigQuery the quote is the bytes of the column, exact from the dry run. On a
+connector priced in time it is a heuristic of its own, because parsing and walking a
+document takes far longer than scanning it: the table's rows, or its stored bytes over
+1 KiB where that is more, over a rate per connector set at about half of what a small
+warehouse did. A relation with no size in the catalog, such as a view, is quoted 60
+seconds. Databricks is the exception: there the quote is a floor of 3 seconds plus 2 for
+the `DESCRIBE DETAIL` that learns the size, and the read is priced again once it has.
+
+With a daily ceiling set, the quote is also what caps each statement on the server, so a
+read that outgrows it stops and says so. MotherDuck has no server-side cap: Dex stops the
+statement itself, and allows it up to four times its quote where the ceiling has room.
+
+`maintain shape` prices one such read per watched column. A map the baseline already
+knows needs no second read. Where one is needed and does not fit, that column is
+`unchecked` with `budget_exhausted` and the others are still compared. `maintain check`
+puts the reads in its one offer. An unconfirmed `maintain snapshot` never waits on them:
+it writes everything else, carries the pinned shapes forward and says so. The priced scan
+is under `data.offer`, except where it does not fit the ceiling: then there is no offer,
+and the column's `reason_code` is `over_ceiling`. A snapshot confirmed with a budget
+below its estimate is refused, and nothing is written. Where the estimate fits and a map
+then needs more, the snapshot is written and that column is left as it was, with
+`budget_exhausted`.
+
+## Pricing a raw log's loads
+
+A source declared a raw log can name the relation that records its loads. Reading it is
+one small aggregate, shared by every log that names the same relation. `explore profile`
+and `explore map` with `--use-project` fold it into the ask they already make. Where
+every profile is cached and they would ask nothing, they answer for free, mark the load
+`not_confirmed` and offer the read under `data.offer`. `maintain verify` prices it with
+its other counts; `maintain verify <source>.<table>` prices that log alone.
+
+A raw log [recognized by its column names](command-contract.md#recognized-raw-logs) is
+found for free, and its contract takes one read of the ledger beside it: on BigQuery
+20 MB for each ledger in scope, however many logs it has. The same rule holds.
+`explore profile` and `explore map` fold it into their ask, with or without
+`--use-project`, and offer it where every profile is cached. `explore inventory` never
+asks: it answers `ok`, marks the contract `not_confirmed` and offers the read. The
+contract an earlier run paid for is shown from the cache, and only the age of the load
+is missing.
+
 ## The spend ledger
 
 `.dex/spend.jsonl` is one JSON object per line, appended and never rewritten.
@@ -171,6 +223,7 @@ parses to a stable schema and no reader has to interpret an absent key.
 | `job_id` | the warehouse's identifier for the job, where it has one |
 | `statement_sha256` | a hash of the statement. Never its text, never a value. `null` on a settlement for spend no single statement produced, such as a build's dbt run or Snowflake's warehouse uptime |
 | `warehouse_claim` | what a Snowflake command claimed of the warehouse's current resume cycle: `warehouse`, `resumed_on`, `last_statement_end` (epoch seconds), `auto_suspend`, and `suspend` (what `snowflake.suspend_after_command` did: `suspended`, `refused_grant`, `already_suspended`, `failed`, or `null` when nothing was attempted). On a zero-amount settlement, so it changes no total; the next command in the same cycle reads it back to charge only what it adds rather than a second idle tail. `null` on every other row |
+| `operation_ids` | the warehouse's identifier of each node's main statement in one dbt run, where the dbt adapter reports one (BigQuery job ids; Snowflake, Databricks, Trino and ClickHouse query ids). dbt keeps one id per node, so the other statements a run executes, such as those of hooks and seeds or an incremental model's temporary table, are left out, and the jobs listed can add up to less than the run cost. `transform build` and each run of `transform test --mutate` settle a whole dbt run in one row, so the ids are here and `job_id` is `null`. `null` on every other row, and where the adapter reports none. A BigQuery run that reported no billing figure settles no row, so its ids are only in `data.nodes` |
 
 **Settled spend is the `entry == "settlement"` filter**, summed over one
 connector's unit. That is not the same number as `session_spent_today` whenever

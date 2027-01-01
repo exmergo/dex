@@ -92,12 +92,21 @@ the enabling variables named in the skip reason.
 
 CI runs the same suite split into parallel groups, defined in
 `tests/ci_groups.py`: by test file, and test by test (`file::test_name`) for
-the few dbt-heavy files too slow for one job, aiming for jobs under five
+the few dbt-heavy files too slow for one job, each group cut to about three
 minutes. A new test file needs nothing: it lands in the catch-all group until
 someone moves it. To reproduce one group locally, run
 `uv run pytest --ci-group <name>`. The `tests` check stays red unless the groups,
 between them, ran every collected test exactly once
 (`scripts/check_test_groups.py`).
+
+CI holds each group to its time, which is its pytest run from collection to the
+last teardown, not the job's checkout and sync. Past five minutes the group's job
+carries a warning that names the group. A group past ten minutes on two or more
+Pythons fails the `tests` check; on one Python it is a warning, since one slow
+runner can cause it. If slow runners did cause a failure, use *Re-run all jobs*,
+or queue the pull request again if the merge queue dropped it: *Re-run failed
+jobs* judges the same times again. The eval groups (`evals/tests/eval_groups.py`)
+run on one Python, so past ten minutes the group's own job fails.
 
 The integration workflow splits its slow jobs the same way, by
 `tests/integration_groups.py`: the Elementary fixture jobs and the live
@@ -111,13 +120,15 @@ unless each split job's groups, between them, collected and selected its whole
 suite exactly once.
 
 Transform groups cover builds, dependencies, artifact edits, retirement,
-refactors, contracts, semantic derivation, monitors, PII and planning. Real dbt
+refactors, contracts, semantic derivation, monitors, PII, schedules and planning,
+and run in a matrix job of their own, as the orchestration fixture's do. Real dbt
 mutation cases run separately for coverage, equivalence and downstream routing;
 their command doubles stay with planning.
-Explore, maintain (split into incidents, coverage, diagnosis and the rest), the
-native semantic vendors and packaging also have their own groups. Each job uploads
-JUnit test timings alongside the coverage report; use those to rebalance files
-when a group approaches five minutes including setup.
+Explore, the demo, maintain (split into incidents, coverage, diagnosis, reconcile,
+schedules, drift and the rest), the native semantic vendors, the guards and
+packaging also have their own groups. Each job prints its group's time and uploads
+JUnit test timings alongside the coverage report; use those to cut a group again
+once its slowest run passes four minutes.
 
 To try a change by hand rather than through the suite, generate the demo
 warehouse in a scratch directory outside the checkout and drive the CLI against
@@ -764,7 +775,8 @@ module contributes to those checks, include its path in
 before publishing, along with the reader and observation controls. The
 release job does not consult the PR diff.
 
-Keep groups within the five-minute budget. A new file under
+Keep groups within the five-minute budget: CI warns on a group past it and
+fails one past ten minutes on two or more Pythons. A new file under
 `tests/orchestration/` lands in the `orchestration` group until you move it
 in `tests/ci_groups.py`. The workflow tests in `tests/test_orchestration_ci.py`
 check selection and release dependencies.

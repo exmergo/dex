@@ -695,8 +695,10 @@ def test_confirmed_dev_build_runs_dbt_for_real(
         # The assumptions the built models declare (#491); empty here, since the
         # fixture project declares none.
         "decisions",
-        # Where dbt wrote this build's artifacts (#1014).
+        # Where dbt wrote this build's artifacts (#1014), and which
+        # directory that path is relative to (#1674).
         "artifact_directory",
+        "artifact_directory_relative_to",
         # The bounded lead, ahead of every unbounded list (#855).
         "completion",
     }
@@ -711,6 +713,13 @@ def test_confirmed_dev_build_runs_dbt_for_real(
     # `success` is dbt's exit code; `outcome` is whether anything was validated,
     # and this run built real nodes against current artifacts.
     assert envelope["data"]["outcome"] == "validated"
+    # The fixture project lives at <repo>/analytics. The label is relative to
+    # that dbt project directory, not the repository root (#1674).
+    label = envelope["data"]["artifact_directory"]
+    assert envelope["data"]["artifact_directory_relative_to"] == "dbt_project"
+    assert not Path(label).is_absolute()
+    assert (dbt_project_dir / label / "run_results.json").is_file()
+    assert not (tmp_path / label / "run_results.json").is_file()
     evidence = envelope["data"]["evidence"]
     assert set(evidence) == {
         "outcome",
@@ -732,6 +741,46 @@ def test_confirmed_dev_build_runs_dbt_for_real(
     # one that verified and found nothing are different answers.
     assert envelope["data"]["verification"]["ran"] is False
     assert "--verify" in envelope["data"]["verification"]["reason"]
+
+
+def test_artifact_directory_is_relative_to_the_dbt_project_not_the_repo(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch
+):
+    """Issue #1674: data.artifact_directory is relative to the dbt project.
+
+    The fixture project lives at <repo>/analytics. A script that joins the
+    label with the repository root, after a build run from that root, does
+    not land on the artifacts the build wrote. The envelope also names the
+    directory the path is relative to.
+    """
+
+    def write_results(argv: list[str]) -> None:
+        target = Path(argv[argv.index("--target-path") + 1])
+        (target / "run_results.json").write_text(
+            json.dumps({"results": [], "metadata": {"invocation_id": "nested"}}),
+            encoding="utf-8",
+        )
+
+    _fake_runner_factory(monkeypatch, returncode=0, on_run=write_results)
+    rc, envelope = _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "transform",
+            "build",
+            "--target",
+            "dev",
+            "--confirm",
+        ],
+        capsys,
+    )
+    assert rc == 0, envelope
+    label = envelope["data"]["artifact_directory"]
+    assert envelope["data"]["artifact_directory_relative_to"] == "dbt_project"
+    assert not Path(label).is_absolute()
+    assert Path(label).parts[0] != "analytics"
+    assert (dbt_project_dir / label / "run_results.json").is_file()
+    assert not (tmp_path / label / "run_results.json").is_file()
 
 
 def test_relative_profile_path_resolves_against_project(
@@ -1530,8 +1579,108 @@ def test_billed_build_sums_bytes_billed_into_the_ledger(
         "job_id",
         "statement_sha256",
         "warehouse_claim",
+        "operation_ids",
     }
     assert entry["reservation_id"] == adapter.cost_gate.reservation_id
+
+
+@pytest.mark.parametrize(
+    ("connector", "paradigm", "key"),
+    [
+        ("bigquery", "bytes_scanned", "job_id"),
+        ("snowflake", "compute_time", "query_id"),
+    ],
+)
+def test_a_billed_dbt_run_keeps_the_warehouses_own_statement_ids(
+    tmp_path: Path, connector, paradigm, key
+):
+    """Issue #585: dbt reports each statement's job or query id, and a build whose
+    figure is disputed is looked up by it. It stays on the node and on the row
+    that settles the run; what has none is named in the notes."""
+
+    from exmergo_dex_core.envelope import Paradigm
+    from exmergo_dex_core.storage import FilesystemStore
+    from exmergo_dex_core.transform.build import _summarize
+    from exmergo_dex_core.transform.commands import _settle_dbt_spend
+
+    def results(*nodes: tuple[str, str, dict]) -> dict:
+        document = {
+            "results": [
+                {
+                    "unique_id": f"model.p.{name}",
+                    "status": status,
+                    "execution_time": 1.0,
+                    "adapter_response": {"bytes_billed": 10, **response},
+                }
+                for name, status, response in nodes
+            ]
+        }
+        path = tmp_path / "target" / "run_results.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(document), encoding="utf-8")
+        completed = subprocess.CompletedProcess([], 0, "", "")
+        return _summarize(tmp_path, "dev", completed)
+
+    store = FilesystemStore(tmp_path)
+
+    def settle(summary: dict) -> tuple[dict, list[str]]:
+        _, notes = _settle_dbt_spend(
+            summary,
+            [],
+            paradigm=Paradigm(paradigm),
+            connector=connector,
+            store=store,
+            estimate=None,
+        )
+        rows = (tmp_path / ".dex" / "spend.jsonl").read_text().splitlines()
+        return json.loads(rows[-1]), [n for n in notes if "operation id" in n]
+
+    summary = results(("a", "success", {key: "id-1"}), ("b", "skipped", {}))
+    assert summary["nodes"][0]["provider_operation_id"] == "id-1"
+    assert "provider_operation_id" not in summary["nodes"][1]
+    row, notes = settle(summary)
+    assert row["operation_ids"] == ["id-1"] and row["job_id"] is None
+    assert notes == []
+
+    # dbt-databricks says "N/A" where a cursor carries no id.
+    row, notes = settle(
+        results(("a", "success", {key: "id-1"}), ("b", "error", {key: "N/A"}))
+    )
+    assert row["operation_ids"] == ["id-1"]
+    assert "1 of the 2 nodes" in notes[0]
+
+    row, notes = settle(results(("a", "success", {})))
+    assert row["operation_ids"] is None and "any node" in notes[0]
+
+
+def test_a_hook_a_seed_or_an_exposure_is_not_named_as_missing_its_id():
+    """dbt reports no id for these, so with one the note would be on every build."""
+
+    from exmergo_dex_core.transform.commands import _operation_ids
+
+    nodes = [
+        {"unique_id": "model.p.a", "status": "success", "provider_operation_id": "id"},
+        {"unique_id": "operation.p.p-on-run-end-0", "status": "success"},
+        {"unique_id": "seed.p.countries", "status": "success"},
+        {"unique_id": "exposure.p.dash", "status": "no-op"},
+    ]
+    assert _operation_ids({"nodes": nodes}) == (["id"], [])
+
+
+def test_a_local_build_gets_no_note_about_operation_ids(tmp_path: Path):
+    from exmergo_dex_core.envelope import Paradigm
+    from exmergo_dex_core.storage import FilesystemStore
+    from exmergo_dex_core.transform.commands import _settle_dbt_spend
+
+    _, notes = _settle_dbt_spend(
+        {"nodes": [{"unique_id": "model.p.a", "status": "success"}]},
+        [],
+        paradigm=Paradigm.FREE_LOCAL,
+        connector="duckdb",
+        store=FilesystemStore(tmp_path),
+        estimate=None,
+    )
+    assert notes == []
 
 
 def test_a_billed_build_that_billed_nothing_still_reports_a_spend_of_zero(

@@ -37,6 +37,12 @@ For relations built only on dev, use `--target dev`. Review both findings and
 suppressed checks. A missing baseline does not prevent this check, but missing
 build evidence or unmeasured relations can limit what it proves.
 
+A raw table that only ever gains rows can go stale quietly: a loader that stopped
+and a source with nothing new look the same. Declare such a table as a raw log in
+its dbt source, with the relation that records its loads and how old the latest
+complete one may be, and `dex maintain verify` reports it when loading stops. See
+the [command reference](https://docs.exmergo.com/dex/reference/command-reference).
+
 ## 2. Save a baseline you trust
 
 After reviewing and fixing the current state:
@@ -72,6 +78,40 @@ columns, which is the package working rather than drift in your project. The
 result's excluded objects and a note name them, your own tables in the same
 schema are still checked, and `--include-elementary` checks the package's tables
 too. `dex maintain incidents` is where to ask whether the package is running.
+
+### Watch the shape of a JSON column
+
+A raw table that holds each record as JSON text keeps the same columns when its source
+adds, drops or retypes a field. Declare the column in the source's YAML:
+
+```yaml
+columns:
+  - name: payload
+    config:
+      meta:
+        dex:
+          payload: true
+```
+
+`dex maintain snapshot` pins the paths, types and counts of its documents, and
+`dex maintain shape` reports a path that appeared, vanished or changed type. No value is
+stored or returned. `data.shape_coverage` says of each declared column whether it was
+compared: a shape that was never pinned is reported as such, not as unchanged. Accept one
+change with `dex maintain snapshot --finding <finding_id>` and the rest stay outstanding.
+
+Each finding says who reads the path, under `data.readers`: `read` with the models and
+columns, `not_read`, or `not_determined` with the reason. A path nothing reads is rated
+`low`. The answer comes from the SQL dbt compiled, so run `dbt compile` after you change a
+model; with a manifest older than the project, no path is called unread.
+
+On a billed connector the read scans the column, so both price it first. The first
+`dex maintain snapshot` returns `ok` with the shape `not_pinned` and the price under
+`data.offer`. Review it and run `dex maintain snapshot --confirm --budget <n>` to pin
+the shape; until then there is nothing to compare with. If the column's `reason_code` in
+`data.shape_coverage` is `over_ceiling`, there is no offer: raise the ceiling its `reason`
+names, then run the snapshot again. If it is `metadata_read_billed`, as on Redshift
+Serverless, even the price would bill: run the snapshot with `--confirm --budget <n>`,
+where the budget covers at least the 60 second wake.
 
 ## 4. Review and verify a repair
 

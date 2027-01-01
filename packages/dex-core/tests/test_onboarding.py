@@ -11,7 +11,12 @@ import yaml
 from exmergo_dex_core import DexEngine, onboarding, procedure
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.onboarding import setup_envelope
-from exmergo_dex_core.onboarding_docs import ENTERPRISE, README_BEGIN, README_END
+from exmergo_dex_core.onboarding_docs import (
+    ENTERPRISE,
+    README_BEGIN,
+    README_END,
+    skills_status,
+)
 
 pytestmark = pytest.mark.live_open_adapter
 
@@ -25,6 +30,38 @@ def run(root, capsys, *args):
 
 def config(root):
     return yaml.safe_load((root / ".dex/config.yml").read_text(encoding="utf-8"))
+
+
+def test_adopting_a_valid_project_in_a_reserved_directory(
+    tmp_path, capsys, duckdb_file
+):
+    project = tmp_path / "dbt"
+    project.mkdir()
+    _adoptable(project, duckdb_file)
+    original = (project / "dbt_project.yml").read_text(encoding="utf-8")
+    for _ in range(2):
+        code, result = run(tmp_path, capsys, "dbt", "--no-elementary")
+        assert code == 0, result
+        assert result["data"]["mode"] == "adopt"
+        assert config(tmp_path)["dbt_project_dir"] == "dbt"
+        assert (project / "dbt_project.yml").read_text(encoding="utf-8") == original
+
+
+def test_repair_of_corrected_legacy_reserved_project(tmp_path, capsys, duckdb_file):
+    project = tmp_path / "dbt"
+    project.mkdir()
+    _adoptable(project, duckdb_file)
+    code, result = run(tmp_path, capsys, "dbt", "--no-elementary")
+    assert code == 0, result
+    setup_file = tmp_path / ".dex/setup.json"
+    setup = json.loads(setup_file.read_text(encoding="utf-8"))
+    setup.update(mode="new", project_name="dbt")
+    setup_file.write_text(json.dumps(setup), encoding="utf-8")
+    original = (project / "dbt_project.yml").read_bytes()
+    code, result = run(tmp_path, capsys, "--no-elementary")
+    assert code == 0, result
+    assert (project / "dbt_project.yml").read_bytes() == original
+    assert config(tmp_path)["dbt_project_dir"] == "dbt"
 
 
 def test_noninteractive_empty_setup_is_actionable_without_writes(tmp_path, capsys):
@@ -675,6 +712,76 @@ def test_discovery_resolves_a_symlinked_root(tmp_path, symlinks):
     linked = tmp_path / "linked"
     linked.symlink_to(actual, target_is_directory=True)
     assert discover(linked)["projects"] == ["."]
+
+
+@pytest.mark.parametrize(
+    ("link", "target"), [("CLAUDE.md", "AGENTS.md"), ("AGENTS.md", "CLAUDE.md")]
+)
+def test_setup_keeps_agent_files_that_link_to_each_other(
+    tmp_path, capsys, symlinks, link, target
+):
+    """One instruction file under two names is a common layout: the section goes
+    into the file, once, the link stays a link, and a repeat changes nothing."""
+
+    (tmp_path / target).write_text("# Our rules\n", encoding="utf-8")
+    (tmp_path / link).symlink_to(target)
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    assert (tmp_path / link).is_symlink()
+    written = (tmp_path / target).read_text(encoding="utf-8")
+    assert written.startswith("# Our rules\n")
+    assert written.count(procedure.BEGIN) == 1
+    code, result = run(tmp_path, capsys)
+    assert code == 0, result
+    assert (tmp_path / link).is_symlink()
+    assert (tmp_path / target).read_text(encoding="utf-8") == written
+
+
+def test_setup_keeps_a_readme_that_is_a_link(tmp_path, capsys, symlinks):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/README.md").write_text("# Ours\n", encoding="utf-8")
+    (tmp_path / "README.md").symlink_to("docs/README.md")
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    assert (tmp_path / "README.md").is_symlink()
+    written = (tmp_path / "docs/README.md").read_text(encoding="utf-8")
+    assert written.startswith("# Ours\n")
+    assert README_BEGIN in written
+
+
+@pytest.mark.parametrize("confirm", [["--confirm"], []], ids=["confirmed", "proposed"])
+@pytest.mark.parametrize("dangling", [False, True], ids=["live", "dangling"])
+def test_setup_refuses_a_linked_config_before_any_write(
+    tmp_path, capsys, symlinks, dangling, confirm
+):
+    (tmp_path / ".dex").mkdir()
+    shared = tmp_path / "shared.yml"
+    if not dangling:
+        shared.write_text("query:\n  max_rows: 7\n", encoding="utf-8")
+    link = tmp_path / ".dex/config.yml"
+    link.symlink_to(shared)
+    before = sorted(str(p) for p in tmp_path.rglob("*"))
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo", *confirm)
+    assert code == 1
+    assert result["reason"] == "configuration"
+    assert "'.dex/config.yml' is a symbolic link" in result["errors"][0]
+    assert sorted(str(p) for p in tmp_path.rglob("*")) == before
+    assert link.is_symlink()
+    if not dangling:
+        assert shared.read_text(encoding="utf-8") == "query:\n  max_rows: 7\n"
+
+
+def test_setup_runs_over_a_linked_config_it_has_nothing_to_change_in(
+    tmp_path, capsys, symlinks
+):
+    code, result = run(tmp_path, capsys, "analytics", "--mode", "demo")
+    assert code == 0, result
+    path = tmp_path / ".dex/config.yml"
+    path.replace(tmp_path / "shared.yml")
+    path.symlink_to(tmp_path / "shared.yml")
+    code, result = run(tmp_path, capsys)
+    assert code == 0, result
+    assert path.is_symlink()
 
 
 def test_tty_configuration_review_prints_unified_diff(tmp_path, capsys, monkeypatch):
@@ -1461,3 +1568,72 @@ def test_a_proposed_prod_target_is_the_one_ask_for_the_allowlist(tmp_path, monke
     assert schema_input["command"] == command
     assert [step["command"] for step in result.next_steps].count(command) == 1
     assert "bigquery.prod" not in json.dumps(result.next_steps)
+
+
+def _write_skills(root: Path) -> None:
+    for skill in ("explore", "transform", "maintain"):
+        directory = root / skill
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "SKILL.md").write_text(
+            f"---\nname: {skill}\n---\n\nExmergo Dex {skill}.\n", encoding="utf-8"
+        )
+
+
+def test_skills_installed_in_the_claude_plugin_cache_are_detected(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    for version in ("1.9.0", "1.10.0"):
+        _write_skills(home / ".claude/plugins/cache/exmergo/dex" / version / "skills")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for variable in (
+        "CLAUDE_PLUGIN_ROOT",
+        "CODEX_PLUGIN_ROOT",
+        "CLAUDE_SKILL_DIR",
+        "DEX_SKILL_DIR",
+        "CODEX_HOME",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+
+    status = skills_status(tmp_path)
+
+    assert status["missing"] == []
+    assert status["detected"] == ["explore", "transform", "maintain"]
+    assert all("1.10.0" in path for path in status["locations"].values())
+
+
+def test_a_prerelease_plugin_release_does_not_beat_its_release(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    for version in ("1.10.0-beta", "1.10.0"):
+        _write_skills(home / ".claude/plugins/cache/exmergo/dex" / version / "skills")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for variable in (
+        "CLAUDE_PLUGIN_ROOT",
+        "CODEX_PLUGIN_ROOT",
+        "CLAUDE_SKILL_DIR",
+        "DEX_SKILL_DIR",
+        "CODEX_HOME",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+
+    status = skills_status(tmp_path)
+
+    assert status["missing"] == []
+    locations = status["locations"].values()
+    assert all("1.10.0" in Path(path).parts for path in locations)
+    assert all("beta" not in Path(path).parts for path in locations)
+
+
+def test_the_skill_directory_of_the_running_wrapper_is_detected(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    wrapper_skill = tmp_path / "plugin/skills/explore"
+    _write_skills(tmp_path / "plugin/skills")
+    monkeypatch.setenv("DEX_SKILL_DIR", str(wrapper_skill))
+    monkeypatch.delenv("CLAUDE_SKILL_DIR", raising=False)
+
+    status = skills_status(tmp_path)
+
+    assert status["missing"] == []
+    assert status["detected"] == ["explore", "transform", "maintain"]

@@ -47,8 +47,12 @@ reviewed what it returns:
   a population as its shape, never its rule or filter values, and a test by its
   name, column, severity and threshold setting names. Test arguments and
   threshold expressions stay out. Semantic model entities, dimensions
-  and measures expose only names and type or aggregation codes)
+  and measures expose only names and type or aggregation codes. `--columns` and
+  `--column` read compiled SQL and return column names, the paths read of a JSON
+  column and reason codes: no literal, expression or parser message, and a key that
+  reads as an identifier is `.*`)
 - `explore query`, including several statements, `--sql-file` and `--across`
+- `explore shape` (path names, types and counts; [What `shape` returns](#what-shape-returns))
 - `explore semantic list` (it reads repository metadata, not the warehouse)
 - `maintain coverage` (it reads a parsed dbt manifest and the configured native semantic layer's files: names and counts, a
   generic test named by the test it applies rather than by its node name, which
@@ -61,6 +65,7 @@ reviewed what it returns:
 - `maintain snapshot`, `maintain schema` and `maintain volume`: the drift
   baseline and the two free axes (names, types, nullability, counts and hashes;
   [Drift without values](#drift-without-values))
+- `maintain shape` (path names, types and counts, as `explore shape`)
 
 Everything else refuses before it opens a connection, with `reason: guard` and
 `data.code: command_not_values_free`. That includes `explore cluster` (a small
@@ -118,6 +123,34 @@ cached and copied into `explore map`.
 mode they are stamped, and any profile they scan on the way is cached without
 values. `MapResult.cache`, the cache handed back to a library caller, is a copy
 with every value withheld.
+
+Under `--use-project`, `profile` and `map` report a source declared a raw log
+(`raw_log`) as they do outside the mode, without the sentence saying why one could not
+be read. It names columns, never the literals the declaration compares them with, and
+gives the latest complete load as an age in seconds and a count.
+
+A raw log [recognized by its column names](command-contract.md#recognized-raw-logs) is
+reported in the mode too. What comes from a closed list is kept: its delete rule, kind,
+payload format and order type. The stream's name, the paths of its record key and the
+path it is ordered by are text of the ledger's rows, so they are left out and named in
+`withheld_fields`, and a profile or a map in the mode caches the log without them.
+
+## What `shape` returns
+
+The same payload as outside the mode, because no field of it can carry a value: no
+example, no minimum or maximum, no list of what a path holds. A path name is
+structure, as a column name is.
+
+A key is a value when the object holding it is a map, so those keys are withheld in
+both modes and `data.withheld_fields` names them (`map_keys`). Two rules find a map: a
+key that reads as an identifier is withheld wherever it appears, and an object with
+more than `--map-keys` other distinct keys lists none of them.
+
+What the rules do not claim: a small map keyed by words (usernames, product slugs) with
+no more keys than the cap reads as an object with that many fields, and its keys are
+listed. A host that knows its payloads hold such maps lowers `--map-keys`. To count the
+keys of an object, the engine reads a bounded number of them into memory and drops them;
+they reach no result, note, cache or ledger.
 
 ## What `query` accepts
 
@@ -205,6 +238,11 @@ before values are withheld, so the confidences it reports are the same in either
 mode; only a later run that reuses a withheld entry infers without its ranges.
 
 ## Drift without values
+
+`maintain shape` runs in the mode with the payload it has outside it: paths, JSON type
+names and counts, as [`explore shape`](#what-shape-returns) returns, and the names of
+the models and columns that read each path. The pinned shape and
+the reading kept in the drift report hold nothing else.
 
 `maintain snapshot`, `maintain schema` and `maintain volume` run in the mode on
 the CLI and as `DexEngine.snapshot`, `DexEngine.schema_drift` and
@@ -330,3 +368,7 @@ The reduced `DexEngine.verify_codes` API returns a constrained warehouse
 identifier in `relation` for measured claims. Free text is withheld
 (`invalid_identifier`). Unchecked and inapplicable claims carry null.
 See [checking production](host-integration.md#check-production-from-a-host-application).
+
+`verify_codes` also judges a declared raw log in the mode, with the claims
+`raw_log_claims` lists: see
+[checking raw log freshness](host-integration.md#check-raw-log-freshness-on-every-run).

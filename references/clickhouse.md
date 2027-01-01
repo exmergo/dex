@@ -265,6 +265,23 @@ setting rather than assuming it.
 - `explore cluster` samples with `ORDER BY rand() LIMIT n` for the same reason,
   and the note says so: it is a full scan bounded by the budget.
 
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads a `String` column, under any
+`Nullable` or `LowCardinality`, or a `JSON` one
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
+
+- The statement sets `allow_simdjson = 0`. The default parser refuses a whole document
+  that holds a number wider than 64 bits, and the other one reads it.
+- A number comes back rewritten, `1.0` as `1` and `1e3` as `1000`, so one written
+  either way counts under the `integer` format.
+- A `JSON` column is read as ClickHouse stored it. On insert, that type drops nulls and
+  empty objects and splits a key with a dot into two levels, so the shape shows the
+  document without them. Where the difference matters, read the text column it was
+  loaded from.
+- `clickhouse.max_full_profile_bytes` samples only a table with a sampling key, as for
+  a profile. Any other table is read in full, and a note says so.
+
 ## dbt builds
 
 The dbt adapter is `dbt-clickhouse`, which ships with the `[clickhouse]` extra.

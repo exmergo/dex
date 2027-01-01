@@ -323,9 +323,15 @@ def load_schedule(text: str, *, recorded: bool = False) -> ScheduleFile:
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: {where}not YAML a schedule can be read from"
         ) from None
-    except ValueError:
+    except RecursionError:
+        raise ScheduleFileError(
+            f"{SCHEDULE_FILE}: nested too deeply to be a schedule"
+        ) from None
+    except (ValueError, LookupError, AttributeError, TypeError):
         # A scalar YAML resolves and cannot construct, such as the date
-        # 2026-02-30, raises before the schedule's own checks read it.
+        # 2026-02-30, raises before the schedule's own checks read it. An
+        # explicit tag over text that is not one (`!!int ""`, `!!timestamp x`)
+        # does too, with whatever PyYAML's constructor tripped on.
         raise ScheduleFileError(
             f"{SCHEDULE_FILE}: a value is not one YAML can construct (a date "
             "that does not exist, for one)"

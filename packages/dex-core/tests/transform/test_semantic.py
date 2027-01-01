@@ -1783,6 +1783,761 @@ def test_removing_a_definition_the_project_does_not_declare_is_refused(
     assert "nothing to remove" in envelope["errors"][0]
 
 
+def test_an_older_body_does_not_replace_a_nested_metric(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """dbt's latest spec nests a metric under its model (#1790) and has no
+    ``type_params`` there. A replacement in the older spelling is refused, with or
+    without the path, rather than appended as a top-level copy beside it."""
+
+    (dbt_project_dir / "models" / "staging" / "semantic.yml").write_text(
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    columns:\n"
+        "      - name: order_id\n"
+        "        entity: primary\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    for extra in ({}, {"path": "models/staging/semantic.yml"}):
+        rc, envelope = _plan_definitions(
+            tmp_path,
+            capsys,
+            [
+                {
+                    "kind": "metric",
+                    "content": "name: revenue\ntype: simple\n"
+                    "type_params:\n  measure: order_total\n",
+                    **extra,
+                }
+            ],
+            "latest-update.json",
+            mode="update",
+        )
+        assert rc == 1, envelope
+        assert "is written under model 'stg_orders'" in envelope["errors"][0]
+        assert "which has no type_params" in envelope["errors"][0]
+
+
+def test_a_name_in_both_spellings_is_refused_naming_each_place(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """dbt refuses the project, and the read keeps only one of the two, so an
+    edit of the name has to say where both are rather than pick one."""
+
+    staging = dbt_project_dir / "models" / "staging"
+    (staging / "z_top.yml").write_text(
+        "metrics:\n  - name: revenue\n    type: simple\n"
+        "    type_params: {measure: order_total}\n",
+        encoding="utf-8",
+    )
+    (staging / "a_nested.yml").write_text(
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "metric", "name": "revenue", "op": "delete"}],
+        "both.json",
+    )
+    assert rc == 1
+    (error,) = envelope["errors"]
+    assert "is declared more than once" in error
+    assert "under model 'stg_orders' in 'models/staging/a_nested.yml'" in error
+    assert "in a top-level block" in error
+
+
+def test_a_nested_simple_metric_does_not_read_a_removed_measure(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A latest-spec simple metric reads its own model's lineage measure (#1790),
+    so removing a top-level measure of the same name orphans nothing."""
+
+    two_models = _VALID_SEMANTIC_YAML.replace(
+        "\nmetrics:\n",
+        "  - name: orders\n"
+        "    model: ref('stg_orders')\n"
+        "    entities:\n"
+        "      - {name: order, type: primary, expr: id}\n"
+        "    measures:\n"
+        "      - {name: revenue, agg: sum, expr: amount}\n"
+        "\nmetrics:\n",
+    )
+    _land_baseline(tmp_path, capsys, two_models)
+    (dbt_project_dir / "models" / "staging" / "nested.yml").write_text(
+        "models:\n"
+        "  - name: stg_payments\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "semantic_model", "name": "orders", "op": "delete"}],
+        "orders-gone.json",
+    )
+
+    assert rc == 0, envelope
+    assert envelope["data"]["removed"] == ["orders"]
+
+
+def test_a_nested_duplicate_does_not_hide_a_real_reader(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A top-level metric that reads a removed measure is reported even where a
+    nested metric elsewhere repeats its name: only the nested one is exempt."""
+
+    _land_baseline(
+        tmp_path,
+        capsys,
+        _VALID_SEMANTIC_YAML.replace(
+            "\nmetrics:\n",
+            "  - name: orders\n"
+            "    model: ref('stg_orders')\n"
+            "    entities:\n"
+            "      - {name: order, type: primary, expr: id}\n"
+            "    measures:\n"
+            "      - {name: order_total, agg: sum, expr: amount}\n"
+            "\nmetrics:\n",
+        ),
+    )
+    staging = dbt_project_dir / "models" / "staging"
+    (staging / "a_nested.yml").write_text(
+        "models:\n"
+        "  - name: stg_payments\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    (staging / "z_top.yml").write_text(
+        "metrics:\n  - name: revenue\n    type: simple\n"
+        "    type_params: {measure: order_total}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "semantic_model", "name": "orders", "op": "delete"}],
+        "orders-read.json",
+    )
+
+    assert rc == 1, envelope
+    assert "still reads measure 'order_total'" in envelope["errors"][0]
+
+
+def test_a_nested_simple_metric_is_no_measure_to_a_new_metric(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A latest-spec simple metric stands for a measure of its own name only for
+    lineage (#1790); an authored metric still cannot draw on it as a measure."""
+
+    (dbt_project_dir / "models" / "staging" / "semantic.yml").write_text(
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model:\n"
+        "      enabled: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, type: simple, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [
+            {
+                "kind": "metric",
+                "path": "models/staging/extra.yml",
+                "content": "name: gross\nlabel: Gross\ntype: simple\n"
+                "type_params:\n  measure: revenue\n",
+            }
+        ],
+        "placeholder.json",
+        mode="define",
+    )
+    assert rc == 1
+    assert "revenue" in envelope["errors"][0]
+
+
+def test_a_new_metric_can_read_a_nested_one(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A latest-spec metric is declared under its model (#1790), so a new
+    top-level metric that reads it is not refused as reading an unknown one."""
+
+    (dbt_project_dir / "models" / "staging" / "semantic.yml").write_text(
+        "models:\n"
+        "  - name: stg_orders\n"
+        "    semantic_model: true\n"
+        "    metrics:\n"
+        "      - {name: revenue, agg: sum, expr: amount}\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [
+            {
+                "kind": "metric",
+                "path": "models/staging/extra.yml",
+                "content": "name: doubled\nlabel: Doubled\ntype: derived\n"
+                "type_params:\n  expr: revenue * 2\n"
+                "  metrics: [{name: revenue}]\n",
+            }
+        ],
+        "reads-nested.json",
+        mode="define",
+    )
+    assert rc == 0, envelope
+
+
+# --- files written in dbt's latest YAML spec (#2003) --------------------------
+
+
+_LATEST_YAML = """\
+version: 2
+
+models:
+  # the order fact
+  - name: stg_orders
+    semantic_model:
+      enabled: true
+      name: orders
+    agg_time_dimension: ordered_at
+    columns:
+      - name: order_id
+        data_tests: [not_null]
+        entity: primary
+      - name: ordered_at
+        granularity: day
+        dimension: {type: time}
+    metrics:
+      - name: revenue
+        type: simple
+        agg: sum
+        expr: amount
+      - name: order_count
+        type: simple
+        agg: count
+        expr: order_id
+      - name: aov
+        type: ratio
+        numerator: revenue
+        denominator: order_count
+"""
+
+_LATEST_PATH = "models/staging/orders.yml"
+
+# Both of dbt's spellings in one file, which dbt parses.
+_OLDER_DOUBLED = (
+    "\nmetrics:\n  - name: doubled\n    label: Doubled\n    type: derived\n"
+    "    type_params:\n      expr: revenue * 2\n      metrics: [{name: revenue}]\n"
+)
+
+_LATEST_DOUBLED = (
+    "\nmetrics:\n  - name: doubled\n    type: derived\n    expr: revenue * 2\n"
+    "    input_metrics: [{name: revenue}]\n"
+)
+
+
+def _write_latest(dbt_project_dir: Path, content: str = _LATEST_YAML) -> Path:
+    landed = dbt_project_dir / _LATEST_PATH
+    landed.write_text(content, encoding="utf-8")
+    return landed
+
+
+def _plan_latest(
+    tmp_path: Path, capsys, content: str, mode: str = "plan", no_parse: bool = True
+) -> tuple[int, dict]:
+    payload = tmp_path / "latest-file.json"
+    payload.write_text(
+        json.dumps({"edits": [{"path": _LATEST_PATH, "content": content}]}),
+        encoding="utf-8",
+    )
+    argv = ["--repo-root", str(tmp_path), "semantic", mode, "latest spec"]
+    argv += ["--edits-file", str(payload), *(["--no-parse"] if no_parse else [])]
+    return _run(argv, capsys)
+
+
+def _land_latest(tmp_path: Path, capsys, definitions: list[dict], name: str) -> None:
+    rc, envelope = _plan_definitions(tmp_path, capsys, definitions, name)
+    assert rc == 0, envelope
+    rc, applied = _run(["--repo-root", str(tmp_path), "transform", "apply"], capsys)
+    assert rc == 0, applied
+
+
+def _without_metricflow(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "exmergo_dex_core.transform.semantic._metricflow_validators", lambda: None
+    )
+
+
+def _changed(text: str, old: str, new: str) -> str:
+    assert text.count(old) == 1, f"fixture must hold {old!r} once"
+    return text.replace(old, new)
+
+
+@pytest.mark.parametrize("metricflow", [True, False])
+def test_a_whole_file_in_the_latest_spec_is_planned(
+    dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch, metricflow: bool
+):
+    """The way out a nested definition's refusal names has to work: the file is
+    planned, and the plan says MetricFlow's schemas did not check it."""
+
+    if not metricflow:
+        _without_metricflow(monkeypatch)
+    landed = _write_latest(dbt_project_dir)
+    added = _LATEST_YAML + (
+        "      - name: max_order\n        type: simple\n"
+        "        agg: max\n        expr: amount\n"
+    )
+    rc, envelope = _plan_latest(tmp_path, capsys, added)
+
+    assert rc == 0, envelope
+    data = envelope["data"]
+    assert data["defined"] == ["max_order"]
+    assert data["updated"] == []
+    assert data["unchanged"] == ["aov", "order_count", "orders", "revenue"]
+    assert any("schemas do not cover" in w for w in envelope["warnings"])
+    # Installing the extra would not have validated it, so nothing says so.
+    assert not any("not installed" in w for w in envelope["warnings"])
+
+    rc, applied = _run(["--repo-root", str(tmp_path), "transform", "apply"], capsys)
+    assert rc == 0, applied
+    assert landed.read_text(encoding="utf-8") == added
+
+
+def test_a_nested_metric_that_moved_reads_as_updated_alone(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """The semantic model beside it did not change, though the reader lists each
+    simple metric as one of its measures."""
+
+    _write_latest(dbt_project_dir)
+    rc, envelope = _plan_latest(
+        tmp_path,
+        capsys,
+        _changed(_LATEST_YAML, "agg: sum", "agg: max"),
+        mode="update",
+    )
+    assert rc == 0, envelope
+    assert envelope["data"]["updated"] == ["revenue"]
+    assert "orders" in envelope["data"]["unchanged"]
+
+
+def test_a_metric_moved_to_another_model_reads_as_updated(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """Its body says nothing of its model, and the same `agg` and `expr` measure
+    another table there."""
+
+    revenue = (
+        "      - name: revenue\n        type: simple\n        agg: sum\n"
+        "        expr: amount\n"
+    )
+    other = (
+        "  - name: stg_customers\n    semantic_model: {enabled: true}\n"
+        "    columns:\n      - {name: id, entity: primary}\n    metrics:\n"
+        "      - {name: people, type: simple, agg: count, expr: id}\n"
+    )
+    _write_latest(dbt_project_dir, _LATEST_YAML + other)
+    moved = _changed(_LATEST_YAML, revenue, "") + other + revenue
+    rc, envelope = _plan_latest(tmp_path, capsys, moved)
+    assert rc == 0, envelope
+    assert envelope["data"]["updated"] == ["revenue"]
+
+
+@pytest.mark.parametrize("no_parse", [True, False])
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (_LATEST_YAML + "      - {type: simple, agg: sum}\n", "needs a name"),
+        ("metrics:\n  - {type: derived, expr: x}\n", "needs a name"),
+        (_LATEST_YAML + "      - {name: 2024, agg: sum}\n", "got 2024"),
+        (
+            _changed(_LATEST_YAML, "      name: orders", "      name: 2024"),
+            "the semantic_model of 'stg_orders' needs a name",
+        ),
+        (
+            _LATEST_YAML
+            + "      - {name: x, type: derived, expr: aov, input_metrics: aov}\n",
+            "metric 'x': input_metrics must be a list",
+        ),
+        (
+            "metrics:\n  - {name: x, type: derived, expr: aov, metrics: 5}\n",
+            "metric 'x': metrics must be a list",
+        ),
+        (
+            _LATEST_YAML + "  - semantic_model: true\n",
+            "a model with a semantic_model needs a name",
+        ),
+        (
+            _LATEST_YAML + "  - {name: a, metrics: {name: b, agg: count}}\n",
+            "metrics under model 'a' must be a list of metric entries",
+        ),
+        (
+            _LATEST_YAML + "      - aov\n",
+            "metrics under model 'stg_orders' must be a list of metric entries",
+        ),
+    ],
+    ids=[
+        "nested",
+        "top-level",
+        "number",
+        "model number",
+        "text input",
+        "number input",
+        "nameless model",
+        "metrics mapping",
+        "metric text",
+    ],
+)
+def test_a_malformed_latest_spec_entry_is_refused_by_name(
+    dbt_project_dir: Path,
+    tmp_path: Path,
+    capsys,
+    content: str,
+    message: str,
+    no_parse: bool,
+):
+    """Ahead of the classification, which sorts names and reads inputs."""
+
+    rc, envelope = _plan_latest(tmp_path, capsys, content, no_parse=no_parse)
+    assert rc == 1, envelope
+    assert message in envelope["errors"][0]
+
+
+def test_dbt_parses_a_latest_spec_plan(dbt_project_dir: Path, tmp_path: Path, capsys):
+    """The warning says dbt's parse is what validates the file, so it has to run:
+    dbt takes the file, and refuses an aggregation dex does not check."""
+
+    models = dbt_project_dir / "models"
+    (models / "spine.sql").write_text(
+        "select cast('2026-01-01' as date) as date_day\n", encoding="utf-8"
+    )
+    (models / "spine.yml").write_text(
+        "models:\n  - name: spine\n"
+        "    time_spine: {standard_granularity_column: date_day}\n"
+        "    columns: [{name: date_day, granularity: day}]\n",
+        encoding="utf-8",
+    )
+    (models / "staging" / "stg_orders.sql").write_text(
+        "select 1 as order_id, 2.0 as amount, current_date as ordered_at\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _plan_latest(tmp_path, capsys, _LATEST_YAML, no_parse=False)
+    assert rc == 0, envelope
+    assert not any("dbt parse skipped" in w for w in envelope["warnings"])
+
+    unknown = _changed(_LATEST_YAML, "agg: sum", "agg: summ")
+    rc, envelope = _plan_latest(tmp_path, capsys, unknown, no_parse=False)
+    assert rc == 1
+    assert envelope["errors"][0].startswith("dbt parse failed")
+
+
+def test_the_mode_guards_read_a_latest_spec_file(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    rc, envelope = _plan_latest(tmp_path, capsys, _LATEST_YAML, mode="update")
+    assert rc == 1
+    assert "not defined in the project: aov" in envelope["errors"][0]
+
+    _write_latest(dbt_project_dir)
+    rc, envelope = _plan_latest(tmp_path, capsys, _LATEST_YAML, mode="define")
+    assert rc == 1
+    assert "already defined in the project: aov" in envelope["errors"][0]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        _changed(_LATEST_YAML, "numerator: revenue", "numerator: revenu"),
+        _LATEST_YAML + _changed(_LATEST_DOUBLED, "{name: revenue}", "{name: revenu}"),
+    ],
+    ids=["nested", "top-level"],
+)
+def test_a_latest_spec_metric_with_an_unknown_input_is_refused(
+    dbt_project_dir: Path, tmp_path: Path, capsys, content: str
+):
+    rc, envelope = _plan_latest(tmp_path, capsys, content)
+    assert rc == 1
+    assert "references unknown metric 'revenu'" in envelope["errors"][0]
+
+
+def test_a_nested_cumulative_metric_without_period_agg_warns(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    running = _LATEST_YAML + (
+        "      - name: running\n        type: cumulative\n"
+        "        input_metric: revenue\n        grain_to_date: month\n"
+    )
+    for content, warned in (
+        (running, True),
+        (running + "        period_agg: last\n", False),
+    ):
+        rc, envelope = _plan_latest(tmp_path, capsys, content)
+        assert rc == 0, envelope
+        assert (
+            any(
+                "'running' is cumulative with no period_agg" in w
+                for w in envelope["warnings"]
+            )
+            is warned
+        )
+
+
+@pytest.mark.parametrize("metricflow", [True, False])
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (
+            _changed(
+                _LATEST_YAML,
+                "        numerator: revenue\n        denominator: order_count\n",
+                "        type_params: {numerator: revenue, denominator: order_count}\n",
+            ),
+            "metric 'aov' is nested under a model and carries type_params",
+        ),
+        (
+            _LATEST_YAML
+            + "metrics:\n  - {name: top, type: simple, agg: sum, expr: amount}\n",
+            "metric 'top' aggregates a column",
+        ),
+        (
+            _changed(_LATEST_YAML, "enabled: true", "enabled: false"),
+            "must declare semantic_models or metrics",
+        ),
+        (
+            _LATEST_YAML + "        config: {meta: {dex: {limit: {maxx: 1}}}}\n",
+            "metric 'aov': limit",
+        ),
+    ],
+    ids=["nested type_params", "top-level simple", "disabled", "limit"],
+)
+def test_a_latest_spec_document_dbt_or_dex_cannot_use_is_refused(
+    monkeypatch, metricflow: bool, content: str, message: str
+):
+    """The first two are refused by dbt's parse too, which `--no-parse` skips."""
+
+    if not metricflow:
+        _without_metricflow(monkeypatch)
+    with pytest.raises(EditValidationError, match=message):
+        validate_semantic_yaml(_LATEST_PATH, yaml.safe_load(content))
+
+
+def test_the_older_entries_of_a_mixed_file_are_still_validated(monkeypatch):
+    """The latest spec's exemption from MetricFlow's schemas is per entry."""
+
+    mixed = yaml.safe_load(_LATEST_YAML + _OLDER_DOUBLED)
+    (latest,) = validate_semantic_yaml(_LATEST_PATH, mixed)
+    assert "schemas do not cover" in latest
+
+    broken = yaml.safe_load(
+        _LATEST_YAML + _changed(_OLDER_DOUBLED, "type: derived", "type: nope")
+    )
+    with pytest.raises(EditValidationError, match="'nope' is not one of"):
+        validate_semantic_yaml(_LATEST_PATH, broken)
+
+    # dbt reads an entry by its type_params, whatever else it carries.
+    both = yaml.safe_load(_OLDER_DOUBLED + "    agg: sum\n")
+    with pytest.raises(EditValidationError, match="Additional properties"):
+        validate_semantic_yaml(_LATEST_PATH, both)
+
+    _without_metricflow(monkeypatch)
+    warnings = validate_semantic_yaml(_LATEST_PATH, mixed)
+    assert len(warnings) == 2
+    assert "schemas do not cover" in warnings[0]
+    assert "not installed" in warnings[1]
+
+
+def test_a_file_of_cross_model_metrics_alone_is_a_latest_spec_file():
+    """The latest spec keeps a top-level ``metrics:`` for a metric that reads
+    metrics of more than one model, so the key alone is not the older spelling."""
+
+    (warning,) = validate_semantic_yaml(_LATEST_PATH, yaml.safe_load(_LATEST_DOUBLED))
+    assert "schemas do not cover" in warning
+
+
+def test_a_latest_spec_file_answers_to_the_properties_checks(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """The layer sits in its models' own properties file, so `validate_edit`
+    makes the same checks of it as of a schema_yml edit."""
+
+    rc, envelope = _plan_latest(
+        tmp_path,
+        capsys,
+        _changed(
+            _LATEST_YAML,
+            "        data_tests: [not_null]\n",
+            "        data_tests: [not_null]\n        tests: [unique]\n",
+        ),
+    )
+    assert rc == 1
+    assert "'stg_orders.order_id'" in envelope["errors"][0]
+
+
+_OLDER_METRIC = (
+    "name: doubled\nlabel: Doubled\ntype: derived\n"
+    "type_params:\n  expr: revenue * 2\n  metrics: [{name: revenue}]\n"
+)
+_OLDER_MODEL = (
+    "name: customers\nmodel: ref('stg_customers')\n"
+    "entities:\n  - {name: customer, type: primary, expr: id}\n"
+)
+
+
+@pytest.mark.parametrize("extra", [{}, {"path": _LATEST_PATH}], ids=["no path", "path"])
+@pytest.mark.parametrize("top_level", ["", _LATEST_DOUBLED.replace("doubled", "twice")])
+@pytest.mark.parametrize(
+    ("kind", "content"),
+    [("metric", _OLDER_METRIC), ("semantic_model", _OLDER_MODEL)],
+)
+def test_an_older_definition_is_refused_in_a_latest_spec_file(
+    dbt_project_dir: Path,
+    tmp_path: Path,
+    capsys,
+    kind: str,
+    content: str,
+    top_level: str,
+    extra: dict,
+):
+    """dbt parses a file in both spellings, so nothing after this would stop the
+    older block. With no path that file is no candidate, and it says why."""
+
+    _write_latest(dbt_project_dir, _LATEST_YAML + top_level)
+    rc, envelope = _plan_definitions(
+        tmp_path, capsys, [{"kind": kind, "content": content, **extra}], "older.json"
+    )
+    assert rc == 1, envelope
+    (error,) = envelope["errors"]
+    assert f"{_LATEST_PATH} is written in dbt's latest YAML spec" in error
+    assert "author it in that spec, with its `model` beside the content" in error
+
+    # The other way out it names.
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": kind, "content": content, "path": "models/staging/older.yml"}],
+        "elsewhere.json",
+    )
+    assert rc == 0, envelope
+
+
+def test_a_model_file_with_no_semantics_still_takes_an_older_definition(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A ``models:`` key is not the latest spec; a nested semantic model is."""
+
+    landed = _write_latest(
+        dbt_project_dir, "version: 2\nmodels:\n  - name: stg_orders\n"
+    )
+    _land_latest(
+        tmp_path,
+        capsys,
+        [{"kind": "semantic_model", "path": _LATEST_PATH, "content": _OLDER_MODEL}],
+        "plain-models.json",
+    )
+    assert "\nsemantic_models:\n" in landed.read_text(encoding="utf-8")
+
+
+def test_a_target_that_does_not_parse_is_named_as_broken(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    _write_latest(dbt_project_dir, "models:\n  - name: [unclosed\n")
+    rc, envelope = _plan_definitions(
+        tmp_path,
+        capsys,
+        [{"kind": "semantic_model", "path": _LATEST_PATH, "content": _OLDER_MODEL}],
+        "broken-target.json",
+    )
+    assert rc == 1
+    assert "the file does not parse as YAML" in envelope["errors"][0]
+
+
+def test_an_older_body_for_a_top_level_latest_metric_is_refused(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """It exists there, so another file is no way out: that would declare it twice."""
+
+    _write_latest(dbt_project_dir, _LATEST_YAML + _LATEST_DOUBLED)
+    rc, envelope = _plan_definitions(
+        tmp_path, capsys, [{"kind": "metric", "content": _OLDER_METRIC}], "over.json"
+    )
+    assert rc == 1, envelope
+    (error,) = envelope["errors"]
+    assert "would rewrite it in the older spelling" in error
+    assert "author it in that spec" in error
+    assert "another file" not in error
+
+
+def test_a_file_in_both_spellings_is_edited_as_before(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """Its older block is already there, so an older definition lands in it, and
+    its last one can go: what stays under the models is still a layer."""
+
+    landed = _write_latest(dbt_project_dir, _LATEST_YAML + _OLDER_DOUBLED)
+    renamed = _changed(_OLDER_METRIC, "label: Doubled", "label: Twice")
+    _land_latest(
+        tmp_path, capsys, [{"kind": "metric", "content": renamed}], "mixed.json"
+    )
+    text = landed.read_text(encoding="utf-8")
+    assert text.startswith(_LATEST_YAML)
+    assert "label: Twice" in text
+
+    _land_latest(
+        tmp_path,
+        capsys,
+        [{"kind": "metric", "name": "doubled", "op": "delete"}],
+        "mixed-gone.json",
+    )
+    assert landed.read_text(encoding="utf-8").rstrip() == _LATEST_YAML.rstrip()
+
+
+def test_a_file_with_an_older_semantic_model_takes_another(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    older = _VALID_SEMANTIC_YAML[: _VALID_SEMANTIC_YAML.index("\nmetrics:")]
+    landed = _write_latest(dbt_project_dir, f"{_LATEST_YAML}\n{older}")
+    body = _OLDER_MODEL.replace("customers\n", "customers_again\n", 1)
+    _land_latest(
+        tmp_path,
+        capsys,
+        [{"kind": "semantic_model", "path": _LATEST_PATH, "content": body}],
+        "mixed-model.json",
+    )
+    assert "  - name: customers_again\n" in landed.read_text(encoding="utf-8")
+
+
+def test_a_top_level_latest_spec_metric_can_be_removed(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """A removal writes no spelling, and this one is a top-level item."""
+
+    landed = _write_latest(dbt_project_dir, _LATEST_YAML + _LATEST_DOUBLED)
+    _land_latest(
+        tmp_path,
+        capsys,
+        [{"kind": "metric", "name": "doubled", "op": "delete"}],
+        "top-gone.json",
+    )
+    assert landed.read_text(encoding="utf-8").rstrip() == _LATEST_YAML.rstrip()
+
+
 def test_a_delete_entry_is_a_name_and_no_content(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):

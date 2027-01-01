@@ -18,7 +18,7 @@ from pydantic import Field
 
 from . import envelope as env
 from .config import DexConfig, load_config
-from .config_document import ConfigDocument
+from .config_document import ConfigDocument, refuse_linked_config
 from .dbt_project import (
     discover_projects,
     resolve_target,
@@ -328,7 +328,11 @@ def initialize(
     """
 
     require_allowed(engine.result_mode, "init")
-    from .transform.init import VALID_CONNECTORS, prepare_project, sanitize_project_name
+    from .transform.init import (
+        VALID_CONNECTORS,
+        normalize_project_name,
+        prepare_project,
+    )
 
     root = Path(engine.require_repo_root("initializing a project")).resolve()
     if not root.is_dir():
@@ -369,7 +373,7 @@ def initialize(
     if project_dir and not (root / selected / "dbt_project.yml").is_file():
         raise RequestError("--project-dir must name an existing dbt project")
     if name and name not in {".", "./"}:
-        requested = sanitize_project_name(name)
+        requested = normalize_project_name(name)
         if requested in facts["projects"]:
             selected = requested
     mode = (
@@ -412,7 +416,11 @@ def initialize(
                 }
             )
             return result
-        if name and name not in {".", "./"} and sanitize_project_name(name) != selected:
+        if (
+            name
+            and name not in {".", "./"}
+            and normalize_project_name(name) != selected
+        ):
             raise RequestError(
                 f"existing project {selected} differs from requested {name}; "
                 "adopt it with --project-dir or use a separate repository"
@@ -618,6 +626,10 @@ def initialize(
     elif "elementary" in state:
         state_data["elementary"] = state["elementary"]
     files[STATE] = json.dumps(state_data, indent=2) + "\n"
+    if before is None or _text(before) != _text(files[".dex/config.yml"]):
+        # Before the diff is proposed and before any other file is written. A
+        # linked config this run leaves as it is stays usable.
+        refuse_linked_config(root / ".dex/config.yml")
     if (
         before is not None
         and _text(before) != _text(files[".dex/config.yml"])

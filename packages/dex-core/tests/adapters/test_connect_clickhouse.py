@@ -1325,3 +1325,22 @@ def test_a_committed_entry_that_names_nothing_is_still_refused(
     adapter.read_dev_target("dbt_dev")
     with pytest.raises(ClickHouseConnectionError, match="names no database"):
         adapter.list_objects()
+
+
+def test_clickhouse_listing_covered_is_the_read_database_set(
+    fake_clickhouse_connection,
+):
+    """#1661: coverage names what the listing enumerated, in warehouse
+    spelling — a case-only difference is not coverage, and neither is a
+    database outside the committed scope."""
+
+    adapter = make_adapter(fake_clickhouse_connection)
+    assert adapter.listing_covered("shop.customers") is True
+    assert adapter.listing_covered("other.customers") is False
+    assert adapter.listing_covered("Shop.customers") is False
+
+    scoped = make_adapter(
+        fake_clickhouse_connection, target=ClickHouseTarget(databases=["shop"])
+    )
+    assert scoped.listing_covered("shop.customers") is True
+    assert scoped.listing_covered("other.customers") is False

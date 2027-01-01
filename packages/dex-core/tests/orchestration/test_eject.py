@@ -224,6 +224,7 @@ def test_the_ejected_location_refuses_a_never_built_partitioned_run(
     from .partition_runs import (
         builds,
         failure,
+        frozen_clock,
         materialized,
         partition_count,
         record_invocations,
@@ -249,18 +250,14 @@ def test_the_ejected_location_refuses_a_never_built_partitioned_run(
     assert "never built" in failure(never)
     assert len(relation_reads(started)) == 1
     assert builds(started) == []
-    from dagster._core.test_utils import freeze_time
-    from dagster._time import get_current_datetime
-
-    with freeze_time(get_current_datetime()):
+    with frozen_clock():
         first, last = whole_range(ejected, INCREMENTAL_MODEL)
         full = run(ejected, INCREMENTAL_MODEL, first, last, full_refresh=True)
+        expected = partition_count(ejected, INCREMENTAL_MODEL, first, last)
     assert full.success, failure(full)
     (build,) = builds(started)
     assert "--full-refresh" in build
-    assert len(materialized(full, INCREMENTAL_MODEL)) == partition_count(
-        ejected, INCREMENTAL_MODEL, first, last
-    )
+    assert len(materialized(full, INCREMENTAL_MODEL)) == expected
 
 
 def test_the_ejected_location_reads_relations_under_its_job_environment(
@@ -279,6 +276,7 @@ def test_the_ejected_location_reads_relations_under_its_job_environment(
     from .partition_runs import (
         builds,
         failure,
+        frozen_clock,
         materialized,
         record_invocation_environments,
         relation_exists,
@@ -300,24 +298,25 @@ def test_the_ejected_location_reads_relations_under_its_job_environment(
     assert materialize(ejected, ["stg_shipments"]).success
     assert not relation_exists(fixture, "dagster", INCREMENTAL_MODEL)
     assert not relation_exists(fixture, "local", INCREMENTAL_MODEL)
-    first, last = whole_range(ejected, INCREMENTAL_MODEL)
     started = record_invocation_environments(monkeypatch)
 
-    never = run(ejected, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+    with frozen_clock():
+        first, last = whole_range(ejected, INCREMENTAL_MODEL)
+        never = run(ejected, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
 
-    assert not never.success
-    message = failure(never)
-    assert "never built" in message
-    assert "full_refresh: true" in message
-    assert f"{first}...{last}" in message
-    (read,) = [(args, env) for args, env in started if relation_reads([args])]
-    assert read[1] == {"ORCHESTRATOR": "dagster", "JOB_RUN_ID": never.run_id}
-    assert builds([args for args, _env in started]) == []
-    assert "ORCHESTRATOR" not in os.environ
-    assert "JOB_RUN_ID" not in os.environ
+        assert not never.success
+        message = failure(never)
+        assert "never built" in message
+        assert "full_refresh: true" in message
+        assert f"{first}...{last}" in message
+        (read,) = [(args, env) for args, env in started if relation_reads([args])]
+        assert read[1] == {"ORCHESTRATOR": "dagster", "JOB_RUN_ID": never.run_id}
+        assert builds([args for args, _env in started]) == []
+        assert "ORCHESTRATOR" not in os.environ
+        assert "JOB_RUN_ID" not in os.environ
 
-    started.clear()
-    full = run(ejected, INCREMENTAL_MODEL, first, last, full_refresh=True)
+        started.clear()
+        full = run(ejected, INCREMENTAL_MODEL, first, last, full_refresh=True)
     assert full.success, failure(full)
     assert relation_exists(fixture, "dagster", INCREMENTAL_MODEL)
     assert not relation_exists(fixture, "local", INCREMENTAL_MODEL)

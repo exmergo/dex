@@ -120,6 +120,10 @@ ALLOWED_COMMANDS = frozenset(
         "explore diagram",
         "explore lineage",
         "explore query",
+        # Path names, types and counts. A map's keys are values and never reach
+        # the result (`explore.json_shape`); a key the map rule does not catch is
+        # a path name, which is the limit `references/values-free-mode.md` states.
+        "explore shape",
         "explore semantic list",
         # Names and counts from the parsed manifest; a generic test is named by
         # the test it applies, never by its node name, which can carry the
@@ -132,6 +136,8 @@ ALLOWED_COMMANDS = frozenset(
         "maintain snapshot",
         "maintain schema",
         "maintain volume",
+        # `explore shape`'s reading held to the baseline's: paths, types and counts.
+        "maintain shape",
         # Package text and marker checks on instruction files; no table is read.
         "procedure",
         # Versions, the platform and the connector's name; no table is read.

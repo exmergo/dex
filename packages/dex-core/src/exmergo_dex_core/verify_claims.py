@@ -51,6 +51,7 @@ __all__ = [
     "Cadence",
     "ClaimKind",
     "VerifyClaim",
+    "raw_log_claims",
     "verify_claims",
 ]
 
@@ -83,6 +84,9 @@ class ClaimKind(str, Enum):
     FRESHNESS = "freshness"
     DEADLINE = "deadline"
     NOT_FUTURE = "not_future"
+    #: On a source table and not a model (:func:`raw_log_claims`).
+    RAW_LOG = "raw_log"
+    LOAD_FRESHNESS = "load_freshness"
 
 
 #: The cadence each kind runs at.
@@ -114,6 +118,8 @@ VERIFY_CLASS: Mapping[ClaimKind, str] = {
     ClaimKind.FRESHNESS: "freshness",
     ClaimKind.DEADLINE: "freshness",
     ClaimKind.NOT_FUTURE: "not_future",
+    ClaimKind.RAW_LOG: "raw_log",
+    ClaimKind.LOAD_FRESHNESS: "load_freshness",
 }
 
 _CHECKED_UNITS = frozenset({"fraction", "percent"})
@@ -171,6 +177,69 @@ def verify_claims(manifest: Mapping[str, Any]) -> list[VerifyClaim]:
         label = manifest_node_label(unique_id, dict(node))
         out.extend(_model_claims(unique_id, label, node, materialized, nodes, sources))
     return out
+
+
+def raw_log_claims(manifest: Mapping[str, Any]) -> list[VerifyClaim]:
+    """The claims on each source table the manifest's own project declares as a
+    raw log (#2112), for a host to pass to ``DexEngine.verify_codes``.
+
+    Apart from :func:`verify_claims`, whose claims sit on models: here ``model``
+    is the source's label (``shop_raw.orders``) and ``unique_id`` its source id.
+    ``raw_log`` holds the declaration to its relations, and may scan the log for a
+    missing key. ``load_freshness``, where a limit is declared, reads the loads
+    relation alone, so a host may run it on its own and more often. A declaration
+    that cannot be read keeps its ``raw_log`` claim, which is then ``unchecked``
+    with the reason."""
+
+    from .raw_log import FIELD, declare
+
+    project = (manifest.get("metadata") or {}).get("project_name")
+    out: list[VerifyClaim] = []
+    for unique_id, node in sorted((manifest.get("sources") or {}).items()):
+        if not isinstance(node, Mapping):
+            continue
+        if project and node.get("package_name") not in (None, project):
+            continue
+        source_name, table = node.get("source_name"), node.get("name")
+        if not (isinstance(source_name, str) and isinstance(table, str)):
+            continue
+        log = declare(dict(node), source_name, table, source="manifest")
+        if log is None:
+            continue
+        stated: Mapping[str, Any]
+        if log.raw_log is None:
+            stated = {"unreadable": entry_meta(dict(node))["dex"][FIELD]}
+        else:
+            stated = log.raw_log.canonical()
+        parts = {
+            ClaimKind.RAW_LOG: {k: v for k, v in stated.items() if k != "freshness"}
+        }
+        if "freshness" in stated:
+            parts[ClaimKind.LOAD_FRESHNESS] = {
+                name: stated[name] for name in ("loads", "freshness")
+            }
+        for kind, content in parts.items():
+            out.append(
+                VerifyClaim(
+                    model=log.label,
+                    unique_id=unique_id,
+                    kind=kind,
+                    claim=claim_id(
+                        log.label,
+                        kind.value,
+                        [],
+                        # A digest, so a literal keeps its case: `OK` and `ok`
+                        # compare differently.
+                        {"check": CHECK, "declared": _exact_digest(content)},
+                    ),
+                )
+            )
+    return out
+
+
+def _exact_digest(content: Mapping[str, Any]) -> str:
+    text = json.dumps(content, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _model_claims(

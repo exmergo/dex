@@ -21,6 +21,7 @@ writes to the project and human edits stay authoritative at apply time.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -53,6 +54,7 @@ from .covered import (
 )
 from .declare import Covered, DeclarationEdits, Declined, Placed
 from .drift import DriftFinding
+from .shape_readers import advice as shape_advice
 from .snapshot import Snapshot
 
 if TYPE_CHECKING:
@@ -406,6 +408,23 @@ def build(
                 for finding in written
             )
             continue
+        log_columns = _log_recipe_columns(view.files[model_path].content, written)
+        proposals.extend(
+            _schema_advisory(
+                identifier,
+                finding,
+                f"stg_{table} reads its log through a dex_log macro, whose `columns` "
+                f"list and the final select both have to "
+                f"{'gain' if finding.code == 'column_added' else 'lose'} "
+                f"{finding.column}, and an incremental model then needs a "
+                "--full-refresh",
+                AdvisoryCode.COLUMN_READ_BY_LOGIC,
+            )
+            for finding in log_columns
+        )
+        written = [finding for finding in written if finding not in log_columns]
+        if not written:
+            continue
         _splice_model(
             declarations,
             view,
@@ -567,9 +586,30 @@ def _advisory(
             "plans the staging model and the references; until then it is treated "
             "as a drop and an add"
         ),
+        **dict.fromkeys(
+            ("payload_path_dropped", "payload_path_retyped"),
+            (
+                shape_advice(finding)
+                or "find the models that read this path and decide what they return "
+                "now: a column cast from it is NULL or fails"
+            )
+            + ". Plan any change with `transform plan`, and accept the path with "
+            f"`maintain snapshot --finding {finding.finding_id}`",
+        ),
+        "payload_path_added": (
+            (shape_advice(finding) or "check whether a model reads this path")
+            + "; add a column for it with `transform plan` if it is wanted, and accept "
+            f"it with `maintain snapshot --finding {finding.finding_id}`"
+        ),
+        "payload_path_presence_fell": (
+            (f"{said}. " if (said := shape_advice(finding)) else "")
+            + "check whether the source changed when it sends this field; if the new "
+            "share is expected, accept it with `maintain snapshot --finding "
+            f"{finding.finding_id}`"
+        ),
         "row_count_changed": (
-            "check the load or pipeline; if the new volume is expected, re-run "
-            "`explore map` and `maintain snapshot` to accept it"
+            "check the load or pipeline; if the new volume is expected, accept "
+            f"it with `maintain snapshot --finding {finding.finding_id}`"
         ),
         # No promise of a test here. `_grain_test_edits` runs after this and
         # declines on five separate paths, so a clause asserting an edit would be
@@ -749,6 +789,35 @@ def _rename_example(finding: DriftFinding) -> str:
     several = len(finding.data.get("candidates") or []) > 1
     new = "<new column>" if several else finding.data.get("renamed_to")
     return f"{finding.identifier}.{finding.data.get('renamed_from')}={new}"
+
+
+#: A staging recipe's call (#2113), which names the log's columns a second time.
+_LOG_RECIPE = re.compile(
+    r"\bdex_log_(?:newest|latest_load|still_present|latest_slices)\s*\("
+)
+_LOG_COLUMNS = re.compile(r"\bcolumns\s*=\s*\[(.*?)\]", re.DOTALL)
+
+
+def _log_recipe_columns(sql: str, written: list[DriftFinding]) -> list[DriftFinding]:
+    """The drifted columns a staging recipe's SQL does not reflect yet. A line added
+    to or taken from its final select alone would name a column the macro does not
+    return, or leave it reading one that is gone."""
+
+    if not _LOG_RECIPE.search(sql):
+        return []
+    listed = _LOG_COLUMNS.search(sql)
+    if listed is None:  # rewritten by hand: nothing says what the macro returns
+        return [f for f in written if f.code in ("column_added", "column_dropped")]
+    named = {
+        name.strip("\\\"`'").lower()
+        for name in re.findall(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", listed.group(1))
+    }
+    return [
+        finding
+        for finding in written
+        if finding.code in ("column_added", "column_dropped")
+        and (str(finding.column).lower() in named) != (finding.code == "column_added")
+    ]
 
 
 def _schema_advisory(
@@ -1330,9 +1399,17 @@ def _drop_empty_proposals(
     """
 
     for index, proposal in enumerate(proposals):
-        if proposal.kind != "mechanical" or set(proposal.paths) & written:
+        if proposal.kind != "mechanical":
             continue
         stopped = sorted(set(proposal.paths) & refused)
+        if set(proposal.paths) & written:
+            if stopped:
+                proposal.action += (
+                    f". dex could not write that into {', '.join(stopped)} "
+                    "predictably, so this plan does not answer the finding in full: "
+                    "make that change by hand or with `transform plan`"
+                )
+            continue
         if stopped:
             proposal.action += (
                 f". dex could not write that into {', '.join(stopped)} predictably, so "

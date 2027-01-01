@@ -146,6 +146,8 @@ def git_kinds(
     try:
         touched, count = history.touching(bounds.through, bounds.after)
     except (HistoryUnreadableError, ValueError) as exc:
+        code = getattr(exc, "code", None)
+        named = type(exc).__name__ + (f", {code}" if code else "")
         for owner, kind in (
             ("project", "project_change"),
             ("seed", "seed_edited"),
@@ -158,7 +160,7 @@ def git_kinds(
                     status="not_checked",
                     reason="history_unreadable",
                     detail=f"the files the break's range touched could not be "
-                    f"listed ({exc})",
+                    f"listed ({named})",
                 )
             )
         return
@@ -314,7 +316,8 @@ def _verify(
             status="not_checked",
             check=ck.VERIFY_CHECK,
             reason="verify_refused",
-            detail=f"maintain verify on the changed model was refused: {exc}",
+            detail="maintain verify on the changed model was refused "
+            f"({type(exc).__name__})",
             evidence={"models": sorted(names.values())},
         )
     candidate = ck.project_verified(
@@ -638,7 +641,10 @@ def plan_schedule(
         )
         return None
     except DexError as exc:
-        unread("no_run_times", f"{run_times.TABLE} could not be planned: {exc}")
+        unread(
+            "no_run_times",
+            f"{run_times.TABLE} could not be planned ({type(exc).__name__})",
+        )
         return None
     return SchedulePlan(held, estimate, lines, wanting)
 
@@ -665,7 +671,7 @@ def run_schedule(
         from .incident_sources import _reraise_cost
 
         _reraise_cost(exc)
-        _unread_all(planned, "no_run_times", str(exc))
+        _unread_all(planned, "no_run_times", failure_text(exc))
         return
     schedule = _schedule_of(engine)
     for work in planned.works:

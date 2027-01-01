@@ -524,8 +524,13 @@ def test_the_first_run_on_ramp_works_on_a_clean_install(wheel: str, tmp_path: Pa
     path, home, dg = shlex.split(dg_dev)[:3]
     assert path.startswith("PATH=") and path.endswith(":$PATH")
     assert home.startswith("DAGSTER_HOME=")
-    assert path == f"PATH={Path(dg).parent}:$PATH"
-    assert Path(dg).name == "dg"
+    folder = Path(dg).parent
+    entry = folder.as_posix()
+    if folder.drive.endswith(":"):
+        # A drive's colon would split PATH, so `C:/x` is printed as `/c/x`.
+        entry = f"/{folder.drive[0].lower()}{entry.removeprefix(folder.drive)}"
+    assert path == f"PATH={entry}:$PATH"
+    assert Path(dg).name == ("dg.exe" if sys.platform == "win32" else "dg")
     # The shop's 29,512 rows, the loader's 168 shipments, and the 48 the seeded
     # history puts in Elementary's 4 tables.
     assert created["data"]["row_count"] == 29512 + 168 + 48

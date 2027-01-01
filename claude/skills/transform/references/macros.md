@@ -238,3 +238,26 @@ The dispatched column test takes optional `min` and `max` and their
 numeric literals and returns only a violation count. Its dbt name carries
 the claim ID. Override the adapter implementation with
 `<adapter>__dex_range(model, column_name, min, max, min_inclusive, max_inclusive)`.
+
+## The raw log macros
+
+`dex_log_versions`, `dex_log_newest`, `dex_log_latest_load`, `dex_log_still_present`,
+`dex_log_latest_slices` and `dex_payload` are what the staging model of a source
+declared a raw log calls
+([which one, and why](declarations.md#the-staging-model-it-calls-for)). The scaffold
+that first needs one adds it; a copy the project already has is left alone. Each file
+says what its arguments mean.
+
+- `dex_log_versions` numbers each key's versions from the newest. The four recipes read
+  the log through it.
+- `dex_log_latest_slices` also defines `dex_log_drop_superseded`, its post-hook.
+- `dex_payload(column)` parses JSON text: NULL where it is not JSON, and never because
+  of one wide number. `dex_payload_value('payload_json', ['customer', 'id'], 'string')` reads
+  one path as `string`, `integer`, `number`, `boolean`, `date` or `timestamp`, NULL
+  where it does not cast. A timestamp with no offset is read as UTC. `number` is a
+  floating point type: cast the `string` yourself where cents have to add up.
+- The `dex_payload_parsed` test counts the rows whose payload did not parse, and never
+  returns one.
+
+Where a dialect needs its own SQL it is in a `<adapter>__` macro, which a project
+overrides the same way.
