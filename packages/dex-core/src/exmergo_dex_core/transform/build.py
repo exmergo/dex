@@ -1639,8 +1639,12 @@ def installed_packages(
         # Documentation and empty resource directories do not make a recorded
         # package usable. Packages may consist only of seeds, tests or snapshots.
         resource_paths = (
-            "model-paths", "macro-paths", "seed-paths", "test-paths",
-            "snapshot-paths", "analysis-paths",
+            "model-paths",
+            "macro-paths",
+            "seed-paths",
+            "test-paths",
+            "snapshot-paths",
+            "analysis-paths",
         )
         defaults = ("models", "macros", "seeds", "tests", "snapshots", "analyses")
         paths = (
@@ -1652,9 +1656,7 @@ def installed_packages(
             if isinstance(path, str)
         )
         if not any(
-            file.is_file()
-            for path in paths
-            for file in (child / path).rglob("*")
+            file.is_file() for path in paths for file in (child / path).rglob("*")
         ):
             continue
         installed.add(child.name)

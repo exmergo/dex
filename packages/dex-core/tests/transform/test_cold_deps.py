@@ -552,6 +552,7 @@ def test_a_relative_local_package_keeps_the_lockfile_of_the_others(
     spec = yaml.safe_load((root / "packages.yml").read_text())
     shared = tmp_path / "shared_pkg"
     (shared / "models").mkdir(parents=True)
+    (shared / "models" / "example.sql").write_text("select 1 as id\n")
     (shared / "dbt_project.yml").write_text(
         "name: shared_pkg\nversion: '1.0'\nconfig-version: 2\nmodel-paths: [models]\n"
     )

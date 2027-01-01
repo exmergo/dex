@@ -2598,6 +2598,9 @@ def test_public_build_refuses_partial_installation_before_pricing(
     installed = dbt_project_dir / "dbt_packages/installed"
     (installed / "macros").mkdir(parents=True)
     (installed / "dbt_project.yml").write_text("name: installed\n")
+    (installed / "macros" / "example.sql").write_text(
+        "{% macro example() %}{{ return(1) }}{% endmacro %}\n"
+    )
     monkeypatch.setattr(dev_target, "check", lambda *a, **k: [])
 
     def forbidden(*a, **k):

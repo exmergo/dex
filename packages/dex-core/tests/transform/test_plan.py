@@ -2049,6 +2049,9 @@ def _install(project: Path, directory: str, name: str) -> None:
         f"name: {name}\nversion: '1.0.0'\nconfig-version: 2\n", encoding="utf-8"
     )
     (package / "macros").mkdir()
+    (package / "macros" / "example.sql").write_text(
+        "{% macro example() %}{{ return(1) }}{% endmacro %}\n", encoding="utf-8"
+    )
 
 
 def _parse_passes(monkeypatch) -> list[list]:
