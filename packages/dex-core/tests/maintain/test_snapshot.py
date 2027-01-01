@@ -651,3 +651,34 @@ def test_snapshot_warns_when_the_new_layer_records_no_vendor(
     payload = maintain_repo.snapshot()
     [warning] = [w for w in payload["warnings"] if "previous baseline" in w]
     assert "'dbt'" in warning and "no vendor" in warning
+
+
+def test_snapshot_warns_when_the_new_snapshot_has_no_semantic_layer(maintain_repo):
+    """With no dbt project found, no semantic layer is read, so the baseline is lost."""
+
+    maintain_repo.snapshot()
+    for project in list(maintain_repo.root.rglob("dbt_project.yml")):
+        project.rename(project.with_name("moved.txt"))
+
+    payload = maintain_repo.snapshot()
+    [warning] = [w for w in payload["warnings"] if "previous baseline" in w]
+    assert "'dbt'" in warning and "no semantic layer" in warning
+
+
+def test_snapshot_warns_when_neither_layer_records_a_vendor(maintain_repo, monkeypatch):
+    """Two unknown vendors are not a match: the old definitions are still lost."""
+
+    maintain_repo.snapshot()
+    _rewrite_semantic_layer(maintain_repo.root, vendor=None)
+    config = maintain_repo.root / ".dex" / "config.yml"
+    config.write_text(
+        config.read_text(encoding="utf-8")
+        + "semantic:\n  vendor: ossie\n  ossie:\n    files: [commerce.ossie.yaml]\n",
+        encoding="utf-8",
+    )
+    (maintain_repo.root / "commerce.ossie.yaml").write_text("{}", encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "jsonschema", None)  # the extra is missing
+
+    payload = maintain_repo.snapshot()
+    [warning] = [w for w in payload["warnings"] if "previous baseline" in w]
+    assert "(unknown)" in warning and "records no vendor" in warning

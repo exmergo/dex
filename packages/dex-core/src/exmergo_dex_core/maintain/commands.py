@@ -5794,19 +5794,23 @@ def _semantic_vendor_warnings(
     vendor (#535)."""
 
     before_layer = previous.semantic_layer if previous is not None else None
-    after_layer = current.semantic_layer
-    if before_layer is None or after_layer is None:
-        return []
-    before, after = before_layer.vendor, after_layer.vendor
-    if before == after or not (
+    if before_layer is None or not (
         before_layer.semantic_models
         or before_layer.metrics
         or before_layer.relationships
         or before_layer.opaque_definitions
     ):
         return []
+    after_layer = current.semantic_layer
+    before = before_layer.vendor
+    after = after_layer.vendor if after_layer is not None else None
+    if before is not None and before == after:
+        return []
     was = f"was written under '{before}'" if before else "recorded no vendor (unknown)"
-    now = f"under '{after}'" if after else "with one that records no vendor"
+    if after_layer is None:
+        now = "with none, because it read no semantic layer"
+    else:
+        now = f"under '{after}'" if after else "with one that records no vendor"
     return [
         f"the previous baseline's semantic layer {was}, and this snapshot replaces "
         f"it {now}; the previous semantic baseline is no longer kept"
