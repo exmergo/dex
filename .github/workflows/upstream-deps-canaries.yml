@@ -141,8 +141,8 @@ jobs:
         with:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
-      - name: Sync (duckdb + bigquery + snowflake + databricks + postgres + redshift + clickhouse + trino + dev extras)
-        run: uv sync --locked --extra duckdb --extra bigquery --extra snowflake --extra databricks --extra postgres --extra redshift --extra clickhouse --extra trino --extra dev --python ${{ matrix.python-version }}
+      - name: Sync (every optional capability + dev extras)
+        run: uv sync --locked --extra all --extra dev --python ${{ matrix.python-version }}
       # Down to the newest release of the 1.x line the [duckdb] extra still
       # admits, with --no-sync below for the same reason as above: a sync would
       # restore the locked 2.x.

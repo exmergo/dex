@@ -79,7 +79,7 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.14"
-      - name: Sync (duckdb + bigquery + snowflake + databricks + postgres + redshift + clickhouse + trino + dev extras)
+      - name: Sync (every optional capability + dev extras)
         run: uv sync --locked --extra all --extra dev --python 3.14
       - name: Tier-1 unit tests (${{ matrix.group }})
         run: >-
