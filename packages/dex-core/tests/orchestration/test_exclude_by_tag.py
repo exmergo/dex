@@ -219,9 +219,11 @@ def test_with_no_tagged_node_the_component_excludes_by_tag(by_tag, per_test):
     kinds = {_name(c["unique_id"]): c["kind"] for c in split["cases"]}
     assert kinds[BOTH_CADENCES] == "both_cadences"
     assert kinds[MARKER_ONLY] == "marker_without_tag"
-    assert {
-        kinds[n] for n in (UNIT_SCHEDULED, SINGULAR_SCHEDULED, SOURCE_SCHEDULED)
-    } == {"not_a_check"}
+    assert {kinds[n] for n in (UNIT_SCHEDULED, SINGULAR_SCHEDULED)} == {"not_a_check"}
+    # A source test is a check on its source's asset by default (#1756), so
+    # the tagged one is held out, not a case.
+    assert SOURCE_SCHEDULED not in kinds
+    assert SOURCE_SCHEDULED in {_name(h["unique_id"]) for h in split["held_out"]}
     assert kinds[UPPER] == "case_variant"
     assert CHILD_MODEL not in kinds
     # A disabled held-out test is no case and in no list.
@@ -654,15 +656,27 @@ def test_the_same_model_already_tagged_is_noted_with_the_fallback(per_test, tmp_
 @pytest.fixture(scope="module")
 def configured(built, tmp_path_factory):
     """The cadenced fixture as built (``order_item_lines`` tagged), with the
-    component told to leave ``order_item_lines`` out (``exclude``) and to make
-    source tests checks (``translation_settings``)."""
+    component told to leave ``order_item_lines`` out (``exclude``). Source
+    tests are checks by default (#1756); nothing here turns them on."""
 
     fixture = _copy(built("cadenced"), tmp_path_factory.mktemp("configured"))
     document = yaml.safe_load(fixture.defs_yaml.read_text(encoding="utf-8"))
     document["attributes"]["exclude"] = CHILD_MODEL
+    fixture.defs_yaml.write_text(yaml.safe_dump(document), encoding="utf-8")
+    return fixture, load_definitions(fixture)
+
+
+@pytest.fixture(scope="module")
+def source_checks_off(built, tmp_path_factory):
+    """The cadenced fixture with ``translation_settings:
+    enable_source_tests_as_checks: false``: the tagged source test is no
+    check again."""
+
+    fixture = _copy(built("cadenced"), tmp_path_factory.mktemp("source-checks-off"))
+    document = yaml.safe_load(fixture.defs_yaml.read_text(encoding="utf-8"))
     document["attributes"].setdefault("translation_settings", {})[
         "enable_source_tests_as_checks"
-    ] = True
+    ] = False
     fixture.defs_yaml.write_text(yaml.safe_dump(document), encoding="utf-8")
     return fixture, load_definitions(fixture)
 
@@ -686,17 +700,20 @@ def test_a_tagged_model_the_component_leaves_out_does_not_hold_the_tag_form(
     assert _split(per_test[0])["exclude"]["form"] == "per_test"
 
 
-def test_source_tests_made_checks_are_held_out_not_refused_cases(configured, by_tag):
-    """``enable_source_tests_as_checks`` makes the tagged source test a check:
-    it is held out and excluded like any other, and no ``not_a_check`` case.
-    The pair is ``by_tag``, where source tests are not checks."""
+def test_source_tests_made_checks_are_held_out_not_refused_cases(
+    configured, source_checks_off
+):
+    """Source tests are checks by default (#1756), so the tagged source test
+    is held out and excluded like any other, and no ``not_a_check`` case. The
+    pair is ``source_checks_off``, where the setting is turned off and the
+    same test is that case again."""
 
     fixture, _ = configured
     split = _split(fixture)
     held = {_name(h["unique_id"]) for h in split["held_out"]}
     assert SOURCE_SCHEDULED in held
     assert SOURCE_SCHEDULED not in {_name(c["unique_id"]) for c in split["cases"]}
-    cases = {_name(c["unique_id"]): c for c in _split(by_tag[0])["cases"]}
+    cases = {_name(c["unique_id"]): c for c in _split(source_checks_off[0])["cases"]}
     assert cases[SOURCE_SCHEDULED]["kind"] == "not_a_check"
     assert cases[SOURCE_SCHEDULED]["test_kind"] == "source_test"
 

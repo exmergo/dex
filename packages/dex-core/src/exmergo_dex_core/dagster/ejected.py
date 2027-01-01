@@ -12,7 +12,8 @@ never imports it.
 What the copy applies is what :class:`~.component.DexDbtProjectComponent`
 applies, read from the same ``dex_schedule.yml`` through the same reader
 (:func:`exmergo_dex_core.orchestration_schedule.read_schedule`): the conditions,
-the freshness policies, the blocking checks, the owners and groups
+the freshness policies, the blocking checks (a source test a check on its
+source's asset, #1756), the owners and groups
 (:class:`Ownership`, #1752), the commit stamp and the run named to dbt, and the
 scheduled-checks split (#1725): the held-out tests excluded from a run that
 materializes, and each ``jobs:`` entry as a job of checks with its schedule.
@@ -236,7 +237,9 @@ class ScheduleTranslator(DagsterDbtTranslator):
     - `freshness`: `FreshnessPolicy.cron` for `materialized_by`, in the entry's
       zone, and `FreshnessPolicy.time_window` for `materialized_within`.
     - every dbt test's check the materialization runs blocks exactly when
-      the test's severity is `error`; a held-out test's never does.
+      the test's severity is `error`; a held-out test's never does. A dbt
+      test on a source is a check on that source's asset, as in the Dex
+      component (#1756).
 
     - owners from `meta.owner`, and groups from folders with
       `group_by_folder` (:class:`Ownership`).
@@ -255,13 +258,19 @@ class ScheduleTranslator(DagsterDbtTranslator):
         *,
         group_by_folder: bool = False,
         code_references: bool = True,
+        source_tests_as_checks: bool = True,
         source_keys: Mapping[str, Any] | None = None,
         selected: "set[str] | None" = None,
     ) -> None:
         # Code references on unless turned off, as the Dex component (a dbt
         # component) has them: each names the model's file in the repository.
+        # Source tests are checks on their source's asset unless turned off,
+        # as the Dex component has them (#1756).
         super().__init__(
-            DagsterDbtTranslatorSettings(enable_code_references=code_references)
+            DagsterDbtTranslatorSettings(
+                enable_code_references=code_references,
+                enable_source_tests_as_checks=source_tests_as_checks,
+            )
         )
         self.schedule = schedule
         self.ownership = Ownership(group_by_folder=group_by_folder)

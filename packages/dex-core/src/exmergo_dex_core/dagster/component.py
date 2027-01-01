@@ -58,6 +58,11 @@ Each asset's code reference (on unless ``translation_settings`` sets
 under the ``project_dir`` the ``defs.yaml`` names, rather than in the copy of
 the dbt project Dagster keeps as the component's state (#1754).
 
+A dbt test on a source is a check on that source's asset (on unless
+``translation_settings`` sets ``enable_source_tests_as_checks: false``), so a
+failing ``not_null`` on an observed source sits on the observed source's page
+and a passing one passes there, rather than running unattached (#1756).
+
 The component file holds ``type`` and ``attributes`` only: ``post_processing``
 and ``template_vars_module`` refuse to load, since either could apply something
 beside the schedule. An ``{{ env.NAME }}`` template may stand only in
@@ -102,7 +107,7 @@ import subprocess
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import cached_property
 from pathlib import Path
@@ -114,6 +119,9 @@ from dagster.components.resolved.context import ResolutionContext
 from dagster.components.resolved.model import Resolver
 from dagster_dbt import DagsterDbtTranslator, DbtProject, DbtProjectComponent
 from dagster_dbt.asset_utils import DAGSTER_DBT_UNIQUE_ID_METADATA_KEY
+from dagster_dbt.components.dbt_component_utils import (
+    DagsterDbtComponentTranslatorSettings,
+)
 from dagster_dbt.components.dbt_project.component import DbtProjectComponentTranslator
 from dagster_dbt.dbt_manifest import validate_manifest
 from dagster_dbt.dbt_project_manager import DbtProjectArgsManager
@@ -416,6 +424,17 @@ class _Applied:
     ignored: tuple[dg.AssetKey, ...]
 
 
+@dataclass(frozen=True)
+class _DexTranslatorSettings(DagsterDbtComponentTranslatorSettings):
+    """The component's translation settings: dagster-dbt's, with a dbt test on
+    a source a check on that source's asset by default (#1756), as code
+    references are on by default in the class this extends. A
+    ``translation_settings`` naming only another setting keeps this default;
+    ``enable_source_tests_as_checks: false`` turns it off."""
+
+    enable_source_tests_as_checks: bool = True
+
+
 @dataclass
 class DexDbtProjectComponent(DbtProjectComponent):
     """The dbt project's assets, with ``dex_schedule.yml`` applied.
@@ -470,6 +489,25 @@ class DexDbtProjectComponent(DbtProjectComponent):
             examples=[True],
         ),
     ] = False
+    # Redeclared for its default alone: source tests are checks unless the
+    # defs.yaml turns them off (#1756). The description and examples are
+    # dagster-dbt's own for the field this overrides.
+    translation_settings: Annotated[
+        _DexTranslatorSettings | None,
+        Resolver.default(
+            description=(
+                "Allows enabling or disabling various features for translating "
+                "dbt models in to Dagster assets. A dbt test on a source is a "
+                "check on that source's asset unless "
+                "enable_source_tests_as_checks is false."
+            ),
+            examples=[
+                {
+                    "enable_source_tests_as_checks": False,
+                },
+            ],
+        ),
+    ] = field(default_factory=_DexTranslatorSettings)
 
     # --- loading ---------------------------------------------------------------------
 
