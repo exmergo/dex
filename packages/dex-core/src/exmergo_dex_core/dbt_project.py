@@ -3299,7 +3299,7 @@ def _metric_info(entry: dict[str, Any], index: _LayerIndex) -> MetricInfo:
         filter=_where_template(entry.get("filter")),
         time_axis=sorted(time_axis) or None,
         queryable_granularities=granularities,
-        vendor_params=_metricflow_params(params, str(entry.get("type") or "").lower()),
+        vendor_params=_metricflow_params(entry, params),
         annotations=native_annotations(entry_meta(entry)),
     )
 
@@ -3329,15 +3329,16 @@ def _where_template(value: Any) -> str | None:
 
 
 def _metricflow_params(
-    params: dict[str, Any], metric_type: str
+    entry: dict[str, Any], params: dict[str, Any]
 ) -> dict[str, Any] | None:
     """The parts of a metric's definition that only mean something under
     MetricFlow, under one key rather than promoted into the neutral core.
 
-    A cumulative window, a grain-to-date, a derived metric's per-input offset
-    window and whether the metric can be queried at all without a time dimension
-    are real and worth carrying; they are also this vendor's semantics, and a
-    consumer needs to be able to tell that without a lookup table.
+    A cumulative window, a grain-to-date, the value a cumulative metric reports for
+    a coarser period (``period_agg``), a derived metric's per-input offset window and
+    whether the metric can be queried at all without a time dimension are real and
+    worth carrying; they are also this vendor's semantics, and a consumer needs to be
+    able to tell that without a lookup table.
 
     ``requires_metric_time`` is derived rather than read, because the compiled
     artifact does not carry it: a metric that accumulates or offsets its window
@@ -3359,6 +3360,7 @@ def _metricflow_params(
     # silently vanish on a newer project.
     cumulative_params = params.get("cumulative_type_params")
     cumulative_params = cumulative_params if isinstance(cumulative_params, dict) else {}
+    metric_type = str(entry.get("type") or "").lower()
 
     vendor: dict[str, Any] = {}
     cumulative = window(params.get("window")) or window(cumulative_params.get("window"))
@@ -3369,6 +3371,11 @@ def _metricflow_params(
     )
     if grain_to_date:
         vendor["grain_to_date"] = grain_to_date
+    if metric_type == "cumulative":
+        # dbt's latest spec writes it on the metric itself.
+        period_agg = cumulative_params.get("period_agg") or entry.get("period_agg")
+        if isinstance(period_agg, str) and period_agg.strip():
+            vendor["period_agg"] = period_agg.strip().lower()
     offsets = {}
     for input_metric in params.get("metrics") or []:
         if not isinstance(input_metric, dict):
@@ -3378,10 +3385,13 @@ def _metricflow_params(
             offsets[input_metric["name"]] = offset
     if offsets:
         vendor["offset_windows"] = offsets
-    offset_to_grain = any(
-        isinstance(x, dict) and x.get("offset_to_grain")
+    offset_to_grain = {
+        x["name"]: x["offset_to_grain"]
         for x in params.get("metrics") or []
-    )
+        if isinstance(x, dict) and x.get("offset_to_grain") and x.get("name")
+    }
+    if offset_to_grain:
+        vendor["offset_to_grain"] = offset_to_grain
     if metric_type == "cumulative" or offsets or offset_to_grain:
         vendor["requires_metric_time"] = True
     return vendor or None

@@ -29,8 +29,10 @@ from .model import SemanticQuery
 __all__ = [
     "PeriodRequest",
     "PeriodUnsupportedError",
+    "PeriodValue",
     "TimeRequiredError",
     "cube_period_query",
+    "cumulative_period_values",
     "metricflow_period_query",
     "predicate_period_query",
     "slayer_period_query",
@@ -62,6 +64,22 @@ class PeriodRequest:
     time: str | None = None
     group_by: tuple[str, ...] = ()
     metrics: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PeriodValue:
+    """Which of its values a cumulative metric reports for a whole period.
+
+    ``grain`` is the metric's finest, so it has one value per ``grain``. ``day`` is the
+    day the first of them starts on where ``period_agg`` is ``first``, and None where an
+    offset moves the value out of the period. MetricFlow has no value for a ``grain``
+    its window holds no row for, so the value is then the next one's that has a row.
+    """
+
+    metric: str
+    period_agg: str
+    grain: str
+    day: datetime.date | None = None
 
 
 #: SLayer's transforms over other rows of the result: every one reads past the
@@ -160,6 +178,59 @@ def metricflow_period_query(metric: Any, request: PeriodRequest) -> SemanticQuer
         group_by=group_by,
         where=[f"{axis} >= '{request.start}' and {axis} < '{request.end}'"],
     )
+
+
+def cumulative_period_values(metric: Any, request: PeriodRequest) -> list[PeriodValue]:
+    """What MetricFlow reports for the period, per cumulative metric in ``metric``.
+
+    That is ``metric`` itself or every cumulative input it is built from. MetricFlow
+    computes one at its finest grain and then keeps one value per period by
+    ``period_agg``, which defaults to ``first``. A period no coarser than that grain has
+    a single value, so nothing is picked and nothing is returned.
+    """
+
+    if request.start is None or request.grain is None:
+        return []
+    finer = STANDARD_GRAINS[: STANDARD_GRAINS.index(request.grain)]
+    found: list[PeriodValue] = []
+    pending, seen = [(metric, False)], set()
+    while pending:
+        current, offset = pending.pop()
+        if current is None or (current.name, offset) in seen:
+            continue
+        seen.add((current.name, offset))
+        params = current.vendor_params or {}
+        if current.type == "cumulative":
+            finest = next(iter(current.queryable_granularities or ()), "day")
+            if finest not in finer:
+                continue
+            period_agg = params.get("period_agg") or "first"
+            day = None
+            if period_agg == "first" and not offset:
+                day = request.start
+                if finest == "week":
+                    # The time spine is grouped by week and period together, so the
+                    # first week is the one the period's first day falls in.
+                    day -= datetime.timedelta(days=day.weekday())
+            found.append(PeriodValue(current.name, period_agg, finest, day))
+            continue
+        composition = current.composition
+        if composition is None:
+            continue
+        shifted = {
+            *(params.get("offset_windows") or ()),
+            *(params.get("offset_to_grain") or ()),
+        }
+        pending.extend(
+            (request.metrics.get(name), offset or name in shifted)
+            for name in (
+                composition.numerator,
+                composition.denominator,
+                *(composition.input_metrics or ()),
+            )
+            if name
+        )
+    return sorted(found, key=lambda value: value.metric)
 
 
 def _comparison(axis: str, request: PeriodRequest) -> list[str]:
