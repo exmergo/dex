@@ -64,6 +64,7 @@ SAFE_KEYS = frozenset(
         "rows_after",
         "types_before",
         "types_after",
+        "types_stopped",
         # Names of the project's models and columns, paths, and reason codes.
         "readers",
     }

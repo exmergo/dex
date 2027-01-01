@@ -3852,14 +3852,17 @@ itself: `added_rows` below says when it has replaced another type.
   keeps its old rows, so a field its source stopped sending never leaves the column, nor
   does a type it stopped sending there, and this is what shows either. `data.expected` is
   how many of the added rows would have held the path, or the types that stopped, at the
-  earlier share. These carry `exact: false`. A table not declared a raw log may have been
+  earlier share. Once such a finding is accepted, each type is expected there as often
+  as the rows added since the earlier pin held it: rows from before the change no longer
+  count towards it, unless fewer than 10 rows were added or none of them held the type.
+  These carry `exact: false`. A table not declared a raw log may have been
   rewritten instead, so there a shortfall also has to exceed what two samples would
   differ by.
 
 | Code | Reported on `added_rows` where |
 |---|---|
 | `payload_path_dropped` | 10 or more were expected to hold the path and none does. It is the only finding of that path |
-| `payload_path_retyped` | Some hold the path, and 10 or more were expected to hold one of its types and none does. `high` where they hold only `null` there, `medium` where they hold another type. `data.types_stopped` maps each type that stopped to the rows expected to hold it |
+| `payload_path_retyped` | Some hold the path, and 10 or more were expected to hold one of its types and none does. `high` where they hold only `null` there, `medium` where they hold another type. `data.types_stopped` maps each type that stopped to the rows expected to hold it. Where presence fell as well, this is the one finding and its `detail` says both |
 | `payload_path_presence_fell` | 50 or more were expected to hold the path and at most half do |
 | `payload_path_added` | The path's stop was accepted, any of them holds it again, and none holds a non-null type there that the baseline did not. `low`, also where they hold only `null`. Where they bring a new non-null type, the finding is `payload_path_retyped` |
 
@@ -3876,6 +3879,10 @@ What the counts of added rows cannot say:
 - **A stop from before the first pin is reported as one since it.** The first baseline
   holds counts and no dates, so the finding comes once enough rows are added after the
   pin.
+- **A type that stops partway through the added rows is not reported.** One added row that
+  holds it is enough to say it still arrives: 40 rows with a number and then 2,000 with
+  only `null`, all since the pin, give no finding. Pin again after rows known to be good,
+  and the rows after that pin are judged on their own.
 
 `data.readers` says which models read the path, from the SQL dbt compiled into the
 manifest and with no query:

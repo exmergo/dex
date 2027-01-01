@@ -327,7 +327,8 @@ with the shape the snapshot pinned.
     sending it.
   - `payload_path_retyped`: none of them hold a type in `data.types_stopped`. `high` means
     they hold only `null` there, which to a model that casts the path is a field that
-    stopped; `medium` means another type still arrives.
+    stopped; `medium` means another type still arrives. Where `detail` says presence fell
+    as well, relay both.
   - `payload_path_presence_fell`: some hold it, so it arrives less often.
   - `payload_path_added` (`low`): a field whose stop was accepted is back, with no
     non-null type the baseline did not hold there, so also where it holds only `null`.
@@ -335,7 +336,8 @@ with the shape the snapshot pinned.
 - The added rows are not judged on a sampled read (`scan.mode: sample`): never relay that
   as nothing having stopped. A whole `maintain snapshot` starts their count again, and a
   stop from before the first pin is reported as one since it, so do not date a stop by
-  the pin.
+  the pin. A type that stops partway through the added rows is not reported, since some of
+  them hold it: no finding does not say that the latest rows still do.
 - Map keys are never compared. An object listed under `became_maps` crossed the cap on
   keys: its fields are no longer compared one by one. If they are field names, declare a
   higher `map_keys` and pin again.

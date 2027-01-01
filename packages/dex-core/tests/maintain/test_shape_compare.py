@@ -400,6 +400,114 @@ def test_a_rare_type_still_arriving_is_not_expected_more_often():
     )
 
 
+def _move(before, after, whole: bool):
+    """The baseline after accepting the change at ``$.a``, or after pinning it all."""
+
+    if whole:
+        return sd.repinned(before, after, append_only=True)
+    return sd.accept(before, after, ["$.a"], append_only=True)
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_a_rare_type_is_expected_as_often_as_since_the_accepted_stop(whole):
+    after = _typed(number=190, string=11, null=19)
+    pinned = _move(_typed(number=190, string=10), after, whole)
+    entry = pinned.paths["$.a"]
+    assert entry.stopped == ["number"]
+    assert (entry.arrived_of, entry.arrived) == (20, {"null": 19, "string": 1})
+    assert _changes(pinned, after, append_only=True) == {}
+    # One in twenty: fifty rows would hold two or three.
+    later = _typed(number=190, string=11, null=69)
+    assert _changes(pinned, later, append_only=True) == {}
+    # Small pins add up, and a pin with no string in it does not forget the share.
+    again = sd.repinned(pinned, later, append_only=True)
+    assert again.paths["$.a"].arrived_of == 70
+    assert again.paths["$.a"].arrived == {"null": 69, "string": 1}
+
+    change = _only(pinned, _typed(number=190, string=11, null=219))
+    assert (change.code, change.severity) == ("payload_path_retyped", "high")
+    assert change.added is not None and list(change.added.stopped) == ["string"]
+    assert round(change.expected or 0) == 10
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_types_still_arriving_are_not_diluted_by_the_rows_of_a_stopped_one(whole):
+    before = _typed(number=900, string=50, boolean=50)
+    pinned = _move(before, _typed(number=900, string=70, boolean=70), whole)
+    # Half of the rows since held a boolean, where 70 of the whole 1040 do.
+    change = _only(pinned, _typed(number=900, string=110, boolean=70))
+    assert change.added is not None and change.added.stopped == {"boolean": 20}
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_the_values_of_a_map_keep_their_share_since_an_accepted_stop(whole):
+    def by(**types: int):
+        # Half of the objects are empty, and hold no value.
+        rows = 2 * sum(types.values())
+        return _shape({"$.by": {"object": rows}, "$.by.*": types}, rows=rows)
+
+    before, after = by(number=190, string=10), by(number=190, string=11, null=19)
+    pinned = (
+        sd.repinned(before, after, append_only=True)
+        if whole
+        else sd.accept(before, after, ["$.by.*"], append_only=True)
+    )
+    assert pinned.paths["$.by.*"].arrived_of == 20
+    later = by(number=190, string=11, null=69)
+    assert _changes(pinned, later, append_only=True) == {}
+    stopped = by(number=190, string=11, null=219)
+    assert _changes(pinned, stopped, append_only=True) == {"$.by.*": "retyped"}
+
+
+def test_one_row_of_a_field_that_returned_does_not_say_how_often_a_type_comes():
+    pinned = _move(_typed(number=1000), _typed(1200, number=1000), False)
+    back = _typed(1201, number=1000, string=1)
+    pinned = _move(pinned, back, False)
+    later = _typed(1251, number=1050, string=1)
+    assert _changes(pinned, later, append_only=True) == {}
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_a_type_that_stops_where_presence_had_already_fallen_is_reported(whole):
+    after = _typed(1100, number=1010)
+    assert _only(_typed(number=1000), after).code == "payload_path_presence_fell"
+    pinned = _move(_typed(number=1000), after, whole)
+    assert _changes(pinned, after, append_only=True) == {}
+
+    later = _typed(1300, number=1010, null=20)
+    change = _only(pinned, later)
+    assert (change.code, change.severity) == ("payload_path_retyped", "high")
+    assert change.added is not None and change.added.stopped == {"number": 20}
+    # It is held as often as it was since it fell, so presence did not fall again.
+    [finding] = sd.findings(
+        sd.compare(pinned, later, append_only=True), later, sampled=False
+    )
+    assert "Presence fell" not in finding.detail
+
+
+def test_a_type_that_stops_while_presence_falls_says_both():
+    before, after = _typed(number=1000), _typed(1100, number=1000, null=20)
+    comparison = sd.compare(before, after, append_only=True)
+    [finding] = sd.findings(comparison, after, sampled=False)
+    assert finding.code == "payload_path_retyped"
+    assert "hold number there, where about 100 would have" in finding.detail
+    assert (
+        "Presence fell as well: 20 of them hold the path, where about 100 would have"
+        in finding.detail
+    )
+    for whole in (True, False):
+        pinned = _move(before, after, whole)
+        assert _changes(pinned, after, append_only=True) == {}
+        later = _typed(2100, number=1000, null=220)
+        assert _changes(pinned, later, append_only=True) == {}
+
+    held = _typed(1100, number=1000, null=100)
+    [finding] = sd.findings(
+        sd.compare(before, held, append_only=True), held, sampled=False
+    )
+    assert "Presence fell" not in finding.detail
+
+
 def _elements(rows: int, **types: int):
     """``$.a`` is an array holding a value in every row, with the rows holding each
     type of element."""

@@ -292,6 +292,45 @@ def test_one_of_two_types_that_stopped_is_reported_and_accepted(events):
     assert events.found() == {}
 
 
+@pytest.mark.parametrize("whole", [True, False])
+def test_a_rare_type_is_not_reported_while_the_source_stays_the_same(events, whole):
+    def rows(count: int, other):
+        return [_document(i, amount=other(i) if i % 20 else "x") for i in range(count)]
+
+    _as_log(events)
+    events.replace(rows(200, lambda i: i))
+    events.snapshot()
+    events.land(rows(20, lambda i: None))
+    [finding] = events.shape()["findings"]
+    assert (finding["code"], finding["severity"]) == ("payload_path_retyped", "medium")
+    assert finding["data"]["types_stopped"] == {"number": 19}
+    events.snapshot(*([] if whole else ["--finding", finding["finding_id"]]))
+    assert events.pinned()["paths"]["$.amount"]["stopped"] == ["number"]
+
+    # A string comes once in twenty rows: fifty without one is no stop.
+    events.land(_document(i, amount=None) for i in range(50))
+    assert events.found() == {}
+    events.land(_document(i, amount=None) for i in range(150))
+    [finding] = events.shape()["findings"]
+    assert (finding["code"], finding["severity"]) == ("payload_path_retyped", "high")
+    assert finding["data"]["types_stopped"] == {"string": 10}
+
+
+def test_the_types_that_stopped_are_a_known_field_in_values_free_mode(events):
+    from exmergo_dex_core.values_free_conformance import _unknown_paths
+
+    events.snapshot("--values-free")
+    events.land(_document(i, amount=None) for i in range(20))
+    full, free = events.shape(), events.shape("--values-free")
+    [finding] = free["findings"]
+    assert finding["data"]["types_stopped"] == {"number": 20}
+    assert "withheld_fields" not in finding["data"]
+    assert free["findings"] == full["findings"]
+    # The CLI adds a hint to the payload, which the contract does not cover.
+    reported = {"findings": free["findings"], "axes": free["axes"]}
+    assert _unknown_paths("shape_drift", reported) == []
+
+
 def test_a_field_that_returns_after_its_stop_was_accepted(events):
     _as_log(events)
     events.snapshot()
