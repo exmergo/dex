@@ -453,6 +453,147 @@ def test_a_project_macro_of_the_name_is_left_as_it_is(tmp_path, monkeypatch):
     assert (folder / f"{MACRO}.sql").read_text(encoding="utf-8") == own
 
 
+# --- the shipped macro's edge cases on a partitioned plan (#1912) --------------------
+
+
+def _macro_paths_edit(root, paths: str):
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    project = root / "analytics" / "dbt_project.yml"
+    return PlanEdit(
+        path="dbt_project.yml",
+        kind=EditKind.PROJECT_YML,
+        new_content=project.read_text(encoding="utf-8") + f"macro-paths: {paths}\n",
+    )
+
+
+def _withheld(result) -> str:
+    (warning,) = [w for w in result.warnings if MACRO in w and "left out" in w]
+    return warning
+
+
+def test_empty_macro_paths_withhold_the_macro_with_a_warning(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    project = root / "analytics" / "dbt_project.yml"
+    project.write_text(
+        project.read_text(encoding="utf-8") + "macro-paths: []\n",
+        encoding="utf-8",
+    )
+
+    result = plan(root, declarations=[_declaration()])
+
+    assert SCHEDULE in result.paths
+    assert _macro_paths(result) == []
+    warning = _withheld(result)
+    assert "`macro-paths` is empty" in warning
+    assert f"dex transform macro {MACRO}" in warning
+
+
+def test_empty_macro_paths_with_a_defined_copy_change_nothing(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    project = root / "analytics" / "dbt_project.yml"
+    project.write_text(
+        project.read_text(encoding="utf-8") + "macro-paths: []\n",
+        encoding="utf-8",
+    )
+    folder = root / "analytics" / "tests"
+    folder.mkdir(parents=True)
+    (folder / f"{MACRO}.sql").write_text(_shipped(), encoding="utf-8")
+
+    result = plan(root, declarations=[_declaration()])
+
+    assert SCHEDULE in result.paths
+    assert _macro_paths(result) == []
+    warning = _withheld(result)
+    assert "`macro-paths` is empty" in warning
+
+
+def test_a_plan_moving_macro_paths_withholds_the_macro(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+
+    result = plan(
+        root,
+        _macro_paths_edit(root, '["custom_macros"]'),
+        declarations=[_declaration()],
+    )
+
+    assert SCHEDULE in result.paths
+    # Neither the folder dbt stops reading nor the one this plan cannot
+    # write into yet.
+    assert _macro_paths(result) == []
+    warning = _withheld(result)
+    assert "custom_macros" in warning
+    assert f"dex transform macro {MACRO}" in warning
+
+
+def test_a_plan_moving_macro_paths_away_from_a_copy_withholds_it(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    folder = root / "analytics" / "macros"
+    folder.mkdir(parents=True)
+    (folder / f"{MACRO}.sql").write_text(_shipped(), encoding="utf-8")
+
+    result = plan(
+        root,
+        _macro_paths_edit(root, '["custom_macros"]'),
+        declarations=[_declaration()],
+    )
+
+    assert _macro_paths(result) == []
+    assert "custom_macros" in _withheld(result)
+
+
+def test_a_plan_keeping_a_macro_path_writes_the_macro_there(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+
+    result = plan(
+        root,
+        _macro_paths_edit(root, '["custom_macros", "macros"]'),
+        declarations=[_declaration()],
+    )
+
+    assert f"macros/{MACRO}.sql" in result.paths
+    assert not [w for w in result.warnings if MACRO in w]
+
+
+def test_a_plan_deleting_the_macro_file_is_refused(tmp_path, monkeypatch):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+    from exmergo_dex_core.transform.scaffold import ScaffoldError
+
+    root = _repo(tmp_path, monkeypatch)
+    folder = root / "analytics" / "macros"
+    folder.mkdir(parents=True)
+    (folder / f"{MACRO}.sql").write_text(_shipped(), encoding="utf-8")
+    delete = PlanEdit(
+        path=f"macros/{MACRO}.sql", kind=EditKind.MACRO_SQL, op=EditOp.DELETE
+    )
+
+    with pytest.raises(ScaffoldError, match=f"deletes macros/{MACRO}.sql"):
+        plan(root, delete, declarations=[_declaration()])
+
+
+def test_a_plan_deleting_one_copy_keeps_the_defined_macro(tmp_path, monkeypatch):
+    from exmergo_dex_core.edits import EditOp
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    root = _repo(tmp_path, monkeypatch)
+    folder = root / "analytics" / "macros"
+    (folder / "ops").mkdir(parents=True)
+    (folder / f"{MACRO}.sql").write_text(_shipped(), encoding="utf-8")
+    (folder / "ops" / "relation_reads.sql").write_text(_shipped(), encoding="utf-8")
+    delete = PlanEdit(
+        path=f"macros/{MACRO}.sql", kind=EditKind.MACRO_SQL, op=EditOp.DELETE
+    )
+
+    result = plan(root, delete, declarations=[_declaration()])
+
+    # The delete stands as a delete, with no generated content merged into it,
+    # and the surviving copy is the macro the partitioned run reads.
+    (diff,) = [d for d in result.diffs if d["path"] == f"macros/{MACRO}.sql"]
+    assert diff["op"] == "delete"
+    assert not [w for w in result.warnings if MACRO in w]
+
+
 # --- the macro beside a model SQL edit (#1740) ----------------------------------------
 
 #: An incremental model with a watermark in its one ``is_incremental()``
@@ -560,3 +701,21 @@ def test_a_plan_already_global_keeps_the_macro(tmp_path, monkeypatch):
     )
 
     assert f"macros/{MACRO}.sql" in result.paths
+
+
+def test_a_macro_edit_under_a_path_the_plan_leaves_defines_nothing(
+    tmp_path, monkeypatch
+):
+    from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+
+    root = _repo(tmp_path, monkeypatch)
+    own = PlanEdit(
+        path=f"macros/{MACRO}.sql", kind=EditKind.MACRO_SQL, new_content=_shipped()
+    )
+    result = plan(
+        root,
+        own,
+        _macro_paths_edit(root, '["custom_macros"]'),
+        declarations=[_declaration()],
+    )
+    assert "custom_macros" in _withheld(result)

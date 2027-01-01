@@ -1321,7 +1321,7 @@ builds:
   shows the difference. A macro edit is global to the downstream impact check, so a plan that also
   edits model SQL other than a partition window rewrite (#1739), and is not
   global already, leaves the macro out with a warning naming
-  `dex transform macro dex_relations_exist`, the plan that writes it alone. A partitioned run whose manifest holds no macro of
+  `dex transform macro dex_relations_exist`, the plan that writes it alone. It also leaves the macro out, with the same warning, when the plan leaves `macro-paths` empty, or moves it to a folder the plan can't write into yet. A partitioned run whose manifest holds no macro of
   that name fails before any dbt, naming it, that plan, and
   `dex transform macro dex_relations_exist`, which writes it alone.
 - A run with no partition (a job of checks) and a run materializing nothing

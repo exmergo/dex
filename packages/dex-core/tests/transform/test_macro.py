@@ -282,6 +282,26 @@ def test_custom_macro_paths_are_honored(dbt_project_dir: Path, tmp_path: Path, c
     assert envelope["data"]["paths"] == ["my_macros/unpivot_json_object.sql"]
 
 
+def test_empty_macro_paths_are_refused_by_name(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    # `macro-paths: []` leaves no folder dbt would read the macro from, so
+    # the command refuses naming it instead of failing internally (#1912).
+    project_yml = dbt_project_dir / "dbt_project.yml"
+    project_yml.write_text(
+        project_yml.read_text(encoding="utf-8") + "macro-paths: []\n",
+        encoding="utf-8",
+    )
+    rc, envelope = _run(
+        ["--repo-root", str(tmp_path), "transform", "macro", "dex_relations_exist"],
+        capsys,
+    )
+    assert rc == 1
+    assert envelope["reason"] == "request"
+    assert "dex_relations_exist" in envelope["errors"][0]
+    assert "`macro-paths` is empty" in envelope["errors"][0]
+
+
 def test_kind_and_surface_must_agree(dbt_project_dir: Path, tmp_path: Path):
     macro_in_models = PlanEdit(
         path="models/staging/x.sql",

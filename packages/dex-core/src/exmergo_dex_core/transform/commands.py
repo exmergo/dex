@@ -863,8 +863,10 @@ def _with_relations_macro(
     macro is withheld, with a warning in ``warnings`` naming the plan that
     writes it, where the plan carries a model SQL edit other than a partition
     window rewrite (:func:`_window_rewrites`), as ``pii_tags`` withholds its
-    switch, unless the plan is global already. A partitioned run then refuses,
-    naming that plan, until it is applied."""
+    switch, unless the plan is global already. It is withheld the same way
+    where the plan leaves no macro path this plan can write into (#1912):
+    ``macro-paths`` empty, or moved to a folder admission does not read yet.
+    A partitioned run then refuses, naming that plan, until it is applied."""
 
     from ..orchestration_schedule import ScheduleFileError, load_schedule
     from .orchestration_edits import SCHEDULE_FILE, orchestration_surface
@@ -898,9 +900,24 @@ def _with_relations_macro(
     from .global_edits import changes_global
 
     view = load_project(engine.project_dir())
-    # Each definition is written only where no file dbt reads defines it, so
-    # a copy the project holds, under any file name, keeps every byte.
-    written_macro = scaffold_mod.with_shipped_test(view, edits, RELATIONS_MACRO)
+    # Each definition is written only where no file dbt reads, as the plan
+    # leaves the project, defines it, so a copy the project holds, under any
+    # file name, keeps every byte. Where there is nowhere this plan can
+    # write it, the macro is withheld with the reason, as below (#1912). A
+    # plan deleting the file it would land in is refused there instead.
+    written_macro, withheld = scaffold_mod.with_shipped_test(
+        view, edits, RELATIONS_MACRO
+    )
+    if withheld is not None:
+        warnings.append(
+            f"the macro {RELATIONS_MACRO}, which a partitioned run reads its "
+            f"models' relations through, was left out of this plan: {withheld}. "
+            "Apply this plan, then "
+            f"run `dex transform macro {RELATIONS_MACRO}` to add it in a plan of "
+            "its own; until then a partitioned run fails before dbt, naming that "
+            "plan"
+        )
+        return edits
     if written_macro == edits:
         return edits
     windows = _window_rewrites(engine, edits)
@@ -1596,7 +1613,9 @@ def _with_generated_macros(
     (#1452), so the plan dbt parses holds the test's definition and the diff
     shows it. A project's own copy, however it differs, is left alone:
     ``transform macro <name>`` reconciles it. A file already at the asset's
-    path gains only the definitions it lacks."""
+    path gains only the definitions it lacks. Where the plan leaves nowhere
+    to write one dbt would read it from (#1912), the plan is refused naming
+    ``macro-paths``: withholding it would store a test dbt cannot parse."""
 
     from .. import generated_tests as gt
     from . import scaffold as scaffold_mod
@@ -1612,7 +1631,12 @@ def _with_generated_macros(
     out = list(edits)
     for name in needed:
         if not scaffold_mod.defines_test(view, out, name):
-            out = scaffold_mod.with_shipped_test(view, out, name)
+            out, withheld = scaffold_mod.with_shipped_test(view, out, name)
+            if withheld is not None:
+                raise scaffold_mod.ScaffoldError(
+                    f"cannot write the shipped macro `{name}`: {withheld}; "
+                    "settle `macro-paths` first, then plan this change again"
+                )
     return out
 
 
@@ -3409,7 +3433,7 @@ def macro(engine: DexEngine, name: str | None = None) -> MacroListResult | Macro
 
     project = engine.project_dir()
     view = load_project(project)
-    edit = scaffold_mod.macro_edit(name, view.macro_paths[0])
+    edit = scaffold_mod.project_macro_edit(view, name)
 
     warnings: list[str] = []
     existing = view.files.get(edit.path)
