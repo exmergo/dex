@@ -28,6 +28,8 @@ is false far more often than a reader expects.
 
 from __future__ import annotations
 
+import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -101,6 +103,14 @@ _PROFILE_CONTROLS: dict[str, list[tuple[str, str, str]]] = {
     "postgres": [("keepalives_idle", "connection", "seconds")],
 }
 
+#: Inside a dict-valued profile control (Databricks ``session_properties``),
+#: only these keys (matched case-insensitively) may be read from a template, so
+#: a templated non-timeout key such as ``query_tag`` never turns ``binding``
+#: true. Literal numeric entries keep their existing behavior.
+_DICT_TEMPLATE_KEYS: dict[str, frozenset[str]] = {
+    "session_properties": frozenset({"statement_timeout"}),
+}
+
 #: Per connector whose server-side cap `transform build` winds down from the
 #: confirmed budget: what that cap is called on the server. Keyed exactly like
 #: ``transform.build._CAP_ENV_BUILDERS``, which injects it; a connector listed
@@ -159,12 +169,49 @@ _UNSUPPORTED: dict[str, list[str]] = {
 }
 
 
+_PROFILE_CONTROL_DETAIL = (
+    "written into profiles.yml when the project was initialized, "
+    "from the ceiling configured then; a later --budget does not "
+    "move it"
+)
+
+_UNKNOWN_TEMPLATE_DETAIL = (
+    "present in profiles.yml, value unknown: its template could not be "
+    "resolved, so dex did not evaluate what the warehouse will enforce"
+)
+
+
+def _read_control_value(
+    raw: Any, env: dict | os._Environ, *, allow_template: bool
+) -> tuple[float | None, str | None] | None:
+    """Parse one profile control value into ``(numeric, detail)``, or ``None``."""
+
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        numeric = float(raw)
+        return (numeric, _PROFILE_CONTROL_DETAIL) if math.isfinite(numeric) else None
+    if not allow_template or not isinstance(raw, str) or "{{" not in raw:
+        return None
+    from ..connect import _profile_scalar
+
+    resolved = _profile_scalar(raw, env)
+    if resolved is None:
+        return (None, _UNKNOWN_TEMPLATE_DETAIL)
+    try:
+        numeric = float(resolved.strip())
+    except ValueError:
+        return None
+    return (numeric, _PROFILE_CONTROL_DETAIL) if math.isfinite(numeric) else None
+
+
 def guarded_execution_preflight(
     adapter: Any,
     *,
     project_dir: Path | str | None = None,
     target: str = "dev",
     config: Any = None,
+    env: dict | os._Environ | None = None,
 ) -> GuardedExecution:
     """What the provider will enforce on this project's next guarded build.
 
@@ -234,39 +281,61 @@ def guarded_execution_preflight(
         return report
 
     unit = paradigm_unit(report.paradigm)
+    active_env = os.environ if env is None else env
     for key, binds, key_unit in _PROFILE_CONTROLS.get(connector, []):
         if key not in output:
             continue
         value = output[key]
         numeric: float | None = None
-        detail = None
+        control_detail: str | None = None
+        control_name = key
+        allow_template = bool(key_unit)
         if isinstance(value, dict):
             # Databricks carries the timeout inside session_properties.
+            # Prefer a resolved numeric entry so an unrelated unresolved key
+            # never shadows a real timeout, and only evaluate templates on
+            # known timeout keys so a templated tag never reports binding=True.
+            template_keys = _DICT_TEMPLATE_KEYS.get(key, frozenset())
+            unresolved: tuple[str, str] | None = None
             for inner, inner_value in value.items():
-                if isinstance(inner_value, (int, float)):
-                    numeric = float(inner_value)
-                    detail = str(inner)
+                parsed = _read_control_value(
+                    inner_value,
+                    active_env,
+                    allow_template=(
+                        allow_template and str(inner).lower() in template_keys
+                    ),
+                )
+                if parsed is None:
+                    continue
+                inner_numeric, inner_detail = parsed
+                if inner_numeric is not None:
+                    numeric = inner_numeric
+                    control_detail = inner_detail
+                    control_name = str(inner)
                     break
-            if numeric is None:
-                continue
-        elif isinstance(value, (int, float)):
-            numeric = float(value)
+                if unresolved is None and inner_detail is not None:
+                    unresolved = (str(inner), inner_detail)
+            if control_detail is None:
+                if unresolved is None:
+                    continue
+                control_name, control_detail = unresolved
         else:
-            # A tag or a string setting says something ran under dex, not that
-            # anything was capped, so it is not counted as a control.
-            continue
+            parsed = _read_control_value(
+                value, active_env, allow_template=allow_template
+            )
+            if parsed is None:
+                # A tag or a string setting says something ran under dex, not
+                # that anything was capped, so it is not counted as a control.
+                continue
+            numeric, control_detail = parsed
         report.controls.append(
             ProviderControl(
-                name=detail or key,
+                name=control_name,
                 binds=binds,
                 source="profile",
                 unit=key_unit or unit,
                 value=numeric,
-                detail=(
-                    "written into profiles.yml when the project was initialized, "
-                    "from the ceiling configured then; a later --budget does not "
-                    "move it"
-                ),
+                detail=control_detail,
             )
         )
 

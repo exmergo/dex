@@ -6794,14 +6794,38 @@ def preflight(engine: DexEngine, target: str | None = None) -> PreflightResult:
     with contextlib.suppress(Exception):
         project = engine.project_dir()
 
+    resolved_target = target or config.dbt_target or "dev"
     report = guarded_execution_preflight(
         declared,
         project_dir=project,
-        target=target or config.dbt_target or "dev",
+        target=resolved_target,
         config=effective,
     )
+    warnings: list[str] = []
+    if project is not None:
+        from ..dbt_project import target_identifiers
+        from .dev_target import DevTargetError, _assert_no_drift
+
+        profile = target_identifiers(Path(project), resolved_target)
+        config_root = (
+            engine.config_root
+            if engine.config_root is not None
+            else (engine.repo_root or ".")
+        )
+        try:
+            warnings.extend(
+                _assert_no_drift(
+                    Path(project),
+                    resolved_target,
+                    effective,
+                    profile,
+                    config_root,
+                )
+            )
+        except DevTargetError as exc:
+            warnings.append(str(exc))
     return PreflightResult(
-        preflight=report.data(), notes=list(report.notes), warnings=[]
+        preflight=report.data(), notes=list(report.notes), warnings=warnings
     )
 
 

@@ -263,7 +263,10 @@ def target_output(project: Path, target: str) -> dict:
     for profile in candidates:
         if not isinstance(profile, dict):
             continue
-        output = (profile.get("outputs") or {}).get(target)
+        outputs = profile.get("outputs")
+        if not isinstance(outputs, dict):
+            continue
+        output = outputs.get(target)
         if isinstance(output, dict):
             return output
     return {}

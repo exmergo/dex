@@ -480,7 +480,8 @@ def resolve_target(project_dir: Path | str, target: str | None = None) -> Target
         raise DbtProjectError(f"profile '{view_profile}' not found in {PROFILES_FILE}")
 
     default = profile.get("target")
-    outputs = profile.get("outputs") or {}
+    raw_outputs = profile.get("outputs")
+    outputs = raw_outputs if isinstance(raw_outputs, dict) else {}
     name = target or default
     if not name:
         raise DbtProjectError(
@@ -551,7 +552,9 @@ def target_identifiers(
     profile = profiles.get(view_profile)
     if not isinstance(profile, dict):
         return {}
-    outputs = profile.get("outputs") or {}
+    outputs = profile.get("outputs")
+    if not isinstance(outputs, dict):
+        return {}
     output = outputs.get(target or profile.get("target"))
     if not isinstance(output, dict):
         return {}
@@ -605,7 +608,9 @@ def target_role(project_dir: Path | str, target: str | None = None) -> str | Non
     profile = profiles.get(view_profile)
     if not isinstance(profile, dict):
         return None
-    outputs = profile.get("outputs") or {}
+    outputs = profile.get("outputs")
+    if not isinstance(outputs, dict):
+        return None
     output = outputs.get(target or profile.get("target"))
     if not isinstance(output, dict):
         return None
@@ -635,7 +640,9 @@ def target_auth_method(
     profile = profiles.get(view_profile)
     if not isinstance(profile, dict):
         return None
-    outputs = profile.get("outputs") or {}
+    outputs = profile.get("outputs")
+    if not isinstance(outputs, dict):
+        return None
     output = outputs.get(target or profile.get("target"))
     if not isinstance(output, dict):
         return None
@@ -665,7 +672,9 @@ def duckdb_target_path(
     profile = profiles.get(view_profile)
     if not isinstance(profile, dict):
         return None
-    outputs = profile.get("outputs") or {}
+    outputs = profile.get("outputs")
+    if not isinstance(outputs, dict):
+        return None
     name = target or profile.get("target")
     output = outputs.get(name)
     if not isinstance(output, dict) or str(output.get("type")) != "duckdb":
@@ -707,7 +716,8 @@ def profiles_dir(project_dir: Path | str) -> Path:
 
 def _load_profiles(project_dir: Path) -> dict[str, Any]:
     path = profiles_dir(project_dir) / PROFILES_FILE
-    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
 
 
 def write_project_file(path: Path, content: str, *, newline: str | None = None) -> None:

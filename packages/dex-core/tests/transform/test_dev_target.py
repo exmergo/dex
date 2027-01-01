@@ -1801,3 +1801,127 @@ def test_a_configured_duckdb_path_resolves_against_the_config_root(
     dev_target.check(dbt_project_dir, "dev", config, head, config_root=base)
     with pytest.raises(dev_target.DevTargetError, match=r"duckdb\.path: shop\.duckdb"):
         dev_target.check(dbt_project_dir, "dev", config, head)
+
+
+def _write_preflight_project(
+    root: Path, profiles_yml: str, config_yml: str | None = None
+) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "dbt_project.yml").write_text(
+        "name: things\nversion: '1.0'\nprofile: things\n", encoding="utf-8"
+    )
+    (root / "models").mkdir()
+    (root / "models" / "things.sql").write_text("select 1 as id\n", encoding="utf-8")
+    (root / "profiles.yml").write_text(profiles_yml, encoding="utf-8")
+    if config_yml is not None:
+        (root / ".dex").mkdir()
+        (root / ".dex" / "config.yml").write_text(config_yml, encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("profiles_yml", "config_yml", "expected_terms"),
+    [
+        (
+            "things:\n  target: dev\n  outputs:\n    dev:\n"
+            "      type: duckdb\n      path: other.duckdb\n",
+            "connector: duckdb\nduckdb:\n  path: dev.duckdb\n",
+            ("duckdb.path", "other.duckdb"),
+        ),
+        (
+            "things:\n  target: dev\n  outputs:\n    dev:\n"
+            "      type: duckdb\n      path: dev.duckdb\n",
+            "connector: duckdb\nduckdb:\n  path: dev.duckdb\n",
+            (),
+        ),
+        (
+            "things:\n  target: dev\n  outputs:\n    dev:\n"
+            "      type: bigquery\n"
+            "      project: my-proj\n"
+            "      dataset: \"{{ env_var('UNSET_BQ_DATASET') }}\"\n",
+            "connector: bigquery\nbigquery:\n"
+            "  project: my-proj\n  dev_dataset: dev_ds\n",
+            ("UNSET_BQ_DATASET",),
+        ),
+        (
+            "- a\n",
+            "connector: duckdb\nduckdb:\n  path: dev.duckdb\n",
+            (),
+        ),
+        (
+            "things:\n  target: dev\n  outputs:\n    - a\n",
+            "connector: duckdb\nduckdb:\n  path: dev.duckdb\n",
+            (),
+        ),
+    ],
+)
+def test_transform_preflight_drift_and_profile_shapes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    profiles_yml: str,
+    config_yml: str,
+    expected_terms: tuple[str, ...],
+):
+    """#576: transform preflight reports drift or unresolved drift templates as
+    warnings instead of raising, and degrades cleanly on malformed profiles."""
+    from exmergo_dex_core import DexEngine
+
+    monkeypatch.delenv("UNSET_BQ_DATASET", raising=False)
+    _write_preflight_project(tmp_path, profiles_yml, config_yml)
+
+    engine = DexEngine.from_repo(tmp_path)
+    try:
+        result = engine.preflight()
+    finally:
+        engine.close()
+
+    if not expected_terms:
+        assert result.warnings == []
+    else:
+        for term in expected_terms:
+            assert any(term in warning for warning in result.warnings)
+
+
+def test_transform_preflight_resolves_duckdb_path_against_config_root(tmp_path: Path):
+    from exmergo_dex_core import DexEngine
+    from exmergo_dex_core.config import DuckDBTarget
+
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "shop.duckdb").write_text("", encoding="utf-8")
+    head = tmp_path / "head"
+    _write_preflight_project(
+        head,
+        "things:\n  target: dev\n  outputs:\n    dev:\n"
+        "      type: duckdb\n"
+        f"      path: {(base / 'shop.duckdb').as_posix()}\n",
+    )
+    config = DexConfig(connector="duckdb", duckdb=DuckDBTarget(path="shop.duckdb"))
+
+    engine = DexEngine.from_repo(head, config=config, config_root=base)
+    try:
+        result = engine.preflight()
+    finally:
+        engine.close()
+
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    "profiles_yml",
+    [
+        "- a\n",
+        "things:\n  target: dev\n  outputs:\n    - a\n",
+    ],
+)
+def test_non_mapping_profiles_and_outputs_degrade_without_attribute_error(
+    tmp_path: Path, profiles_yml: str
+):
+    from exmergo_dex_core.config import DuckDBTarget
+    from exmergo_dex_core.dbt_project import target_identifiers
+
+    _write_preflight_project(tmp_path, profiles_yml)
+    config = DexConfig(connector="duckdb", duckdb=DuckDBTarget(path="dev.duckdb"))
+
+    assert target_identifiers(tmp_path, "dev") == {}
+    assert dev_target.target_output(tmp_path, "dev") == {}
+    assert dev_target.check(tmp_path, "dev", config, tmp_path) == []

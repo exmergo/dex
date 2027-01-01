@@ -297,3 +297,239 @@ def test_qualified_approval_matches_bigquery_quoted_path():
             guarded_subset=True,
             approved_functions={"dev.score"},
         ).allowed
+
+
+def test_bigquery_resolves_env_var_cap_in_profile(
+    dbt_project_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """#576: a templated provider control with env_var set is reported with its
+    resolved numeric value rather than skipped as absent."""
+
+    _profile(
+        dbt_project_dir,
+        "bigquery",
+        {
+            "project": "p",
+            "dataset": "d",
+            "maximum_bytes_billed": "{{ env_var('MAX_BYTES') }}",
+        },
+    )
+    monkeypatch.setenv("MAX_BYTES", "2500000")
+    report = guarded_execution_preflight(
+        adapter_declarations("bigquery", Paradigm.BYTES_SCANNED),
+        project_dir=dbt_project_dir,
+    )
+
+    assert report.binding is True
+    (control,) = [c for c in report.controls if c.name == "maximum_bytes_billed"]
+    assert control.value == 2_500_000.0
+    assert control.source == "profile"
+    assert control.unit == "bytes"
+
+
+def test_bigquery_uses_env_var_default_when_unset(
+    dbt_project_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _profile(
+        dbt_project_dir,
+        "bigquery",
+        {
+            "project": "p",
+            "dataset": "d",
+            "maximum_bytes_billed": "{{ env_var('MAX_BYTES', '2000000') }}",
+        },
+    )
+    monkeypatch.delenv("MAX_BYTES", raising=False)
+    report = guarded_execution_preflight(
+        adapter_declarations("bigquery", Paradigm.BYTES_SCANNED),
+        project_dir=dbt_project_dir,
+    )
+
+    assert report.binding is True
+    (control,) = [c for c in report.controls if c.name == "maximum_bytes_billed"]
+    assert control.value == 2_000_000.0
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{{ env_var('MAX_BYTES') }}",
+        "{{ var('max_bytes') }}",
+    ],
+)
+def test_unresolved_templated_control_is_reported_as_present_unknown(
+    dbt_project_dir: Path, monkeypatch: pytest.MonkeyPatch, template: str
+):
+    """#576: a control whose template cannot be resolved is reported as present
+    with value unknown rather than dropped as absent."""
+
+    _profile(
+        dbt_project_dir,
+        "bigquery",
+        {"project": "p", "dataset": "d", "maximum_bytes_billed": template},
+    )
+    monkeypatch.delenv("MAX_BYTES", raising=False)
+    report = guarded_execution_preflight(
+        adapter_declarations("bigquery", Paradigm.BYTES_SCANNED),
+        project_dir=dbt_project_dir,
+    )
+
+    assert report.binding is True
+    (control,) = [c for c in report.controls if c.name == "maximum_bytes_billed"]
+    assert control.value is None
+    assert "value unknown" in control.detail
+
+
+@pytest.mark.parametrize("raw_value", ["", "not-a-number", "inf", "nan"])
+def test_non_numeric_resolved_env_var_cap_is_not_counted_as_binding(
+    dbt_project_dir: Path, monkeypatch: pytest.MonkeyPatch, raw_value: str
+):
+    _profile(
+        dbt_project_dir,
+        "bigquery",
+        {
+            "project": "p",
+            "dataset": "d",
+            "maximum_bytes_billed": "{{ env_var('MAX_BYTES') }}",
+        },
+    )
+    monkeypatch.setenv("MAX_BYTES", raw_value)
+    report = guarded_execution_preflight(
+        adapter_declarations("bigquery", Paradigm.BYTES_SCANNED),
+        project_dir=dbt_project_dir,
+    )
+
+    assert report.binding is False
+    assert report.controls == []
+
+
+def test_templated_snowflake_query_tag_is_not_counted_as_a_cap(
+    dbt_project_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _profile(
+        dbt_project_dir,
+        "snowflake",
+        {
+            "account": "a",
+            "user": "u",
+            "database": "d",
+            "schema": "s",
+            "warehouse": "w",
+            "query_tag": "{{ env_var('QUERY_TAG') }}",
+        },
+    )
+    monkeypatch.delenv("QUERY_TAG", raising=False)
+    report = guarded_execution_preflight(
+        adapter_declarations("snowflake", Paradigm.COMPUTE_TIME),
+        project_dir=dbt_project_dir,
+    )
+
+    assert report.binding is False
+    assert report.controls == []
+
+
+@pytest.mark.parametrize("env_value", [None, "300"])
+def test_databricks_templated_non_timeout_session_property_is_not_a_control(
+    dbt_project_dir: Path, monkeypatch: pytest.MonkeyPatch, env_value: str | None
+):
+    _profile(
+        dbt_project_dir,
+        "databricks",
+        {
+            "host": "h",
+            "http_path": "/sql",
+            "schema": "s",
+            "session_properties": {"query_tag": "{{ env_var('X') }}"},
+        },
+    )
+    if env_value is None:
+        monkeypatch.delenv("X", raising=False)
+    else:
+        monkeypatch.setenv("X", env_value)
+    report = guarded_execution_preflight(
+        adapter_declarations("databricks", Paradigm.COMPUTE_TIME),
+        project_dir=dbt_project_dir,
+    )
+
+    assert report.binding is False
+    assert report.controls == []
+
+
+@pytest.mark.parametrize(
+    ("key", "env_value", "expected_value"),
+    [
+        ("STATEMENT_TIMEOUT", "300", 300.0),
+        ("statement_timeout", None, None),
+    ],
+)
+def test_databricks_session_properties_resolves_statement_timeout_template(
+    dbt_project_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    env_value: str | None,
+    expected_value: float | None,
+):
+    _profile(
+        dbt_project_dir,
+        "databricks",
+        {
+            "host": "h",
+            "http_path": "/sql",
+            "schema": "s",
+            "session_properties": {key: "{{ env_var('TIMEOUT') }}"},
+        },
+    )
+    if env_value is None:
+        monkeypatch.delenv("TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("TIMEOUT", env_value)
+    report = guarded_execution_preflight(
+        adapter_declarations("databricks", Paradigm.COMPUTE_TIME),
+        project_dir=dbt_project_dir,
+    )
+
+    assert report.binding is True
+    (control,) = report.controls
+    assert control.name == key
+    assert control.value == expected_value
+    if expected_value is None:
+        assert "value unknown" in control.detail
+
+
+def test_databricks_session_properties_keeps_direct_numeric_control(
+    dbt_project_dir: Path,
+):
+    _profile(
+        dbt_project_dir,
+        "databricks",
+        {
+            "host": "h",
+            "http_path": "/sql",
+            "schema": "s",
+            "session_properties": {"custom_timeout": 300},
+        },
+    )
+    report = guarded_execution_preflight(
+        adapter_declarations("databricks", Paradigm.COMPUTE_TIME),
+        project_dir=dbt_project_dir,
+    )
+
+    assert report.binding is True
+    (control,) = report.controls
+    assert control.name == "custom_timeout"
+    assert control.value == 300.0
+
+
+def test_bool_literal_profile_control_is_not_counted_as_binding(dbt_project_dir: Path):
+    _profile(
+        dbt_project_dir,
+        "bigquery",
+        {"project": "p", "dataset": "d", "maximum_bytes_billed": True},
+    )
+    report = guarded_execution_preflight(
+        adapter_declarations("bigquery", Paradigm.BYTES_SCANNED),
+        project_dir=dbt_project_dir,
+    )
+
+    assert report.binding is False
+    assert report.controls == []
