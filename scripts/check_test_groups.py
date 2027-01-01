@@ -37,6 +37,12 @@ Python version that reported:
   - the groups' selections do not overlap and add up to that whole suite;
   - every group ran every test it selected.
 
+With ``--event`` it also holds the engine's groups to ``FAIL_AFTER``, across the
+Pythons they ran on. A group past it on two or more Pythons fails. One past it on
+a single Python gets a GitHub warning annotation, since a slow runner is the
+likely cause. A report with no time fails, since nothing says its group was under
+the limit. A caller that names no event (the OS canaries) has no times judged.
+
 The ``evals`` suite is held to two more, because every eval runs in CI with
 everything it needs installed and is cut test by test rather than file by file:
 
@@ -60,10 +66,12 @@ no report.
 ``time`` holds one group to its time, read from the report its run wrote
 (``seconds``: the pytest run, from before collection to after the last
 teardown, not the job's checkout and sync). Past ``WARN_AFTER`` it prints a
-GitHub warning annotation naming the group and the file that cuts it; past
-``FAIL_AFTER`` an error annotation, and it exits 1, as it does when the run
-left no report or no time. ci.yml runs it as a step of every engine and eval
-group's job, after the tests, whatever their result.
+GitHub warning annotation naming the group and the file that cuts it. Past
+``FAIL_AFTER`` an eval group gets an error annotation and exit code 1: the evals
+run on one Python, so there is no other run to compare. An engine group gets a
+warning, and ``verify`` judges it with its other Pythons. A run that left no
+report or no time exits 1 in both. ci.yml runs it as a step of every engine and
+eval group's job, after the tests, whatever their result.
 
 Splitting the suite is the one way a test could silently stop running that a
 single ``pytest`` invocation never had; this is the check that it has not.
@@ -92,7 +100,9 @@ SUITES: dict[str, tuple[Path, bool]] = {
 
 
 #: Seconds of a group's pytest run past which its job carries a warning, and
-#: past which it fails. A group is cut well under the first (ci_groups.py).
+#: past which it is over its limit: an eval group then fails its own job, and an
+#: engine group fails the ``tests`` gate if it was on two or more Pythons. A
+#: group is cut well under the first (ci_groups.py).
 WARN_AFTER = 300
 FAIL_AFTER = 600
 
@@ -164,6 +174,49 @@ def verify(
         )
     for python, by_group in sorted(by_python.items()):
         problems.extend(_verify_runs(f"Python {python}", groups, by_group, suite_name))
+    if suite_name == "engine" and event is not None:
+        problems.extend(_time_problems(by_python))
+    return problems
+
+
+def _time_problems(by_python: dict[str, dict[str, list[dict]]]) -> list[str]:
+    """The engine groups past ``FAIL_AFTER`` on two or more Pythons, and the
+    reports with no time. A group past it on one Python is printed as a warning.
+    """
+
+    problems: list[str] = []
+    over: dict[str, dict[str, float]] = defaultdict(dict)
+    for python, by_group in sorted(by_python.items()):
+        for group, reports in by_group.items():
+            for report in reports:
+                seconds = _seconds(report)
+                if seconds is None:
+                    problems.append(
+                        f"Python {python}: group {group!r} reported no time, so"
+                        " nothing says it was under the limit"
+                    )
+                elif seconds > FAIL_AFTER:
+                    over[group][python] = seconds
+    groups_file = SUITES["engine"][0].relative_to(ROOT).as_posix()
+    for group, times in over.items():
+        if len(times) > 1:
+            ran = ", ".join(f"{_clock(s)} on {python}" for python, s in times.items())
+            problems.append(
+                f"group {group!r} ran past the {_clock(FAIL_AFTER)} a group may"
+                f" take on {len(times)} Pythons ({ran}). Cut it in {groups_file}."
+                " If slow runners caused it, re-run all jobs, or queue the pull"
+                " request again if this is a merge queue run: re-running only the"
+                " failed jobs judges these same times again"
+            )
+            continue
+        ((python, seconds),) = times.items()
+        print(
+            "::warning title=Test group slow on one Python::"
+            f"{group} ran for {_clock(seconds)} on Python {python}, past the"
+            f" {_clock(FAIL_AFTER)} a group may take. No other Python"
+            " reported a time that long, so a slow runner is the likely cause and"
+            " this does not fail"
+        )
     return problems
 
 
@@ -272,18 +325,31 @@ def _clock(seconds: float) -> str:
     return f"{int(seconds) // 60}m{int(seconds) % 60:02d}s"
 
 
+def _seconds(report: dict) -> float | None:
+    """How long the run that wrote ``report`` took, or None where it says nothing."""
+
+    try:
+        return float(report["seconds"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def group_time(report: Path, suite: str = "engine") -> tuple[int, str]:
     """One group's time held to the limits: the exit code and the line to print.
 
     The line is a GitHub workflow command where the group is over a limit, so
-    the job carries it as an annotation; under both it is plain text.
+    the job carries it as an annotation; under both it is plain text. Past
+    ``FAIL_AFTER`` only an eval group fails here: an engine group runs on several
+    Pythons, and the ``tests`` gate judges them together (``verify``).
     """
 
     groups_file = SUITES[suite][0].relative_to(ROOT).as_posix()
     try:
         written = json.loads(report.read_text(encoding="utf-8"))
-        seconds = float(written["seconds"])
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError):
+        written = {}
+    seconds = _seconds(written)
+    if seconds is None:
         return 1, (
             "::error title=Test group left no time::"
             f"{report.name} holds no time for its group: the run ended before"
@@ -291,22 +357,31 @@ def group_time(report: Path, suite: str = "engine") -> tuple[int, str]:
         )
     group = written.get("group") or "the ungrouped run"
     ran = f"{group} ran for {_clock(seconds)} on Python {written.get('python')}"
+    limit = _clock(FAIL_AFTER)
+    gated = suite == "engine"
+    if seconds > FAIL_AFTER and gated:
+        return 0, (
+            "::warning title=Test group over its time limit::"
+            f"{ran}, past the {limit} a group may take. The tests gate fails if"
+            " it ran that long on another Python too; if not, a slow runner is"
+            " the likely cause"
+        )
     if seconds > FAIL_AFTER:
         return 1, (
             "::error title=Test group over its time limit::"
-            f"{ran}, past the {_clock(FAIL_AFTER)} a group may take."
-            f" Cut it in {groups_file}"
+            f"{ran}, past the {limit} a group may take. Cut it in {groups_file}"
         )
+    pythons = " on two or more Pythons" if gated else ""
     if seconds > WARN_AFTER:
         return 0, (
             "::warning title=Slow test group::"
             f"{ran}, past the {_clock(WARN_AFTER)} a group is cut to stay"
             f" under. Move prefixes out of it in {groups_file}; past"
-            f" {_clock(FAIL_AFTER)} its job fails"
+            f" {limit}{pythons} {'the tests gate' if gated else 'its job'} fails"
         )
     return (
         0,
-        f"{ran} (warns past {_clock(WARN_AFTER)}, fails past {_clock(FAIL_AFTER)})",
+        f"{ran} (warns past {_clock(WARN_AFTER)}, fails past {limit}{pythons})",
     )
 
 
