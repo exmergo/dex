@@ -103,7 +103,8 @@ SourceStatus = Literal["read", "missing", "refused"]
 #: A cost refusal (a confirmation, a budget, a ceiling) is the command's and is
 #: raised, never a status. dbt's run results: ``no_project``, ``no_manifest``
 #: and the adapter's own codes (:mod:`.run_results_incidents`). Dagster:
-#: ``instance_unconfigured`` (missing: no ``orchestration.instance.url``), and
+#: ``instance_unconfigured`` (missing: no ``orchestration.instance.url``),
+#: ``vendor_not_dagster`` (missing: another orchestrator runs the schedule), and
 #: the reader's own codes, refused (:mod:`.dagster_runs`: ``token_missing``,
 #: ``unreachable``, ``token_refused``, ``schema_unrecognised``,
 #: ``instance_error``).
@@ -1402,6 +1403,13 @@ def _dagster(
     from .dagster_runs import UNCONFIGURED, read_dagster_runs
 
     orchestration = engine.config.orchestration
+    if orchestration.vendor not in (None, "dagster"):
+        return _Source(
+            "missing",
+            "vendor_not_dagster",
+            f"orchestration.vendor is {orchestration.vendor}, so a Dagster "
+            "instance's runs are not this schedule's and were not read",
+        )
     read = read_dagster_runs(orchestration.instance, runs=window_size)
     if read.reason_code == UNCONFIGURED:
         return _Source(

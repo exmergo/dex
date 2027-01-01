@@ -250,9 +250,9 @@ def should_check(
 ) -> bool:
     """Whether a plan loads the code location: orchestration is on, and the
     plan derives the schedule (it edits the dbt project) or edits files under
-    ``orchestration.path``. With orchestration off, no ``dg`` runs."""
+    ``orchestration.path``. Only Dagster projects run ``dg``."""
 
-    if not engine.config.orchestration.enabled:
+    if engine.config.orchestration.vendor != "dagster":
         return False
     return schedule is not None or bool(orchestration_edits)
 

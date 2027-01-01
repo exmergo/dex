@@ -30,6 +30,7 @@ from exmergo_dex_core.maintain.results import DiagnoseResult
 from exmergo_dex_core.orchestration_schedule import load_schedule
 from exmergo_dex_core.results import to_envelope
 
+from ..transform.schedule_helpers import airflow
 from .test_diagnose_arrival import _arrive
 from .test_diagnose_kinds import Shop, _build, _one, _split
 
@@ -406,6 +407,21 @@ def test_with_observation_off_no_observation_edit_is_named(tmp_path: Path):
     assert "edits" not in step
     assert "orchestration.observation.enabled is false" in step["purpose"]
     assert "later cron" in step["purpose"]
+    assert not _steps(diagnosis, "observe_late_source")
+
+
+def test_an_airflow_project_names_no_observation(tmp_path: Path):
+    # The DAGs ignore source entries: observing one would hold no run back.
+    root, warehouse = _arrive(tmp_path, "late")
+    _orchestrate(root, warehouse, ARRIVAL_SCHEDULE)
+    airflow(root)
+    diagnosis = _one(_diagnose(root, warehouse))
+    [step] = _steps(diagnosis, "schedule_after_arrival")
+
+    assert "edits" not in step
+    assert "DAGs ignore source entries" in step["purpose"]
+    assert "later cron" in step["purpose"]
+    assert "freshness.deadline on shipped_at" in step["purpose"]
     assert not _steps(diagnosis, "observe_late_source")
 
 

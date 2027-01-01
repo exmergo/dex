@@ -386,6 +386,7 @@ def test_the_all_extra_installs_every_optional_capability(wheel: str):
         " 'MetricFlow schemas did not import';"
         # The Dagster runtime, the package that may import it, and the beta API
         # the floors are pinned for (#1718).
+        "import airflow, cosmos;"
         "import dagster, dagster_dbt, dagster_dg_cli, dagster_graphql;"
         "import dagster_webserver;"
         "import exmergo_dex_core.dagster;"

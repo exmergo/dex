@@ -155,6 +155,12 @@ def schedule_section(
             "under data.schedule.models with the declaration that would schedule "
             "each"
         )
+    if engine.config.orchestration.vendor == "airflow":
+        notes.append(
+            f"reach is read from {path} alone: whether Airflow loads it as DAGs "
+            "was not checked. A dependency across two crons is refused there, and "
+            "`maintain verify` names each"
+        )
     if elided:
         notes.append(
             f"data.schedule.models lists {MODEL_CAP} of {len(nameable)} models, "

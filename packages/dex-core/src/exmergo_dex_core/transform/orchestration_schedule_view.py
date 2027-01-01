@@ -38,7 +38,7 @@ what a reviewer of the plan needs beside the entries:
   ``*/2`` restricts the days, ``*/1`` beside a ``*`` does not). Entries Dex
   wrote are not judged: the derivation places their triggers inside their
   windows by construction.
-- **The probe price** (:mod:`.probe_cost`).
+- **The probe price** (:mod:`.probe_cost`), on a Dagster project.
 
 A payload that writes the schedule file itself is not derived over
 (:mod:`.orchestration_schedule_plan`), and its file is read the same way
@@ -196,7 +196,8 @@ def complete(
     )
     divergences.extend(late)
     warnings.extend(said)
-    if schedule is not None:
+    # Airflow's DAGs bill no Dagster+ credit and probe no source.
+    if schedule is not None and engine.config.orchestration.vendor == "dagster":
         triggers = _triggers(graph, schedule, version_of, package_models)
         omitted = sorted(
             entry.name

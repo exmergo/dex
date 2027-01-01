@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import glob
 import hashlib
 import json
 import os
@@ -702,12 +703,14 @@ def exact_node_selector(node: Mapping[str, Any]) -> str:
 
     dbt's fqn method also matches an fqn without its package and as a prefix,
     which reaches a same-named node in another package or the nodes in a
-    directory of the same name, so the package and the file name pin it.
+    directory of the same name, so the package and the file name pin it. dbt reads
+    ``*``, ``?`` and ``[`` in either as a pattern, so a literal one is escaped.
     """
 
     fqn = [str(part) for part in node["fqn"]]
     name = Path(str(node["original_file_path"])).name
-    return f"package:{fqn[0]},fqn:{'.'.join(fqn)},file:{name}"
+    full_name = glob.escape(".".join(fqn))
+    return f"package:{fqn[0]},fqn:{full_name},file:{glob.escape(name)}"
 
 
 def _exact_seed(node: dict[str, Any]) -> str:

@@ -829,6 +829,7 @@ def run_arrival(
                     schedule,
                     probe.source,
                     observation=engine.config.orchestration.observation.enabled,
+                    airflow=engine.config.orchestration.vendor == "airflow",
                 )
             )
 
@@ -1031,6 +1032,7 @@ def _arrival_step(
     schedule: ScheduleRead | None = None,
     source: str | None = None,
     observation: bool = True,
+    airflow: bool = False,
 ) -> dict[str, Any]:
     evidence = candidate.evidence
     late = evidence.get("late_rows")
@@ -1087,7 +1089,12 @@ def _arrival_step(
             f"component reads as its latest version, so whether it is {model} "
             "cannot be told"
         )
-    if not observation:
+    if airflow:
+        reason = (
+            f"the Airflow DAGs ignore source entries, so observing {source} would "
+            "not make the run wait for it"
+        )
+    elif not observation:
         reason = (
             f"orchestration.observation.enabled is false, so the component "
             f"observes no source and observing {source} would not make the run "

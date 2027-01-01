@@ -1238,7 +1238,7 @@ class MonitorsConfig(BaseModel):
 #: The orchestrators an ``orchestration:`` block can name. The skill wrappers
 #: read ``orchestration.vendor`` before the engine is installed, to select the
 #: matching extra, and a test holds their spelling to this one.
-ORCHESTRATION_VENDORS = ("dagster",)
+ORCHESTRATION_VENDORS = ("dagster", "airflow")
 
 #: The longest ``orchestration.deadline_lead``, exclusive. Dagster refuses a
 #: freshness window longer than the smallest interval between a deadline's
@@ -1411,7 +1411,8 @@ class OrchestrationConfig(BaseModel):
     with.
 
     ``vendor``: unset by default, which is orchestration off; ``dagster`` is
-    the one orchestrator. ``path`` is the orchestration project's folder,
+    the component runtime and ``airflow`` renders DAGs with Cosmos.
+    ``path`` is the orchestration project's folder,
     relative to the repository and inside it. ``default_schedule`` schedules a
     model nothing declares a deadline or a lag for. ``deadline_lead`` is how
     long before a declared deadline its build is triggered, under a day.

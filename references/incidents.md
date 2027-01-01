@@ -524,7 +524,8 @@ numbered together by when each started, each source keeping its own order.
   warehouse refused mid-read (`warehouse_refused`, its words masked, the price
   kept), or the reader's own
   refusals. Dagster with no `orchestration.instance.url` is `missing`
-  (`instance_unconfigured`); an instance that cannot be read is `refused` with
+  (`instance_unconfigured`), as it is where `orchestration.vendor` names another
+  orchestrator (`vendor_not_dagster`); an instance that cannot be read is `refused` with
   the reader's code (`token_missing`, `unreachable`, `token_refused`,
   `schema_unrecognised`, `instance_error`). A caller's own source named
   `dagster` (the diagnosis sensor's) stands in for the GraphQL read, which is
@@ -773,7 +774,8 @@ and takes each open incident to a cause, or to none.
     the consumer's last build, and the plan prices the probe under
     `data.orchestration.probe_cost`. A source already observed, or any source
     while `orchestration.observation.enabled` is false (the component then
-    observes nothing), gets `schedule_after_arrival`, which names the
+    observes nothing) or `orchestration.vendor` is `airflow` (the DAGs ignore
+    source entries), gets `schedule_after_arrival`, which names the
     consumer's entry and the two remaining routes, a later cron or a declared
     `freshness.deadline`, with no payload: the time is the person's to choose.
 

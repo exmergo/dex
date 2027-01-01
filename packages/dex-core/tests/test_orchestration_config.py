@@ -36,7 +36,7 @@ connector: duckdb
 
 # Dagster runs production; dex only authors it.
 orchestration:
-  vendor: dagster  # the one orchestrator
+  vendor: dagster
   default_schedule:
     cron: "0 6 * * *"   # after the loaders land
     tz: Europe/Rome
@@ -105,9 +105,9 @@ def test_dagster_turns_orchestration_on_however_it_is_cased(written):
     assert (orchestration.vendor, orchestration.enabled) == ("dagster", True)
 
 
-@pytest.mark.parametrize("written", ["airflow", "dagsterx", "", 3])
+@pytest.mark.parametrize("written", ["prefect", "dagsterx", "", 3])
 def test_an_orchestrator_dex_does_not_drive_is_refused(written):
-    assert "orchestration.vendor must be one of dagster" in _refusal(
+    assert "orchestration.vendor must be one of dagster, airflow" in _refusal(
         {"vendor": written}
     )
 

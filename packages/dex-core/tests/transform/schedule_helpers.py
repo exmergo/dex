@@ -185,6 +185,18 @@ def sql(name: str, content: str) -> PlanEdit:
     )
 
 
+def airflow(root: Path) -> None:
+    """Hand the repository's schedule to Airflow, everything else kept: what a
+    cutover from Dagster leaves, its instance included."""
+
+    path = root / ".dex" / "config.yml"
+    text = path.read_text(encoding="utf-8")
+    assert "vendor: dagster" in text, text
+    path.write_text(
+        text.replace("vendor: dagster", "vendor: airflow"), encoding="utf-8"
+    )
+
+
 def plan(root: Path, *edits: PlanEdit, **kwargs: Any):
     with DexEngine.from_repo(str(root)) as engine:
         return engine.plan("schedule", edits=list(edits), no_parse=True, **kwargs)

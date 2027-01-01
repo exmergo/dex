@@ -124,7 +124,7 @@ def takes_dagster_path(config: Any, edits: Sequence[Any] | None) -> bool:
     """Whether a build for a plan with ``edits`` goes through Dagster."""
 
     orchestration = getattr(config, "orchestration", None)
-    if not edits or not getattr(orchestration, "enabled", False):
+    if not edits or getattr(orchestration, "vendor", None) != "dagster":
         return False
     return any(getattr(e, "kind", None) is EditKind.ORCHESTRATION_YML for e in edits)
 

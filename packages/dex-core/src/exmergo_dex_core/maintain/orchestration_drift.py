@@ -272,6 +272,17 @@ def _deadlines(engine: DexEngine) -> tuple[list[DriftFinding], list[str], list[A
         return [], [], []
     from ..orchestration_schedule import SCHEDULE_FILE
 
+    if orchestration.vendor != "dagster":
+        # An instance kept from before a cutover timed another runtime's runs.
+        return (
+            [],
+            [
+                "orchestration axis: Airflow runs this schedule and Dex reads no "
+                "Airflow run history, so the schedule's deadlines were not held to "
+                "run durations (deadline_at_risk is not checked)"
+            ],
+            [],
+        )
     path = f"{orchestration.path.rstrip('/')}/{SCHEDULE_FILE}"
     read = read_dagster_runs(
         orchestration.instance, runs=DEADLINE_RUNS, include_checks=False
