@@ -5805,13 +5805,17 @@ def test_query_reads_a_derived_namespace_a_whole_database_entry_reaches(
     assert result.cells == [[6]]
 
 
-def test_scope_reaches_namespace_does_not_match_a_database_to_a_schema_leaf():
-    """A Snowflake database sharing a schema's leaf name does not list that
-    schema (CodeRabbit on #1681).
+def test_scope_reaches_namespace_matches_a_bare_snowflake_entry():
+    """A bare Snowflake entry names the schema it spells (#1673).
 
-    `databases=["DBT_DEV_INBOX"]` names a database; it does not reach the
-    schema `SHOP.DBT_DEV_INBOX`. The refusal for that namespace must keep
-    saying outside the source scope instead of claiming the scope lists it.
+    `--scope` accepts a bare schema and the adapter resolves one in
+    `snowflake.databases` too, so `DBT_DEV_INBOX` listed bare, in either
+    place, reaches the derived schema `SHOP.DBT_DEV_INBOX` and it reads as a
+    source. A bare entry can also name a database; where a database and a
+    derived schema share a name the schema reads, as it does on `main`,
+    rather than refusing a documented spelling. Databricks and Trino stay
+    container-only: a bare entry there is always a catalog, so it does not
+    reach a schema that shares its name.
     """
 
     from exmergo_dex_core.config import DexConfig, SnowflakeTarget
@@ -5822,23 +5826,43 @@ def test_scope_reaches_namespace_does_not_match_a_database_to_a_schema_leaf():
     )
     from exmergo_dex_core.storage import MemoryStore
 
-    engine = DexEngine(
-        config=DexConfig(
-            connector="snowflake",
-            snowflake=SnowflakeTarget(
-                warehouse="DEX_WH",
-                databases=["DBT_DEV_INBOX"],
-                dev_database="SHOP",
-                dev_schema="DBT_DEV",
+    def snowflake_engine(databases, scopes=None):
+        return DexEngine(
+            config=DexConfig(
+                connector="snowflake",
+                snowflake=SnowflakeTarget(
+                    warehouse="DEX_WH",
+                    databases=databases,
+                    dev_database="SHOP",
+                    dev_schema="DBT_DEV",
+                ),
             ),
-        ),
-        store=MemoryStore(),
-    )
-    assert _scope_reaches_namespace(engine, "SHOP.DBT_DEV_INBOX") is False
-    message = _dev_namespace_refusal(engine, ["SHOP.DBT_DEV_INBOX.THREADS"])
-    assert message is not None
-    assert "outside the source scope" in message
-    assert "--target dev" in message
+            store=MemoryStore(),
+            scopes=scopes,
+        )
+
+    for engine in (
+        snowflake_engine(["DBT_DEV_INBOX"]),
+        snowflake_engine(["SHOP"], scopes=["DBT_DEV_INBOX"]),
+    ):
+        assert _scope_reaches_namespace(engine, "SHOP.DBT_DEV_INBOX") is True
+        assert _dev_namespace_refusal(engine, ["SHOP.DBT_DEV_INBOX.THREADS"]) is None
+
+    for connector in ("databricks", "trino"):
+        engine = DexEngine(
+            config=DexConfig.model_validate(
+                {
+                    "connector": connector,
+                    connector: {
+                        "catalogs": ["dbt_dev_inbox"],
+                        "dev_catalog": "shop",
+                        "dev_schema": "dbt_dev",
+                    },
+                }
+            ),
+            store=MemoryStore(),
+        )
+        assert _scope_reaches_namespace(engine, "shop.dbt_dev_inbox") is False
 
 
 def test_scope_reaches_namespace_still_matches_a_bare_bigquery_dataset():
@@ -5993,6 +6017,68 @@ def test_query_reads_an_allowlisted_derived_namespace_spelled_bare(
     _cache_dev_profile(engine, identifier="SHOP.DBT_DEV_INBOX.THREADS")
     fake_sf_connection.row_resolver = lambda sql: [{"N": 6}]
     result = query(engine, "SELECT COUNT(*) AS N FROM DBT_DEV_INBOX.THREADS")
+    assert result.cells == [[6]]
+
+
+@pytest.mark.parametrize("route", ["databases", "scope"])
+def test_query_reads_a_derived_snowflake_namespace_named_by_a_bare_entry(
+    monkeypatch, fake_sf_connection, route
+):
+    """`explore query` reads a derived Snowflake schema named bare (#1673).
+
+    End to end through `query()`: the derived schema `SHOP.DBT_DEV_INBOX`
+    is listed by a bare entry, in `snowflake.databases` or through
+    `--scope` narrowing a whole-database allowlist, and the query spells it
+    qualified. The allowlist wins, so it reads without `--target dev`;
+    before this fix the bare entry was refused as a dev schema.
+    """
+
+    from fakes.snowflake import FakeSnowflakeTable
+
+    import exmergo_dex_core.connect as connect_mod
+    from exmergo_dex_core.config import SnowflakeTarget
+    from exmergo_dex_core.explore.commands import query
+
+    fake_sf_connection.tables.append(
+        FakeSnowflakeTable(
+            database="SHOP",
+            schema="DBT_DEV_INBOX",
+            name="THREADS",
+            columns=[("ID", "FIXED", False)],
+            rows=6,
+        )
+    )
+    if route == "databases":
+        databases = ["SHOP.PUBLIC", "DBT_DEV_INBOX"]
+        adapter = _sf_adapter(fake_sf_connection, databases=databases)
+        scopes = None
+    else:
+        databases = ["SHOP"]
+        adapter = _sf_adapter(
+            fake_sf_connection,
+            databases=databases,
+            scope_override=["DBT_DEV_INBOX"],
+        )
+        scopes = ["DBT_DEV_INBOX"]
+    monkeypatch.setattr(connect_mod, "open_adapter", lambda **_kwargs: adapter)
+    engine = DexEngine(
+        config=DexConfig(
+            connector="snowflake",
+            snowflake=SnowflakeTarget(
+                warehouse="DEX_WH",
+                databases=databases,
+                dev_database="SHOP",
+                dev_schema="DBT_DEV",
+            ),
+        ),
+        store=MemoryStore(),
+        confirmed=True,
+        budget=600.0,
+        scopes=scopes,
+    )
+    _cache_dev_profile(engine, identifier="SHOP.DBT_DEV_INBOX.THREADS")
+    fake_sf_connection.row_resolver = lambda sql: [{"N": 6}]
+    result = query(engine, "SELECT COUNT(*) AS N FROM SHOP.DBT_DEV_INBOX.THREADS")
     assert result.cells == [[6]]
 
 

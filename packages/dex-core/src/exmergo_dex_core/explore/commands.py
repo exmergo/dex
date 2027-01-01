@@ -706,12 +706,15 @@ def _scope_reaches_namespace(engine: DexEngine, namespace: str) -> bool:
     entries are leaf names (a Postgres schema, a ClickHouse database), so
     a name written with its database still reaches the entry that lists
     its schema; on BigQuery the leaf matches only in the effective
-    project. Where entries spell the container above the leaf (Snowflake,
-    Databricks, Trino), the leaf must not match a bare entry: a database
-    is not the schema that shares its name. Prefix containment is the
-    same rule :func:`~..adapters.base.scope_within` applies: a coarser
-    entry (a whole database) reaches everything under it, a finer one
-    (one table) reaches nothing but itself.
+    project. Snowflake tries the leaf too: ``--scope`` accepts a bare
+    schema and the adapter resolves one in ``snowflake.databases``, so a
+    bare entry names that schema even though it can also name a database.
+    Databricks and Trino entries spell the container above the leaf, so
+    there the leaf must not match a bare entry: a catalog is not the
+    schema that shares its name. Prefix containment is the same rule
+    :func:`~..adapters.base.scope_within` applies: a coarser entry (a
+    whole database) reaches everything under it, a finer one (one table)
+    reaches nothing but itself.
     """
 
     from ..adapters.base import scope_within
@@ -742,10 +745,13 @@ def _scope_reaches_namespace(engine: DexEngine, namespace: str) -> bool:
     if scope_within(spelled, committed):
         return True
     leaf = spelled.rsplit(".", 1)[-1]
-    if connector in {"postgres", "redshift", "motherduck", "clickhouse"}:
-        # Scope entries here are leaf names (schemas, or ClickHouse
-        # databases), so a namespace written with its container still
-        # reaches the entry that lists the leaf.
+    if connector in {"postgres", "redshift", "motherduck", "clickhouse", "snowflake"}:
+        # Scope entries here can be leaf names (schemas, ClickHouse
+        # databases, or a bare Snowflake schema, which `--scope` accepts
+        # and the adapter resolves in `snowflake.databases` too), so a
+        # namespace written with its container still reaches the entry
+        # that lists the leaf. A qualified entry still only reaches its
+        # own container: the leaf never prefix-matches one.
         return scope_within(leaf, committed)
     if connector != "bigquery":
         return False
