@@ -186,6 +186,14 @@ def test_the_switch_is_off_by_default():
     assert DexConfig().declarations.render_tests is False
 
 
+def test_withheld_generated_test_names_missing_column_in_notes():
+    [declaration] = parse_declarations([{"model": "fct_lines", "grain": ["order_id"]}])
+    notes: list[str] = []
+    generated: list = []
+    render(None, declaration, render_tests=True, outputs=frozenset(), notes=notes, generated=generated)
+    assert any("fct_lines" in note and "order_id" in note for note in notes)
+
+
 def test_the_switch_takes_a_boolean_or_a_list():
     assert DexConfig.model_validate(
         {"declarations": {"render_tests": True}}
