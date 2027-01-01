@@ -293,6 +293,9 @@ def derive_schedule(
             ),
             path=path,
             now=settings.now,
+            version_of=after.version_of,
+            package_models=after.package_models,
+            run_children=after.run_children,
         )
     )
     # The job's next ticks and its per-day price (#1725).
@@ -454,6 +457,11 @@ class _Read:
     #: Every model node id the project defines, disabled, ephemeral and
     #: package models included: what an entry may name and still exist.
     known_models: frozenset[str] = frozenset()
+    package_models: frozenset[str] = frozenset()
+    #: Every node's children, installed packages' models included, which the
+    #: derivation's own graph leaves out: a ``downstream`` entry's condition
+    #: reaches a project model below a package's model too.
+    run_children: Mapping[str, frozenset[str]] = field(default_factory=dict)
     #: The version label an entry's model name builds once the plan lands
     #: (a versioned model's bare name, its default version), or ``None``.
     version_of: Callable[[str], str | None] = lambda _name: None
@@ -488,6 +496,9 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
         for key, (_id, kind, _scope) in side.nodes.items()
         if kind in ("seed", "snapshot")
     }
+    # Read before the contraction: a package's model can read a project's
+    # snapshot, which the contraction takes out with the edges into it.
+    reads = [(p, c) for p, c, kind in side.edges if kind in ("ref", "source")]
     graph_check.contract_ephemeral(side, through, keep=set())
 
     disabled = _configured(index, nodes, files, manifest, "disabled", superseded)
@@ -520,6 +531,17 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     for parent, child, _kind in side.edges:
         if child in models and (parent in models or parent in sources):
             children.setdefault(parent, set()).add(child)
+    run_children: dict[str, set[str]] = {}
+    # The index's own graph names a snapshot by its file, not its block, so it
+    # is read only for the edges into a package's nodes, which `side` lacks.
+    reads += [
+        (edge.parent, edge.child)
+        for edge in index.graph().edges
+        if index.package_node_kind(edge.child) is not None
+    ]
+    for parent, child in reads:
+        if child.lower() not in disabled:
+            run_children.setdefault(parent, set()).add(child)
     return _Read(
         graph=od.ProjectGraph(
             models=models,
@@ -529,6 +551,12 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
         notes=notes,
         warnings=warnings,
         known_models=known_models,
+        package_models=frozenset(
+            name
+            for name in index.defined_nodes()
+            if (node := index.package_node_kind(name)) and node[0] == "model"
+        ),
+        run_children={k: frozenset(v) for k, v in run_children.items()},
         version_of=_version_of(files),
     )
 

@@ -1417,6 +1417,10 @@ divergence, each with a warning; and each observed source's probe is priced
 per tick under its row's `cost` and per day under `probe_cost`, `estimated`
 or `unknown` with a reason, `complete` only where every source was priced
 ("What the plan shows of the schedule it leaves" and "The probe price" in
+`references/orchestration.md`). `credits` estimates Dagster+ use over the next
+30 days: `materializations_per_month`, and `estimated_cost` in USD where
+`orchestration.dagster_credit_price_usd` is set, with a note under `notes` that
+ops are not included ("Dagster+ credit estimate" in
 `references/orchestration.md`). A plan writing a schedule that holds a
 `partitions` entry also writes the shipped `dex_relations_exist` macro into the
 dbt project's macro paths, as a `macro_sql` edit in the same plan, where

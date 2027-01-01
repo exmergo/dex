@@ -11,6 +11,7 @@ clock is pinned: no test reads the wall clock.
 from __future__ import annotations
 
 import itertools
+import json
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -33,6 +34,7 @@ from exmergo_dex_core.orchestration_probe import (
     statement_relations,
 )
 from exmergo_dex_core.orchestration_schedule import load_schedule
+from exmergo_dex_core.results import to_envelope
 from exmergo_dex_core.transform import orchestration_schedule_view as view
 from exmergo_dex_core.transform import probe_cost
 
@@ -1532,6 +1534,416 @@ def test_a_payload_that_writes_the_schedule_shows_its_orphans_and_its_price(
     assert report["derived"] is False
     assert "mart" in [o["model"] for o in report["orphans"]]
     assert report["probe_cost"]["per_day"]["sources"] == 1
+
+
+def test_plan_estimates_credits_for_fifty_daily_models(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    models = {f"model_{i}": "select 1 as id\n" for i in range(50)}
+    root = repo(tmp_path, models, orchestration={"dagster_credit_price_usd": 0.05})
+    report = plan(root, sql("model_0", "select 2 as id\n")).data()["orchestration"]
+    assert report["credits"] == {
+        "materializations_per_month": 1500,
+        "estimated_cost": 75.0,
+    }
+    (note,) = (n for n in report["notes"] if "estimated_cost" in n)
+    assert "each op executed" in note
+    assert "not included" in note
+
+
+@pytest.mark.parametrize("with_schedule", [False, True])
+def test_a_plan_without_a_credit_price_has_no_note_on_ops(
+    tmp_path, monkeypatch, with_schedule
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"orders": "select 1 as id\n"})
+    edit = sql("orders", "select 2 as id\n")
+    if with_schedule:
+        edit = _schedule_edit(
+            """version: 1
+entries:
+  - model: orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+        )
+    report = plan(root, edit).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": 30}
+    assert not [n for n in report.get("notes", []) if "estimated_cost" in n]
+
+
+_TWO_MARTS = {
+    "stg": "select 1 as id\n",
+    "a": "select * from {{ ref('stg') }}\n",
+    "b": "select * from {{ ref('stg') }}\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("second", "total"),
+    [
+        # Meets the other mart's schedule every 12 hours: 180 + 60 + 180.
+        ("0 */4 * * *", 420),
+        # Never meets it: 30 + 60 + 90.
+        ("30 5 * * *", 180),
+    ],
+)
+def test_a_downstream_model_under_two_schedules_counts_each_moment_once(
+    tmp_path, monkeypatch, second, total
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, _TWO_MARTS)
+    schedule = f"""version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: a
+    trigger: on_cron
+    cron: "0 */12 * * *"
+    tz: UTC
+  - model: b
+    trigger: on_cron
+    cron: "{second}"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": total}
+
+
+def test_a_derived_plan_counts_a_shared_model_once_where_two_lags_meet(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, _TWO_MARTS)
+    declared = {
+        name: {"loaded_at": {"max_lag": lag, "basis": "capture"}}
+        for name, lag in (("a", "1d"), ("b", "6h"))
+    }
+    report = plan(root, yml(schema(declared))).data()["orchestration"]
+    rows = {r["model"]: (r["trigger"], r.get("cron")) for r in report["entries"]}
+    assert rows == {
+        "a": ("on_cron", "0 */12 * * *"),
+        "b": ("on_cron", "0 */4 * * *"),
+        "stg": ("downstream", None),
+    }
+    assert report["credits"] == {"materializations_per_month": 60 + 180 + 180}
+
+
+def test_plan_keeps_valid_json_when_the_credit_cost_overflows(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {"orders": "select 1 as id\n"},
+        orchestration={"dagster_credit_price_usd": 1e308},
+    )
+    result = plan(root, sql("orders", "select 2 as id\n"))
+    json.dumps(to_envelope(result).model_dump(mode="json"), allow_nan=False)
+    assert result.data()["orchestration"]["credits"] == {
+        "materializations_per_month": 30
+    }
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_plan_counts_only_the_version_bound_by_a_bare_name(
+    tmp_path, monkeypatch, explicit
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"orders_v1": "select 1", "orders_v2": "select 2"})
+    (root / "analytics/models/schema.yml").write_text(
+        """version: 2
+models:
+  - name: orders
+    latest_version: 1
+    versions:
+      - v: 1
+      - v: 2
+""",
+        encoding="utf-8",
+    )
+    schedule = """version: 1
+entries:
+  - model: orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    if explicit:
+        schedule += """  - model: orders.v2
+    trigger: on_cron
+    cron: "0 * * * *"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {
+        "materializations_per_month": 30 + (720 if explicit else 0)
+    }
+    assert report["orphans"] == []
+
+
+@pytest.mark.parametrize("trigger", ["on_cron", "none", None])
+def test_credit_estimate_warns_only_for_scheduled_package_models(
+    tmp_path, monkeypatch, trigger
+):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {"orders": "select * from {{ ref('inbox', 'messages') }}\n"},
+        orchestration={"dagster_credit_price_usd": 0.5},
+    )
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+    )
+    (package / "models/messages.sql").write_text("select 1 as id", encoding="utf-8")
+    schedule = """version: 1
+entries:
+  - model: orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    if trigger:
+        schedule += f"  - model: messages\n    trigger: {trigger}\n"
+    if trigger == "on_cron":
+        schedule += '    cron: "0 5 * * *"\n    tz: UTC\n'
+    result = plan(root, _schedule_edit(schedule))
+    assert result.data()["orchestration"]["credits"] == {
+        "materializations_per_month": 30,
+        "estimated_cost": 15.0,
+    }
+    warnings = [w for w in result.warnings if "credit estimate is partial" in w]
+    if trigger == "on_cron":
+        (warning,) = warnings
+        assert "messages" in warning
+        assert "installed package" in warning
+    else:
+        assert not warnings
+
+
+def test_a_downstream_model_is_reached_through_an_installed_package_model(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {
+            "stg": "select 1 as id\n",
+            "mart": "select * from {{ ref('inbox', 'bridge') }}\n",
+            "alone": "select 1 as id\n",
+        },
+    )
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+    )
+    (package / "models/bridge.sql").write_text(
+        "select * from {{ ref('stg') }}", encoding="utf-8"
+    )
+    schedule = """version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: alone
+    trigger: downstream
+  - model: mart
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": 60}
+    assert [o["model"] for o in report["orphans"]] == ["alone"]
+
+
+@pytest.mark.parametrize("packaged", [False, True])
+@pytest.mark.parametrize("file", ["snap", "history"])
+def test_a_downstream_model_is_reached_through_a_snapshot_by_its_block_name(
+    tmp_path, monkeypatch, file, packaged
+):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {
+            "stg": "select 1 as id\n",
+            "mart": "select * from {{ ref('bridge') }}\n"
+            if packaged
+            else "select * from {{ ref('snap') }}\n",
+        },
+    )
+    snapshots = root / "analytics/snapshots"
+    snapshots.mkdir()
+    (snapshots / f"{file}.sql").write_text(
+        "{% snapshot snap %}\nselect * from {{ ref('stg') }}\n{% endsnapshot %}\n",
+        encoding="utf-8",
+    )
+    if packaged:
+        package = root / "analytics/dbt_packages/inbox"
+        (package / "models").mkdir(parents=True)
+        (package / "dbt_project.yml").write_text(
+            "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+        )
+        (package / "models/bridge.sql").write_text(
+            "select * from {{ ref('snap') }}", encoding="utf-8"
+        )
+    schedule = """version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: mart
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": 60}
+    assert report["orphans"] == []
+
+
+@pytest.mark.parametrize("reached", [True, False])
+def test_credit_estimate_warns_for_a_downstream_package_model_a_schedule_reaches(
+    tmp_path, monkeypatch, reached
+):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {"mart": "select * from {{ ref('bridge') }}\n" if reached else "select 1\n"},
+    )
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+    )
+    (package / "models/bridge.sql").write_text("select 1 as id", encoding="utf-8")
+    schedule = """version: 1
+entries:
+  - model: bridge
+    trigger: downstream
+  - model: mart
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    result = plan(root, _schedule_edit(schedule))
+    assert result.data()["orchestration"]["credits"] == {
+        "materializations_per_month": 30
+    }
+    warnings = [w for w in result.warnings if "credit estimate is partial" in w]
+    assert len(warnings) == reached
+    assert all("bridge" in w for w in warnings)
+
+
+@pytest.mark.parametrize("trigger", ["on_cron", "downstream"])
+def test_a_downstream_model_follows_an_installed_package_models_schedule(
+    tmp_path, monkeypatch, trigger
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"stg": "select 1 as id\n"})
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+    )
+    (package / "models/bridge.sql").write_text(
+        "select * from {{ ref('stg') }}", encoding="utf-8"
+    )
+    schedule = f"""version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: bridge
+    trigger: {trigger}
+"""
+    if trigger == "on_cron":
+        schedule += '    cron: "0 5 * * *"\n    tz: UTC\n'
+    result = plan(root, _schedule_edit(schedule))
+    report = result.data()["orchestration"]
+    scheduled = trigger == "on_cron"
+    assert report["credits"] == {"materializations_per_month": 30 if scheduled else 0}
+    assert [o["model"] for o in report["orphans"]] == ([] if scheduled else ["stg"])
+    partial = [w for w in result.warnings if "credit estimate is partial" in w]
+    assert len(partial) == scheduled
+
+
+def test_a_sql_edit_keeps_a_package_models_schedule_already_in_the_file(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"stg": "select 1 as id\n"})
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+    )
+    (package / "models/bridge.sql").write_text(
+        "select * from {{ ref('stg') }}", encoding="utf-8"
+    )
+    (root / SCHEDULE).write_text(
+        """version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: bridge
+    trigger: on_cron
+    cron: "0 */12 * * *"
+    tz: UTC
+""",
+        encoding="utf-8",
+    )
+    result = plan(root, sql("stg", "select 2 as id\n"))
+    report = result.data()["orchestration"]
+    assert report["derived"] is True
+    assert report["credits"] == {"materializations_per_month": 60}
+    assert report["orphans"] == []
+    (warning,) = (w for w in result.warnings if "credit estimate is partial" in w)
+    assert "bridge" in warning
+
+
+def test_plan_counts_a_shared_downstream_model_once_and_ignores_checks(
+    tmp_path, monkeypatch
+):
+    pin_clock(monkeypatch)
+    root = repo(
+        tmp_path,
+        {
+            "stg": "select 1 as id\n",
+            "a": "select * from {{ ref('stg') }}\n",
+            "b": "select * from {{ ref('stg') }}\n",
+        },
+    )
+    schedule = """version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: a
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+  - model: b
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    checks = """jobs:
+  - name: dex_scheduled_checks
+    cron: "0 * * * *"
+    tz: UTC
+    select: "tag:dex_scheduled"
+"""
+    for text in (schedule, schedule + checks):
+        report = plan(root, _schedule_edit(text)).data()["orchestration"]
+        assert report["credits"] == {"materializations_per_month": 90}
+
+
+@pytest.mark.parametrize("price", [-1, float("inf"), float("nan")])
+def test_plan_config_rejects_invalid_credit_prices(price):
+    with pytest.raises(ValueError, match="dagster_credit_price_usd"):
+        DexConfig(
+            connector="duckdb",
+            duckdb={"path": "dev.duckdb"},
+            orchestration={"vendor": "dagster", "dagster_credit_price_usd": price},
+        )
 
 
 def test_the_same_payload_writing_the_schedule_as_derived_lists_no_orphan(
