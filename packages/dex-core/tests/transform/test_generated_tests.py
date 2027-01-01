@@ -190,7 +190,14 @@ def test_withheld_generated_test_names_missing_column_in_notes():
     [declaration] = parse_declarations([{"model": "fct_lines", "grain": ["order_id"]}])
     notes: list[str] = []
     generated: list = []
-    render(None, declaration, render_tests=True, outputs=frozenset(), notes=notes, generated=generated)
+    render(
+        None,
+        declaration,
+        render_tests=True,
+        outputs=frozenset(),
+        notes=notes,
+        generated=generated,
+    )
     assert any("fct_lines" in note and "order_id" in note for note in notes)
 
 
