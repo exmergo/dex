@@ -173,9 +173,7 @@ def test_a_contradicted_single_primary_key_keeps_the_evidence_beside_the_claim(
     assert ["event_id"] not in dataset["candidate_keys"]
     # #998: Only one contradiction note when the key is both the grain
     # and declared unique.
-    assert (
-        sum(1 for note in dataset["data_quality"] if "found duplicates" in note) == 1
-    )
+    assert sum(1 for note in dataset["data_quality"] if "found duplicates" in note) == 1
     assert any(
         "declared primary key" in note and "seq" in note
         for note in dataset["data_quality"]
