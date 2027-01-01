@@ -67,7 +67,9 @@ def _entry_models(
             )
         if entry.partitions is not None:
             raise ConfigurationError(
-                f"Airflow cannot render partitions for {entry.name}"
+                f"Airflow cannot render partitions for {entry.name}. Drop the "
+                f"partitions it declares, or `partitions` from its {SCHEDULE_FILE} "
+                "entry; `dex maintain verify` names every such entry"
             )
         other = entries.setdefault(found[0], entry)
         if other is not entry:

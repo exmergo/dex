@@ -21,6 +21,8 @@ from the repository alone (no warehouse, no run history):
 - ``airflow_dependency_refused`` (high, Airflow alone): a scheduled model that
   reads one on another cron or time zone, or one nothing schedules. The renderer
   refuses it, and one refusal stops every DAG.
+- ``airflow_partitions_refused`` (high, Airflow alone): an entry with
+  ``partitions``, whatever its trigger. The renderer refuses it too.
 - ``orchestration_unloadable`` (high): the code location does not load
   (``dg check defs`` on a copy of the tree).
 
@@ -216,6 +218,7 @@ def _schedule(engine: DexEngine, out: Contract) -> None:
         out.findings.extend(
             _airflow_refusals(schedule, read.project, read.known_models, path, out)
         )
+        out.findings.extend(_airflow_partitions(schedule, path))
 
 
 def _dangling(
@@ -596,6 +599,29 @@ def _airflow_refusals(
     return [
         _refusal(name, parent, sorted(clocks), entries, project, path)
         for (name, parent), clocks in sorted(refused.items())
+    ]
+
+
+def _airflow_partitions(schedule: Any, path: str) -> list[DriftFinding]:
+    """Each entry with ``partitions``, which the renderer refuses before it reads
+    any trigger, so one no cron reaches stops every DAG too."""
+
+    return [
+        DriftFinding.builtin(
+            axis=AXIS,
+            code=DriftCode.AIRFLOW_PARTITIONS_REFUSED,
+            identifier=entry.name,
+            severity="high",
+            detail=(
+                f"{path}:{entry.line}: model {entry.name} is built in partitions, "
+                "which the Airflow DAGs cannot do, so the entry is refused and no "
+                "DAG loads; drop the partitions the model declares, or "
+                "`partitions` from the entry"
+            ),
+            data={"model": entry.name, "schedule": path, "line": entry.line},
+        )
+        for entry in schedule.models()
+        if entry.partitions is not None
     ]
 
 

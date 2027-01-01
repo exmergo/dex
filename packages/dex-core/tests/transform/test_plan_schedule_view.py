@@ -1551,6 +1551,29 @@ def test_plan_estimates_credits_for_fifty_daily_models(tmp_path, monkeypatch):
     assert "not included" in note
 
 
+def test_only_a_dagster_plan_prices_source_probes(tmp_path, monkeypatch):
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"orders": "select * from {{ source('shop', 'orders') }}\n"})
+    schedule = """version: 1
+entries:
+  - source: shop.orders
+    trigger: observation
+    probe: {rung: metadata}
+  - model: orders
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    dagster = plan(root, _schedule_edit(schedule))
+    assert "probe_cost" in dagster.data()["orchestration"]
+    assert [w for w in dagster.warnings if "probed in production" in w]
+
+    airflow(root)
+    result = plan(root, _schedule_edit(schedule))
+    assert "probe_cost" not in result.data()["orchestration"]
+    assert not [w for w in result.warnings if "probe" in w]
+
+
 def test_an_airflow_plan_estimates_no_dagster_credits(tmp_path, monkeypatch):
     pin_clock(monkeypatch)
     root = repo(

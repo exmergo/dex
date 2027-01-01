@@ -1413,7 +1413,8 @@ reference it was compared with, and the entries edited by hand that stand
 model ("Deriving the schedule" in `references/orchestration.md`). The changed
 rows come first; a model no trigger reaches is listed under `orphans`, and a
 hand-kept trigger outside its freshness window as an `outside_window`
-divergence, each with a warning; and each observed source's probe is priced
+divergence, each with a warning; and, on a Dagster project, each observed
+source's probe is priced
 per tick under its row's `cost` and per day under `probe_cost`, `estimated`
 or `unknown` with a reason, `complete` only where every source was priced
 ("What the plan shows of the schedule it leaves" and "The probe price" in
@@ -4275,6 +4276,7 @@ so route an unknown code by `needs`. `needs` has the three values here and keeps
 | Orchestration | `orchestration_unloadable` | The orchestration code location failed to load. | `identifier` |
 | Orchestration | `root_untriggered` | A root asset lacks a trigger. | `identifier` |
 | Orchestration | `airflow_dependency_refused` | A dependency the Airflow renderer refuses, so no DAG loads. | `identifier`, `data.upstream` |
+| Orchestration | `airflow_partitions_refused` | A partitioned model the Airflow renderer refuses, so no DAG loads. | `identifier` |
 | Orchestration | `schedule_entry_dangling` | A schedule entry references a missing target. | `identifier`, `data.kind` |
 | Orchestration | `deadline_at_risk` | The observed timing puts a deadline at risk. | `identifier` |
 | Orchestration | `deadline_unchecked` | A deadline risk assessment could not be completed. | `identifier` |

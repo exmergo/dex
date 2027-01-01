@@ -567,6 +567,12 @@ class DriftCode(StrEnum):
         "A dependency the Airflow renderer refuses, so no DAG loads.",
         ("identifier", "data.upstream"),
     )
+    AIRFLOW_PARTITIONS_REFUSED = (
+        "airflow_partitions_refused",
+        "Orchestration",
+        "A partitioned model the Airflow renderer refuses, so no DAG loads.",
+        ("identifier",),
+    )
     SCHEDULE_ENTRY_DANGLING = (
         "schedule_entry_dangling",
         "Orchestration",

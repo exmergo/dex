@@ -240,14 +240,19 @@ parent runs once in each DAG that needs it. Catchup is off. The renderer
 refuses ambiguous model names, partitions and model dependencies that would
 cross clocks or require an unscheduled model. One refusal stops every DAG of
 the project, unrelated ones included: `maintain verify` names each refused
-dependency beforehand. Source observations, freshness policies, check jobs and
-run history are outside this renderer.
+dependency and partitioned model beforehand. Source observations, freshness
+policies, check jobs and run history are outside this renderer.
 
 **Dependencies across clocks.** A model and every model it reads run in one DAG,
 so on one cron and time zone. Declarations alone can split them: a
 `freshness.max_lag` with `basis: capture` on a staging model derives a cron of
 its own, and a model that reads it on another cron is refused. Give both one
 cron and time zone, or make the upstream model's entry `trigger: downstream`.
+
+**Time partitions.** The DAGs build no partitions, so an entry with `partitions`
+is refused whatever its trigger. A model that declares them gets such an entry.
+Drop the declaration, or remove `partitions` from the entry by hand, which later
+plans keep.
 
 **Installed packages.** Dex derives no entry for a package's model, so the
 derived schedule is refused where a scheduled model reads one. Add the entry by
@@ -278,7 +283,8 @@ Dagster apply only to Dagster projects. On an Airflow project:
   `orchestration_load` under `suppressed`, since Dex does not load the DAGs.
   Each dependency the renderer refuses is an `airflow_dependency_refused`
   finding, with both models and their crons. Without a dbt manifest, it cannot
-  tell whether a package's model needs an entry, and a warning says so.
+  tell whether a package's model needs an entry, and a warning says so. Each
+  entry with `partitions` is an `airflow_partitions_refused` finding.
 - `maintain coverage` reads reach from the schedule file, and notes that
   whether Airflow loads it was not checked.
 - `maintain check`, `reconcile` and `incidents` read no Dagster run history,
@@ -287,7 +293,8 @@ Dagster apply only to Dagster projects. On an Airflow project:
 - `maintain diagnose` answers a source that arrived late with a later cron or a
   declared deadline, never with an observation, since the DAGs ignore source
   entries.
-- `transform plan` shows no Dagster+ credit estimate.
+- `transform plan` shows no Dagster+ credit estimate and no probe price, since
+  the DAGs never probe a source.
 
 ## Scaffolding the orchestration project
 
@@ -913,9 +920,9 @@ the connector's dialect). With
 `<connector>.prod` unset, every probe is `prod_unset`, with a warning naming
 the key.
 
-`data.orchestration.probe_cost`, present wherever the file is read (with no
-source observed, `per_day` is a complete zero), holds the `basis` (`prod`,
-`paradigm` and `unit` of the configured deployment,
+`data.orchestration.probe_cost`, present wherever a Dagster project's file is
+read (with no source observed, `per_day` is a complete zero), holds the `basis`
+(`prod`, `paradigm` and `unit` of the configured deployment,
 `read_at`, and a `note` that each estimate is per tick at today's size),
 `minimum_interval_seconds`, each source's record under `sources`, and
 `per_day`: `ticks`, the most ticks one day holds (a day over the interval,
@@ -1162,7 +1169,8 @@ window is `deadline_unreachable`; a root model nothing triggers, above a model
 that declares freshness, is `root_untriggered`; an entry naming a model or
 source the project no longer defines is `schedule_entry_dangling`; on an Airflow
 project, a dependency the DAG renderer refuses is `airflow_dependency_refused`
-("Rendering Airflow DAGs with Cosmos" above); and a code
+and an entry with `partitions` is `airflow_partitions_refused` ("Rendering
+Airflow DAGs with Cosmos" above); and a code
 location that does not load is `orchestration_unloadable`. With no
 orchestration block, `data.suppressed.orchestration` says the contract was not
 checked. See `skills/maintain/references/axes.md`.

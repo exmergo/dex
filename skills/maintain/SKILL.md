@@ -122,7 +122,8 @@ the project edits, migrations and dev builds described below.
    `data.orchestration` each changed entry and its `status` (a
    `hand_edit_stands` row shows what the declarations give, not the person's
    text the file keeps), the `orphans` no trigger reaches, the `divergences`
-   (`edited`, `removed`, `outside_window`), and always `probe_cost.per_day`:
+   (`edited`, `removed`, `outside_window`), and, on Dagster, always
+   `probe_cost.per_day`:
    the price production pays each day to observe sources, which the person
    approves with the plan (`unknown` where it is, never free). A plan whose
    code location does not load is refused with the reason: fix the declaration
@@ -217,7 +218,7 @@ the project edits, migrations and dev builds described below.
    `orchestration.vendor` set, `maintain verify` holds the schedule to the
    project (`deadline_unreachable`, `root_untriggered`,
    `schedule_entry_dangling`, `airflow_dependency_refused`,
-   `orchestration_unloadable`) and `maintain check`
+   `airflow_partitions_refused`, `orchestration_unloadable`) and `maintain check`
    adds `orchestration_stale` and `deadline_at_risk`. Their repairs, like a
    diagnosis's schedule steps, are plans for the transform workflow
    (`maintain reconcile orchestration`); Dex never starts a production run.
@@ -764,7 +765,8 @@ history is evidence.
   freshness declaration has no trigger. `schedule_entry_dangling` means an entry
   names a model or source the project no longer defines.
   `airflow_dependency_refused` means a model reads one on another cron, or one
-  nothing schedules, so no Airflow DAG loads.
+  nothing schedules, and `airflow_partitions_refused` that a model is built in
+  partitions: either way no Airflow DAG loads.
   `orchestration_unloadable` means the code location does not load.
   `data.suppressed.orchestration` says when the contract was not checked.
 - **Drift.** After `maintain snapshot`, `maintain check` re-derives the schedule

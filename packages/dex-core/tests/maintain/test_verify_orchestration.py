@@ -423,6 +423,80 @@ def test_every_refused_dependency_is_named_at_once(tmp_path: Path):
     }
 
 
+def test_a_versioned_models_bare_name_is_its_latest_version(tmp_path: Path):
+    root = repo(
+        tmp_path,
+        {
+            "orders_v1": "select 1 as id",
+            "orders_v2": "select 1 as id",
+            "mart": "select * from {{ ref('orders') }}",
+        },
+    )
+    (root / "analytics/models/orders.yml").write_text(
+        "version: 2\nmodels:\n  - name: orders\n    latest_version: 2\n"
+        "    versions: [{v: 1}, {v: 2}]\n",
+        encoding="utf-8",
+    )
+    airflow(root)
+    # The entry schedules the version mart reads, and no other.
+    _schedule(root, _below("orders") + _on("mart"))
+    assert not _refused(_contract(root))
+
+    _schedule(root, _on("orders", "0 4 * * *") + _on("mart"))
+    [finding] = _refused(_contract(root))
+    assert finding.data["upstream"] == "orders.v2"
+    assert finding.data["upstream_cron"] == "0 4 * * *"
+
+    _schedule(root, _below("orders.v1") + _on("mart"))
+    [finding] = _refused(_contract(root))
+    assert finding.data["upstream"] == "orders.v2"
+    assert finding.data["reason"] == "unscheduled"
+
+
+def _partitioned(contract: oc.Contract) -> list[Any]:
+    return [f for f in contract.findings if f.code == "airflow_partitions_refused"]
+
+
+@pytest.mark.parametrize("trigger", ["on_cron", "downstream", "none"])
+def test_a_partitioned_model_is_named_on_airflow_whatever_its_trigger(
+    tmp_path: Path, trigger: str
+):
+    root = repo(tmp_path, {"events": "select 1 as id", "fine": "select 1 as id"})
+    entry = f"  - model: events\n    trigger: {trigger}\n"
+    if trigger == "on_cron":
+        entry = _on("events")
+    entry += "    partitions: {grain: day, start: '2026-01-01'}\n"
+    _schedule(root, entry + _on("fine"))
+    assert not _partitioned(_contract(root))  # Dagster builds the partitions
+
+    airflow(root)
+    [finding] = _partitioned(_contract(root))
+    assert (finding.identifier, finding.severity) == ("events", "high")
+    assert "no DAG loads" in finding.detail
+
+
+def test_the_partitions_a_plan_derives_are_named_on_airflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pin_clock(monkeypatch)
+    incremental = (
+        "{{ config(materialized='incremental') }}\n"
+        "select * from {{ source('shop', 'orders') }}"
+    )
+    root = repo(tmp_path, {"events": incremental})
+    airflow(root)
+    declared = (
+        "version: 2\nmodels:\n  - name: events\n    config:\n      meta:\n"
+        "        dex:\n          partitions: {grain: day, start: '2026-01-01'}\n"
+    )
+    result = plan(root, yml(declared))
+    assert result.plan_id, result
+    apply(root, result.plan_id)
+    assert "partitions:" in (root / SCHEDULE).read_text(encoding="utf-8")
+    [finding] = _partitioned(_contract(root))
+    assert finding.identifier == "events"
+
+
 def test_a_package_model_needs_an_entry_and_one_by_hand_is_enough(tmp_path: Path):
     root = repo(tmp_path, {"orders": "select * from {{ ref('inbox', 'messages') }}"})
     _package(

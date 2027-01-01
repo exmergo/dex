@@ -770,6 +770,9 @@ Needs no baseline. The classes of finding:
     package's included (`unscheduled`). The DAG renderer refuses it, and one
     refusal stops every DAG. `data` names both models (`model`, `upstream`) and
     their crons (`clocks`, `upstream_cron`, `upstream_tz`). One per dependency.
+  - `airflow_partitions_refused` (high, `orchestration.vendor: airflow` alone): an
+    entry with `partitions`, whatever its trigger. The DAG renderer builds no
+    partitions, so it refuses the file and no DAG loads.
   - `orchestration_unloadable` (high): the code location does not load (`dg
     check defs` on a copy of the tree, as before a plan is stored).
 
