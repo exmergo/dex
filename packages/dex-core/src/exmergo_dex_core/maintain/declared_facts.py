@@ -162,6 +162,12 @@ class DeclaredModel:
     freshness: tuple[freshness_mod.FreshnessRule, ...] = ()
     #: Each declared ``not_future`` on a time column (#2053).
     not_future: tuple[not_future_mod.NotFutureRule, ...] = ()
+    #: Each ``freshness`` block the schema refuses (#2206), as (column, why):
+    #: no rule a reader could judge, reported ``unchecked`` rather than
+    #: dropped whole.
+    freshness_unreadable: tuple[tuple[str, str], ...] = ()
+    #: Each ``not_future`` block the schema refuses (#2206), as (column, why).
+    not_future_unreadable: tuple[tuple[str, str], ...] = ()
 
     def declares(self, finding_class: str) -> bool:
         return bool(
@@ -174,8 +180,8 @@ class DeclaredModel:
                 "parent_population": self.parent is not None
                 and not self.parent.drafted,
                 "temporal": self.history,
-                "freshness": self.freshness,
-                "not_future": self.not_future,
+                "freshness": self.freshness or self.freshness_unreadable,
+                "not_future": self.not_future or self.not_future_unreadable,
             }[finding_class]
         )
 
@@ -295,6 +301,16 @@ def plan(
         )
         freshness = _freshness_rules(node)
         not_future = _not_future_rules(node)
+        freshness_unreadable = tuple(
+            (name, problem)
+            for name, dex in _column_dex(node)
+            if (problem := freshness_mod.unreadable(dex.get("freshness"))) is not None
+        )
+        not_future_unreadable = tuple(
+            (name, problem)
+            for name, dex in _column_dex(node)
+            if (problem := not_future_mod.unreadable(dex)) is not None
+        )
         if not (
             ranges
             or units
@@ -306,6 +322,8 @@ def plan(
             or history
             or freshness
             or not_future
+            or freshness_unreadable
+            or not_future_unreadable
         ):
             continue
         models.append(
@@ -326,6 +344,8 @@ def plan(
                 history=history,
                 freshness=freshness,
                 not_future=not_future,
+                freshness_unreadable=freshness_unreadable,
+                not_future_unreadable=not_future_unreadable,
             )
         )
     return sorted(models, key=lambda m: m.model), []
@@ -585,8 +605,30 @@ def prepare(
         prepared.dropped[finding_class] = []
     prepared.parent_models = [m for m in models if m.parent is not None]
     prepared.temporal_models = [m for m in models if m.history is not None]
-    prepared.freshness_models = [m for m in models if m.freshness]
-    prepared.not_future_models = [m for m in models if m.not_future]
+    prepared.freshness_models = [
+        m for m in models if m.freshness or m.freshness_unreadable
+    ]
+    prepared.not_future_models = [
+        m for m in models if m.not_future or m.not_future_unreadable
+    ]
+    # A block that cannot be read is named where a reader looks for why a
+    # class did not run, and warned about, as an unreadable raw log is
+    # (#2206). Its record is written by ``record_unmeasured``.
+    for model in models:
+        for column, problem in model.freshness_unreadable:
+            reason = (
+                f"the declared freshness on {model.model}.{column} could not "
+                f"be read: {problem}; it was not checked"
+            )
+            prepared.notes.append(reason)
+            prepared.dropped["freshness"].append(f"{model.model}: {reason}")
+        for column, problem in model.not_future_unreadable:
+            reason = (
+                f"the declared not_future on {model.model}.{column} could "
+                f"not be read: {problem}; it was not checked"
+            )
+            prepared.notes.append(reason)
+            prepared.dropped[not_future_mod.CLASS].append(f"{model.model}: {reason}")
 
     for model in models:
         grain_here = check_grain and (tested_grain or grain_untested(model))

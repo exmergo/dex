@@ -979,7 +979,16 @@ one coverage number.
   names no fact the declaration states (a stale render, or a test of a model or
   column renamed since, which keeps its claim) is listed apart under
   `data.declarations.stale_claims`, and still counts where its kind and column
-  match. A test reaching an Elementary history test checks no declared fact,
+  match. A key under `meta.dex` that no reader knows at that placement (a
+  model, a model's column, a source table, a source column, a metric, a test)
+  is no declared fact and is listed apart under
+  `data.declarations.unread_keys`, counted in `summary.unread_keys`, by file,
+  resource, column and key, never its value, so the section is the same in
+  values-free mode. `maintain verify` warns about each such key and lists them
+  under `data.unread_declaration_keys`; nothing is refused, and its findings
+  and exit code do not change. A `freshness` or `not_future` block the schema
+  refuses is an `unchecked` record with a reason code there, not a finding.
+  A test reaching an Elementary history test checks no declared fact,
   whatever its name or claim (any stale claim on it is still listed). Where the declared fact changed, remove the test and declare the fact
   again to render it with a current claim. A test of a renamed model or
   column keeps its claim on purpose, so its history stays with it: leave it as

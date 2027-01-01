@@ -83,6 +83,12 @@ How each fact kind is judged (dbt test; maintain verify codes):
   the declared grain and ``by``; nothing in verify.
 - not_future (#2053): ``future_values``, and dbt's ``dex_not_future`` where the
   column carries one at the declared time zone and tolerance.
+
+A key under ``meta.dex`` that no reader knows at that placement -- a model, a
+model's column, a source table, a source column, a metric, a test -- is
+listed apart under ``unread_keys`` (#2206), with the file, the resource, the
+column and the key, never its value. It is no declared fact, so it counts in
+no fact summary; ``summary.unread_keys`` counts it.
 """
 
 from __future__ import annotations
@@ -464,7 +470,11 @@ def declarations(
     ``semantic`` is a native semantic vendor's fingerprint and ``native_models``
     its declared models, ``None`` for a project whose semantic layer is dbt's.
     ``selector`` is the model names a scope gave, which narrows the native
-    records by model name the way ``selected`` narrows the manifest's.
+    records by model name the way ``selected`` narrows the manifest's. It
+    also scopes ``unread_keys`` (#2206), which reaches past models to source
+    tables, metrics and tests: with no selector every enabled project
+    resource is read, so a misspelt key on a source no model reads is still
+    named.
     """
 
     del values_free  # the section is values-free in every mode
@@ -497,6 +507,12 @@ def declarations(
         for uid in sorted(in_scope, key=lambda u: labels[u])
         for name, column, claim in tests.stale(uid)
     ]
+    from .declaration_keys import unread_keys as _unread_keys
+
+    unread = _unread_keys(
+        manifest,
+        scope={name.lower() for name in selector} if selector else None,
+    )
     wanted = {name.lower() for name in selector} if selector else None
     native = [
         record
@@ -622,6 +638,24 @@ def declarations(
             "checkable"
         )
 
+    unread_count = len(unread)
+    unread_elided = 0
+    if unread_count:
+        notes.append(
+            f"{unread_count} key(s) under `meta.dex` are read by nothing at "
+            "the placement they are written, listed in `unread_keys` by file, "
+            "resource, column and key (never the value): a misspelt key is no "
+            "declaration, and a key Dex reads elsewhere is not read there. "
+            "`maintain verify` warns about each one; nothing is refused, so a "
+            "project written for a newer engine still reads"
+        )
+        if not full and unread_count > FACT_CAP:
+            unread_elided = unread_count - FACT_CAP
+            unread = unread[:FACT_CAP]
+            notes.append(
+                f"`unread_keys` lists the first {FACT_CAP}; pass --full to "
+                "list them all"
+            )
     models_of = "selected enabled project models"
     return {
         "summary": {
@@ -641,9 +675,12 @@ def declarations(
                 "by_source": by_source,
             },
             "stale_claims": stale_count,
+            "unread_keys": unread_count,
         },
         "facts": facts,
         "stale_claims": stale,
+        "unread_keys": unread,
+        "unread_elided": unread_elided,
         "elided": elided,
         "notes": notes,
     }

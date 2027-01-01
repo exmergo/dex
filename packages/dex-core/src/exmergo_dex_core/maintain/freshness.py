@@ -48,6 +48,10 @@ if TYPE_CHECKING:
 CODE = DriftCode.FRESHNESS_EXCEEDED.value
 
 #: Why a declared freshness was not measured, as a record's ``reason_code``.
+#: ``invalid_declaration`` is a block the schema refuses (#2206): it is
+#: reported ``unchecked`` rather than dropped whole, as an unreadable
+#: ``raw_log`` is.
+UNREADABLE = "invalid_declaration"
 NOT_TEMPORAL = "not_temporal"
 COLUMN_MISSING = "column_missing"
 LAG_UNREADABLE = "lag_unreadable"
@@ -121,6 +125,65 @@ def read_rules(column: str, value: Any) -> list[FreshnessRule]:
             )
         )
     return out
+
+
+def unreadable(value: Any) -> str | None:
+    """Why a column's stated ``dex.freshness`` cannot be read (#2206), or
+    ``None`` where it states none or one the schema accepts.
+
+    The problem names the fields at fault, never a value under one, so the
+    record it lands on is the same in values-free mode."""
+
+    if value is None:
+        return None
+    from pydantic import ValidationError
+
+    from ..semantic_declarations import Freshness
+
+    if not isinstance(value, dict):
+        return "freshness is a mapping stating a max_lag, a deadline, or both"
+    unknown = sorted(str(key) for key in value if key not in Freshness.model_fields)
+    if unknown:
+        return (
+            ", ".join(f"freshness.{key}" for key in unknown)
+            + " is not a freshness field"
+        )
+    try:
+        Freshness.model_validate(value)
+    except (ValidationError, ValueError, TypeError) as exc:
+        fields = []
+        if isinstance(exc, ValidationError):
+            fields = sorted(
+                {
+                    str(error["loc"][0])
+                    for error in exc.errors(include_input=False, include_url=False)
+                    if error["loc"]
+                }
+            )
+        named = ", ".join(f"freshness.{field}" for field in fields)
+        return (
+            f"{named} does not match the freshness declaration schema"
+            if named
+            else "the block does not match the freshness declaration schema"
+        )
+    return None
+
+
+def unreadable_record(model: str, column: str, problem: str) -> dict[str, Any]:
+    """The ``data.freshness`` record for a block that cannot be read: no
+    check was stated that a reader could judge, so it is ``unchecked``
+    with why, and raises no finding (#2206)."""
+
+    return {
+        "model": model,
+        "column": column,
+        "status": "unchecked",
+        "reason_code": UNREADABLE,
+        "reason": (
+            f"the declared freshness on {model}.{column} could not be read: "
+            f"{problem}; it was not checked"
+        ),
+    }
 
 
 def read_rule(column: str, value: Any) -> FreshnessRule | None:
@@ -829,6 +892,15 @@ def record_unmeasured(
     recorded = {
         (r["model"], r["column"], r.get("check", MAX_LAG)) for r in result.freshness
     }
+    for model in prepared.freshness_models:
+        for column, problem in model.freshness_unreadable:
+            if (model.model, column, MAX_LAG) not in recorded and not any(
+                r["model"] == model.model
+                and r["column"] == column
+                and r.get("reason_code") == UNREADABLE
+                for r in result.freshness
+            ):
+                result.freshness.append(unreadable_record(model.model, column, problem))
     for model in prepared.freshness_models:
         for rule in model.freshness:
             key = (model.model, rule.column, rule.check)

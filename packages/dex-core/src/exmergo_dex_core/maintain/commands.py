@@ -59,6 +59,7 @@ from ..storage import Document, FilesystemStore, MaintainStore, Store, readable_
 from ..values_free import ResultMode
 from . import acknowledgements as ack_mod
 from . import advance as advance_mod
+from . import declaration_keys as declaration_keys_mod
 from . import declared_facts as facts_mod
 from . import drift as drift_mod
 from . import finding_identity, orchestration_contract, shape_readers
@@ -2408,6 +2409,16 @@ def verify(
     namespace for the length of the command, judging models built into dev
     without editing the source allowlist. Prod-looking targets are refused.
 
+    A key under ``meta.dex`` that no reader knows at that placement -- a
+    model, a model's column, a source table, a source column, a metric, a
+    test -- is warned about by file, resource, column and key, and listed
+    under ``unread_declaration_keys`` (#2206). It is never a finding and
+    nothing is refused, so the findings and the exit code are what they
+    were; the manifest alone decides it, so it is free and is reported
+    even where the warehouse is unreachable. A ``freshness`` or
+    ``not_future`` block the schema refuses is likewise an ``unchecked``
+    record with a reason code, not a finding.
+
     Metric limits (#2055) hold each metric that declares a limit to the value the
     semantic layer gives it over the declared period
     (:mod:`~.metric_limits`), in every layer, with or without a transformation
@@ -3052,6 +3063,22 @@ def verify(
         )
         suppressed.update(contract.suppressed)
         warnings.extend(contract.warnings)
+    # Unread declaration keys (#2206): the manifest alone, so free, and
+    # reported whether or not the warehouse answered. A caller selecting
+    # classes holds one claim per check and takes no warning beside it.
+    unread_declaration_keys: list[dict] | None = None
+    if classes is None and project_dir is not None:
+        manifest_document = None
+        with contextlib.suppress(OSError, ValueError):
+            manifest_document = verify_mod._manifest_document(project_dir)
+        if manifest_document is not None:
+            unread_declaration_keys = declaration_keys_mod.unread_keys(
+                manifest_document, scope=wanted
+            )
+            warnings.extend(
+                declaration_keys_mod.warning(record)
+                for record in unread_declaration_keys
+            )
     settings = engine.config.maintain
     applied = ack_mod.apply(drift_mod.rank_findings(findings), settings)
     ack_mod.mark_records(join_coverage, applied)
@@ -3079,6 +3106,7 @@ def verify(
         temporal_contracts=temporal_contracts,
         freshness=freshness,
         not_future=not_future,
+        unread_declaration_keys=unread_declaration_keys,
         declared_logs=declared_logs,
         grain_coverage=grain_coverage,
         foreign_key_coverage=foreign_key_coverage,
@@ -3129,7 +3157,9 @@ _FACT_FIELDS = (
     ("parent_population", "parent", None),
     ("temporal", "history", None),
     ("freshness", "freshness", ()),
+    ("freshness", "freshness_unreadable", ()),
     ("not_future", "not_future", ()),
+    ("not_future", "not_future_unreadable", ()),
 )
 
 
@@ -3671,6 +3701,7 @@ def coverage(
     notes.extend(native_notes)
     elided = dict(inventory.elided)
     elided["declared_facts"] = declared["elided"]
+    elided["unread_declaration_keys"] = declared["unread_elided"]
     # Which models the schedule reaches (#1755): the repository alone.
     from .coverage_schedule import schedule_section
 
@@ -3694,6 +3725,7 @@ def coverage(
             "summary": declared["summary"],
             "facts": declared["facts"],
             "stale_claims": declared["stale_claims"],
+            "unread_keys": declared["unread_keys"],
         },
         last_run=run.run,
         excluded=inventory.excluded,

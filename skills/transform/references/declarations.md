@@ -56,8 +56,18 @@ exist.
 
 | `assumptions[].column` | optional: the output or source column the decision governs. `data.identifier_conversions` reads it: a conversion that drops, merges or respells identifiers of a column an assumption names is `declared` rather than `undeclared`. Use it when a repair excludes identifiers of a second scheme or merges `7` and `007` on purpose, with the evidence that settles it. Join coverage reads it too: on an INNER join used as a filter, an assumption naming the driving key column (or a `population.filters` entry on it) says the unmatched rows are meant to be dropped, so the join is `satisfied` rather than `join_orphans`, unless the key declares a `references` to the joined relation, which requires every non-null key to match whatever an assumption says |
 
-A field Dex does not know is refused by name, so a typo cannot silently drop
-part of a declaration.
+A field Dex does not know is refused by name in a plan's own input, so a typo
+cannot silently drop part of a declaration Dex is about to write. That refusal
+does not apply to YAML already on disk: a key under `meta.dex` that nothing
+reads at that placement (a model, a model's column, a source table, a source
+column, a metric, a test) is named instead, by `maintain verify` as a warning
+and by `maintain coverage` in its declarations section (`unread_keys`), with
+the file, the resource, the column and the key, never its value. Nothing is
+refused there, so an older engine still reads a project written for a newer
+one, and the findings and exit code of `maintain verify` do not change. A
+`freshness` or `not_future` block the schema refuses (a typo inside it, say)
+is likewise an `unchecked` record with a reason code in `maintain verify`,
+not a finding and not silence.
 
 ## What it renders into
 
