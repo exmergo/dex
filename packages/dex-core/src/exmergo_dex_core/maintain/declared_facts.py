@@ -2210,34 +2210,64 @@ def _population_finding(
 
 def _judge_additivity(
     probe: _Probe,
-    fractions: dict[str, tuple[float, int]],
+    fractions: dict[str, Any],
     result: DeclaredFactsResult,
     checked: dict[str, int],
     prepared: Prepared,
 ) -> None:
-    from ..explore.cumulative import MIN_OBSERVATIONS, reads_cumulative
+    from ..explore.cumulative import MIN_OBSERVATIONS, cumulative_verdict
 
     model = probe.model.model
     candidate = probe.cumulative
     entity = probe.spellings.get(candidate.entity, candidate.entity)
     temporal = probe.spellings.get(candidate.temporal, candidate.temporal)
     any_verdict = False
+    inconclusive: list[str] = []
     for probed in candidate.measures:
         measure = probe.spellings.get(probed, probed)
-        fraction, observations = fractions.get(probed, (0.0, 0))
-        verdict = reads_cumulative(fraction, observations)
+        probed_result = fractions.get(probed, (0.0, 0))
+        fraction, observations = probed_result[0], probed_result[1]
+        verdict = cumulative_verdict(probed_result)
         if verdict is None:
+            if observations < MIN_OBSERVATIONS:
+                reason = (
+                    f"only {observations} consecutive observation(s) within "
+                    f"{entity} ordered by {temporal}, and the "
+                    f"cumulative detector needs {MIN_OBSERVATIONS}"
+                )
+            else:
+                reason = (
+                    "no single entity rises at least three times over at least "
+                    "three distinct values, so the data cannot tell a stepped "
+                    "amount or a seldom-changing balance from a running total"
+                )
+                inconclusive.append(measure)
             result.notes.append(
                 f"the declared additivity of {model}.{measure} was not checked: "
-                f"only {observations} consecutive observation(s) within "
-                f"{entity} ordered by {temporal}, and the "
-                f"cumulative detector needs {MIN_OBSERVATIONS}"
+                f"{reason}"
             )
             continue
         any_verdict = True
         result.measured.add((model, "additivity", measure.lower()))
         if not verdict:
             continue
+        data = {
+            "model": model,
+            "column": measure,
+            "entity": entity,
+            "ordered_by": temporal,
+            "observations": observations,
+            "decrease_fraction": fraction,
+        }
+        for evidence in (
+            "increases",
+            "max_distinct_per_entity",
+            "max_increases_per_entity",
+            "accumulates_per_entity",
+        ):
+            value = getattr(probed_result, evidence, None)
+            if value is not None:
+                data[evidence] = value
         result.findings.append(
             DriftFinding.builtin(
                 axis="declaration",
@@ -2254,18 +2284,18 @@ def _judge_additivity(
                     "value. Declare it semi_additive, or derive the per-row "
                     "increment"
                 ),
-                data={
-                    "model": model,
-                    "column": measure,
-                    "entity": entity,
-                    "ordered_by": temporal,
-                    "observations": observations,
-                    "decrease_fraction": fraction,
-                },
+                data=data,
             )
         )
     if any_verdict:
         checked["additivity"] += 1
+    elif inconclusive:
+        for measure in inconclusive:
+            prepared.dropped["additivity"].append(
+                f"{model}: '{measure}' never falls, but no entity builds it up "
+                "within itself, so the data cannot tell a stepped amount or a "
+                "seldom-changing balance from a running total"
+            )
     else:
         prepared.dropped["additivity"].append(
             f"{model}: too few observations for the cumulative detector"

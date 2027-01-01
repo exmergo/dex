@@ -575,7 +575,11 @@ Needs no baseline. The classes of finding:
   - `additivity_contradicted` (medium): a column declared `additive` that the
     cumulative detector reads as a running total. The probe orders by the
     declaration's own entity and time columns (a composite grain, or the
-    `foreign_key` and `time` roles).
+    `foreign_key` and `time` roles). Barely decreasing is not enough on its
+    own (#1862): some entity must also rise at least three times over at
+    least three distinct values. Where none does, a flat amount that stepped
+    once, a 0/1 flag and a balance that seldom changes look the same, so the
+    claim is left unchecked, with a note, rather than passed.
   - `population_contradicted` (high): a value a `population.filters` entry
     excludes still present (for `includes`, any other value or NULL), as a
     count and never as rows.
