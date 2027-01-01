@@ -55,10 +55,25 @@ fingerprints of the dbt project and of the semantic layer.
   exact row count differs from the profile's, or a catalog estimate is at
   least 10% off, the relation is `row_count_moved`, because its keys and
   distinct counts may describe the earlier rows. A smaller estimate
-  difference is pinned and not listed. All
-  three are listed under `data.baseline.profile_check.stale`, with `schema`
-  and `builds` each `checked` or `unchecked` and a `reason`, and named in a
-  warning.
+  difference is pinned and not listed. A cached relation the warehouse's
+  listing no longer holds is `relation_gone`: it is left out of the baseline
+  and named, so the next `check` does not report a `table_dropped` for a
+  relation that was already gone when this snapshot was taken. All
+  four are listed under `data.baseline.profile_check.stale`, with `schema`,
+  `listing` and `builds` each `checked` or `unchecked` and a `reason`, and
+  named in a warning. The `listing` part is left out where the listing was
+  never read, as `scope` is: `maintain snapshot --relation` asks no such
+  question.
+- A cached relation the warehouse's listing no longer holds is left out of the
+  baseline and kept in the cache: the relation is gone, not unreadable, so
+  pinning it would make the next `check` report it dropped since the snapshot.
+  A listing that cannot be read settles nothing and every entry stays, and so
+  does an entry whose namespace the listing never read (a dataset the caller
+  lost access to, a schema that differs from the committed one only in case):
+  absence of evidence is never a drop. The listing part names how many
+  relations it read (`data.baseline.profile_check.listing.listed`) and how
+  many were left out (`dropped`), and each one left out is listed under
+  `data.baseline.profile_check.stale` with the reason `relation_gone`.
 - A cached relation the source allowlist does not reach is left out of the baseline
   and kept in the cache: a dev build profiled with `--target dev`, or a schema that
   has since left the allowlist. `check` never lists one, so pinned it would be

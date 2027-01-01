@@ -7,8 +7,17 @@ snapshot taken after it pinned the profile of the relation as it was before the
 build, and the next `maintain check`, which reads the live columns, reported the
 columns the plan shipped as `column_added`.
 
-Two questions are asked of every pinned profile with column detail, both free:
+Three questions are asked of the cache being pinned, all free:
 
+- **Is each cached relation still in the warehouse?** Answered by the same
+  metadata-only ``list_objects`` `maintain check`'s schema axis reads, once for
+  the scopes the cache covers. A cached relation the listing does not hold is
+  left out of the baseline and named, rather than pinned and then reported
+  ``table_dropped`` by a `maintain check` that never had it (#1661). A catalog
+  that cannot be read at all (a locked file, an unreachable warehouse)
+  settles nothing: every entry stays. So does an entry whose own namespace
+  lies outside the connection's committed scope: the listing never looked
+  for it (#984's rule), and absence of evidence is not a drop.
 - **Does its column shape still match the warehouse?** The same cheap metadata
   call `maintain check`'s schema axis reads (names, types, nullability, row and
   byte counts; no scan). A profile whose shape moved is ``schema_changed``: it
@@ -38,6 +47,11 @@ A whole snapshot asks one more first, of every cached relation: **would a plain
 read and what a since-narrowed allowlist reached. Pinned, each of those was
 ``table_dropped`` on every later check (#2204), so it stays in the cache and out of
 the baseline.
+
+It then asks one more of every relation that question kept: **does the warehouse's
+listing still hold it?** A relation the warehouse has dropped was pinned as it was,
+so every later check reported it dropped since the snapshot (#1661). It is left out
+of the baseline and named.
 
 No question can refuse a snapshot. A connection that cannot be opened, or
 a project with no manifest, leaves that question ``unchecked`` with a reason, so
@@ -71,10 +85,12 @@ _ESTIMATED_CATALOG_COUNTS = frozenset({"postgres", "redshift", "motherduck"})
 
 @dataclass
 class StaleProfile:
-    """One pinned profile that no longer describes its relation."""
+    """One pinned profile that no longer describes its relation, or one whose
+    relation is gone from the warehouse and is not pinned at all."""
 
     identifier: str
-    reason: str  # "schema_changed" | "rebuilt_after_profile" | "row_count_moved"
+    # "schema_changed" | "rebuilt_after_profile" | "row_count_moved" | "relation_gone"
+    reason: str
     profiled_at: str | None
     rebuilt_at: str | None = None
     columns_added: list[str] = field(default_factory=list)
@@ -93,13 +109,18 @@ class StaleProfile:
             "rebuilt_at": self.rebuilt_at,
             # What the baseline holds for it now, so a reader need not infer it
             # from the reason.
-            "pinned": ("metadata" if self.reason == "schema_changed" else "profile"),
+            "pinned": {
+                "schema_changed": "metadata",
+                "rebuilt_after_profile": "profile",
+                "row_count_moved": "profile",
+                "relation_gone": "dropped",
+            }[self.reason],
         }
         if self.reason == "schema_changed":
             payload["columns_added"] = self.columns_added
             payload["columns_dropped"] = self.columns_dropped
             payload["columns_changed"] = self.columns_changed
-        else:
+        elif self.reason in ("rebuilt_after_profile", "row_count_moved"):
             payload["counts_refreshed"] = self.counts_refreshed
         return payload
 
@@ -108,17 +129,26 @@ class StaleProfile:
 class ProfileCheck:
     """What the snapshot checked about the profiles it pinned, and what it found.
 
-    Each part is ``checked`` or ``unchecked`` with a ``reason`` code:
+    Each half is ``checked`` or ``unchecked`` with a ``reason`` code:
     ``schema`` (``connection_unavailable``, ``metadata_read_billed``),
-    ``builds`` (``no_project``, ``not_dbt``, ``no_manifest``) and ``scope`` (the
-    reasons of ``schema``, ``connection_narrowed``, ``scope_unreadable``).
-    ``scope`` is None where only named relations were pinned, which never asks it.
+    ``listing`` (``connection_unavailable``, ``metadata_read_billed``,
+    ``catalog_unreadable``), ``builds`` (``no_project``, ``not_dbt``,
+    ``no_manifest``) and ``scope`` (the reasons of ``schema``,
+    ``connection_narrowed``, ``scope_unreadable``).
+    ``scope`` is None where only named relations were pinned, which never asks
+    it, and ``listing`` is None where the listing was never read, which the
+    advance path never does: both are left out of the result rather than
+    reported as an unchecked question nobody asked.
     """
 
     schema_status: str = "unchecked"
     schema_reason: str | None = None
     compared: int = 0
     unreadable: int = 0
+    listing_status: str | None = None
+    listing_reason: str | None = None
+    listed: int = 0
+    dropped: int = 0
     builds_status: str = "unchecked"
     builds_reason: str | None = None
     built_relations: int = 0
@@ -145,13 +175,19 @@ class ProfileCheck:
         else:
             builds["reason"] = self.builds_reason
         listed = self.stale[:STALE_LIST_CAP]
-        payload: dict[str, Any] = {
-            "schema": schema,
-            "builds": builds,
-            "stale_count": len(self.stale),
-            "stale": [entry.data() for entry in listed],
-            "elided": len(self.stale) - len(listed),
-        }
+        payload: dict[str, Any] = {"schema": schema}
+        if self.listing_status is not None:
+            listing: dict[str, Any] = {"status": self.listing_status}
+            if self.listing_status == "checked":
+                listing["listed"] = self.listed
+                listing["dropped"] = self.dropped
+            else:
+                listing["reason"] = self.listing_reason
+            payload["listing"] = listing
+        payload["builds"] = builds
+        payload["stale_count"] = len(self.stale)
+        payload["stale"] = [entry.data() for entry in listed]
+        payload["elided"] = len(self.stale) - len(listed)
         if self.scope_status is None:
             return payload
         scope: dict[str, Any] = {"status": self.scope_status}
@@ -189,6 +225,15 @@ class ProfileCheck:
         rebuilt_entries = [s for s in self.stale if s.reason == "rebuilt_after_profile"]
         rebuilt = [s.identifier for s in rebuilt_entries]
         moved = [s.identifier for s in self.stale if s.reason == "row_count_moved"]
+        gone = [s.identifier for s in self.stale if s.reason == "relation_gone"]
+        if gone:
+            out.append(
+                f"{len(gone)} cached relation(s) are not in the warehouse's "
+                f"listing ({_names(gone)}): dropped from the baseline instead "
+                "of pinned, so the next `maintain check` does not report a "
+                "`table_dropped` for a relation that was already gone when "
+                "this snapshot was taken"
+            )
         if changed:
             out.append(
                 f"{len(changed)} cached profile(s) no longer match the warehouse's "
@@ -242,6 +287,21 @@ class ProfileCheck:
                 f"with the warehouse's ({why}), so a "
                 "profile taken before a build changed the relation may be pinned "
                 "as it was"
+            )
+        if self.listing_status != "checked" and self.listing_reason is not None:
+            why = (
+                "reading this connection's catalog can bill, and a snapshot "
+                "does not spend unasked"
+                if self.listing_reason == "metadata_read_billed"
+                else "the connection could not be opened"
+                if self.listing_reason == "connection_unavailable"
+                else "the catalog could not be read"
+            )
+            out.append(
+                "the cached profiles were pinned without the listing that "
+                "tells a relation already gone from one unreadable this time "
+                f"({why}), so one already out of the warehouse stays in the "
+                "baseline and the next `maintain check` may report it dropped"
             )
         return out
 
@@ -445,23 +505,160 @@ def leave_out_of_scope(
     return kept
 
 
+def scope_listing(adapter: Any) -> tuple[list[str] | None, str | None]:
+    """The relations this connection lists, or why none could be read.
+
+    Deciding what is gone needs only names: a relation is in the listing or it
+    is not, and nothing about the relation itself is read to decide that. So
+    an adapter that lists names alone is asked for those (``list_identifiers``,
+    #2136) and one that does not is asked for its objects, the fallback
+    ``_resolve_identifiers`` uses. On BigQuery the difference is the whole
+    listing: ``list_objects`` calls ``tables.get`` once per table, so a
+    300-table dataset cost 300 calls to learn 300 names.
+
+    A catalog that will not read settles nothing, ``(None,
+    "catalog_unreadable")``, and every cached entry stays: absence of evidence
+    is never a drop.
+    """
+
+    list_identifiers = getattr(adapter, "list_identifiers", None)
+    try:
+        if list_identifiers is not None:
+            return list(list_identifiers()), None
+        return [obj.identifier for obj in adapter.list_objects()], None
+    except Exception:  # an unreadable catalog settles nothing
+        logger.debug("relation listing unreadable", exc_info=True)
+        return None, "catalog_unreadable"
+
+
+def _held_forms(listing: list[str], connector: str | None) -> set[str]:
+    """Every spelling a listed relation answers to, raw and folded.
+
+    Cached identifiers are fully qualified, but a cache written by an older dex
+    may carry the ``schema.name`` suffix or a bare name. Keeping every form
+    each listed relation answers to (the same forms the adapter itself matches
+    a queried identifier by, as :func:`~exmergo_dex_core.cache.match_identifier`
+    spells them: the identifier, its last two parts, and its last part) means
+    "not in the listing" is only said of a relation the listing truly does not
+    hold.
+    """
+
+    forms: set[str] = set()
+    for identifier in listing:
+        spellings = {identifier}
+        parts = identifier.split(".")
+        if len(parts) >= 2:
+            spellings.add(".".join(parts[-2:]))
+        if parts:
+            spellings.add(parts[-1])
+        for spelling in spellings:
+            forms.add(spelling)
+            forms.add(_key(connector, spelling))
+    return forms
+
+
+def _in_listing(forms: set[str], connector: str | None, identifier: str) -> bool:
+    return identifier in forms or _key(connector, identifier) in forms
+
+
+def _held_namespaces(listing: list[str]) -> set[str]:
+    """Every namespace the listing placed at least one object in.
+
+    Spelled the way identifiers carry it (the dotted prefix), plus the bare
+    ``schema`` form, so a cached ``schema.name`` entry checks against the same
+    evidence. A namespace with objects listed is provably inside the read;
+    an empty one leaves no trace here and only the adapter can answer for it.
+    """
+
+    out: set[str] = set()
+    for identifier in listing:
+        if "." in identifier:
+            out.add(identifier.rpartition(".")[0])
+            parts = identifier.split(".")
+            if len(parts) >= 3:
+                out.add(parts[-2])
+    return out
+
+
+def _listing_covered(
+    adapter: Any, identifier: str, held_namespaces: set[str] | None
+) -> bool:
+    """Whether the listing's enumeration covered this relation's namespace.
+
+    The drop verdict needs coverage evidence — that the read enumerated the
+    namespace — not scope membership, which is #984's carry-forward question
+    and is not the same thing. A dataset a BigQuery caller can no longer see
+    is filtered out of ``list_datasets`` while an unscoped ``in_scope`` still
+    answers for it, and a ClickHouse ``in_scope`` folds ``Sales`` into a
+    committed ``sales`` the inventory's case-sensitive filter did not read:
+    either way "not in the listing" was missing evidence, never a drop. The
+    adapter's ``listing_covered`` answers in warehouse spellings; an adapter
+    without it, or one whose read of the answer fails, leaves the listed
+    objects as the only coverage evidence. Uncovered means keep: absence of
+    evidence is never a drop.
+    """
+
+    if "." not in identifier:
+        # A bare identifier carries no namespace, so nothing says where it may
+        # live: a cache written by an older dex holds one for a relation this
+        # listing's scope never read, and the spellings the listing holds
+        # cannot place it. Without coverage evidence the entry stays (#1661):
+        # absence of evidence is never a drop.
+        return False
+    namespace = identifier.rpartition(".")[0]
+    covered = getattr(adapter, "listing_covered", None)
+    if covered is not None:
+        try:
+            return bool(covered(namespace))
+        except Exception:  # cannot say → listed objects are the only evidence
+            logger.debug("listing coverage unreadable", exc_info=True)
+    return namespace in (held_namespaces or ())
+
+
 def check_pinned(
     datasets: list[Dataset],
     *,
     adapter: Any | None,
+    listing: list[Any] | None = None,
     builds: dict[str, str] | None,
     connector: str | None,
     check: ProfileCheck,
 ) -> list[Dataset]:
     """The datasets to pin, each stale profile replaced or refreshed.
 
-    ``adapter`` is None where no connection could be opened, ``builds`` None
-    where no build record could be read; ``check`` already carries the reasons
-    and receives what was found.
+    ``adapter`` is None where no connection could be opened, ``listing`` None
+    where the catalog could not be listed, ``builds`` None where no build
+    record could be read; ``check`` already carries the reasons and receives
+    what was found.
+
+    A caller that has no listing at all leaves ``listing`` None, which is the
+    same missing evidence as a catalog that could not be read: the listing is
+    what tells a relation that is gone from one that cannot be read this time,
+    so without it nothing is dropped (#1661).
     """
 
+    held = None if listing is None else _held_forms(listing, connector)
+    held_namespaces = None if listing is None else _held_namespaces(listing)
     pinned: list[Dataset] = []
     for dataset in datasets:
+        if (
+            held is not None
+            and not _in_listing(held, connector, dataset.identifier)
+            and _listing_covered(adapter, dataset.identifier, held_namespaces)
+        ):
+            # Its namespace was inside what the listing read, and the listing
+            # does not hold it: the relation is gone, not unreadable. It is
+            # left out of the baseline and named, so the next `maintain check`
+            # does not report it dropped since the snapshot (#1661).
+            check.dropped += 1
+            check.stale.append(
+                StaleProfile(
+                    identifier=dataset.identifier,
+                    reason="relation_gone",
+                    profiled_at=dataset.profiled_at,
+                )
+            )
+            continue
         if not dataset.columns:
             # No column detail: the schema axis already skips it, and there is no
             # profile to be stale.
@@ -628,18 +825,28 @@ def _from_metadata(
     )
 
 
-def prune_relationships(relationships: list[Any], datasets: list[Dataset]) -> list[Any]:
+def prune_relationships(
+    relationships: list[Any],
+    datasets: list[Dataset],
+    dropped: set[str] | None = None,
+) -> list[Any]:
     """The pinned joins whose columns every pinned dataset still has.
 
     A join measured on a column a rebuilt relation no longer carries describes
     nothing in the baseline; one on a relation with no column detail is kept,
-    since unknown columns are not missing ones.
+    since unknown columns are not missing ones. ``dropped`` names the
+    identifiers this snapshot left out because the warehouse no longer holds
+    them: a join on one leaves with it, while an endpoint the baseline does
+    not carry for any other reason is kept, since absent is not gone.
     """
 
+    dropped = set(dropped) if dropped else set()
     columns = {d.identifier: {c.name for c in d.columns} for d in datasets}
 
     def present(identifier: str, names: list[str]) -> bool:
         held = columns.get(identifier)
+        if held is None:
+            return identifier not in dropped
         return not held or all(name in held for name in names)
 
     return [

@@ -606,6 +606,31 @@ class RedshiftAdapter:
             return True
         return schema in {s.lower() for s in self._schema_scope()}
 
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the schema set this command's inventory read covered
+        ``namespace``, spelled the warehouse's way — the resolved scope the
+        listing filtered on. Quoted schema names keep case on Redshift, so
+        coverage matches the resolved entries exactly rather than under
+        ``in_scope``'s fold (#1661).
+
+        A database whose own name holds a dot is read the way ``in_scope``
+        reads it: the database's own name is the prefix, and the schema is
+        what follows it. Splitting at the first dot instead would read
+        ``shop.v2.public`` as the database ``shop`` and the schema
+        ``v2.public``, so no schema counted as covered and a dropped table
+        stayed pinned."""
+
+        token = namespace.strip()
+        database = self._current_database()
+        if "." in token:
+            prefix = f"{database}."
+            if not token.lower().startswith(prefix.lower()):
+                return False
+            schema = token[len(prefix) :]
+        else:
+            schema = token
+        return schema in set(self._schema_scope())
+
     def _resolve_schemas(self) -> list[str]:
         visible = self._schemas()
         if not self.target.schemas:

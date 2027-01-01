@@ -623,11 +623,13 @@ def _check_pinned_profiles(
     connector: str | None,
 ) -> stale_mod.ProfileCheck:
     """Leave out each cached relation a plain `maintain check` does not list, then
+    drop each cached relation the warehouse's listing no longer holds, then
     replace or refresh each profile that no longer describes its relation.
 
-    Every read is free: the source scope, table metadata (the call the schema axis
-    makes) and the dbt runs on disk. Any can be missing, and then that part is
-    reported ``unchecked`` rather than skipped silently (see :mod:`.stale_profiles`).
+    Every read is free: the source scope, the warehouse's listing, table metadata
+    (the call the schema axis makes) and the dbt runs on disk. Any can be missing,
+    and then that part is reported ``unchecked`` rather than skipped silently (see
+    :mod:`.stale_profiles`).
     """
 
     check = stale_mod.ProfileCheck(scope_status="unchecked")
@@ -636,13 +638,34 @@ def _check_pinned_profiles(
         # Pinning a cache opened no connection before, and a Serverless
         # workgroup wakes and bills for its catalog: never spent unasked.
         check.schema_reason = "metadata_read_billed"
+        check.listing_reason = "metadata_read_billed"
+        check.listing_status = "unchecked"
     else:
         try:
             adapter = engine._adapter("maintain snapshot")
         except Exception:  # no connection leaves the check unchecked
             check.schema_reason = "connection_unavailable"
+            check.listing_reason = "connection_unavailable"
+            check.listing_status = "unchecked"
         else:
             check.schema_status = "checked"
+
+    listing: list[Any] | None = None
+    if adapter is not None:
+        # The listing is what tells a relation already gone from one that
+        # cannot be read this time (#1661); it failing leaves every entry as
+        # it is, never dropping on missing evidence. A reused engine's adapter
+        # can still hold an earlier command's inventory, which is not evidence
+        # for a drop: forget it before reading.
+        forget = getattr(adapter, "forget_metadata", None)
+        if forget is not None:
+            forget()
+        listing, check.listing_reason = stale_mod.scope_listing(adapter)
+        if listing is not None:
+            check.listing_status = "checked"
+            check.listed = len(listing)
+        else:
+            check.listing_status = "unchecked"
 
     if adapter is None:
         check.scope_reason = check.schema_reason
@@ -665,13 +688,17 @@ def _check_pinned_profiles(
     warehouse.datasets = stale_mod.check_pinned(
         warehouse.datasets,
         adapter=adapter,
+        listing=listing,
         builds=builds,
         connector=connector,
         check=check,
     )
-    if any(entry.reason == "schema_changed" for entry in check.stale):
+    dropped = {
+        entry.identifier for entry in check.stale if entry.reason == "relation_gone"
+    }
+    if dropped or any(entry.reason == "schema_changed" for entry in check.stale):
         warehouse.relationships = stale_mod.prune_relationships(
-            warehouse.relationships, warehouse.datasets
+            warehouse.relationships, warehouse.datasets, dropped
         )
     return check
 
@@ -717,9 +744,10 @@ def snapshot(
     """Capture the known-good baseline every drift axis is measured against.
 
     Prefers the exploration cache, which carries the grain and cardinality
-    signals metadata alone cannot see, after checking each cached profile against
-    the relation's free metadata and its last build (#1518); falls back to a
-    metadata-only capture
+    signals metadata alone cannot see, after dropping each cached relation the
+    warehouse's listing no longer holds (#1661) and checking each remaining
+    cached profile against the relation's free metadata and its last build
+    (#1518); falls back to a metadata-only capture
     (free on every connector, so no handshake) and says so, because a
     metadata-only baseline silently disarms two of the four axes.
 
@@ -789,8 +817,10 @@ def snapshot(
             warehouse_from = "cache"
             cache_updated_at = cache.provenance.updated_at
             # A profile the cache kept after a build changed its relation is not
-            # the relation the next check will read (#1518): ask, for free,
-            # whether each one still matches before pinning it.
+            # the relation the next check will read (#1518), and one whose
+            # relation is gone would be read back as dropped (#1661): ask, for
+            # free, whether each one is still there and still matches before
+            # pinning it.
             profile_check = _check_pinned_profiles(engine, warehouse, connector)
             warnings.extend(profile_check.warnings())
             # A cache with nothing in scope is no cache to pin.
