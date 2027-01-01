@@ -1645,7 +1645,7 @@ def installed_packages(
         defaults = ("models", "macros", "seeds", "tests", "snapshots", "analyses")
         paths = (
             path
-            for key, default in zip(resource_paths, defaults)
+            for key, default in zip(resource_paths, defaults, strict=True)
             for path in (
                 parsed.get(key) if isinstance(parsed.get(key), list) else [default]
             )

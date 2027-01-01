@@ -316,6 +316,11 @@ def _install_package(project: Path, name: str) -> None:
     own = project / "dbt_packages" / name / "dbt_project.yml"
     own.parent.mkdir(parents=True)
     own.write_text(f'name: {name}\nversion: "0.26.1"\n', encoding="utf-8")
+    macros = own.parent / "macros"
+    macros.mkdir()
+    (macros / "example.sql").write_text(
+        "{% macro example() %}{{ return(1) }}{% endmacro %}\n", encoding="utf-8"
+    )
 
 
 def test_the_pricing_compile_tells_elementary_to_record_nothing(
@@ -537,6 +542,11 @@ def test_dbt_itself_shows_the_check_a_var_that_enables_a_model(
     package.mkdir(parents=True)
     (package / "dbt_project.yml").write_text(
         "name: elementary\nversion: '1.0'\n", encoding="utf-8"
+    )
+    macros = package / "macros"
+    macros.mkdir()
+    (macros / "example.sql").write_text(
+        "{% macro example() %}{{ return(1) }}{% endmacro %}\n", encoding="utf-8"
     )
 
     def run():
