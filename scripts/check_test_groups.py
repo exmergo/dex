@@ -204,8 +204,9 @@ def _time_problems(by_python: dict[str, dict[str, list[dict]]]) -> list[str]:
             problems.append(
                 f"group {group!r} ran past the {_clock(FAIL_AFTER)} a group may"
                 f" take on {len(times)} Pythons ({ran}). Cut it in {groups_file}."
-                " If slow runners caused it, re-run all jobs: re-running only the"
-                " failed ones judges these same times again"
+                " If slow runners caused it, re-run all jobs, or queue the pull"
+                " request again if this is a merge queue run: re-running only the"
+                " failed jobs judges these same times again"
             )
             continue
         ((python, seconds),) = times.items()

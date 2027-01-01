@@ -35,7 +35,7 @@ group's job carries a warning naming it, and past ten on two or more Pythons the
 can cause it. ``timeout-minutes`` in ci.yml is over both, and is there to stop a
 job that hangs.
 
-One runner is a third slower than the next, so a group is cut to about three
+One runner is often a third slower than the next, so a group is cut to about three
 minutes, and cut again once its slowest run passes four. The figures beside the
 groups below are seconds of a group's run: its tests on the slowest of eight
 runs (two merge-queue runs of 2026-12-28, four Pythons each) plus the 43

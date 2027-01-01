@@ -304,7 +304,9 @@ def test_every_group_writes_a_report_and_a_gate_verifies_them(jobs):
         # A failed group is still named after this step fails: GitHub skips a
         # later step then, unless its condition says otherwise.
         passed = gate["steps"][gate["steps"].index(step) + 1]
-        assert passed["if"].startswith("${{ !cancelled() && (")
+        failed = " || ".join(f"needs.{name}.result != 'success'" for name in names)
+        assert passed["if"] == f"${{{{ !cancelled() && ({failed}) }}}}"
+        assert not any("continue-on-error" in s for s in gate["steps"])
 
 
 def test_a_failed_report_upload_is_tried_once_more(jobs):
@@ -595,7 +597,7 @@ def test_a_group_slow_on_two_pythons_fails_the_gate(gate, event):
     assert "group 'one' ran past the 10m00s a group may take on 2 Pythons" in errors
     assert "(11m46s on 3.11, 10m00s on 3.14)" in errors
     assert "Cut it in packages/dex-core/tests/ci_groups.py" in errors
-    assert "re-run all jobs" in errors
+    assert "re-run all jobs, or queue the pull request again" in errors
 
 
 def test_exactly_ten_minutes_is_not_past_the_limit(gate):

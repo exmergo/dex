@@ -103,10 +103,10 @@ CI holds each group to its time, which is its pytest run from collection to the
 last teardown, not the job's checkout and sync. Past five minutes the group's job
 carries a warning that names the group. A group past ten minutes on two or more
 Pythons fails the `tests` check; on one Python it is a warning, since one slow
-runner can cause it. If slow runners did cause a failure, use *Re-run all jobs*:
-*Re-run failed jobs* judges the same times again. The eval groups
-(`evals/tests/eval_groups.py`) run on one Python, so past ten minutes the group's
-own job fails.
+runner can cause it. If slow runners did cause a failure, use *Re-run all jobs*,
+or queue the pull request again if the merge queue dropped it: *Re-run failed
+jobs* judges the same times again. The eval groups (`evals/tests/eval_groups.py`)
+run on one Python, so past ten minutes the group's own job fails.
 
 The integration workflow splits its slow jobs the same way, by
 `tests/integration_groups.py`: the Elementary fixture jobs and the live
