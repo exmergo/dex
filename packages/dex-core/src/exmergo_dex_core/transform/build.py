@@ -1636,9 +1636,26 @@ def installed_packages(
             continue
         if not isinstance(parsed, dict):
             continue
-        # A release record alone is incomplete, while a package may hold only
-        # seeds, tests or snapshots rather than models or macros.
-        if not any(entry.name != "dbt_project.yml" for entry in child.iterdir()):
+        # Documentation and empty resource directories do not make a recorded
+        # package usable. Packages may consist only of seeds, tests or snapshots.
+        resource_paths = (
+            "model-paths", "macro-paths", "seed-paths", "test-paths",
+            "snapshot-paths", "analysis-paths",
+        )
+        defaults = ("models", "macros", "seeds", "tests", "snapshots", "analyses")
+        paths = (
+            path
+            for key, default in zip(resource_paths, defaults)
+            for path in (
+                parsed.get(key) if isinstance(parsed.get(key), list) else [default]
+            )
+            if isinstance(path, str)
+        )
+        if not any(
+            file.is_file()
+            for path in paths
+            for file in (child / path).rglob("*")
+        ):
             continue
         installed.add(child.name)
         if isinstance(parsed.get("name"), str):

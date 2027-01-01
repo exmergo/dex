@@ -354,9 +354,22 @@ def test_a_package_with_no_models_or_macros_is_installed(
     package = dbt_project_dir / "dbt_packages" / "b"
     (package / folder).mkdir(parents=True)
     (package / "dbt_project.yml").write_text("name: b\n", encoding="utf-8")
+    (package / folder / "example.sql").write_text("select 1\n", encoding="utf-8")
 
     assert missing_packages(dbt_project_dir) == []
     assert not needs_deps(dbt_project_dir)
+
+
+def test_a_readme_or_empty_resource_directory_is_not_an_install(dbt_project_dir: Path):
+    (dbt_project_dir / "packages.yml").write_text(
+        "packages:\n  - package: a/b\n    version: 1.0.0\n", encoding="utf-8"
+    )
+    package = dbt_project_dir / "dbt_packages" / "b"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text("name: b\n", encoding="utf-8")
+    (package / "README.md").write_text("Package docs\n", encoding="utf-8")
+
+    assert [p.name for p in missing_packages(dbt_project_dir)] == ["a/b"]
 
 
 def test_a_local_package_uses_its_project_name(dbt_project_dir: Path):
