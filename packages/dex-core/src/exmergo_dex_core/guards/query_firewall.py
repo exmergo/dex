@@ -1534,6 +1534,8 @@ def _refuse_table_function(node: exp.Table, dialect: str) -> None:
         )
     if isinstance(body, exp.Anonymous) and str(body.this).upper() != "TABLE":
         name = str(body.this)
+        if name.lower() in _UNNEST_FUNCS.get(dialect, ((), frozenset()))[1]:
+            return
         hint = (
             " Use `explore inventory` or `explore map` for catalog information."
             if name.lower() in {"duckdb_tables", "duckdb_columns"}
