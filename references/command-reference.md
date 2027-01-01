@@ -532,8 +532,9 @@ declared aggregations as metrics `<column>_<agg>` over it, with
 relationship from each foreign key to the parent's logical table only where that
 table is keyed on the column, as Snowflake requires), spliced into the configured
 file holding the tables its foreign keys reference (or the only configured file,
-where it references none) and stored as a second plan named by `plan_id`; where
-the parents span files or none holds them, it is a view of its own,
+where it references none) and stored as a second plan named by `plan_id`, with the
+new marts of the plan related to it; where the parents span files it is a view of
+its own, and where none holds them the related marts share one,
 `<dir>/<mart>.yaml`, included or proposed on the same terms against
 `semantic.snowflake.files`. Its population is the last sentence of the table's
 `description` (which its catalog withholds), and units, NULL rules, assumptions

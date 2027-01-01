@@ -1068,12 +1068,18 @@ def _mart(
     relation: str,
     *parents: tuple[str, str],
     identifier: str | None = None,
+    existing: tuple[DeclaredReference, ...] = (),
 ) -> SemanticDeclaration:
     """A mart keyed on ``<model>_id``, with a foreign key to each parent
-    ``(model, relation)``."""
+    ``(model, relation)`` keyed the same way, and the ``existing`` ones."""
 
     columns: dict[str, Any] = {f"{model}_id": {"role": "dimension"}}
-    references = []
+    references = list(existing)
+    for reference in existing:
+        columns[reference.column] = {
+            "role": "foreign_key",
+            "references": f"{reference.parent_model}.{reference.parent_column}",
+        }
     for parent, parent_relation in parents:
         column = f"{parent}_id"
         columns[column] = {"role": "foreign_key", "references": f"{parent}.{column}"}
@@ -1095,11 +1101,31 @@ def _mart(
     )
 
 
+#: A foreign key to `items`, which `_derive_beside_two_configured_files` holds in
+#: the other file.
+ITEM = DeclaredReference(
+    column="item_id",
+    parent_model="items",
+    parent_column="item_id",
+    parent_identifier="items",
+)
+
+
+def _right_tables(definition) -> list[str]:
+    """What the mart's own relationships point at."""
+
+    return [
+        r["right_table"]
+        for r in read_yaml(definition.content).get("relationships") or []
+        if r["left_table"] == definition.model
+    ]
+
+
 def _derive_beside_two_configured_files(
-    tmp_path: Path, *declarations: SemanticDeclaration
+    tmp_path: Path, *declarations: SemanticDeclaration, adopted: tuple[str, ...] = ()
 ):
     """Derive with the shop and an unrelated view configured, so a new mart has no
-    default file."""
+    default file. ``adopted`` files are configured and not written yet."""
 
     other_file = "views/stock.yaml"
     items = table(
@@ -1110,14 +1136,14 @@ def _derive_beside_two_configured_files(
     )
     put(tmp_path, SHOP_FILE, SHOP_TEXT)
     put(tmp_path, other_file, dump_yaml(sv("stock", items)))
-    files = [SHOP_FILE, other_file]
+    written = [SHOP_FILE, other_file]
     request = SemanticDerivationRequest(
         mode="derive",
         declarations=declarations,
-        documents={path: read(tmp_path, path) for path in files},
+        documents={path: read(tmp_path, path) for path in written},
         project_identifiers={d.model: d.identifier or d.model for d in declarations},
     )
-    return _source(tmp_path, files).derive_semantic(request)
+    return _source(tmp_path, [*written, *adopted]).derive_semantic(request)
 
 
 def test_a_parent_is_found_by_model_when_two_marts_share_a_table_name(tmp_path: Path):
@@ -1163,54 +1189,151 @@ def test_a_fact_and_its_two_new_dimensions_share_one_proposed_view(tmp_path: Pat
     )
 
 
-def test_new_dimensions_stay_apart_when_the_fact_also_needs_a_configured_view(
-    tmp_path: Path,
-):
-    """The fact cannot join the shop and a new view at once, so grouping its new
-    dimensions would join tables no relationship connects."""
+def test_adopting_the_proposed_view_includes_the_whole_group(tmp_path: Path):
+    """The path the first plan proposed is configured and not written yet."""
 
     result = _derive_beside_two_configured_files(
         tmp_path,
         _mart(
             "fct_sales",
             "demo.main.fct_sales",
-            ("customers", "demo.main.stg_customers"),
             ("stores", "demo.main.stores"),
             ("products", "demo.main.products"),
         ),
         _mart("stores", "demo.main.stores"),
         _mart("products", "demo.main.products"),
+        adopted=("views/stores.yaml",),
+    )
+
+    assert {(d.status, d.path) for d in result.definitions.values()} == {
+        ("included", "views/stores.yaml")
+    }
+    assert _right_tables(result.definitions["fct_sales"]) == ["stores", "products"]
+
+
+def test_a_file_configured_for_the_fact_is_written_beside_an_existing_parent(
+    tmp_path: Path,
+):
+    """A plan that leaves a configured file missing is refused, so the fact's own
+    file comes before the shop, which holds its customers."""
+
+    stores = ("stores", "demo.main.stores")
+    result = _derive_beside_two_configured_files(
+        tmp_path,
+        _mart("fct_sales", "demo.main.fct_sales", stores, existing=(_reference(),)),
+        _mart("stores", "demo.main.stores"),
+        adopted=("views/fct_sales.yaml",),
+    )
+
+    assert {(d.status, d.path) for d in result.definitions.values()} == {
+        ("included", "views/fct_sales.yaml")
+    }
+    assert _right_tables(result.definitions["fct_sales"]) == ["stores"]
+
+
+def test_new_dimensions_join_the_configured_view_that_holds_the_facts_parent(
+    tmp_path: Path,
+):
+    """The fact references the shop's customers on their real key and two new
+    dimensions, and a relationship joins the tables of one view only."""
+
+    result = _derive_beside_two_configured_files(
+        tmp_path,
+        _mart(
+            "fct_sales",
+            "demo.main.fct_sales",
+            ("stores", "demo.main.stores"),
+            ("products", "demo.main.products"),
+            existing=(_reference(),),
+        ),
+        _mart("stores", "demo.main.stores"),
+        _mart("products", "demo.main.products"),
+    )
+
+    assert {(d.status, d.path) for d in result.definitions.values()} == {
+        ("included", SHOP_FILE)
+    }
+    fact = result.definitions["fct_sales"]
+    assert _right_tables(fact) == ["customers", "stores", "products"]
+    (edit,) = result.edits
+    assert edit.new_content.startswith(SHOP_TEXT.split("tables:")[0])
+    assert any("beside the marts" in n for n in result.definitions["stores"].notes)
+
+
+def test_an_existing_parent_wins_over_a_view_the_plan_adds(tmp_path: Path):
+    """Two facts share a new dimension and have their other parent in different
+    files, so the dimension is in neither and both keep what they can."""
+
+    stores = ("stores", "demo.main.stores")
+    result = _derive_beside_two_configured_files(
+        tmp_path,
+        _mart("stores", "demo.main.stores"),
+        _mart("fct_sales", "demo.main.fct_sales", stores, existing=(_reference(),)),
+        _mart("fct_stock", "demo.main.fct_stock", stores, existing=(ITEM,)),
     )
 
     assert {model: d.path for model, d in result.definitions.items()} == {
         "stores": "views/stores.yaml",
-        "products": "views/products.yaml",
-        "fct_sales": "views/fct_sales.yaml",
+        "fct_sales": SHOP_FILE,
+        "fct_stock": "views/stock.yaml",
     }
-    fact = result.definitions["fct_sales"]
-    assert "relationships" not in read_yaml(fact.content)
-    assert any("different files" in note for note in fact.notes)
+    assert _right_tables(result.definitions["fct_sales"]) == ["customers"]
+    assert _right_tables(result.definitions["fct_stock"]) == ["items"]
 
 
-def test_a_missing_configured_file_must_name_a_plain_identifier(tmp_path: Path):
-    """The file's name becomes the view's, so it meets the model name's rule."""
+def test_an_unresolved_reference_keeps_a_mart_in_its_group(tmp_path: Path):
+    """`stores` also references a model no view holds. The one configured file is
+    not written yet, and the fact still finds both dimensions in it."""
 
-    path = "views/sales-orders.yaml"
-    declaration = _mart("stores", "demo.main.stores")
-    result = _source(tmp_path, [path]).derive_semantic(
+    declarations = (
+        _mart(
+            "fct_sales",
+            "demo.main.fct_sales",
+            ("stores", "demo.main.stores"),
+            ("products", "demo.main.products"),
+        ),
+        _mart("products", "demo.main.products"),
+        _mart("stores", "demo.main.stores", ("regions", "demo.main.regions")),
+    )
+    result = _source(tmp_path, [SHOP_FILE]).derive_semantic(
         SemanticDerivationRequest(
             mode="derive",
-            declarations=(declaration,),
+            declarations=declarations,
             documents={},
-            project_identifiers={"stores": "stores"},
+            project_identifiers={d.model: d.model for d in declarations},
         )
     )
 
-    definition = result.definitions["stores"]
-    assert definition.status == "failed"
-    assert "'sales-orders' is not a plain identifier" in definition.reason
-    assert path in definition.reason
-    assert result.edits == []
+    assert {(d.status, d.path) for d in result.definitions.values()} == {
+        ("included", SHOP_FILE)
+    }
+    assert _right_tables(result.definitions["fct_sales"]) == ["stores", "products"]
+    assert _right_tables(result.definitions["stores"]) == []
+
+
+def test_a_missing_configured_file_names_its_view_as_a_plain_identifier(
+    tmp_path: Path,
+):
+    path = "views/sales-orders.yaml"
+    dim, fact = _dim_and_fact()
+    result = _source(tmp_path, [path]).derive_semantic(
+        SemanticDerivationRequest(
+            mode="derive",
+            declarations=(dim, fact),
+            documents={},
+            project_identifiers={d.model: d.model for d in (dim, fact)},
+        )
+    )
+
+    assert {d.name for d in result.definitions.values()} == {
+        "sales_orders.dim_nations",
+        "sales_orders.fct_customer_orders",
+    }
+    (edit,) = result.edits
+    assert edit.path == path
+    assert read_yaml(edit.new_content)["name"] == "sales_orders"
+    loaded = validate_view_contents({path: edit.new_content})
+    assert loaded.errors == [], loaded.notes()
 
 
 def test_parents_in_different_configured_files_still_derive_a_view_of_its_own(

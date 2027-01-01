@@ -40,12 +40,17 @@ Analyst's named filters, not a row restriction.
 
 **Where it goes.** Relationships join the logical tables of one view, so a
 derived table is spliced into the configured file whose tables sit on the
-parents its foreign keys reference, or, with no foreign key and exactly one
-configured file, into that one. It is appended as a list item, so every other
-byte is kept, and *included* as a plan of its own beside the mart's. Where the
-parents span files, or none holds them, it is derived as a view of its own,
-``<dir>/<mart>.yaml``: included where that path is already configured, otherwise
-*proposed* with the `dex config set` that adopts it. Both pass the same checks.
+parents its foreign keys reference. Parents the layer held before the plan come
+first: one file holding them is the mart's, whatever else the plan adds, and
+parents spread over several files leave it a view of its own. The other marts go
+by group, a mart and the parents the plan also declares: into the file the
+group's existing parents share, else into the only configured file where one of
+them has no foreign key, else into one new view for the group. A table is
+appended as a list item, so every other byte is kept, and *included* as a plan of
+its own beside the mart's. A new view is ``<dir>/<mart>.yaml``: included where
+that path is already configured, otherwise *proposed* with the `dex config set`
+that adopts it. The only configured file is written where it does not exist yet,
+and takes every mart of the plan. Both pass the same checks.
 
 **Annotate.** ``semantic snowflake plan`` with ``declarations`` renders each one
 into the logical table it names (``view.table``, or a table name unique across
@@ -147,8 +152,9 @@ def derive(
 
     texts = dict(request.documents)
     proposed_texts: dict[str, str] = {}
+    before = _views(texts)
     prefix = sibling_prefix(
-        (_base_table(table) for _path, raw in _views(texts) for table in _tables(raw)),
+        (_base_table(table) for _path, raw in before for table in _tables(raw)),
         request.project_identifiers.values(),
     )
     directory, suffix = placement(layer)
@@ -156,23 +162,63 @@ def derive(
     built: list[DerivedDefinition] = []
     changed: list[str] = []
     declarations = _order_declarations(request.declarations)
-    groups = _related_groups(declarations, _views(texts))
-    #: Where each group's first proposed view went, for the rest of the group.
-    group_paths: dict[int, str] = {}
-    for declaration, group in zip(declarations, groups, strict=True):
+    related = _declared_parents(declarations)
+    groups, homes = _related_groups(
+        layer, declarations, related, request.documents, prefix, directory, suffix
+    )
+    #: The file each mart this plan adds went to, and each group's first new view.
+    added: dict[int, str] = {}
+    opened: dict[int, str] = {}
+    for index, declaration in enumerate(declarations):
+        group = groups[index]
+        views = _views({**texts, **proposed_texts})
+        parents: dict[str, tuple[str, dict[str, Any]]] = {}
+        kept: set[str] = set()
+        joined: set[str] = set()
+        for reference in declaration.references:
+            parent = related[index].get(reference.column)
+            if parent is not None and parent in added:
+                path = added[parent]
+                table = _named_table(views, path, declarations[parent].model)
+                joined.add(path)
+            else:
+                held = _parent_table(before, reference)
+                if held is None:
+                    continue
+                path, table = held
+                kept.add(path)
+            parents.setdefault(reference.column, (path, table))
+        # The file configured under its own name, the one that held its parents before
+        # the plan, its group's, then wherever this plan put its parents.
+        own = f"{directory}/{declaration.model}{suffix}"
+        if own in layer.files and own not in request.documents:
+            files = {own} & set(texts)
+        elif kept:
+            files = kept
+        elif group in homes:
+            files = {homes[group]}
+        else:
+            files = joined & set(layer.files) or joined
+            if not files and group in opened:
+                files = {opened[group]}
+
         definition = _build(
             declaration,
             texts,
             proposed_texts,
-            shared=group_paths.get(group),
+            views=views,
+            parents=parents,
+            target=next(iter(files)) if len(files) == 1 else None,
             layer=layer,
             prefix=prefix,
             directory=directory,
             suffix=suffix,
         )
         built.append(definition)
-        if definition.status == "proposed" and definition.path:
-            group_paths.setdefault(group, definition.path)
+        if definition.status in ("included", "proposed") and definition.path:
+            added[index] = definition.path
+            if len(kept) < 2 and definition.path not in request.documents:
+                opened.setdefault(group, definition.path)
         if definition.status == "included" and definition.path not in changed:
             changed.append(definition.path or "")
 
@@ -199,8 +245,9 @@ def derive(
 
 def _declared_parents(
     declarations: Sequence[SemanticDeclaration],
-) -> list[set[int]]:
-    """For each declaration, the other declarations its foreign keys reference.
+) -> list[dict[str, int]]:
+    """For each declaration, the other declarations its foreign keys reference, by
+    column.
 
     The model a reference names wins. A table name is a fallback, used only
     where one declaration has it: two marts can share one in different schemas."""
@@ -212,41 +259,81 @@ def _declared_parents(
         identifier = (declaration.identifier or declaration.model).lower()
         by_identifier.setdefault(identifier, set()).add(index)
 
-    parents: list[set[int]] = []
+    parents: list[dict[str, int]] = []
     for index, declaration in enumerate(declarations):
-        found: set[int] = set()
+        found: dict[str, int] = {}
         for reference in declaration.references:
             parent = by_model.get(reference.parent_model.lower())
             if parent is None and reference.parent_identifier:
                 named = by_identifier.get(reference.parent_identifier.lower(), set())
                 parent = next(iter(named)) if len(named) == 1 else None
             if parent is not None and parent != index:
-                found.add(parent)
+                found.setdefault(reference.column, parent)
         parents.append(found)
     return parents
 
 
 def _related_groups(
+    layer: SemanticViewSemanticLayer,
     declarations: Sequence[SemanticDeclaration],
-    views: list[tuple[str, dict[str, Any]]],
-) -> list[int]:
-    """A group number per declaration, shared by the marts one view should hold.
+    related: Sequence[Mapping[str, int]],
+    documents: Mapping[str, str],
+    prefix: str | None,
+    directory: str,
+    suffix: str,
+) -> tuple[list[int], dict[int, str]]:
+    """A group number per declaration, shared by the marts one view should hold,
+    and the file each group goes to where one is settled before any is built.
 
     A declaration and its declared parents share a group, so a fact finds all of
-    its new dimensions in one proposed view. One that also references a table an
-    existing view holds groups nothing: its parents are in different files
-    whatever the new ones do."""
+    its new dimensions in one view. Two kinds bring nothing to one: a mart the
+    layer already holds, which is skipped, and one whose existing parents are in
+    several files, which no single view can relate. A file configured under a
+    mart's own name and not written yet is that mart's, wherever its parents are:
+    a plan that leaves a configured file missing is refused."""
+
+    before = _views(documents)
+    new = {
+        index
+        for index, declaration in enumerate(declarations)
+        if _existing_table(before, declaration, prefix) is None
+    }
+    kept: list[set[str]] = []
+    for index, declaration in enumerate(declarations):
+        found = [
+            _parent_table(before, reference)
+            for reference in declaration.references
+            if related[index].get(reference.column) not in new
+        ]
+        own = f"{directory}/{declaration.model}{suffix}"
+        kept.append(
+            {own}
+            if own in layer.files and own not in documents
+            else {held[0] for held in found if held is not None}
+        )
 
     groups = list(range(len(declarations)))
-    for index, parents in enumerate(_declared_parents(declarations)):
-        if any(
-            _parent_table(views, reference) is not None
-            for reference in declarations[index].references
-        ):
-            continue
-        joined = {groups[i] for i in (index, *parents)}
+    grouped = {index for index in new if len(kept[index]) < 2}
+    for index in sorted(grouped):
+        joined = {groups[i] for i in (index, *related[index].values()) if i in grouped}
         groups = [min(joined) if group in joined else group for group in groups]
-    return groups
+
+    only = layer.files[0] if len(layer.files) == 1 else None
+    homes: dict[int, str] = {}
+    for group in set(groups):
+        members = [index for index in grouped if groups[index] == group]
+        files = {path for i in members for path in kept[i]}
+        if len(files) == 1:
+            homes[group] = files.pop()
+        elif only is not None and (
+            only not in documents
+            or (
+                only in dict(before)
+                and any(not declarations[i].references for i in members)
+            )
+        ):
+            homes[group] = only
+    return groups, homes
 
 
 def _order_declarations(
@@ -263,7 +350,7 @@ def _order_declarations(
             (
                 i
                 for i in range(len(declarations))
-                if i not in placed and parents[i] <= placed
+                if i not in placed and placed.issuperset(parents[i].values())
             ),
             None,
         )
@@ -282,15 +369,17 @@ def _build(
     texts: dict[str, str],
     proposed_texts: dict[str, str],
     *,
-    shared: str | None,
+    views: list[tuple[str, dict[str, Any]]],
+    parents: Mapping[str, tuple[str, dict[str, Any]]],
+    target: str | None,
     layer: SemanticViewSemanticLayer,
     prefix: str | None,
     directory: str,
     suffix: str,
 ) -> DerivedDefinition:
     """Build one logical table and place it: spliced into ``texts`` when
-    included. ``shared`` is the proposed file already holding a mart of its
-    group, if any."""
+    included. ``parents`` is the table each foreign key's parent has, by column,
+    and ``target`` the file the table goes in, or None for a view of its own."""
 
     from ..semantic_source import DerivedDefinition
 
@@ -311,27 +400,15 @@ def _build(
         )
         return definition
 
-    views = _views({**texts, **proposed_texts})
-    new_configured = (
-        layer.files[0]
-        if len(layer.files) == 1
-        and layer.files[0] not in texts
-        and layer.files[0] not in proposed_texts
-        else None
-    )
-    # The relation the table would read, so an existing table is matched on its
-    # whole base_table: two marts sharing a table name in different schemas are
-    # different marts.
     source, placed = placed_table(identifier, declaration.relation, prefix)
-    for path, raw in views:
-        for table in _tables(raw):
-            if _same_relation(table, source, identifier):
-                return finish(
-                    "skipped",
-                    f"{model} already has a logical table "
-                    f"('{raw.get('name')}.{table.get('name')}' in {path}); an "
-                    "authored table is not overwritten or duplicated",
-                )
+    existing = _existing_table(views, declaration, prefix)
+    if existing is not None:
+        path, view, name = existing
+        return finish(
+            "skipped",
+            f"{model} already has a logical table ('{view}.{name}' in {path}); an "
+            "authored table is not overwritten or duplicated",
+        )
     if not _IDENTIFIER.match(model):
         return finish(
             "failed",
@@ -339,51 +416,39 @@ def _build(
             "table after it",
         )
 
-    # Where it goes: the file holding the parents its foreign keys name.
-    parents: dict[str, tuple[str, dict[str, Any]]] = {}
-    for reference in declaration.references:
-        found = _parent_table(views, reference)
-        if found is not None:
-            parents.setdefault(reference.column, found)
+    own = f"{directory}/{model}{suffix}"
+    exists = target in texts or target in proposed_texts
     homes = sorted({path for path, _table in parents.values()})
-    target: str | None = None
-    if len(homes) == 1:
-        target = homes[0]
-    elif (
-        not homes
-        and not declaration.references
-        and len(layer.files) == 1
-        and layer.files[0] in dict(views)
-    ):
-        target = layer.files[0]
-    elif len(homes) > 1:
-        notes.append(
-            "its foreign keys reference logical tables in different files "
-            f"({', '.join(homes)}), and a relationship joins the tables of one view "
-            "only, so it is derived as a view of its own with no relationship"
-        )
-    elif shared is not None:
-        target = shared
-        if declaration.references:
+    if target is None:
+        if len(homes) > 1:
             notes.append(
-                "no Semantic View holds a logical table its foreign keys reference, "
-                f"so it is added to {shared}, beside the marts related to it, "
-                "without a relationship of its own"
+                "its foreign keys reference logical tables in different files "
+                f"({', '.join(homes)}), and a relationship joins the tables of one "
+                "view only, so it is derived as a view of its own with no relationship"
             )
-    elif declaration.references:
-        if new_configured is not None:
+        elif homes:
             notes.append(
-                "no configured Semantic View holds a logical table its foreign keys "
-                f"reference, so it is written into {new_configured} without a "
-                "relationship"
+                f"{own} is configured and not written yet, so it is derived there, as "
+                f"a view of its own with no relationship to the tables in {homes[0]}"
             )
-        else:
+        elif declaration.references:
             notes.append(
                 "no configured Semantic View holds a logical table its foreign keys "
                 "reference, so it is derived as a view of its own"
             )
+    elif target not in homes:
+        if declaration.references:
+            notes.append(
+                f"{target} holds no logical table its foreign keys reference, so it "
+                "is written there without a relationship of its own"
+            )
+        elif exists and len(layer.files) > 1:
+            notes.append(
+                f"it is written into {target}, beside the marts of this plan that "
+                "reference it"
+            )
 
-    if target is not None:
+    if target is not None and exists:
         holder = dict(views)[target]
         if any(
             str(t.get("name", "")).lower() == model.lower() for t in _tables(holder)
@@ -545,20 +610,9 @@ def _build(
         default="not derived; the notes and limitations say why",
     )
 
-    if target is None:
-        if new_configured is not None:
-            definition.path = new_configured
-            view_name = PurePosixPath(new_configured).stem or model
-            if not _IDENTIFIER.match(view_name):
-                return finish(
-                    "failed",
-                    f"'{view_name}' is not a plain identifier, so dex does not name a "
-                    f"Semantic View after {new_configured}; rename the file in "
-                    "semantic.snowflake.files",
-                )
-        else:
-            definition.path = f"{directory}/{model}{suffix}"
-            view_name = model
+    if target is None or not exists:
+        definition.path = target or own
+        view_name = _view_name(definition.path)
         definition.name = f"{view_name}.{model}"
         if definition.path in texts or definition.path in proposed_texts:
             return finish(
@@ -862,6 +916,39 @@ def _parent_table(
     if len(candidates) == 1 or (candidates and len(relations) == 1):
         return candidates[0]
     return None
+
+
+def _existing_table(
+    views: list[tuple[str, dict[str, Any]]],
+    declaration: SemanticDeclaration,
+    prefix: str | None,
+) -> tuple[str, str, str] | None:
+    """The file, view and logical table already on the mart's relation, if any.
+
+    Matched on the whole base_table the mart's table would read: two marts sharing
+    a table name in different schemas are different marts."""
+
+    identifier = declaration.identifier or declaration.model
+    source, _placed = placed_table(identifier, declaration.relation, prefix)
+    for path, raw in views:
+        for table in _tables(raw):
+            if _same_relation(table, source, identifier):
+                return path, str(raw.get("name")), str(table.get("name"))
+    return None
+
+
+def _named_table(
+    views: list[tuple[str, dict[str, Any]]], path: str, name: str
+) -> dict[str, Any]:
+    """The logical table ``name`` of the view in ``path``."""
+    return next(t for t in _tables(dict(views)[path]) if t.get("name") == name)
+
+
+def _view_name(path: str) -> str:
+    """The name of a view dex writes to ``path``: the file's, as a plain
+    identifier (``sales-orders.yaml`` holds ``sales_orders``)."""
+    name = re.sub(r"[^A-Za-z0-9_]+", "_", PurePosixPath(path).stem)
+    return name if _IDENTIFIER.match(name) else f"_{name}"
 
 
 def _same_relation(table: Mapping[str, Any], relation: str, identifier: str) -> bool:
