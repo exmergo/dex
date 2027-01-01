@@ -81,6 +81,8 @@ class LocalOssieLayer:
         deployment=deployment,
         execution=execution,
         catalog_gaps=OSSIE_CATALOG_GAPS,
+        # Ossie has no dataset label: dex shows the dataset's name.
+        filled_labels=("semantic_models",),
     )
 
     def __init__(self, source: Any) -> None:

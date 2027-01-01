@@ -17,7 +17,7 @@ import pytest
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.dbt_project import load
 from exmergo_dex_core.edits import EditOp
-from exmergo_dex_core.references import ReferenceIndex, find_references
+from exmergo_dex_core.references import BUILT_KINDS, ReferenceIndex, find_references
 from exmergo_dex_core.transform.propagate import PropagationRefusedError, propagate
 
 
@@ -662,7 +662,17 @@ def test_a_python_model_lists_its_ref_and_source_reads(tmp_path):
     ]
     assert index.references_to("ghost", "model")[0] == []
     assert index.references_to("raw.ghost", "source")[0] == []
-    assert index.parents_of("py_orders") == {"stg_orders", "country_codes"}
+    # The `dbt.source` read is an edge of the graph too (#1711); asking for
+    # the built kinds leaves it out.
+    assert index.above("py_orders", depth=1).nodes == {
+        "stg_orders",
+        "country_codes",
+        "raw.orders",
+    }
+    assert index.above("py_orders", kinds=BUILT_KINDS, depth=1).nodes == {
+        "stg_orders",
+        "country_codes",
+    }
 
     report = find_references(load(root), ["stg_orders"], kind="model")
     assert report.completeness == "complete"
@@ -729,7 +739,7 @@ def test_a_versioned_python_ref_resolves_to_the_model(tmp_path):
         for item in index.indeterminate_for("model")
         if item.path == "models/py_orders.py"
     ] == []
-    assert index.parents_of("py_orders") == {"other_model"}
+    assert index.above("py_orders", depth=1).nodes == {"other_model"}
 
 
 def test_a_versioned_python_ref_does_not_block_an_unrelated_model(tmp_path):

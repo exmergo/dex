@@ -298,6 +298,56 @@ def test_the_same_project_with_the_test_passing_returns_no_incident(tmp_path: Pa
     assert data["sources"]["dbt_run_results"]["status"] == "read"
 
 
+def test_a_test_a_failed_model_skipped_is_noted_with_the_model_and_its_run(
+    tmp_path: Path,
+):
+    # The model errors, so dbt skips its test: no incident, and a note names
+    # the failed model and the run, as maintain verify's build status does.
+    root = _project(tmp_path / "project")
+    _run_results(root, {"model.shop.orders": "error", TEST: "skipped", OTHER: "pass"})
+    data = _data(_engine(root).incidents())
+
+    assert data["incidents"] == []
+    [note] = [n for n in data["notes"] if "failed to build" in n]
+    assert "'not_null_orders_id' was skipped because 'orders' failed to build" in note
+    assert "dbt-inv-1" in note
+    assert "its absence here is not a pass" in note
+
+
+def test_a_skipped_test_outside_the_selection_is_not_noted(tmp_path: Path):
+    root = _project(tmp_path / "project")
+    _run_results(root, {"model.shop.orders": "error", TEST: "skipped", OTHER: "pass"})
+    data = _data(_engine(root).incidents(["customers"]))
+
+    assert not [n for n in data["notes"] if "failed to build" in n]
+
+
+def test_a_skip_an_elementary_pass_came_after_is_not_noted(tmp_path: Path):
+    # A stale local build skipped the test; Elementary observed it pass in
+    # later runs, so the skip is not the latest word on it.
+    runs = _hourly(3, START + timedelta(days=31))
+    root, warehouse = _elementary_project(tmp_path, runs, _results(runs))
+    _run_results(root, {"model.shop.orders": "error", TEST: "skipped", OTHER: "pass"})
+    data = _data(_engine(root, warehouse).incidents())
+
+    assert data["incidents"] == []
+    assert not [n for n in data["notes"] if "failed to build" in n]
+
+
+def test_a_skip_elementary_also_skipped_later_is_still_noted(tmp_path: Path):
+    # The parent keeps failing, so Elementary's later runs skip the test too: a
+    # skip is no observation, and the note stays.
+    runs = _hourly(3, START + timedelta(days=31))
+    results = [Result(f"r-{run.id}", run.id, status="skipped") for run in runs]
+    root, warehouse = _elementary_project(tmp_path, runs, results)
+    _run_results(root, {"model.shop.orders": "error", TEST: "skipped", OTHER: "pass"})
+    data = _data(_engine(root, warehouse).incidents())
+
+    assert data["incidents"] == []
+    [note] = [n for n in data["notes"] if "failed to build" in n]
+    assert "'not_null_orders_id' was skipped because 'orders' failed to build" in note
+
+
 def test_no_message_from_a_result_reaches_the_envelope(tmp_path: Path):
     root = _project(tmp_path / "project")
     _run_results(root, {TEST: "fail"})
@@ -658,8 +708,10 @@ def test_a_dbt_run_after_the_window_is_placed_after_it(tmp_path: Path):
     assert data["window"]["after_window"] == [
         {
             "invocation_id": "dbt-later",
+            # The run's start, a minute before its generated_at in the fixture:
+            # a run is dated at its start now, not at when it finished.
+            "at": "2026-11-30T23:59:00+00:00",
             "sequence": 4,
-            "at": "2026-12-01T00:00:00+00:00",
         }
     ]
 
@@ -1028,6 +1080,7 @@ def test_no_manifest_is_reported_for_every_source(tmp_path: Path):
     assert {name: s["reason_code"] for name, s in data["sources"].items()} == {
         "elementary": "no_manifest",
         "dbt_run_results": "no_manifest",
+        "dagster": "no_manifest",
     }
     assert data["incidents"] == []
 
@@ -1040,8 +1093,8 @@ def test_no_run_results_is_missing_rather_than_an_empty_history(tmp_path: Path):
     assert (dbt["status"], dbt["reason_code"]) == ("missing", "no_run_results")
 
 
-def test_the_command_lists_both_sources_in_their_precedence():
-    assert incident_sources.SOURCES == ("elementary", "dbt_run_results")
+def test_the_command_lists_its_sources_in_their_precedence():
+    assert incident_sources.SOURCES == ("elementary", "dbt_run_results", "dagster")
 
 
 # --- an installed package that holds nothing to read --------------------------------

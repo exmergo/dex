@@ -31,6 +31,15 @@ package's is below it) and draws none of the package's tables, and relationship
 inference neither profiles them nor infers joins among them, so a metered
 connector's estimate prices none of them.
 
+``maintain check`` and its warehouse axes apply it too (#1613), through
+:func:`package_relations`, the one function the engine asks whether a relation
+is the package's: the signature over the warehouse's identifiers (and the
+baseline's), which a readable manifest may narrow and never widen. A relation
+the manifest gives to the project's own package, in a namespace the manifest
+names, is the project's whatever it is called; a relation the manifest does not
+name keeps the signature's reading, since the manifest is parsed for dev and the
+namespace being read can be production's.
+
 Leaving a table out of ranking hides nothing: it stays in an unranked
 ``explore inventory``, and ``explore profile`` and ``explore query`` read it as
 they read any other table.
@@ -39,8 +48,9 @@ they read any other table.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 from ..adapters.base import ObjectMeta
 from .summary import (
@@ -203,6 +213,92 @@ def recognise(
     return ElementaryTables(identifiers=tuple(identifiers), namespaces=namespaces)
 
 
+#: The manifest resources that build a relation, read by :func:`package_relations`.
+_BUILT_RESOURCES = frozenset({"model", "seed", "snapshot"})
+
+#: The package name dbt gives the package's own nodes.
+PACKAGE_NAME = "elementary"
+
+
+def _relation_parts(node: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """``(database, schema, name)`` a manifest node builds, lowered, with the
+    database ``""`` where the node names none; ``None`` for a node that builds
+    no relation."""
+
+    if node.get("resource_type") not in _BUILT_RESOURCES:
+        return None
+    schema = node.get("schema")
+    name = node.get("alias") or node.get("name")
+    if not isinstance(schema, str) or not isinstance(name, str):
+        return None
+    database = node.get("database")
+    return (
+        str(database).lower() if isinstance(database, str) else "",
+        schema.lower(),
+        name.lower(),
+    )
+
+
+def _named_by(parts: tuple[str, ...], identifier: str) -> bool:
+    """Whether the relation a manifest node builds is ``identifier``: its schema
+    and name match the identifier's last two parts, and its database the part
+    before them where both carry one."""
+
+    split = identifier.lower().split(".")
+    if len(split) < 2:
+        return False
+    database, schema, name = parts
+    if (split[-2], split[-1]) != (schema, name):
+        return False
+    return len(split) < 3 or not database or split[-3] == database
+
+
+def package_relations(
+    identifiers: Iterable[str],
+    *,
+    manifest: Mapping[str, Any] | None = None,
+) -> ElementaryTables:
+    """The relations among ``identifiers`` that are the Elementary package's.
+
+    The one recogniser the engine shares (#1613): the table signature over the
+    identifiers' names (:func:`recognise`), then, where a ``manifest`` is
+    readable, each recognised relation the manifest says a node of another
+    package builds is given back to that package. The manifest only narrows:
+    a relation it does not name, or names as the package's, keeps the
+    signature's reading, because the manifest is parsed for the dev target and
+    the identifiers can be production's.
+
+    Pure and free: names only, no connection.
+    """
+
+    found = recognise((), cached=identifiers)
+    if not found or not isinstance(manifest, Mapping):
+        return found
+    owned_elsewhere: list[tuple[str, ...]] = []
+    for node in (manifest.get("nodes") or {}).values():
+        if not isinstance(node, Mapping):
+            continue
+        if node.get("package_name") == PACKAGE_NAME:
+            continue
+        parts = _relation_parts(node)
+        if parts is not None:
+            owned_elsewhere.append(parts)
+    if not owned_elsewhere:
+        return found
+    kept = tuple(
+        identifier
+        for identifier in found.identifiers
+        if not any(_named_by(parts, identifier) for parts in owned_elsewhere)
+    )
+    if len(kept) == len(found.identifiers):
+        return found
+    namespaces: dict[str, int] = {}
+    for identifier in kept:
+        namespace = identifier.rpartition(".")[0] or identifier
+        namespaces[namespace] = namespaces.get(namespace, 0) + 1
+    return ElementaryTables(identifiers=kept, namespaces=namespaces)
+
+
 #: How many namespaces the note names before counting the rest, the same cap
 #: ``data.excluded.by_namespace`` keeps.
 MAX_NOTE_NAMESPACES = MAX_NAMESPACES
@@ -215,6 +311,10 @@ def note(
     left_out_of: str = "the ranking",
     why: str = "their size says nothing about the project's own tables",
     way_back: str = "rank them with the rest",
+    readable: str = (
+        "They stay readable: `explore inventory` without --rank lists them, and "
+        "`explore profile` and `explore query` read them"
+    ),
 ) -> str:
     """The sentence ``notes`` carries when a command left Elementary's tables out.
 
@@ -231,7 +331,6 @@ def note(
     return (
         f"left {count} table(s) of the Elementary dbt package out of {left_out_of} "
         f"(in {where}): the package writes them on every run, so {why}. "
-        "data.excluded names them. They stay readable: `explore inventory` "
-        "without --rank lists them, and `explore profile` and `explore query` "
-        f"read them. Pass --include-elementary to {way_back} in `{command}`"
+        f"data.excluded names them. {readable}. "
+        f"Pass --include-elementary to {way_back} in `{command}`"
     )

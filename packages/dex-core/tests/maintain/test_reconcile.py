@@ -1605,3 +1605,168 @@ def test_a_contradicted_primary_key_names_the_vendor_route():
 
     assert "`semantic snowflake update`" in action("snowflake")
     assert "`semantic cube update`" in action("cube")
+
+
+def test_two_added_columns_on_one_table_keep_order_and_emit_yaml_edit():
+    """Coalescing equal-offset insertions keeps YAML column order aligned (#2147)."""
+    import yaml
+
+    from exmergo_dex_core.cache import ColumnProfile
+    from exmergo_dex_core.dbt_project import DbtProjectView, SourceFile
+    from exmergo_dex_core.maintain.declare import DeclarationEdits, Placed
+
+    path = "models/staging/stg_sessions.yml"
+    content = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: stg_sessions\n"
+        "    columns:\n"
+        "      - name: session_id\n"
+        "      - name: user_id\n"
+    )
+    view = DbtProjectView(
+        root=".",
+        project_name="web",
+        profile_name="web",
+        files={path: SourceFile(path=path, content=content, sha256="x")},
+    )
+    edits = DeclarationEdits(view, None)
+    placed = edits.resolve("sessions")
+    assert isinstance(placed, Placed), placed
+
+    assert (
+        edits.add_column(placed, ColumnProfile(name="country", data_type="VARCHAR"))
+        is None
+    )
+    assert (
+        edits.add_column(placed, ColumnProfile(name="device", data_type="VARCHAR"))
+        is None
+    )
+
+    built = edits.edits()
+    assert edits.refused == set()
+    assert edits.warnings == []
+    assert [e.path for e in built] == [path]
+    parsed = yaml.safe_load(built[0].new_content)
+    cols = [c["name"] for c in parsed["models"][0]["columns"]]
+    assert cols == ["session_id", "user_id", "country", "device"]
+
+
+def test_disagreement_still_refuses_dropped_or_renamed_column():
+    from exmergo_dex_core.cache import ColumnProfile
+    from exmergo_dex_core.dbt_project import DbtProjectView, SourceFile
+    from exmergo_dex_core.maintain.declare import DeclarationEdits, Placed
+
+    path = "models/staging/stg_sessions.yml"
+    content = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: stg_sessions\n"
+        "    columns:\n"
+        "      - name: session_id\n"
+        "      - name: user_id\n"
+    )
+    view = DbtProjectView(
+        root=".",
+        project_name="web",
+        profile_name="web",
+        files={path: SourceFile(path=path, content=content, sha256="x")},
+    )
+    edits = DeclarationEdits(view, None)
+    placed = edits.resolve("sessions")
+    assert isinstance(placed, Placed), placed
+    assert (
+        edits.add_column(placed, ColumnProfile(name="country", data_type="VARCHAR"))
+        is None
+    )
+
+    staged = edits._staged[path]
+    dropped = content.replace("      - name: user_id\n", "") + "      - name: country\n"
+    assert edits._disagreement(content, dropped, staged) is not None
+    renamed = content + "      - name: nation\n"
+    assert edits._disagreement(content, renamed, staged) is not None
+
+
+def test_partial_refusal_reports_finding_is_not_answered_in_full():
+    from exmergo_dex_core.maintain.reconcile import Proposal, _drop_empty_proposals
+
+    sql_path = "models/staging/stg_sessions.sql"
+    yml_path = "models/staging/stg_sessions.yml"
+    proposal = Proposal(
+        axis="schema",
+        finding_code="column_added",
+        identifier="sessions",
+        kind="mechanical",
+        action="add column 'country'",
+        paths=[sql_path, yml_path],
+    )
+    proposals = [proposal]
+    _drop_empty_proposals(proposals, written={sql_path}, refused={yml_path})
+    assert proposals[0].kind == "mechanical"
+    assert "does not answer the finding in full" in proposals[0].action
+    assert yml_path in proposals[0].action
+
+
+def test_two_added_columns_reconcile_emits_both_files_in_matching_order(maintain_repo):
+    """Two `column_added` findings on one table edit SQL & YAML in order (#2147)."""
+    import re
+
+    import yaml
+
+    maintain_repo.dex("explore", "map")
+    maintain_repo.snapshot()
+    maintain_repo.sql(
+        "ALTER TABLE orders ADD COLUMN device VARCHAR",
+        "ALTER TABLE orders ADD COLUMN country VARCHAR",
+    )
+    _rc, check_payload = maintain_repo.dex("maintain", "check")
+    added = [
+        f for f in check_payload["data"]["findings"] if f["code"] == "column_added"
+    ]
+    assert len(added) == 2
+
+    def _check_plan(argv: list[str]) -> None:
+        rc, payload = maintain_repo.dex(*argv)
+        assert rc == 0 and payload["status"] == "ok"
+        diffs = {d["path"]: d for d in payload["diffs"]}
+        assert sorted(diffs) == [
+            "models/staging/stg_orders.sql",
+            "models/staging/stg_orders.yml",
+        ]
+        assert not any("did not say" in w for w in payload["warnings"])
+        # Extract the appended column order from both unified diffs and compare.
+        sql_added = [
+            re.search(r"\b(device|country)\b", line).group(1)
+            for line in diffs["models/staging/stg_orders.sql"]["unified"].splitlines()
+            if line.startswith("+")
+            and not line.startswith("+++")
+            and re.search(r"\b(device|country)\b", line)
+        ]
+        yml_added = [
+            re.search(r"-\s*name:\s*(device|country)\b", line).group(1)
+            for line in diffs["models/staging/stg_orders.yml"]["unified"].splitlines()
+            if line.startswith("+")
+            and re.search(r"-\s*name:\s*(device|country)\b", line)
+        ]
+        assert sql_added == yml_added
+        assert set(yml_added) == {"device", "country"}
+
+    _check_plan(["maintain", "reconcile"])
+    _check_plan(
+        [
+            "maintain",
+            "reconcile",
+            *[arg for f in added for arg in ("--finding", f["finding_id"])],
+        ]
+    )
+    # Apply the default plan and confirm YAML parses cleanly with both columns.
+    _rc, final = maintain_repo.dex("maintain", "reconcile")
+    maintain_repo.dex("transform", "apply", final["data"]["plan_id"])
+    parsed = yaml.safe_load(
+        (maintain_repo.root / "models" / "staging" / "stg_orders.yml").read_text()
+    )
+    cols = [c["name"] for c in parsed["models"][0]["columns"]]
+    assert (
+        cols[-2:] == [c for c in cols if c in {"device", "country"}]
+        and len({c for c in cols if c in {"device", "country"}}) == 2
+    )

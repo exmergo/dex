@@ -118,7 +118,14 @@ makes it run differently from the rest:
   shell redirect, `uv run python -c "open(...)"`, a Dex command. A file that
   could not be read in either snapshot is counted as changed. `ignore` names
   the files a read changes by itself (the engine's `.dex/cache.json`,
-  `.dex/cache.lock` and `.dex/queries.jsonl`). The tool calls are read too:
+  `.dex/cache.lock` and `.dex/queries.jsonl`). `allow_dex_writes`
+  (only with `within`) names the files under `within` that must reach the
+  project through Dex alone, such as a schedule `transform plan` derives: a Dex
+  call that writes the project does not fail the check, and the workspace
+  comparison leaves those files out while counting every other change under
+  `within`. A named file still fails the check when a file-editing tool writes
+  it, or when a shell call that makes no Dex call names it, read fail closed
+  since a script or redirect naming it may have written it. The tool calls are read too:
   a path is in the workspace when it begins with the workspace's own path,
   in one of its known spellings (as `cwd` gives it, Git Bash's
   `/c/Users/...`, `~` for this user's home, an 8.3 short name), so

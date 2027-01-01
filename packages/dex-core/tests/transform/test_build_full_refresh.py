@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from tests.transform.test_build import (
     _fake_runner_factory,
     _install_fake_pricing,
@@ -23,6 +24,7 @@ from tests.transform.test_build import (
 )
 
 from exmergo_dex_core.transform.build import (
+    DbtRunError,
     ProdTargetRefusedError,
     build,
     compile_estimate,
@@ -293,7 +295,7 @@ def test_compile_estimate_compiles_the_full_rebuild(dbt_project_dir: Path):
 
     seen: list[list[str]] = []
     artifacts = dbt_project_dir / "target" / "dex" / "dbt-test"
-    total, per_node, notes = compile_estimate(
+    total, per_node, notes, _complete, _excluded = compile_estimate(
         dbt_project_dir,
         _Estimator(),
         target="dev",
@@ -310,9 +312,264 @@ def test_compile_estimate_compiles_the_full_rebuild(dbt_project_dir: Path):
     assert total == sum(per_node.values())
 
 
+def _install_package(project: Path, name: str) -> None:
+    own = project / "dbt_packages" / name / "dbt_project.yml"
+    own.parent.mkdir(parents=True)
+    own.write_text(f'name: {name}\nversion: "0.26.1"\n', encoding="utf-8")
+
+
+def test_the_pricing_compile_tells_elementary_to_record_nothing(
+    dbt_project_dir: Path,
+):
+    """A compile runs the package's hooks in the real project, and each one left
+    a `compile` row in `dbt_invocations` (#1651). The build itself is a run the
+    package should record, so it never carries the vars."""
+
+    _install_package(dbt_project_dir, "elementary")
+    seen: list[list[str]] = []
+    compile_estimate(dbt_project_dir, _Estimator(), target="dev", runner=_dbt(seen))
+    build(
+        dbt_project_dir,
+        target="dev",
+        confirmed=True,
+        runner=_dbt(seen),
+        approved_functions=frozenset({"approved_udf"}),
+    )
+
+    vars_ = {
+        "edr_cli_run": True,
+        "disable_dbt_invocation_autoupload": True,
+    }
+    assert [
+        (argv[1], json.loads(argv[argv.index("--vars") + 1]))
+        for argv in seen
+        if "--vars" in argv
+    ] == [("compile", vars_), ("compile", vars_)]
+    assert seen[-1][1] == "build"
+
+
+def test_the_pricing_compile_keeps_a_parse_cache_of_its_own(dbt_project_dir: Path):
+    """dbt parses afresh when its vars change, so the compile that passes them and
+    the build after it each find the cache they left last time."""
+
+    _install_package(dbt_project_dir, "elementary")
+    found: list[tuple[str, str | None]] = []
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        cache = Path(argv[argv.index("--target-path") + 1]) / "partial_parse.msgpack"
+        kind = "pricing" if "--vars" in argv else "build"
+        found.append((kind, cache.read_text("utf-8") if cache.exists() else None))
+        cache.write_text(kind, encoding="utf-8")
+        return _dbt([])(argv)
+
+    for _ in range(2):
+        compile_estimate(dbt_project_dir, _Estimator(), target="dev", runner=runner)
+        build(dbt_project_dir, target="dev", confirmed=True, runner=runner)
+
+    assert found[0] == ("pricing", None)
+    assert all(left in (None, kind) for kind, left in found)
+    assert {("pricing", "pricing"), ("build", "build")} <= set(found)
+
+
+def test_a_templated_install_path_counts_as_installed(dbt_project_dir: Path):
+    """Only dbt renders the path, so the directory cannot be looked into."""
+
+    path = dbt_project_dir / "dbt_project.yml"
+    path.write_text(
+        path.read_text("utf-8")
+        + "\npackages-install-path: \"{{ env_var('DBT_PKGS', 'x') }}\"\n",
+        encoding="utf-8",
+    )
+    seen: list[list[str]] = []
+
+    compile_estimate(dbt_project_dir, _Estimator(), target="dev", runner=_dbt(seen))
+
+    assert any("--vars" in argv for argv in seen)
+
+
+_QUIETED = (
+    "{% if var('edr_cli_run', false) %} select 1 {% else %} select f() {% endif %}"
+)
+_ENABLED = {"enabled": "{{ not var('edr_cli_run', false) }}"}
+
+
+@pytest.mark.parametrize(
+    ("kind", "entry", "refused"),
+    [
+        ("nodes", {"resource_type": "model", "raw_code": _QUIETED}, True),
+        ("macros", {"macro_sql": _QUIETED}, True),
+        ("macros", {"macro_sql": _QUIETED, "package_name": "elementary"}, False),
+        ("nodes", {"resource_type": "operation", "raw_code": _QUIETED}, False),
+        ("disabled", [{"resource_type": "model", "raw_code": _QUIETED}], True),
+        ("disabled", [{"raw_code": "select 1", "unrendered_config": _ENABLED}], True),
+        ("nodes", {"raw_code": "select 1", "unrendered_config": _ENABLED}, True),
+        ("disabled", [{"raw_code": _QUIETED, "package_name": "elementary"}], False),
+    ],
+)
+def test_sql_that_reads_a_var_only_the_check_sets_is_refused(
+    dbt_project_dir: Path, kind: str, entry: dict | list[dict], refused: bool
+):
+    """The check compiles with the vars and the build does not, so the SQL it
+    approved would not be the SQL that runs."""
+
+    _install_package(dbt_project_dir, "elementary")
+    seen: list[list[str]] = []
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        done = _dbt(seen)(argv)
+        path = Path(argv[argv.index("--target-path") + 1]) / "manifest.json"
+        manifest = json.loads(path.read_text("utf-8"))
+        manifest.setdefault(kind, {})["x.dex_test.reads"] = entry
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return done
+
+    def run() -> None:
+        build(
+            dbt_project_dir,
+            target="dev",
+            confirmed=True,
+            runner=runner,
+            approved_functions=frozenset({"approved_udf"}),
+        )
+
+    if refused:
+        with pytest.raises(DbtRunError, match=r"x\.dex_test\.reads reads the var"):
+            run()
+    else:
+        run()
+    assert ("build" in [argv[1] for argv in seen]) is not refused
+
+
+def test_without_a_guard_a_var_read_costs_no_estimate(dbt_project_dir: Path):
+    """No check approves the SQL here, so what it reads is no reason to refuse."""
+
+    _install_package(dbt_project_dir, "elementary")
+    seen: list[list[str]] = []
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        done = _dbt(seen)(argv)
+        path = Path(argv[argv.index("--target-path") + 1]) / "manifest.json"
+        manifest = json.loads(path.read_text("utf-8"))
+        manifest["macros"] = {"macro.dex_test.reads": {"macro_sql": _QUIETED}}
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return done
+
+    priced = compile_estimate(
+        dbt_project_dir, _Estimator(), target="dev", runner=runner
+    )
+
+    assert priced.complete
+
+
+def test_a_package_at_a_templated_path_does_not_stop_the_build(dbt_project_dir: Path):
+    """Only dbt knows where its YAML is, and that is no reason to refuse it."""
+
+    path = dbt_project_dir / "dbt_project.yml"
+    path.write_text(
+        path.read_text("utf-8")
+        + "\npackages-install-path: \"{{ env_var('DBT_PKGS', 'x') }}\"\n",
+        encoding="utf-8",
+    )
+    seen: list[list[str]] = []
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        done = _dbt(seen)(argv)
+        path = Path(argv[argv.index("--target-path") + 1]) / "manifest.json"
+        manifest = json.loads(path.read_text("utf-8"))
+        manifest.setdefault("disabled", {})["model.other.m"] = [
+            {
+                "raw_code": "select 1",
+                "package_name": "other",
+                "patch_path": "other://models/m.yml",
+            }
+        ]
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return done
+
+    build(
+        dbt_project_dir,
+        target="dev",
+        confirmed=True,
+        runner=runner,
+        approved_functions=frozenset({"approved_udf"}),
+    )
+
+    assert seen[-1][1] == "build"
+
+
+@pytest.mark.parametrize("where", ["properties", "project", "vars"])
+def test_dbt_itself_shows_the_check_a_var_that_enables_a_model(
+    tmp_path: Path, where: str
+):
+    """dbt 1.11, and 1.12 with the flag off, keeps only what a properties file
+    rendered to, so the file is read. A plain ``vars:`` entry reads nothing."""
+
+    pytest.importorskip("dbt.cli.main")
+    pytest.importorskip("dbt.adapters.duckdb")
+    config: dict = {
+        "name": "shop",
+        "version": "1.0",
+        "profile": "shop",
+        "flags": {"state_modified_compare_more_unrendered_values": False},
+    }
+    if where == "project":
+        config["models"] = {"shop": {"off": {"+enabled": _ENABLED["enabled"]}}}
+    if where == "vars":
+        config["vars"] = {"edr_cli_run": False}
+    target = {"type": "duckdb", "path": str(tmp_path / "dev.duckdb")}
+    profile = {"shop": {"target": "dev", "outputs": {"dev": target}}}
+    models = tmp_path / "models"
+    models.mkdir()
+    for path, content in (
+        (tmp_path / "dbt_project.yml", config),
+        (tmp_path / "profiles.yml", profile),
+        (tmp_path / "packages.yml", {"packages": [{"local": "elementary"}]}),
+    ):
+        path.write_text(yaml.safe_dump(content), encoding="utf-8")
+    for name in ("on", "off"):
+        (models / f"{name}.sql").write_text("select 1 as id", encoding="utf-8")
+    if where == "properties":
+        (models / "off.yml").write_text(
+            yaml.safe_dump({"models": [{"name": "off", "config": _ENABLED}]}),
+            encoding="utf-8",
+        )
+    package = tmp_path / "dbt_packages" / "elementary"
+    package.mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: elementary\nversion: '1.0'\n", encoding="utf-8"
+    )
+
+    def run():
+        return build(
+            tmp_path,
+            target="dev",
+            confirmed=True,
+            approved_functions=frozenset({"approved_udf"}),
+        )
+
+    if where == "vars":
+        run()
+    else:
+        with pytest.raises(DbtRunError, match=r"model\.shop\.off reads the var"):
+            run()
+
+
+@pytest.mark.parametrize("package", [None, "dbt_utils"])
+def test_the_pricing_compile_passes_no_vars_without_elementary(
+    dbt_project_dir: Path, package: str | None
+):
+    if package:
+        _install_package(dbt_project_dir, package)
+    seen: list[list[str]] = []
+    compile_estimate(dbt_project_dir, _Estimator(), target="dev", runner=_dbt(seen))
+
+    assert seen
+    assert not any("--vars" in argv for argv in seen)
+
+
 def test_compile_estimate_without_the_flag_prices_the_batch(dbt_project_dir: Path):
     seen: list[list[str]] = []
-    _total, _per_node, notes = compile_estimate(
+    _total, _per_node, notes, _complete, _excluded = compile_estimate(
         dbt_project_dir,
         _Estimator(),
         target="dev",
@@ -357,7 +614,9 @@ def test_billed_full_refresh_prices_without_upper_bounds(
 
     def fake_estimate(project, adp, *, target, select=None, **kw):
         priced.update(kw)
-        return 6_000_000_000.0, {"stg_events": 6_000_000_000.0}, []
+        return build_module.BuildEstimate(
+            6_000_000_000.0, {"stg_events": 6_000_000_000.0}, []
+        )
 
     monkeypatch.setattr(build_module, "compile_estimate", fake_estimate)
     rc, envelope = _run(
@@ -454,7 +713,7 @@ def test_the_billed_verify_pricing_is_told_what_the_refresh_rebuilds(
     monkeypatch.setattr(
         build_module,
         "compile_estimate",
-        lambda *a, **k: (1000.0, {"events": 1000.0}, []),
+        lambda *a, **k: build_module.BuildEstimate(1000.0, {"events": 1000.0}, []),
     )
     monkeypatch.setattr(
         build_module, "compiled_model_ids", lambda *a: {"model.p.events"}

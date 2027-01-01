@@ -192,6 +192,30 @@ def test_duckdb_in_scope_matches_attached_database(duckdb_file: Path):
         adapter.close()
 
 
+def test_duckdb_listing_covered_follows_what_the_listing_enumerated(
+    duckdb_file: Path, monkeypatch
+):
+    """#1661: the listing enumerates what the connection's scope reaches, so a
+    namespace the scope does not reach was never listed. Its absence from the
+    listing is missing evidence, never proof the relation is gone."""
+
+    adapter = DuckDBAdapter(duckdb_file)
+    try:
+        db = adapter._current_database()
+        assert adapter.listing_covered(f"{db}.legacy") is True
+        assert adapter.listing_covered("other_warehouse.legacy") is False
+
+        monkeypatch.setattr(
+            type(adapter),
+            "in_scope",
+            lambda _self, namespace: namespace.rpartition(".")[2] == "main",
+        )
+        assert adapter.listing_covered(f"{db}.legacy") is False
+        assert adapter.listing_covered(f"{db}.main") is True
+    finally:
+        adapter.close()
+
+
 def test_profile_never_counts_a_nested_column_exactly(tmp_path: Path):
     """DuckDB can count a nested column, but the profile skips the type, so it
     reports nulls only and cannot read as a key (#1050)."""

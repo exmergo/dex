@@ -30,29 +30,40 @@ without dex guessing at semantics.
 from __future__ import annotations
 
 import csv
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from io import StringIO
 from typing import TYPE_CHECKING, Any
 
+import yaml
+
 from .. import model_versions as mv
 from ..dbt_project import (
     DbtProjectView,
     EditOp,
+    jinja_regions,
     mask_yaml_comments,
     node_files,
     node_name,
     path_family,
+    physical_column,
+    yaml_documents,
 )
 from ..errors import RequestError
-from ..references import KINDS, ReferenceIndex, column_parse_limit
-from ..yaml_spans import with_leading_comments
+from ..references import BUILT_KINDS, KINDS, ReferenceIndex, column_parse_limit
+from .column_scope import ColumnScope, column_scope
+from .materialization import materialized
 from .plans import EditKind, PlanEdit
 from .rewrite import (
     RewriteError,
+    SqlRewrite,
+    _relation_target,
     jinja_names,
     narrow_quotes,
+    removal_start,
     rename_column_in_sql,
+    sole_column_removal,
     splice,
     stop_inheriting_column,
     unproject_column_in_sql,
@@ -62,6 +73,7 @@ from .rewrite import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 #: Kinds a rename can address. Every kind the index knows except the semantic
@@ -106,6 +118,10 @@ class Propagation:
     edits: list[PlanEdit] = field(default_factory=list)
     sites: dict[str, int] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    #: Models nothing in the project reads whose output column changed its name.
+    renamed_outputs: list[str] = field(default_factory=list)
+    #: Incremental models and snapshots whose built table still has the old column.
+    keeps_history: list[str] = field(default_factory=list)
 
 
 class PropagationRefusedError(RequestError):
@@ -122,6 +138,7 @@ def propagate(
     extra_edits: list[PlanEdit] | None = None,
     retirement: bool = False,
     scoped: bool = False,
+    source: SourceColumn | None = None,
 ) -> Propagation:
     """Every edit a rename (``new`` given) or a removal (``new`` omitted) needs.
 
@@ -139,8 +156,14 @@ def propagate(
     the reasons the scan is incomplete, and dynamic var reads, are reported by
     the caller rather than refused here. Every literal read the scan did find
     is still refused while it survives.
+
+    ``source`` roots a column rename at the relation that changed instead of at a
+    model (#2054): ``old`` is then the bare column. The sources naming that
+    relation, the models reading them and everything below follow it.
     """
 
+    if source is not None:
+        return _rename_source_column(view, project_dir, old, new or "", source)
     if kind not in (RENAMEABLE if new is not None else REMOVABLE):
         allowed = ", ".join(RENAMEABLE if new is not None else REMOVABLE)
         raise PropagationRefusedError(
@@ -193,6 +216,109 @@ def propagate(
     )
 
 
+@dataclass(frozen=True)
+class SourceColumn:
+    """The relation a source column was renamed in.
+
+    ``names`` are the ``source.table`` names the project gives it. ``columns``
+    answers another source's columns, casefolded, where the caller knows them.
+    """
+
+    names: tuple[str, ...]
+    columns: Callable[[str], set[str] | None]
+
+
+class NothingToRenameError(PropagationRefusedError):
+    """Nothing the project reads from the relation names the column."""
+
+
+def _rename_source_column(
+    view: DbtProjectView, project_dir: Path, old: str, new: str, source: SourceColumn
+) -> Propagation:
+    """The edits a column renamed in the warehouse asks of the project.
+
+    The rename has already happened, so an edit left out leaves a model reading
+    a column that is gone. What Dex cannot rewrite (a config naming the column, a
+    Python model, a computed semantic expression) therefore refuses the whole of it.
+    """
+
+    index = ReferenceIndex(view)
+    target = _Target(column=old, sources=set(source.names))
+    builder = _Builder(
+        view, project_dir, index, "column", old, new, target, columns=source.columns
+    )
+    _refuse_unread_in_scope(index, old, builder.scope)
+    pins = index.version_pin_limits(builder.in_scope)
+    if pins:
+        raise PropagationRefusedError(
+            f"dex cannot promise it found every use of '{old}': {'; '.join(pins)}. "
+            "Rewrite each to pin a literal version, then re-run"
+        )
+    builder.run(allow_nothing=True)
+    edits = builder.edits()
+    if not edits:
+        raise NothingToRenameError(
+            f"nothing this project reads from {', '.join(source.names)} names '{old}'"
+        )
+    return Propagation(
+        kind="column",
+        old=old,
+        new=new,
+        intent=f"rename source column {old} to {new}",
+        edits=edits,
+        sites=dict(sorted(builder.sites.items())),
+        notes=builder.notes,
+        renamed_outputs=builder.final_outputs(),
+        keeps_history=builder.keeps_history(),
+    )
+
+
+def _refuse_unread_in_scope(
+    index: ReferenceIndex, name: str, scope: ColumnScope
+) -> None:
+    """Refuse for what Dex could not read, judged only where the column goes: an
+    unreadable model in another lineage says nothing about this one."""
+
+    unread_yaml = [path for path in index.unread if path.endswith((".yml", ".yaml"))]
+    if unread_yaml:
+        raise PropagationRefusedError(
+            f"dex cannot promise it found every use of '{name}': YAML could not be "
+            f"parsed in {', '.join(unread_yaml)}"
+        )
+    if scope.unread:
+        raise PropagationRefusedError(
+            f"Python model(s) {', '.join(sorted(scope.unread))} read the renamed "
+            "column's relation, and dex does not rewrite Python models"
+        )
+    if scope.packaged:
+        raise PropagationRefusedError(
+            f"installed package model(s) {', '.join(sorted(scope.packaged))} read "
+            f"'{name}', and dex does not edit installed packages. Repair those with "
+            "`transform repair`, or alias the column back in a model of this project"
+        )
+    elsewhere = {
+        column_parse_limit(path)
+        for path in index.column_unread
+        if index.reader_of(path) not in scope.nodes
+    }
+    limits = [limit for limit in dict.fromkeys(index.limits) if limit not in elsewhere]
+    unresolved = [
+        f"{ref.path}:{ref.line}"
+        for kind in ("model", "source")
+        for ref in index.indeterminate_for(kind)
+        if ref.package is None
+    ]
+    if unresolved:
+        limits.append(
+            f"{', '.join(unresolved)} name(s) no literal relation, so any of them "
+            "may read it"
+        )
+    if limits:
+        raise PropagationRefusedError(
+            f"dex cannot promise it found every use of '{name}': {'; '.join(limits)}"
+        )
+
+
 #: Per kind, the reference forms that are a *read* rather than the declaration.
 #: A removal is refused while any of these survives, because dex will not invent
 #: what a read should become.
@@ -224,6 +350,11 @@ def _project_after_edits(view: DbtProjectView, edits: list[PlanEdit]) -> DbtProj
 
     from ..dbt_project import SourceFile, content_hash
 
+    # An orchestration file is not in the dbt project (#1721): its path is read
+    # from the repository root, so a schedule at `models/dex_schedule.yml`
+    # beside a dbt project in `analytics/` would otherwise read as a properties
+    # file of that project, and a delete of it would drop that project's file.
+    edits = [edit for edit in edits if edit.kind is not EditKind.ORCHESTRATION_YML]
     deleted = {edit.path for edit in edits if edit.op is EditOp.DELETE}
     surviving: dict[str, str] = {}
     root = _Path(view.root)
@@ -450,6 +581,8 @@ class _Target:
     roots: set[str] = field(default_factory=set)
     base: str | None = None
     notes: list[str] = field(default_factory=list)
+    #: The ``source.table`` names of the relation a source column changed in.
+    sources: set[str] = field(default_factory=set)
 
 
 def _resolve_target(index: ReferenceIndex, kind: str, name: str) -> _Target:
@@ -550,16 +683,23 @@ def _version_has(
 
     nodes = index.version_nodes([label])
     if any(
-        hit.form == "select_column" and hit.owner in nodes
+        hit.form == "select_column" and index.reader_of(hit.path) in nodes
         for hit in index.references_to(column, "column")[0]
     ):
         return True
-    return any(
-        isinstance(declared, dict) and declared.get("name") == column
+    return column in _declared_columns(model, label)
+
+
+def _declared_columns(model: mv.VersionedModel, label: str) -> list[str]:
+    """The columns of the entry dbt builds version ``label`` from."""
+
+    return [
+        str(declared.get("name"))
         for variant, entry in mv.entry_variants(model.entry)
         if variant == label
         for declared in entry.get("columns") or []
-    )
+        if isinstance(declared, dict)
+    ]
 
 
 class _Builder:
@@ -579,6 +719,8 @@ class _Builder:
         old: str,
         new: str | None,
         target: _Target,
+        *,
+        columns: Callable[[str], set[str] | None] = lambda _source: None,
     ) -> None:
         self.view = view
         self.project_dir = project_dir
@@ -590,6 +732,7 @@ class _Builder:
         self.column = target.column
         self.roots = target.roots
         self.base = target.base
+        self.sources = target.sources
         self.sites: dict[str, int] = defaultdict(int)
         self.notes: list[str] = list(target.notes)
         self._spans: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
@@ -597,20 +740,52 @@ class _Builder:
         self._moves: list[tuple[str, str]] = []
         self._deletes: list[str] = []
         self._nodes = node_files(view)
-        self.lineage = index.column_lineage(self.roots) if self.roots else set()
+        #: The roots and every model, seed or snapshot below them, by the file
+        #: stem that builds each (a version by its own file, #1126), since the
+        #: rewrite edits files.
+        self.lineage = set(self.roots)
+        for root in self.roots:
+            self.lineage |= {
+                index.stem_of(node)
+                for node in index.below(root, kinds=BUILT_KINDS).nodes
+            }
+        # A test, an analysis or a macro is no node, and is a file to edit.
+        self.lineage |= index.files_reading(self.lineage)
+        #: A column rename goes only where the column does: the models whose SQL
+        #: reads it, and the ones whose output, and so whose YAML, carries it.
+        self.scope = ColumnScope(edited=self.lineage, carriers=self.lineage)
+        if kind == "column" and new is not None and self.column is not None:
+            try:
+                self.scope = column_scope(
+                    view,
+                    index,
+                    self.column,
+                    new,
+                    roots=self.roots,
+                    sources=self.sources,
+                    source_columns=columns,
+                )
+            except RewriteError as exc:
+                raise PropagationRefusedError(str(exc)) from exc
+            self.lineage = self.scope.nodes
         #: The versions of any versioned model the change reaches: the ones it
         #: names, and the ones built from a model in its lineage (#1126).
         self.in_scope = {
             label
             for model in index.versions.values()
             for label in model.labels
-            if index.version_nodes([label]) & self.lineage
+            if index.version_nodes([label]) & self.scope.carriers
         }
+        #: Nested semantic definitions a column rename cannot rewrite, by
+        #: ``path:line``, collected across the walk so one refusal names each.
+        self._nested_refusals: list[str] = []
 
     # --- the walk ------------------------------------------------------------
 
     def run(self, *, allow_nothing: bool = False) -> None:
         self._refuse_macro_arguments()
+        if self.sources:
+            self._refuse_strings()
         for path in sorted(self.view.files):
             content = self.view.files[path].content
             if path.endswith(".sql"):
@@ -619,6 +794,14 @@ class _Builder:
                 self._yaml_file(path, content)
             elif path.endswith(".csv"):
                 self._seed_file(path, content)
+        if self._nested_refusals:
+            raise PropagationRefusedError(
+                f"'{self.column}' is read by a nested semantic definition dex "
+                f"does not rewrite at {', '.join(self._nested_refusals)}. "
+                "Update each computed `expr` by hand together with the rename, "
+                "and give a metric with no `expr` an explicit one, through "
+                "`transform plan`, then re-run"
+            )
         if self.kind in _FILE_NODES:
             self._node_file()
         if allow_nothing:
@@ -643,11 +826,13 @@ class _Builder:
 
         if self.kind != "column" or self.column is None:
             return
+        reached = self.lineage | self.scope.reached
         hits = [
             reference
-            for reference in self.index.references_to(self.old, "column")[0]
+            for spelling in (sorted(self._spellings()) if self.sources else [self.old])
+            for reference in self.index.references_to(spelling, "column")[0]
             if reference.form == "macro_arg_column"
-            and (reference.owner in self.lineage or reference.owner is None)
+            and self.index.reader_of(reference.path) in reached
         ]
         if not hits:
             return
@@ -660,6 +845,89 @@ class _Builder:
             "by hand, then re-run"
         )
 
+    def _spellings(self) -> set[str]:
+        """How this project writes the column: as named, or in any case where the
+        name came from the warehouse."""
+
+        column = self.column or ""
+        if not self.sources:
+            return {column}
+        return {column} | self.index.spelled(column, "column")
+
+    def _refuse_strings(self) -> None:
+        """Refuse while the column is named where a rename does not reach: a
+        ``config()``, a model's YAML ``config:``, a computed semantic expression."""
+
+        where = _named_as_text(
+            self.view, self.index, self.column or "", self.scope.nodes
+        )
+        if where:
+            raise PropagationRefusedError(
+                f"'{self.column}' is named as text at {', '.join(where)}, which dex "
+                "does not rewrite. Update it by hand together with the rename, "
+                "through `transform plan`"
+            )
+
+    def _nested_refusal(self, path: str, content: str, name: Any) -> None:
+        """Record a nested semantic ``expr`` this rename cannot rewrite (#2101).
+
+        A computed ``expr`` naming the column, and a simple metric with no
+        ``expr`` whose name is the column, would both be left reading the old
+        name by a rename that reported success. They are collected, with their
+        lines, and refused together at the end of the walk. One on a model the
+        column does not reach names some other model's column, so it is left
+        alone, as a bare ``expr`` there is.
+        """
+
+        if self.kind != "column" or self.column is None:
+            return
+        scope = self._version_scope(name.versions)
+        if scope == "none":
+            return
+        if scope is None and not self._owned(name.owner):
+            return
+        if name.form == "semantic_expr_implicit":
+            if not self._matches(name.name, "column"):
+                return
+            note = (
+                f" (metric '{name.name}' has no expr, so it reads the column by name)"
+            )
+        elif name.form == "semantic_member_shared":
+            if not re.search(
+                rf"\b{re.escape(self.column)}\b", name.name, re.IGNORECASE
+            ):
+                return
+            note = (
+                " (a semantic definition there is shared through a YAML"
+                " anchor, or written in a form dex cannot state a name in, so"
+                " editing it would rename it wherever it is reused; give that"
+                " member an explicit name where it has one, or unshare it,"
+                " then re-run)"
+            )
+        elif not re.search(rf"\b{re.escape(self.column)}\b", name.name, re.IGNORECASE):
+            return
+        else:
+            note = ""
+        line = content.count("\n", 0, name.span[0]) + 1
+        self._nested_refusals.append(f"{path}:{line}{note}")
+
+    def _refuse_declared_twice(self, path: str, content: str, found: Any) -> None:
+        if found.form != "yaml_column":
+            return
+        new = self._respelled(found.name).casefold()
+        if any(
+            other.form == "yaml_column"
+            and other.owner == found.owner
+            and other.version == found.version
+            and other.name.casefold() == new
+            for other in yaml_names(content, self.index.versions)
+        ):
+            raise PropagationRefusedError(
+                f"{path}: '{found.owner}' already declares a column '{self.new}' "
+                f"beside '{found.name}', so renaming one would declare it twice. "
+                "Merge the two entries by hand, then re-run"
+            )
+
     # --- per surface ---------------------------------------------------------
 
     def _sql_file(self, path: str, content: str) -> None:
@@ -667,8 +935,9 @@ class _Builder:
         rewritten = content
 
         if self.kind == "column":
-            if node in self.lineage:
-                rewritten = self._column_sql(path, rewritten, node)
+            reader = self.index.reader_of(path)
+            if reader in self.lineage:
+                rewritten = self._column_sql(path, rewritten, reader)
         else:
             for name in jinja_names(content, node=node):
                 if not self._matches(name.name, name.kind):
@@ -687,7 +956,13 @@ class _Builder:
         column = self.column or ""
         try:
             if self.new is not None:
-                result = rename_column_in_sql(content, path, column, self.new)
+                result = SqlRewrite(content=content)
+                for written in sorted(self._spellings()):
+                    step = rename_column_in_sql(
+                        result.content, path, written, self._respelled(written)
+                    )
+                    step.changed += result.changed
+                    result = step
             elif node in self.roots:
                 result = unproject_column_in_sql(
                     content, path, column, through_ctes=True
@@ -713,6 +988,13 @@ class _Builder:
             self._yaml_removal(path, content)
             return
         for name in yaml_names(content, self.index.versions):
+            if name.form in (
+                "semantic_expr_computed",
+                "semantic_expr_implicit",
+                "semantic_member_shared",
+            ):
+                self._nested_refusal(path, content, name)
+                continue
             if not self._matches(name.name, name.kind):
                 continue
             if name.kind == "column":
@@ -724,6 +1006,8 @@ class _Builder:
                 if scope == "partial":
                     self._partial(path, content, name)
                     continue
+            if name.kind == "column":
+                self._refuse_declared_twice(path, content, name)
             self.sites[name.form] += 1
             span = self._replacement_span(name, content)
             if span is not None:
@@ -739,6 +1023,7 @@ class _Builder:
                     self._spans[path].append(span)
 
     def _yaml_removal(self, path: str, content: str) -> None:
+        sole: list[tuple[tuple[int, int, str], tuple[int, int, str]]] = []
         for block in yaml_blocks(content, versions=True):
             if not self._matches(block.name, block.kind):
                 continue
@@ -763,8 +1048,24 @@ class _Builder:
                 elif not self._owned(block.owner, defining=True):
                     continue
             self.sites[block.form] += 1
-            start = with_leading_comments(content, block.span[0])
-            self._spans[path].append((start, block.span[1], ""))
+            start = removal_start(content, block)
+            emptied = None
+            if block.kind == "column":
+                try:
+                    emptied = sole_column_removal(content, block.span, start)
+                except RewriteError as exc:
+                    raise PropagationRefusedError(f"{path}: {exc}") from exc
+            removal = (start, block.span[1], "")
+            self._spans[path].append(removal)
+            if emptied:
+                sole.append((removal, emptied))
+        # Only now is it known whether something else lands in such a list: a
+        # version that stops inheriting a column can add an `include` to it.
+        spans = self._spans.get(path, [])
+        for removal, emptied in sole:
+            start, end = emptied[:2]
+            if not any(s != removal and start <= s[0] <= end for s in spans):
+                spans[spans.index(removal)] = emptied
 
     def _version_scope(self, versions: list[str] | None) -> str | None:
         """How much of a versioned model's YAML entry the change reaches.
@@ -788,7 +1089,8 @@ class _Builder:
         reach, and each version it does reach stops inheriting it, declaring its
         own entry under the new name for a rename. The name in an ``include``
         or ``exclude`` list goes with that edit. A test the versions share is
-        refused, since dex cannot split one test into two.
+        refused, since dex cannot split one test into two, and so is a rename on
+        a version that runs the shared entry's tests beside its own entry (#2100).
         """
 
         if found.form in ("yaml_version_include", "yaml_version_exclude"):
@@ -797,16 +1099,30 @@ class _Builder:
         others = sorted(set(found.versions) - self.in_scope)
         line = content.count("\n", 0, found.span[0]) + 1
         if found.form != "yaml_column" or found.version is not None:
+            what = {
+                "yaml_declaration_column": "declaration",
+                "semantic_expr": "semantic definition",
+            }.get(found.form, "test")
             raise PropagationRefusedError(
                 f"{path}:{line} names '{found.name}' for {', '.join(found.versions)}, "
                 f"and this change reaches only {', '.join(reached)}. dex will not "
-                "split one test between versions: give each version its own "
-                "tests, or change the column on every version, and re-run"
+                f"split one {what} between versions: give each version its own "
+                f"{what}s, or change the column on every version, and re-run"
             )
+        copied_from = None
+        if self.new is not None:
+            for label in reached:
+                self._refuse_second_entry(f"{path}:{line}", found, label, others)
+            copied_from = self._with_related_fields_renamed(content)
         for label in reached:
             try:
                 spans = stop_inheriting_column(
-                    content, found.owner, label, found.name, self.new
+                    content,
+                    found.owner,
+                    label,
+                    found.name,
+                    self.new,
+                    copied_from=copied_from,
                 )
             except RewriteError as exc:
                 raise PropagationRefusedError(str(exc)) from exc
@@ -822,6 +1138,65 @@ class _Builder:
             f"{', '.join(others)}, so it was kept; {', '.join(reached)} now "
             f"{'excludes' if len(reached) == 1 else 'exclude'} it and {verb}"
         )
+
+    def _refuse_second_entry(
+        self, where: str, found: Any, label: str, others: list[str]
+    ) -> None:
+        """Refuse a rename that would give version ``label`` a copy of the shared
+        entry beside an entry it already has under the old or the new name.
+
+        An entry the version writes itself under the new name always refuses, since
+        dbt keeps one of the two (#2119). A new name it only inherits is judged
+        where no other version takes the shared entry as its own, which is where
+        the entry would otherwise be renamed in place.
+        """
+
+        model = self.index.versions[found.owner]
+        takers = mv.column_versions(model.entry, found.name)
+        if label not in takers:
+            raise PropagationRefusedError(
+                f"{where}: '{label}' has its own entry for '{found.name}' and also "
+                f"runs the tests of the top-level one, which {', '.join(others)} "
+                "still uses. dex will not merge the two: take "
+                f"'{found.name}' out of the columns '{label}' includes, write the "
+                "tests it needs in its own entry, and re-run"
+            )
+        if set(others) & set(takers):
+            item = dict(mv.version_items(model.entry))[label]
+            declared = [str(own["name"]) for own in mv.own_columns(item)]
+        else:
+            declared = _declared_columns(model, label)
+        new = self._respelled(found.name).casefold()
+        if any(name.casefold() == new for name in declared):
+            raise PropagationRefusedError(
+                f"{where}: '{label}' already declares a column '{self.new}' beside "
+                f"'{found.name}', so renaming one would declare it twice. Take "
+                f"'{self.new}' out of the columns '{label}' includes or declares, "
+                "and re-run"
+            )
+
+    def _with_related_fields_renamed(self, content: str) -> str:
+        """``content`` with the ``field:`` of each relationship test renamed where
+        the column it names is the one this rename changes, as it is in place."""
+
+        return splice(
+            content,
+            [
+                span
+                for name in yaml_names(content, self.index.versions)
+                if name.form == "yaml_test_column"
+                and name.relation is not None
+                and self._matches(name.name, name.kind)
+                and self._reaches(name)
+                and (span := self._replacement_span(name, content)) is not None
+            ],
+        )
+
+    def _reaches(self, name: Any) -> bool:
+        """Whether the whole of a YAML column occurrence is in the change's scope."""
+
+        scope = self._version_scope(name.versions)
+        return self._owned(name.owner) if scope is None else scope == "all"
 
     def _seed_file(self, path: str, content: str) -> None:
         """A seed's header row, and never a row below it.
@@ -881,8 +1256,48 @@ class _Builder:
         if kind != self.kind:
             return False
         if self.kind == "column":
+            if self.sources:
+                # The warehouse's spelling and the project's can differ in case.
+                return name.casefold() == (self.column or "").casefold()
             return name == self.column
         return name == self.old
+
+    def _respelled(self, written: str) -> str:
+        """The new name in the case the project writes the old one in."""
+
+        new = self.new or ""
+        if not self.sources or written == self.column:
+            return new
+        return new.lower() if written.islower() else new.upper()
+
+    def keeps_history(self) -> list[str]:
+        """The carriers dbt adds to rather than rebuilds."""
+
+        files = {path: source.content for path, source in self.view.files.items()}
+        return sorted(
+            node_name(path)
+            for path in self._nodes
+            if node_name(path) in self.scope.carriers
+            and path.endswith(".sql")
+            and (
+                path_family(self.project_dir, path, self.view) == "snapshot"
+                or materialized(files, path, node_name(path)) == "incremental"
+            )
+        )
+
+    def final_outputs(self) -> list[str]:
+        """The carriers nothing in this project reads. A test, an analysis or a
+        macro is named by its path, and has no output of its own."""
+
+        return sorted(
+            node
+            for node in self.scope.carriers - self.sources
+            if not node.endswith(".sql")
+            and not self.index.below(
+                self.index.node_id(node), depth=1, kinds=BUILT_KINDS
+            ).nodes
+            and not self.index.files_reading({node})
+        )
 
     def _owned(self, owner: str | None, *, defining: bool = False) -> bool:
         """Whether an occurrence owned by ``owner`` is inside the change's scope.
@@ -896,7 +1311,7 @@ class _Builder:
             return True
         if owner is None:
             return False
-        return owner in self.roots if defining else owner in self.lineage
+        return owner in self.roots if defining else owner in self.scope.carriers
 
     def _replacement_span(
         self, name: Any, content: str | None = None
@@ -909,6 +1324,26 @@ class _Builder:
         if content is not None:
             span = narrow_quotes(content, span)
         replacement = self.new
+        if self.kind == "column":
+            if getattr(name, "keep", None):
+                # A column's entity or dimension with no name of its own keeps
+                # the column's old name explicitly, so what names the member,
+                # such as `agg_time_dimension`, still names it (#2101).
+                return name.keep
+            replacement = self._respelled(name.name)
+            if getattr(name, "implicit", None):
+                # A semantic member named after its column keeps its name, which
+                # metrics and filters read, and states the column instead.
+                at, before = name.implicit
+                # Dumped in a list, so that a name YAML would not read back as a
+                # string, such as `yes`, is quoted.
+                dumped = yaml.safe_dump(
+                    [replacement],
+                    default_flow_style=True,
+                    allow_unicode=True,
+                    width=float("inf"),
+                )
+                return at, at, before + dumped.strip()[1:-1]
         if self.kind == "source":
             # A source is named in two halves and either half can change. A
             # `source()` call spells them separately and gets the matching half; a
@@ -986,6 +1421,82 @@ class _Builder:
                 else EditKind.SCHEMA_YML
             )
         return _FAMILY_KINDS.get(family or "model", EditKind.MODEL_SQL)
+
+
+#: Settings whose text never names a column, so the word in one means nothing.
+_LABELS = frozenset(
+    {"meta", "tags", "alias", "schema", "database", "group", "materialized", "docs"}
+)
+_LABEL_ARGUMENT = re.compile(
+    r"""\b(?:tags|alias|schema|database|group|materialized)\s*=\s*"""
+    r"""(?:\[[^\]]*\]|'[^']*'|"[^"]*")"""
+)
+
+
+def _named_as_text(
+    view: DbtProjectView, index: ReferenceIndex, column: str, nodes: set[str]
+) -> list[str]:
+    """``path:line`` of every place in ``nodes`` that names ``column`` as text."""
+
+    quoted = re.compile(
+        rf"""'[^']*\b{re.escape(column)}\b[^']*'|"[^"]*\b{re.escape(column)}\b[^"]*\"""",
+        re.IGNORECASE,
+    )
+    word = re.compile(rf"\b{re.escape(column)}\b", re.IGNORECASE)
+    found: list[str] = []
+
+    def values(value: Any) -> list[str]:
+        if isinstance(value, dict):
+            return [
+                v for k, item in value.items() if k not in _LABELS for v in values(item)
+            ]
+        if isinstance(value, list):
+            return [v for item in value for v in values(item)]
+        return [str(value)]
+
+    for path, source in sorted(view.files.items()):
+        if path.endswith(".sql") and index.reader_of(path) in nodes:
+            found.extend(
+                f"{path}:{region.line} (config)"
+                for region in jinja_regions(source.content)[0]
+                if any(call.callee == "config" for call in region.calls)
+                and quoted.search(_LABEL_ARGUMENT.sub("", region.body))
+            )
+    for parsed, path in yaml_documents(view):
+        for key in ("models", "snapshots", "seeds"):
+            for entry in _dicts(parsed.get(key)):
+                settings = [entry, *_dicts(entry.get("versions"))]
+                if not _names_node(entry, nodes):
+                    continue
+                if any(
+                    word.search(value)
+                    for item in settings
+                    for value in values(item.get("config") or {})
+                ):
+                    found.append(f"{path} (config of {entry.get('name')})")
+        for entry in _dicts(parsed.get("semantic_models")):
+            target = _relation_target(entry.get("model"))
+            if target is None or target.casefold() not in {n.casefold() for n in nodes}:
+                continue
+            found.extend(
+                f"{path} (expr of {item.get('name')})"
+                for role in ("entities", "dimensions", "measures")
+                for item in _dicts(entry.get(role))
+                if physical_column(item) is None and word.search(str(item.get("expr")))
+            )
+    return found
+
+
+def _names_node(entry: dict[str, Any], nodes: set[str]) -> bool:
+    name = str(entry.get("name") or "")
+    return name in nodes or any(
+        str(item.get("defined_in") or f"{name}_v{item.get('v')}") in nodes
+        for item in _dicts(entry.get("versions"))
+    )
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
 
 def _is_semantic(content: str) -> bool:

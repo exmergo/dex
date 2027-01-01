@@ -97,6 +97,30 @@ def _node_message(message: object) -> str | None:
     return mask_values(text)[:400] or None
 
 
+#: The keys dbt adapters report a statement's own identifier under: dbt-bigquery
+#: ``job_id``, and dbt-snowflake, dbt-databricks, dbt-trino and dbt-clickhouse
+#: ``query_id``.
+_OPERATION_ID_KEYS = ("job_id", "query_id")
+_OPERATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,199}")
+
+
+def provider_operation_id(response: object) -> str | None:
+    """The warehouse's identifier for one node's statement (#585), read from
+    dbt's ``adapter_response``, or ``None`` where the adapter reports none.
+
+    Only a value shaped like an identifier counts, which leaves out
+    dbt-databricks' ``N/A`` and anything longer than an id.
+    """
+
+    if not isinstance(response, Mapping):
+        return None
+    for key in _OPERATION_ID_KEYS:
+        found = response.get(key)
+        if isinstance(found, str) and _OPERATION_ID.fullmatch(found):
+            return found
+    return None
+
+
 class BuildOutcome(str, Enum):
     """What this build establishes about the change, in one word.
 
@@ -148,6 +172,9 @@ class BuildNode(BaseModel):
     materialization: str | None = None
     relation: str | None = None
     message: str | None = None
+    #: The warehouse's own identifier for the statement (a BigQuery job id, a
+    #: Snowflake query id), where the dbt adapter reports one (#585).
+    provider_operation_id: str | None = None
 
 
 class BuildSelection(BaseModel):
@@ -411,6 +438,11 @@ def required_nodes(
             kinds[req_name] = "test"
             basis.append(f"{edit.path}: runs test '{req_name}'")
             continue
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            # Beside the dbt project, not in it: it names no node and moves
+            # none, so it leaves the plan's coverage as it is.
+            basis.append(f"{edit.path}: an orchestration file, building no node")
+            continue
         if edit.kind in {EditKind.SCHEMA_YML, EditKind.SEMANTIC_YML}:
             (
                 model_names,
@@ -462,11 +494,24 @@ def _version_map(edits: list[PlanEdit], project: Path) -> dict[str, Any]:
         return {}
     files = {path: source.content for path, source in view.files.items()}
     for edit in edits:
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            # Not the dbt project's file: no model is versioned in it (#1721).
+            continue
         if edit.op is EditOp.DELETE:
             files.pop(edit.path, None)
         elif edit.new_content is not None:
             files[edit.path] = edit.new_content
     return version_map(files, view.model_paths)
+
+
+def _entries(document: dict[str, Any], key: str) -> list[Any]:
+    """``document[key]`` where it is a list, else nothing. The on-disk scans
+    below read every YAML file under the dbt project's folder, which can hold
+    YAML that is not dbt's, an orchestration project's schedule included
+    (#1721): a ``metrics: 5`` there is no list of metrics."""
+
+    value = document.get(key)
+    return value if isinstance(value, list) else []
 
 
 def _ref_model(value: Any) -> str | None:
@@ -486,13 +531,13 @@ def _measure_owners(edits: list[PlanEdit], project: Path) -> dict[str, str]:
     def absorb(document: Any) -> None:
         if not isinstance(document, dict):
             return
-        for entry in document.get("semantic_models") or []:
+        for entry in _entries(document, "semantic_models"):
             if not isinstance(entry, dict):
                 continue
             model = _ref_model(entry.get("model"))
             if not model:
                 continue
-            for measure in entry.get("measures") or []:
+            for measure in _entries(entry, "measures"):
                 if isinstance(measure, dict) and isinstance(measure.get("name"), str):
                     owners[measure["name"]] = model
 
@@ -525,14 +570,14 @@ def _metric_definitions(
     def absorb(document: Any) -> None:
         if not isinstance(document, dict):
             return
-        for entry in document.get("metrics") or []:
+        for entry in _entries(document, "metrics"):
             if isinstance(entry, dict) and isinstance(entry.get("name"), str):
                 defs[entry["name"]] = entry
         # create_metric: true measures are addressable as metrics.
-        for entry in document.get("semantic_models") or []:
+        for entry in _entries(document, "semantic_models"):
             if not isinstance(entry, dict):
                 continue
-            for measure in entry.get("measures") or []:
+            for measure in _entries(entry, "measures"):
                 if (
                     isinstance(measure, dict)
                     and measure.get("create_metric")
@@ -733,6 +778,8 @@ def plan_drift(edits: list[PlanEdit], project: Path) -> list[PlanDrift]:
     for edit in edits:
         if edit.op is not EditOp.UPSERT or edit.new_content is None:
             continue
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            continue  # not under the dbt project; apply re-checks its hash
         target = project / edit.path
         found = (
             content_hash(target.read_text(encoding="utf-8"))
@@ -1017,6 +1064,7 @@ def build_evidence(
             # here for the same reason build messages are, since a traceback in a
             # payload is a payload nobody reads.
             message=_node_message(result.get("message")),
+            provider_operation_id=provider_operation_id(result.get("adapter_response")),
         )
         nodes.append(built)
         node_answers = {built.name}

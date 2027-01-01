@@ -264,7 +264,11 @@ per command as its own `(warehouse uptime)` line, by whichever handshake shows
 the caller an estimate first, and a phase whose budget cannot cover it asks
 rather than running. Where the idle tail is most of the estimate, a note states
 the command's own work, what `AUTO_SUSPEND` makes it bill, and what a 60-second
-`AUTO_SUSPEND` or a suspend would bring it to. The estimate carries its credit
+`AUTO_SUSPEND` or a suspend would bring it to. An over-ceiling refusal carries
+the same note and, while the setting is off, names the `OPERATE` grant with it,
+as `connect test` does; until a suspend has worked, it also says the setting
+lowers the estimate only after a run whose budget covers the tail has suspended
+the warehouse once. The estimate carries its credit
 translation; the handshake itself is in [`cost-controls.md`](cost-controls.md).
 
 ### Suspending after a command
@@ -352,6 +356,21 @@ scale and length are not recorded anywhere dex can compare. Two things follow:
 `maintain schema` reports no `column_retyped` for a precision, scale or length
 change, and `is_integer_type` treats `FIXED` as a known, accepted false negative
 rather than guessing at the scale behind it.
+
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads a text column, or a `VARIANT`,
+`OBJECT` or `ARRAY` one, priced as one read of the table
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
+
+- Text is parsed with `TRY_PARSE_JSON`, which keeps the last of a key an object
+  repeats, and takes `NaN`.
+- The parser reads `1.0` as `1`, so a number written that way counts under the
+  `integer` format. On most other connectors it does not.
+- A `VARIANT` can hold a date or a binary value, which JSON has no type for. It is
+  reported as a `string`.
+- `snowflake.max_full_profile_bytes` applies as it does to a profile. The block sample
+  is seeded, so a second read of a map sees the same rows as the first.
 
 ## Semantic Views
 

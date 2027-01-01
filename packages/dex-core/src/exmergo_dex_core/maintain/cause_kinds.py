@@ -40,6 +40,7 @@ from typing import Any, Literal
 
 import yaml
 
+from ..node_ids import manifest_node_label
 from .diagnosis import Candidate, DiagnosisRange
 from .observations import UNKNOWN, utc
 
@@ -334,7 +335,9 @@ def lineage(
             own(held.get("original_file_path"), uid)
             own(_patch(held.get("patch_path")), uid)
         if kind == "model":
-            models[uid] = str(held.get("name") or uid.split(".")[-1])
+            # The node id (#1710): a version is `dim_customers.v2`, the name
+            # maintain verify takes and labels its findings with.
+            models[uid] = manifest_node_label(uid, held)
             texts = [
                 text
                 for text in (held.get("raw_code"), held.get("compiled_code"))

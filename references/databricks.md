@@ -129,7 +129,9 @@ build, and dex lists it after dbt has run. How that read is bounded is under
 billed statement the session's `STATEMENT_TIMEOUT` is set to the remaining
 budget, so a weak floor cannot overrun the ceiling: Databricks kills the
 statement and dex reports the over-ceiling refusal. Actual spend is
-wall-clock seconds per statement (including any wake the statement caused),
+wall-clock seconds per statement, plus the part of a warehouse startup that
+statement time did not include (the time the session took to open, or the rest of
+the startup floor when that is more),
 recorded as `billed_seconds` in the ledger. Connections identify themselves with a `dex` user-agent for
 attribution.
 
@@ -163,6 +165,21 @@ GEOMETRY) degrade to non-null counts. Tables above
 DESCRIBE DETAIL has learned a size. Exact distinct-count escalation spends
 only inside the confirmed budget and degrades to approximate verdicts with a
 note when the remainder cannot cover it.
+
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads a `STRING` or a `VARIANT` column
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
+
+- Text is parsed with `try_parse_json`, which stops at the end of the first value and
+  ignores the rest: alone, it reads `2024-01-02` as the number 2024. Dex also requires
+  the text to parse inside an array and inside an object, so such a row counts as
+  `invalid`, as it does everywhere else.
+- The catalog holds no size for most tables, so the quote is a floor plus one
+  `DESCRIBE DETAIL`. That statement runs inside the confirmed budget, and the read is
+  priced again from what it learns. Where it is refused or does not fit, the quote stays
+  at the floor, nothing is sampled, and a note says so.
+- `databricks.max_full_profile_bytes` applies as it does to a profile.
 
 ## Testing
 

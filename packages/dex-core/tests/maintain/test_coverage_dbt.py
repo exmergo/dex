@@ -16,6 +16,7 @@ import pytest
 
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.engine import DexEngine
+from exmergo_dex_core.transform.claims import claim_id
 
 pytest.importorskip("dbt.cli.main")
 pytest.importorskip("dbt.adapters.duckdb")
@@ -178,6 +179,44 @@ def _named(data: dict, section: str, name: str) -> dict:
     return next(r for r in data[section] if r["name"] == name)
 
 
+def test_a_projects_own_generic_test_moves_the_macro_digest(repo: Path, capsys):
+    """Real dbt picks the macro (#2145): a `not_null` the project defines takes
+    the place of the built-in, for every `not_null` test and for no other."""
+
+    def digests() -> dict[str, set]:
+        data = _run(repo, capsys, "--full")["data"]
+        found: dict[str, set] = {}
+        for section in ("models", "sources", "snapshots", "seeds"):
+            for resource in data.get(section) or ():
+                for test in resource["tests"]:
+                    if test["kind"] == "generic":
+                        found.setdefault(test["test"], set()).add(test["macro_digest"])
+        return found
+
+    builtin = digests()
+    assert None not in set().union(*builtin.values())
+    assert digests() == builtin
+
+    macro = repo / "analytics" / "macros" / "not_null.sql"
+    macro.parent.mkdir(exist_ok=True)
+
+    def define(condition: str) -> dict[str, set]:
+        macro.write_text(
+            "{% test not_null(model, column_name) %}\n"
+            f"select * from {{{{ model }}}} where {condition}\n"
+            "{% endtest %}\n",
+            encoding="utf-8",
+        )
+        return digests()
+
+    own = define("{{ column_name }} is null")
+    assert own.pop("not_null").isdisjoint(builtin["not_null"])
+    weaker = define("false")
+    assert weaker.pop("not_null").isdisjoint(builtin["not_null"])
+    rest = {name: found for name, found in builtin.items() if name != "not_null"}
+    assert rest and own == weaker == rest
+
+
 def test_the_fixture_project_inventories_every_case(repo: Path, capsys):
     envelope = _run(repo, capsys)
     assert envelope["status"] == "ok", envelope
@@ -200,11 +239,12 @@ def test_the_fixture_project_inventories_every_case(repo: Path, capsys):
         "singular": 1,
         "unit": 3,
         "freshness": 1,
+        "monitor": 0,
     }
     assert summary["tests"]["by_severity"] == {"error": 7, "warn": 1}
 
     orders = _named(data, "models", "fct_orders")
-    assert orders["own_tests"] == {"generic": 3, "singular": 1, "unit": 2}
+    assert orders["own_tests"] == {"generic": 3, "singular": 1, "unit": 2, "monitor": 0}
     assert orders["severity"] == {"error": 3, "warn": 1}
     assert orders["incremental"]["incremental_branch_tests"] == ["ut_orders_incr"]
     # The disabled not_null on customer_id asserts nothing.
@@ -237,6 +277,38 @@ def test_the_engine_and_the_cli_return_the_same_payload(repo: Path, capsys):
         result = engine.coverage(["fct_orders", "raw.orders"])
     assert result.data() == {k: v for k, v in cli.items() if k != "notes"}
     assert cli["scope"] == {"selected": ["fct_orders", "raw.orders"]}
+
+
+def test_claim_matching_and_stale_claims_reach_engine_and_cli(repo: Path, capsys):
+    claim = claim_id("fct_orders", "grain", ["order_id"], {"check": "unique"})
+    path = repo / "analytics" / "models" / "marts" / "schema.yml"
+    text = path.read_text(encoding="utf-8")
+    text = text.replace(
+        "  - name: fct_orders\n    columns:",
+        "  - name: fct_orders\n    config:\n      meta:\n        dex:\n"
+        "          grain: [order_id]\n    columns:",
+    ).replace(
+        "      - name: order_id\n        data_tests:\n          - unique\n",
+        "      - name: order_id\n        data_tests:\n          - unique:\n"
+        "              config:\n                meta:\n                  dex:\n"
+        f"                    claim: '{claim}'\n",
+    )
+    path.write_text(text, encoding="utf-8")
+    cli = _run(repo, capsys)["data"]["declarations"]
+    grain = next(f for f in cli["facts"] if f["fact"] == "grain")
+    assert grain["matched_by"] == "claim"
+    assert cli["stale_claims"] == []
+    assert cli["summary"]["stale_claims"] == 0
+    with DexEngine.from_repo(str(repo)) as engine:
+        api = engine.coverage().data()["declarations"]
+    assert api == cli
+
+    path.write_text(
+        text.replace(f"claim: '{claim}'", "claim: 'stale'"), encoding="utf-8"
+    )
+    stale = _run(repo, capsys)["data"]["declarations"]
+    assert stale["summary"]["stale_claims"] == 1
+    assert stale["stale_claims"][0]["claim"] == "stale"
 
 
 def test_values_free_mode_runs_the_command(repo: Path, capsys):

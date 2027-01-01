@@ -57,6 +57,7 @@ dimension's own cube or, with ``--metric``, carrying that measure, which
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
@@ -70,8 +71,9 @@ from .backend import (
     SemanticQueryRefusedError,
 )
 from .catalog import SemanticCatalog
-from .governed import GovernedSql
+from .governed import GovernedSql, PreparedSql
 from .model import SemanticQuery
+from .period import PeriodRequest, cube_period_query
 from .policy import (
     name_only_note,
     requested_dimension_refs,
@@ -236,6 +238,17 @@ class LocalCubeLayer:
             return None
 
     def query(self, q: SemanticQuery) -> SemanticQueryResult:
+        return self._query(q, self._governed_sql().run)
+
+    def prepare(self, q: SemanticQuery, adapter: Any) -> PreparedSql:
+        """:meth:`query` up to its price, on ``adapter`` and its cost gate: the same
+        gates in the same order, with the handshake left to the caller."""
+
+        governed = self._governed_sql()
+        governed.borrow(adapter)
+        return self._query(q, governed.prepare)
+
+    def _query(self, q: SemanticQuery, finish: Callable[..., Any]) -> Any:
         from ...cube.query import CubeQueryError, split_time, to_cube_query
         from ...cube_dialect import CubeFilterError, parse_where
 
@@ -290,7 +303,7 @@ class LocalCubeLayer:
             raise SemanticBackendError(str(exc)) from exc
         sql, names = self._render(request, connector, "the metric query")
 
-        return governed.run(
+        return finish(
             sql,
             cache,
             backend=self,
@@ -306,6 +319,12 @@ class LocalCubeLayer:
             utc_session=True,
             timestamps=[request.names[key] for key in request.buckets],
         )
+
+    def period_query(self, metric: Any, request: PeriodRequest) -> SemanticQuery:
+        """Cube has no default time token, so the axis is the cube's only time
+        dimension or the one the limit names."""
+
+        return cube_period_query(metric, request)
 
     def values(self, dimension: str, metrics: list[str]) -> SemanticValuesResult:
         """One dimension's value domain, rendered by Cube and executed here."""

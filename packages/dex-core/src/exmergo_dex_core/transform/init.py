@@ -20,10 +20,14 @@ shipped connector renders.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import secrets
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +43,7 @@ from ..config import (
     SnowflakeTarget,
     load_config,
 )
-from ..config_document import ABSENT, ConfigDocument
+from ..config_document import ABSENT, ConfigDocument, refuse_linked_config
 from ..dbt_project import (
     PROFILES_FILE,
     PROJECT_FILE,
@@ -48,7 +52,9 @@ from ..dbt_project import (
 )
 from ..diffs import file_diff
 from ..errors import DexError
+from ..file_writes import remove_temporary
 from ..storage import DEX_DIR
+from .interrupts import note_second_interrupt, run_rollback_steps
 
 VALID_CONNECTORS = (
     "duckdb",
@@ -59,6 +65,7 @@ VALID_CONNECTORS = (
     "redshift",
     "clickhouse",
     "trino",
+    "motherduck",
 )
 
 
@@ -85,9 +92,8 @@ _BIGQUERY_PROJECT_ID = re.compile(
 )
 
 
-def sanitize_project_name(raw: str) -> str:
-    """Reduce free-form input to a valid dbt project name (lowercase,
-    underscores, no leading digit)."""
+def normalize_project_name(raw: str) -> str:
+    """Normalize an identifier without applying dbt package-name restrictions."""
 
     name = re.sub(r"[^a-z0-9_]+", "_", (raw or "").lower()).strip("_")
     if not name:
@@ -96,6 +102,34 @@ def sanitize_project_name(raw: str) -> str:
         )
     if name[0].isdigit():
         name = f"_{name}"
+    return name
+
+
+def sanitize_project_name(raw: str) -> str:
+    """Normalize a new dbt project name and refuse installed package names."""
+    name = normalize_project_name(raw)
+    reserved = {"dbt"}
+    try:
+        includes = resources.files("dbt.include")
+    except ModuleNotFoundError:
+        # dbt is optional until a connector is installed, but its own package
+        # name is always reserved.
+        includes = None
+    if includes is not None:
+        for directory in includes.iterdir():
+            project = directory.joinpath(PROJECT_FILE)
+            if project.is_file():
+                # Read only the name node: dbt also ships a starter template
+                # whose Jinja mapping keys cannot be constructed by safe_load.
+                metadata = yaml.compose(project.read_text(encoding="utf-8"))
+                if isinstance(metadata, yaml.MappingNode):
+                    for key, value in metadata.value:
+                        if key.value == "name" and isinstance(value, yaml.ScalarNode):
+                            reserved.add(value.value)
+    if name in reserved:
+        raise InitError(
+            f"reserved dbt project name '{name}'; choose another project name"
+        )
     return name
 
 
@@ -163,9 +197,14 @@ def prepare_project(
     if name.strip() in {".", "./"}:
         in_place = True
         name = root.resolve().name
-    project_name = sanitize_project_name(name)
+    project_name = normalize_project_name(name)
     project_prefix = "" if in_place else f"{project_name}/"
     project_dir = "." if in_place else project_name
+    # A resumed, authored project may have a historical reserved directory/name
+    # in setup.json after its YAML has already been corrected. Never regenerate
+    # a reserved name when the project file itself is missing.
+    if not (resume and (root / project_dir / PROJECT_FILE).is_file()):
+        project_name = sanitize_project_name(name)
     existing = discover_projects(root)
     if existing and not resume:
         raise InitError(
@@ -228,7 +267,9 @@ def prepare_project(
         files[f"{project_prefix}macros/generate_schema_name.sql"] = macro_edit(
             "generate_schema_name", "macros"
         ).new_content
-    collisions = sorted(rel for rel in files if (root / rel).exists())
+    # A link counts as there, dangling or not: writing through it would put the
+    # file at its target, and a rollback could not tell it from a file made here.
+    collisions = sorted(rel for rel in files if os.path.lexists(root / rel))
     if collisions and not resume:
         raise InitError(
             "refusing to overwrite existing files: "
@@ -238,7 +279,9 @@ def prepare_project(
 
     if resume:
         files = {
-            rel: content for rel, content in files.items() if not (root / rel).exists()
+            rel: content
+            for rel, content in files.items()
+            if not os.path.lexists(root / rel)
         }
         if (root / f"{project_prefix}dependencies.yml").is_file():
             # The project moved its package list to dependencies.yml, and dbt
@@ -294,14 +337,151 @@ def init_project(
         in_place=in_place,
         project=project,
     )
-    for rel, content in scaffold.files.items():
-        destination = Path(repo_root) / rel
-        if rel == f"{DEX_DIR}/{CONFIG_FILE}":
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            ConfigDocument(content, repo_root=Path(repo_root)).write(destination)
-        else:
-            write_project_file(destination, content)
+    write_scaffold(repo_root, scaffold)
     return scaffold.result
+
+
+def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
+    """Write the files :func:`prepare_project` rendered, the config through the
+    in-place editor, or none: a write that fails or is interrupted part way puts
+    back each file it replaced, removes each file and folder it made, and
+    raises as it came. A config that is a symbolic link is refused before any
+    of them is written."""
+
+    root = Path(repo_root)
+    refuse_linked_config(root / DEX_DIR / CONFIG_FILE)
+    # Per destination: whether anything was there, and the bytes of a file
+    # that was. Nothing here makes, replaces or removes a link, so the rollback
+    # leaves any it finds and needs no record of one.
+    replaced: list[tuple[Path, bool, bytes | None]] = []
+    made_dirs: list[Path] = []
+    try:
+        for rel, content in scaffold.files.items():
+            destination = root / rel
+            missing = []
+            parent = destination.parent
+            while not parent.exists():
+                missing.append(parent)
+                parent = parent.parent
+            for directory in reversed(missing):
+                # Recorded before it is made: an interrupt between the two
+                # would otherwise leave a folder the rollback does not know
+                # it made (#1823). A folder another process made in the
+                # meantime is not this init's to remove, so its record is
+                # dropped and the write goes on into it.
+                made_dirs.append(directory)
+                try:
+                    directory.mkdir()
+                except FileExistsError:
+                    made_dirs.remove(directory)
+            replaced.append(
+                (
+                    destination,
+                    os.path.lexists(destination),
+                    destination.read_bytes() if destination.is_file() else None,
+                )
+            )
+            if rel == f"{DEX_DIR}/{CONFIG_FILE}":
+                ConfigDocument(content, repo_root=root).write(destination)
+            else:
+                write_project_file(destination, content)
+    except BaseException as exc:
+        # Held off a second interrupt (#1823): the rollback finishes, and
+        # the error that started it is the one raised, noting the second
+        # interrupt where one arrived.
+        steps = [
+            lambda entry=entry, exc=exc: _take_back(root, exc, *entry)
+            for entry in reversed(replaced)
+        ]
+        steps += [
+            lambda directory=directory: _remove_made_dir(directory)
+            for directory in reversed(made_dirs)
+        ]
+        if run_rollback_steps(steps):
+            note_second_interrupt(exc)
+        raise
+
+
+def _take_back(
+    root: Path,
+    exc: BaseException,
+    destination: Path,
+    existed: bool,
+    previous: bytes | None,
+) -> None:
+    """One rollback step of :func:`write_scaffold`: remove a file the write
+    made, or put back the file that was there before it. A link is left as it
+    is: the write makes none, so it is one init found or one that appeared
+    since, and either is another's."""
+
+    try:
+        if destination.is_symlink():
+            if previous is not None:
+                raise FileExistsError(destination)
+        elif not existed:
+            with contextlib.suppress(OSError):
+                destination.unlink(missing_ok=True)
+        elif previous is not None:
+            _restore(destination, previous)
+    except OSError as failure:
+        # The rest of the rollback goes on, and the error that started
+        # it is the one raised: this says what it could not put back.
+        exc.add_note(
+            f"{destination.relative_to(root).as_posix()} could not be put "
+            f"back as it was before this init ({type(failure).__name__}); "
+            "check it before running init again"
+        )
+
+
+def _remove_made_dir(directory: Path) -> None:
+    """Remove a folder the write recorded, where it is still there and
+    empty. A record can name a folder an interrupt stopped before it was
+    made, and a folder with anything left in it is not this rollback's to
+    clear out."""
+
+    with contextlib.suppress(OSError):
+        directory.rmdir()
+
+
+def _restore(destination: Path, previous: bytes) -> None:
+    """Put ``previous`` back at ``destination``. A file that still holds those
+    bytes is not rewritten, and one that does not is replaced through a sibling
+    file this call creates under a name of its own, so a restore that fails
+    never leaves it cut short and never writes through a file already there."""
+
+    with contextlib.suppress(OSError):
+        if destination.read_bytes() == previous:
+            return
+    # Named and recorded before it is created, under a name of its own: an
+    # interrupt between creating and recording would leave the temporary
+    # file behind (#1823), and a name already taken is another process's
+    # file, never removed here. Created owner-only, as `mkstemp` made it,
+    # so the bytes are never briefly readable by every account.
+    temporary: Path | None = None
+    try:
+        for _attempt in range(16):
+            temporary = destination.with_name(
+                f".{destination.name}.{secrets.token_hex(8)}.dex-restore"
+            )
+            try:
+                handle = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                temporary = None
+                continue
+            break
+        else:
+            raise FileExistsError(f"no free restore name beside {destination.name}")
+        # Through the handle the create opened, never the name again.
+        with os.fdopen(handle, "wb") as out:
+            out.write(previous)
+        if destination.exists():
+            shutil.copymode(destination, temporary)
+        temporary.replace(destination)
+    finally:
+        # Gone already where the replace went through, and never created
+        # where an interrupt landed before the create.
+        if temporary is not None:
+            remove_temporary(temporary)
 
 
 # Attributes init writes back onto an existing connector block. A model
@@ -316,6 +496,7 @@ _INIT_CONFIG_FIELDS: dict[str, tuple[str, ...]] = {
     "redshift": ("dev",),
     "clickhouse": ("dev",),
     "trino": ("dev",),
+    "motherduck": ("dev",),
 }
 
 
@@ -760,6 +941,13 @@ def identity_notes(connector: str, config: DexConfig, root: Path) -> list[str]:
     from ..connect import CredentialDiscoveryError
 
     target = getattr(config, connector, None)
+    if connector == "motherduck" and target is not None:
+        return [
+            f"dbt builds on MotherDuck, in schema {target.dev} of database "
+            f"{target.database}, with the token in MOTHERDUCK_TOKEN: the "
+            "profile reads it with env_var and never holds it. A build there "
+            "is priced and confirmed like any other billed read"
+        ]
     if connector not in ("postgres", "redshift") or target is None or not target.user:
         return []
     try:
@@ -1333,6 +1521,63 @@ def _trino_profile(
     )
 
 
+def _motherduck_profile(
+    project_name: str,
+    path: str | None,
+    config: DexConfig,
+    root: Path,
+    project_dir: str = ".",
+) -> str:
+    """A single dbt-duckdb ``dev`` target on the configured MotherDuck
+    database itself, building into ``motherduck.dev`` (#1816).
+
+    The output is ``type: duckdb`` on ``md:<database>``, so dbt's ``database``
+    is the live database's and a model's three-part name is the one Dex reads.
+    The token is always an ``env_var`` reference, never a value written into
+    ``profiles.yml``."""
+
+    target = config.motherduck
+    if target is None:
+        raise InitError(
+            "no MotherDuck database to wire the dev target to: name it first with "
+            "`dex config set connector motherduck motherduck.database <name> "
+            "motherduck.schemas '[main]' --confirm`, then run this again"
+        )
+    if path:
+        raise InitError(
+            "--path does not apply to the motherduck connector: dbt builds on "
+            f"MotherDuck database {target.database} (motherduck.database in "
+            ".dex/config.yml)"
+        )
+    dev = target.dev or "dbt_dev"
+    if dev.lower() in {schema.lower() for schema in target.schemas}:
+        raise InitError(
+            f"the dev schema {dev} is also a source in motherduck.schemas; dbt "
+            "builds must write where dex does not read (set motherduck.dev to a "
+            "schema of its own)"
+        )
+    if target.dev != dev:
+        config.motherduck = target.model_copy(update={"dev": dev})
+    return yaml.safe_dump(
+        {
+            project_name: {
+                "target": "dev",
+                "outputs": {
+                    "dev": {
+                        "type": "duckdb",
+                        "path": f"md:{target.database}",
+                        "schema": dev,
+                        "settings": {
+                            "motherduck_token": "{{ env_var('MOTHERDUCK_TOKEN') }}"
+                        },
+                    }
+                },
+            }
+        },
+        sort_keys=False,
+    )
+
+
 _PROFILE_RENDERERS: dict[
     str, Callable[[str, str | None, DexConfig, Path, str], str]
 ] = {
@@ -1344,6 +1589,7 @@ _PROFILE_RENDERERS: dict[
     "redshift": _redshift_profile,
     "clickhouse": _clickhouse_profile,
     "trino": _trino_profile,
+    "motherduck": _motherduck_profile,
 }
 
 

@@ -37,6 +37,14 @@ it, writes a `.venv/` and a `uv.lock` into their repo, and puts their dependenci
 the engine's import path: dex would be leaving unreviewed artifacts in a repo it was
 asked only to read, and running against a closure it did not pin.
 
+Neither uv nor Python may take anything from the directory the caller stands in.
+`--project` points uv's own configuration search at this file's directory, so a
+`uv.toml` in the caller's repo cannot choose where the engine is installed from,
+while the user's own uv configuration still applies. `python -P` keeps that directory
+off the engine's import path, so a file there is never imported in place of a module
+the engine or its dependencies name. The working directory itself does not change:
+the engine still finds the project from it.
+
 The interpreter is uv's choice too, bounded to Python 3.11 to 3.14, the versions dex
 is tested on: by the `requires-python` above for this wrapper, and by
 SUPPORTED_PYTHON for the engine's own environment, which is a second uv invocation
@@ -85,7 +93,13 @@ from pathlib import Path
 # Rewritten by scripts/prepare_release.sh to the tagged version. The connector
 # extra is deliberately NOT part of this pin: it is chosen at runtime (see
 # _resolve_connector), so a release artifact is connector-neutral.
-DEX_CORE_VERSION = "1.19.2"
+DEX_CORE_VERSION = "1.20.5"
+
+#: Where this wrapper's skill lives, handed to the engine so `dex init` can see
+#: the skills even when a shell shim invoked the wrapper and the host set none of
+#: its own variables. Derived from this file rather than inherited, so nobody can
+#: point the engine at another skill tree through the environment.
+SKILL_DIR_ENV = "DEX_SKILL_DIR"
 
 # Connector id -> packaging extra. The engine's connector ids and the pyproject
 # extras share names, so this is the identity set today. An unknown or unset
@@ -100,6 +114,7 @@ _KNOWN_CONNECTORS = (
     "redshift",
     "clickhouse",
     "trino",
+    "motherduck",
 )
 _DEFAULT_CONNECTOR = "duckdb"
 
@@ -149,20 +164,23 @@ def _connector_from_config(config_path: Path) -> str | None:
     return None
 
 
-def _semantic_vendor_from_config(config_path: Path) -> str | None:
-    """Read `semantic.vendor` from .dex/config.yml, stdlib only.
+def _nested_scalar(config_path: Path, block: str, key: str) -> str | None:
+    """Read the scalar `<block>.<key>` from .dex/config.yml, stdlib only, lowered.
 
-    The one nested key this bootstrap reads, because it is the one that decides an
-    extra too heavy to install on a guess (see `_SLAYER_COMMANDS`). Block style
-    only: the first-level child `vendor:` under an unindented `semantic:` line.
-    Anything else, a flow mapping included, reads as unset, which installs no
-    SLayer and lets the engine refuse by name with the install line.
+    The nested keys this bootstrap reads are the ones that decide an extra too
+    heavy to install on a guess: `semantic.vendor` (see `_SLAYER_COMMANDS`) and
+    `orchestration.vendor` (see `_DAGSTER_VENDOR`). Block style only: the
+    first-level child `<key>:` under an unindented `<block>:` line. Anything else,
+    a flow mapping included, reads as unset, which installs nothing for it and
+    lets the engine refuse by name with the install line.
     """
 
     try:
         text = config_path.read_text(encoding="utf-8")
     except OSError:
         return None
+    header = f"{block}:"
+    entry = f"{key}:"
     inside = False
     child_indent = None
     for line in text.splitlines():
@@ -171,17 +189,29 @@ def _semantic_vendor_from_config(config_path: Path) -> str | None:
             continue
         indent = len(body) - len(body.lstrip(" "))
         if indent == 0:
-            inside = body == "semantic:"
+            inside = body == header
             child_indent = None
             continue
         if not inside:
             continue
         if child_indent is None:
             child_indent = indent
-        if indent == child_indent and body.lstrip().startswith("vendor:"):
+        if indent == child_indent and body.lstrip().startswith(entry):
             value = body.split(":", 1)[1].strip().strip("'\"").lower()
             return value or None
     return None
+
+
+def _semantic_vendor_from_config(config_path: Path) -> str | None:
+    """Read `semantic.vendor` from .dex/config.yml (see `_nested_scalar`)."""
+
+    return _nested_scalar(config_path, "semantic", "vendor")
+
+
+def _orchestration_vendor_from_config(config_path: Path) -> str | None:
+    """Read `orchestration.vendor` from .dex/config.yml (see `_nested_scalar`)."""
+
+    return _nested_scalar(config_path, "orchestration", "vendor")
 
 
 def _find_config(start: Path) -> Path | None:
@@ -213,28 +243,49 @@ def _resolve_connector(argv: list[str], cwd: Path) -> str:
     # and never consume or reorder the argv that is forwarded to the engine.
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--connector")
-    parser.add_argument("--repo-root", default=".")
     known, _ = parser.parse_known_args(argv)
 
     connector = known.connector
     if connector is None:
-        config_path = _find_config(cwd / known.repo_root)
+        config_path = _config_for(argv, cwd)
         if config_path is not None:
             connector = _connector_from_config(config_path)
     return connector if connector in _KNOWN_CONNECTORS else _DEFAULT_CONNECTOR
+
+
+def _config_for(argv: list[str], cwd: Path) -> Path | None:
+    """The .dex/config.yml the connector comes from, or None where there is none:
+    exactly the one in --config-root when it is given, as the engine reads it,
+    and otherwise the one walked up to from --repo-root."""
+
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--repo-root", default=".")
+    parser.add_argument("--config-root")
+    known, _ = parser.parse_known_args(argv)
+    if known.config_root:
+        path = cwd / known.config_root / ".dex" / "config.yml"
+        return path if path.is_file() else None
+    return _find_config(cwd / known.repo_root)
 
 
 def _resolve_semantic_vendor(argv: list[str], cwd: Path) -> str | None:
     """The configured `semantic.vendor`, from the same walked-up .dex/config.yml
     the connector comes from, or None where nothing says."""
 
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--repo-root", default=".")
-    known, _ = parser.parse_known_args(argv)
-    config_path = _find_config(cwd / known.repo_root)
+    config_path = _config_for(argv, cwd)
     if config_path is None:
         return None
     return _semantic_vendor_from_config(config_path)
+
+
+def _resolve_orchestration_vendor(argv: list[str], cwd: Path) -> str | None:
+    """The configured `orchestration.vendor`, read the way `semantic.vendor` is,
+    or None where nothing says."""
+
+    config_path = _config_for(argv, cwd)
+    if config_path is None:
+        return None
+    return _orchestration_vendor_from_config(config_path)
 
 
 # Every value-taking flag this peek has to consume, so a flag's *value* is never
@@ -249,6 +300,7 @@ _VALUE_FLAGS = (
     "--project",
     "--dataset",
     "--repo-root",
+    "--config-root",
     "--budget",
     "--session-ceiling",
     "--metric",
@@ -360,6 +412,10 @@ _SEMANTIC_VIEWS_VENDOR = "snowflake"
 _HOSTED_LAYER_FLAG = "--use-hosted-semantic-layer"
 _READ_FROM_THE_WAREHOUSE = (_METRIC_VIEWS_VENDOR, _SEMANTIC_VIEWS_VENDOR)
 
+# Configured projects share one environment, including --warm. The full demo
+# and explicit Dagster setup need the extra before a config exists.
+_DAGSTER_VENDOR = "dagster"
+
 # The vendors that render a metric query without MetricFlow.
 _RENDERS_WITHOUT_METRICFLOW = (
     _SLAYER_VENDOR,
@@ -383,8 +439,23 @@ def _positionals(argv: list[str]) -> list[str]:
     return [tok for tok in remaining if not tok.startswith("-")]
 
 
-def _feature_extras(argv: list[str], vendor: str | None = None) -> list[str]:
-    """The extras this invocation needs on top of the connector's.
+def _feature_extras(
+    argv: list[str], vendor: str | None = None, orchestration: str | None = None
+) -> list[str]:
+    """The extras this invocation needs on top of the connector's: what the command
+    needs (see `_command_extras`), plus `dagster` where the configured
+    `orchestration.vendor` is `dagster` (see `_DAGSTER_VENDOR`). With any other
+    orchestration vendor, or none, the answer is exactly the command's own.
+    """
+
+    extras = _command_extras(argv, vendor)
+    if orchestration == _DAGSTER_VENDOR and "dagster" not in extras:
+        extras.append("dagster")
+    return extras
+
+
+def _command_extras(argv: list[str], vendor: str | None = None) -> list[str]:
+    """The extras the command and the configured `semantic.vendor` need.
 
     Three commands need more than a warehouse client, and each is resolved from
     the command rather than installed always, so a repo that never clusters,
@@ -427,6 +498,14 @@ def _feature_extras(argv: list[str], vendor: str | None = None) -> list[str]:
 
     positionals = _positionals(argv)
     command = tuple(positionals[:2])
+    if command[:1] == ("demo",):
+        return ["dagster"]
+    if command == ("transform", "init"):
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        parser.add_argument("--orchestrator", nargs="?")
+        options, _ = parser.parse_known_args(argv)
+        if options.orchestrator == _DAGSTER_VENDOR:
+            return ["dagster"]
     if command == ("explore", "cluster"):
         return ["cluster"]
     extras = ["ossie"] if command in _OSSIE_READING_COMMANDS else []
@@ -491,7 +570,11 @@ def _extras(argv: list[str]) -> list[str]:
     cwd = Path.cwd()
     return [
         _resolve_connector(argv, cwd),
-        *_feature_extras(argv, _resolve_semantic_vendor(argv, cwd)),
+        *_feature_extras(
+            argv,
+            _resolve_semantic_vendor(argv, cwd),
+            _resolve_orchestration_vendor(argv, cwd),
+        ),
     ]
 
 
@@ -512,12 +595,26 @@ def _uv_run(engine_spec: list[str], tail: list[str]) -> list[str]:
     from the same thing, because installing the caller's project is far more work
     than resolving the engine.
 
+    `--project` moves only where uv looks for its configuration, from the caller's
+    directory to this file's. `--no-config` would also drop the user's own
+    configuration, and with it a package mirror they depend on.
+
     `--python` bounds the engine's interpreter to SUPPORTED_PYTHON, unless the
     caller set `UV_PYTHON`: an explicit interpreter is theirs to choose, and the
     flag would silently override it."""
 
     python = [] if os.environ.get("UV_PYTHON") else ["--python", SUPPORTED_PYTHON]
-    return ["uv", "run", "--no-project", *python, *engine_spec, *tail]
+    config_root = str(Path(__file__).resolve().parent)
+    return [
+        "uv",
+        "run",
+        "--no-project",
+        "--project",
+        config_root,
+        *python,
+        *engine_spec,
+        *tail,
+    ]
 
 
 def _child_env() -> dict[str, str]:
@@ -531,7 +628,9 @@ def _child_env() -> dict[str, str]:
     """
 
     withheld = {*_WITHHELD_FROM_ENGINE, "VIRTUAL_ENV"}
-    return {key: value for key, value in os.environ.items() if key not in withheld}
+    env = {key: value for key, value in os.environ.items() if key not in withheld}
+    env[SKILL_DIR_ENV] = str(Path(__file__).resolve().parent.parent)
+    return env
 
 
 # The first uv release whose vendored CA roots exclude the emSign ones withdrawn
@@ -635,7 +734,7 @@ def _warm(argv: list[str]) -> int:
     # Captured rather than inherited: uv narrates resolution and installation, and
     # stdout here carries one envelope and nothing else.
     completed = subprocess.run(
-        _uv_run(spec, ["python", "-c", "import exmergo_dex_core"]),
+        _uv_run(spec, ["python", "-P", "-c", "import exmergo_dex_core"]),
         capture_output=True,
         text=True,
         env=_child_env(),
@@ -707,7 +806,7 @@ def main() -> int:
     # light for every repo that runs neither.
     cmd = _uv_run(
         _engine_spec(",".join(_extras(argv))),
-        ["python", "-m", "exmergo_dex_core", *argv],
+        ["python", "-P", "-m", "exmergo_dex_core", *argv],
     )
     if os.name != "posix":
         # Windows keeps the spawn: exec there hands control back to the shell

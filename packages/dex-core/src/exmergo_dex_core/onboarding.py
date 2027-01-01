@@ -18,11 +18,12 @@ from pydantic import Field
 
 from . import envelope as env
 from .config import DexConfig, load_config
-from .config_document import ConfigDocument
+from .config_document import ConfigDocument, refuse_linked_config
 from .dbt_project import (
     discover_projects,
     resolve_target,
     target_identifiers,
+    target_names,
     write_project_file,
 )
 from .diffs import file_diff
@@ -69,6 +70,13 @@ class SetupResult(Result):
     # The Elementary package on the selected project (#1464): what it declares
     # and installs, and what init did about it. None with no dbt project.
     elementary: dict[str, Any] | None = None
+    # dbt_prod_target read off the profile's output names (#1658): `proposed`
+    # with the command that sets it, or `unresolved` listing the candidates.
+    # None where it is already set or no output looks like production.
+    prod_target: dict[str, Any] | None = None
+    # The orchestration project (#1722): offered as the command that writes it,
+    # never written by init. None with no dbt project.
+    orchestration: dict[str, Any] | None = None
 
     def data(self) -> dict[str, Any]:
         return self.model_dump(
@@ -105,6 +113,21 @@ def setup_envelope(result: SetupResult) -> env.Envelope:
 
 def _read(path: Path) -> str | None:
     return path.read_bytes().decode("utf-8") if path.is_file() else None
+
+
+def _text(document: str) -> str:
+    """The document with its line endings normalized, for comparing only.
+
+    A CRLF document has to compare equal to the LF text dex builds, or every run
+    rewrites it. Splicing happens on the original text, so lines outside a
+    managed section keep the endings they were written with.
+    """
+    return document.replace("\r\n", "\n")
+
+
+def _ending(document: str) -> str:
+    """The ending a managed section takes: CRLF if the file uses it anywhere."""
+    return "\r\n" if "\r\n" in document else "\n"
 
 
 def _relative(root: Path, path: Path) -> str:
@@ -305,7 +328,11 @@ def initialize(
     """
 
     require_allowed(engine.result_mode, "init")
-    from .transform.init import VALID_CONNECTORS, prepare_project, sanitize_project_name
+    from .transform.init import (
+        VALID_CONNECTORS,
+        normalize_project_name,
+        prepare_project,
+    )
 
     root = Path(engine.require_repo_root("initializing a project")).resolve()
     if not root.is_dir():
@@ -346,7 +373,7 @@ def initialize(
     if project_dir and not (root / selected / "dbt_project.yml").is_file():
         raise RequestError("--project-dir must name an existing dbt project")
     if name and name not in {".", "./"}:
-        requested = sanitize_project_name(name)
+        requested = normalize_project_name(name)
         if requested in facts["projects"]:
             selected = requested
     mode = (
@@ -389,7 +416,11 @@ def initialize(
                 }
             )
             return result
-        if name and name not in {".", "./"} and sanitize_project_name(name) != selected:
+        if (
+            name
+            and name not in {".", "./"}
+            and normalize_project_name(name) != selected
+        ):
             raise RequestError(
                 f"existing project {selected} differs from requested {name}; "
                 "adopt it with --project-dir or use a separate repository"
@@ -577,7 +608,8 @@ def initialize(
     for filename in chosen_agents:
         if filename not in {"AGENTS.md", "CLAUDE.md"}:
             raise RequestError("agent files must be AGENTS.md or CLAUDE.md")
-        files[filename] = agent_document(_read(root / filename) or "")
+        document = _read(root / filename) or ""
+        files[filename] = agent_document(document, _ending(document))
     # Validate the README's markers before writing anything or opening a client.
     old_readme = _read(root / "README.md")
     managed(old_readme or "", "", README_BEGIN, README_END)
@@ -594,12 +626,18 @@ def initialize(
     elif "elementary" in state:
         state_data["elementary"] = state["elementary"]
     files[STATE] = json.dumps(state_data, indent=2) + "\n"
+    if before is None or _text(before) != _text(files[".dex/config.yml"]):
+        # Before the diff is proposed and before any other file is written. A
+        # linked config this run leaves as it is stays usable.
+        refuse_linked_config(root / ".dex/config.yml")
     if (
         before is not None
-        and before != files[".dex/config.yml"]
+        and _text(before) != _text(files[".dex/config.yml"])
         and not engine.confirmed
     ):
-        result.diffs = [file_diff(".dex/config.yml", before, files[".dex/config.yml"])]
+        result.diffs = [
+            file_diff(".dex/config.yml", _text(before), _text(files[".dex/config.yml"]))
+        ]
         result.pending_confirmation = ConfirmationRequest(
             data={
                 "hint": (
@@ -653,6 +691,7 @@ def initialize(
         }
     ]
     if result.project_dir is not None:
+        _prod_target(config, root, result)
         _elementary(
             engine,
             config,
@@ -661,6 +700,7 @@ def initialize(
             created=fresh,
             wanted=fresh_elementary if fresh else elementary is not False,
         )
+        _orchestration_offer(config, root, result)
     if result.problems:
         result.next_steps.insert(
             0,
@@ -705,7 +745,11 @@ def initialize(
         target=config.dbt_target or "dev",
     )
     readme = managed(
-        old_readme or f"# Dex {project_name}\n", body, README_BEGIN, README_END
+        old_readme or f"# Dex {project_name}\n",
+        body,
+        README_BEGIN,
+        README_END,
+        _ending(old_readme or ""),
     )
     if _read(root / "README.md") != old_readme:
         result.problems.append(
@@ -715,6 +759,142 @@ def initialize(
     else:
         _write(root, "README.md", readme, result)
     return result
+
+
+PROD_TARGET_COMMENT = (
+    "The dbt target production runs use. dex never builds on it: every guarded "
+    "dbt call refuses it by name, and dex reads it to name the schemas "
+    "production builds in."
+)
+
+
+def _prod_target(config: DexConfig, root: Path, result: SetupResult) -> None:
+    """Propose ``dbt_prod_target`` from the profile's output names (#1658).
+
+    Only the names are read, never an output's fields, so no credential in the
+    profile reaches the envelope. A name looks like production when
+    ``transform build`` refuses it as one. With exactly one such output beside
+    the dev target, the proposal is the ``dex config set ... --comment`` that
+    sets it, which writes only on ``--confirm``; with several, each is listed
+    and none chosen. Both are non-blocking, and nothing is said where
+    ``dbt_prod_target`` is already set.
+    """
+
+    from shlex import quote
+
+    from .transform.build import _PROD_TARGET_NAMES
+
+    if config.dbt_prod_target or result.project_dir is None:
+        return
+    dev = (config.dbt_target or "dev").lower()
+    candidates = sorted(
+        name
+        for name in target_names(root / result.project_dir)
+        if name.lower() in _PROD_TARGET_NAMES and name.lower() != dev
+    )
+    if not candidates:
+        return
+    if len(candidates) > 1:
+        command = "dex config set dbt_prod_target '<the production target name>'"
+        result.prod_target = {
+            "status": "unresolved",
+            "reason_code": "several_candidates",
+            "candidates": candidates,
+            "command": command,
+        }
+        result.missing_inputs.append(
+            {
+                "name": "dbt_prod_target",
+                "blocking": False,
+                "choices": candidates,
+                "detail": (
+                    "the profile has several outputs that look like production "
+                    f"({', '.join(candidates)}); name the one production runs use"
+                ),
+                "command": command,
+            }
+        )
+        return
+    (name,) = candidates
+    command = (
+        f"dex config set dbt_prod_target {quote(name)} "
+        f"--comment {quote(PROD_TARGET_COMMENT)}"
+    )
+    result.prod_target = {"status": "proposed", "target": name, "command": command}
+    result.missing_inputs.append(
+        {
+            "name": "dbt_prod_target",
+            "blocking": False,
+            "detail": (
+                f"the profile output {name} looks like production; naming it "
+                "dbt_prod_target lets dex refuse it by name and read production's "
+                "schemas from it"
+            ),
+            "command": command,
+        }
+    )
+    result.next_steps.append(
+        {
+            "command": command,
+            "purpose": (
+                "propose dbt_prod_target as a diff to .dex/config.yml, with a "
+                "comment saying why it is there; nothing is written until the same "
+                "command runs again with --confirm"
+            ),
+        }
+    )
+
+
+ORCHESTRATION_COMMAND = "dex transform init --orchestrator dagster"
+
+
+def _orchestration_offer(config: DexConfig, root: Path, result: SetupResult) -> None:
+    """Offer the orchestration project (#1722) beside the Elementary install.
+
+    Listed as the command that writes it, which is the only way it is written:
+    init never scaffolds it on the project's behalf. Nothing is offered where
+    ``orchestration.path`` already holds a Dagster project (``present``), or
+    another Python project, which the command neither scaffolds over nor adopts
+    (``occupied``).
+    """
+
+    from .transform.orchestration_init import is_dg_project, project_file
+
+    path = config.orchestration.path
+    present = project_file(root, path)
+    if present is not None:
+        dagster = is_dg_project(root, path, present)
+        result.orchestration = {
+            "offer": "not_offered",
+            "reason_code": "present" if dagster else "occupied",
+            "path": path,
+            "detail": (
+                f"{path}/{present} is already a Dagster project"
+                if dagster
+                else (
+                    f"{path}/{present} is not a dg project, and transform init "
+                    "writes no orchestration project over it; name another "
+                    "folder as orchestration.path"
+                )
+            ),
+        }
+        return
+    result.orchestration = {
+        "offer": "listed",
+        "vendor": "dagster",
+        "path": path,
+        "command": ORCHESTRATION_COMMAND,
+    }
+    result.next_steps.append(
+        {
+            "command": ORCHESTRATION_COMMAND,
+            "purpose": (
+                f"optional: scaffold a Dagster code location in {path}/ around the "
+                "dbt project, as create diffs, and propose orchestration.vendor and "
+                "orchestration.path; init wrote none of it"
+            ),
+        }
+    )
 
 
 def _elementary(
@@ -884,30 +1064,40 @@ def _elementary_allowlist(
         planned_schema=install.SCHEMA if planned else None,
     )
     if isinstance(found, schema.Unresolved):
+        ask = found.ask
+        prod_target = result.prod_target or {}
+        proposed = prod_target.get("status") == "proposed"
+        naming = found.reason_code in (schema.PROD_UNSET, schema.PROD_TARGET_UNSET)
+        if proposed and naming:
+            # The dbt_prod_target init proposes (#1658) names production's
+            # profile output, which settles this too: one ask, not two.
+            ask = prod_target["command"]
         report["allowlist"] = {
             "status": "unresolved",
             "reason_code": found.reason_code,
             "field": f"{connector}.{field}",
             "detail": found.detail,
-            "command": found.ask,
+            "command": ask,
         }
         purpose = (
             "the schema the Elementary package writes in production is not known: "
             f"{found.detail}; dex maintain incidents reads the package's tables "
             f"only where {connector}.{field} reaches that schema"
         )
+        if proposed and naming:
+            purpose += "; confirm the proposed dbt_prod_target, then run dex init again"
         result.missing_inputs.append(
             {
                 "name": "elementary_schema",
                 "blocking": False,
                 "detail": purpose,
-                "command": found.ask,
+                "command": ask,
             }
         )
-        if found.ask:
+        if ask and ask not in [step["command"] for step in result.next_steps]:
             result.next_steps.append(
                 {
-                    "command": found.ask,
+                    "command": ask,
                     "purpose": (
                         "commit what production is named, then run dex init again "
                         "to get the allowlist entry"
@@ -1204,10 +1394,15 @@ def _set_destination(connector: str, block: dict, value: str) -> None:
 
 def _write(root: Path, filename: str, content: str, result: SetupResult) -> None:
     path = root / filename
-    old = _read(path)
-    if old == content:
+    existing = _read(path)
+    old = _text(existing) if existing is not None else None
+    # Compare and diff normalized: a CRLF config's new text keeps its CRLF
+    # (ConfigDocument splices the original), so comparing it against the
+    # normalized old text would report an update on every run.
+    new = _text(content)
+    if old == new:
         return
-    result.diffs.append(file_diff(filename, old, content))
+    result.diffs.append(file_diff(filename, old, new))
     if old is None:
         result.created.append(filename)
     else:
@@ -1215,8 +1410,20 @@ def _write(root: Path, filename: str, content: str, result: SetupResult) -> None
     if filename == ".dex/config.yml":
         path.parent.mkdir(parents=True, exist_ok=True)
         ConfigDocument(content, repo_root=root).write(path)
+    elif (
+        existing is not None
+        and "\r\n" in existing
+        and filename not in {"AGENTS.md", "CLAUDE.md", "README.md"}
+    ):
+        # A generated file keeps the CRLF it already used. The documents above
+        # are spliced in their original text instead, so their content already
+        # carries each line's own ending and is written as it stands.
+        write_project_file(path, new.replace("\n", "\r\n"), newline="")
     else:
-        write_project_file(path, content)
+        # Written as read: `_read` keeps the file's bytes, so a text-mode write
+        # would turn each kept CRLF into CR CR LF on Windows, a blank line
+        # more on every run.
+        write_project_file(path, content, newline="")
 
 
 def _verify(
@@ -1239,9 +1446,8 @@ def _verify(
         )
         return
 
-    adapter_module = (
-        "clickhouse" if config.connector == "clickhouse" else config.connector
-    )
+    # A MotherDuck project builds with dbt-duckdb, into the local mirror (#822).
+    adapter_module = "duckdb" if config.connector == "motherduck" else config.connector
     try:
         dbt_installed = (
             importlib.util.find_spec(f"dbt.adapters.{adapter_module}") is not None

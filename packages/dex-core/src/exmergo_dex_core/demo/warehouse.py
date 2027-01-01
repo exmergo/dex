@@ -1,7 +1,9 @@
-"""The seeded demo warehouse: the one place in the engine that writes a data file.
+"""The seeded demo warehouse: one of the two places in the engine that write a
+data file (the other is ``dex mirror``'s writer, ``mirror/writer.py``).
 
-Everything else dex does against a warehouse is a read. This module is the single
-exception, and it is deliberately its own path so that exception stays visible:
+Everything else dex does against a warehouse is a read. This module is one of
+the two exceptions, and it is deliberately its own path so that exception stays
+visible:
 it imports ``duckdb`` directly and never :mod:`..adapters.duckdb`, so the
 read-only open in the adapter has no branch that could ever be relaxed, and it
 never touches the SQL guard, because the statements here are ``CREATE SCHEMA``,
@@ -588,7 +590,7 @@ def generate_fixture_warehouse(path: str | Path, tables: tuple[DemoTable, ...]) 
     The demo's write path for a caller that brings its own small table set: the
     values-free conformance suite (#591) seeds one with sentinel values a test then
     searches every output for. It lives here rather than beside that suite so this
-    module stays the only one in the engine that opens DuckDB writable, under the
+    module stays one of the two in the engine that open DuckDB writable, under the
     same three refusals as :func:`generate_demo_warehouse`.
 
     Rows are bound as parameters rather than staged through CSV, because a fixture

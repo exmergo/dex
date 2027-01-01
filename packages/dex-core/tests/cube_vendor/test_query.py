@@ -943,18 +943,23 @@ def test_a_relation_the_connection_lacks_is_refused_before_spend(
 # --- the connectors, the hosts and the token -------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("connector", "extra"),
+    [("databricks", ""), ("motherduck", "motherduck:\n  database: shop\n")],
+)
 def test_a_connector_with_no_reviewed_golden_is_refused_by_name(
-    tmp_path, capsys, monkeypatch
+    tmp_path, capsys, monkeypatch, connector, extra
 ):
-    connector = "databricks"
     shutil.copytree(MODEL, tmp_path / "model")
-    _config(tmp_path, connector=connector)
+    _config(tmp_path, connector=connector, extra=extra)
     cube = FakeCube("duckdb").install(monkeypatch)
 
     envelope = _query(capsys, tmp_path, "by_status")
 
     assert envelope["status"] == "error"
     assert f"not on {connector}" in envelope["errors"][0]
+    if connector == "motherduck":
+        assert "issues/1821" in envelope["errors"][0]
     assert cube.calls == []
 
 

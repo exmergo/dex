@@ -37,6 +37,12 @@ For relations built only on dev, use `--target dev`. Review both findings and
 suppressed checks. A missing baseline does not prevent this check, but missing
 build evidence or unmeasured relations can limit what it proves.
 
+A raw table that only ever gains rows can go stale quietly: a loader that stopped
+and a source with nothing new look the same. Declare such a table as a raw log in
+its dbt source, with the relation that records its loads and how old the latest
+complete one may be, and `dex maintain verify` reports it when loading stops. See
+the [command reference](https://docs.exmergo.com/dex/reference/command-reference).
+
 ## 2. Save a baseline you trust
 
 After reviewing and fixing the current state:
@@ -48,6 +54,13 @@ dex maintain snapshot
 A snapshot records the state future drift checks compare against. It is not a
 backup of your warehouse, and saving one does not establish correctness.
 
+The snapshot pins what `explore map` last profiled, after checking each profile
+against the warehouse for free. If a build has changed a table's columns since
+it was profiled, the snapshot records the table as it is now and says so, so the
+columns you just shipped are not reported as drift. Refresh those profiles with
+the `explore profile ... --refresh` command it names to keep their grain and
+cardinality checks.
+
 ## 3. Compare later changes
 
 ```bash
@@ -58,6 +71,47 @@ Read schema, volume, grain, and semantic findings in context. On a metered
 connector, a free result may include an offer for additional measured checks.
 An offered check has not run; decide whether to approve it before drawing a
 conclusion from its absence.
+
+If the project installs the Elementary dbt package, the check leaves the
+package's own tables out: each run adds rows to its history and an upgrade adds
+columns, which is the package working rather than drift in your project. The
+result's excluded objects and a note name them, your own tables in the same
+schema are still checked, and `--include-elementary` checks the package's tables
+too. `dex maintain incidents` is where to ask whether the package is running.
+
+### Watch the shape of a JSON column
+
+A raw table that holds each record as JSON text keeps the same columns when its source
+adds, drops or retypes a field. Declare the column in the source's YAML:
+
+```yaml
+columns:
+  - name: payload
+    config:
+      meta:
+        dex:
+          payload: true
+```
+
+`dex maintain snapshot` pins the paths, types and counts of its documents, and
+`dex maintain shape` reports a path that appeared, vanished or changed type. No value is
+stored or returned. `data.shape_coverage` says of each declared column whether it was
+compared: a shape that was never pinned is reported as such, not as unchanged. Accept one
+change with `dex maintain snapshot --finding <finding_id>` and the rest stay outstanding.
+
+Each finding says who reads the path, under `data.readers`: `read` with the models and
+columns, `not_read`, or `not_determined` with the reason. A path nothing reads is rated
+`low`. The answer comes from the SQL dbt compiled, so run `dbt compile` after you change a
+model; with a manifest older than the project, no path is called unread.
+
+On a billed connector the read scans the column, so both price it first. The first
+`dex maintain snapshot` returns `ok` with the shape `not_pinned` and the price under
+`data.offer`. Review it and run `dex maintain snapshot --confirm --budget <n>` to pin
+the shape; until then there is nothing to compare with. If the column's `reason_code` in
+`data.shape_coverage` is `over_ceiling`, there is no offer: raise the ceiling its `reason`
+names, then run the snapshot again. If it is `metadata_read_billed`, as on Redshift
+Serverless, even the price would bill: run the snapshot with `--confirm --budget <n>`,
+where the budget covers at least the 60 second wake.
 
 ## 4. Review and verify a repair
 
@@ -76,8 +130,55 @@ dex transform build --target dev --verify --for-plan PLAN_ID
 Read `data.outcome` and `data.evidence.coverage`: only `validated` means the
 build ran every node the repair changed.
 
+If the project already reflects a schema drift, there is no edit to apply. The
+proposal carries `covered`, which names the model and, where Dex can show it, the
+applied plan that made the change. Run `dex maintain snapshot` to accept that
+state, after settling any other finding: it replaces the whole baseline.
+
+To review the repair of one finding or one table by itself, name it. The plan
+holds only those edits, and `data.selection` says whether it also answers a
+finding you did not name, or writes a file another finding still needs:
+
+```bash
+dex maintain reconcile --finding FINDING_ID
+dex maintain reconcile --relation raw.orders
+```
+
+A column that disappeared while another of the same type appeared is reported as a
+possible rename. Dex cannot tell, so it proposes no rename until you confirm it:
+
+```bash
+dex maintain reconcile --rename raw.orders.state=status
+```
+
+The plan then renames the column in the source declaration, the staging model and
+everything that reads it, tests and dbt semantic models included. A warning names the
+final models whose output column changes, since a dashboard may read them.
+
+An advisory proposal says what it is missing. `needs: decision` waits for you,
+`needs: edit` is a change Dex could not place, and `needs: nothing` owes no edit.
+`reason_code` gives the [exact reason](/dex/reference/command-contract#advisory-codes).
+
+Two repairs cannot be split. The Dagster schedule is derived as a whole, and a
+native semantic model is repaired as a whole, so a plan for one of their findings
+can hold the edits of others. `data.selection.also_answered` names them.
+
 Only refresh the baseline after the result is accepted. Taking a new snapshot
 before investigating drift makes the changed state the new comparison point.
+
+A whole snapshot accepts every difference from the baseline, not only the one
+repaired. To accept one repair while other drift is still open, name it:
+
+```bash
+dex maintain snapshot --finding FINDING_ID
+dex maintain snapshot --relation raw.orders
+```
+
+The next check still reports everything else. A table advances as a whole, so Dex
+refuses `--finding` when the same table holds drift you did not name, and tells you
+which. `--relation` accepts all of the table's drift. `data.advance` lists what was
+accepted, what was carried forward, and what the next check will report again: a
+broken reference or an empty column is not drift, and only a repair clears it.
 
 <Accordion title="Check repository changes without scanning the warehouse">
 
@@ -87,6 +188,70 @@ you intend to record. It does not prove row counts or data quality, and it is
 not a substitute for checking warehouse drift.
 
 </Accordion>
+
+## Accept a finding that is by design
+
+Some findings are correct and intended, such as a join to a short exception list that
+matches few rows. Record that once, with the reason, instead of reading past it on
+every run. Copy `finding_id`, `code`, `identifier` and the measured share from the
+finding:
+
+```yaml
+maintain:
+  acknowledged_findings:
+    - finding_id: 5a0c39d0c3b1a7de42f6b8e19c7d2a10
+      code: join_zero_overlap
+      identifier: int_release_candidates__enriched
+      reason: Exception seed; most releases have no exception.
+      measured: 0.92
+```
+
+`dex config set maintain.acknowledged_findings '<list>'` writes it: it shows the diff
+first and changes the file only with `--confirm`. The list is set whole, so include the
+entries it already holds.
+
+The finding moves to `data.acknowledged`, with your reason, in `maintain check`,
+`maintain verify` and `transform build --verify`. It is reported again when its share
+moves by more than five points in either direction. Change that limit for the project
+with `maintain.acknowledged_tolerance`, or for one entry with `tolerance`.
+
+Only sparse joins, mostly NULL columns, lost rows and multiplied rows can be accepted
+this way, because they have a share that can move. For a change since the baseline,
+take a new snapshot. For a finding that contradicts a declaration, correct the
+declaration or the model.
+
+## Check what the baseline was taken at
+
+Commit your project changes, take the snapshot, then commit
+`.dex/snapshot.json`. The baseline then names a commit that holds exactly the
+project it measured. Every drift command reports it under `data.baseline`:
+
+- **`revision`** is the commit that was checked out, and the project files it did
+  not hold. A `different` commit is normal and carries no warning: committing the
+  snapshot itself makes a new commit.
+- **`configuration`** is a digest of the settings that decide what a check reads,
+  such as the source allowlist. When it is `different`, a warning says which part
+  changed, because tables can then read as added or dropped that nobody touched.
+
+A baseline from an earlier release reads `not_recorded`. Take a new snapshot from
+a known-good state to record both.
+
+## Check what Dagster runs
+
+With `orchestration.vendor: dagster` set, the schedule is part of what Dex checks:
+
+- `dex maintain verify` reports a deadline no trigger can meet, a model nothing
+  triggers, and a code location that does not load.
+- `dex maintain check` reports a schedule entry the declarations now derive
+  differently. With `orchestration.instance.url` naming the Dagster instance, it
+  also reports a deadline the recent runs are close to missing.
+- `dex maintain incidents` and `dex maintain diagnose` read Dagster's run
+  history as a source of test failures. Until the instance is configured, they
+  report that source as not read, never as a clean history.
+
+Repairs come back as plans, such as a re-derived schedule or a longer lead
+before a deadline. Review and apply them like any other. See
+[orchestration](/dex/reference/orchestration).
 
 See [`dex maintain`](/dex/cli/maintain) for individual drift commands and
 [cost controls](/dex/guardrails/cost-controls) for optional measurement offers.

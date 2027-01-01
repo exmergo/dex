@@ -122,6 +122,7 @@ Additional capabilities have their own extras:
 | `metric-views` | Reading and authoring Databricks Unity Catalog Metric View YAML files, with no workspace connection; a governed query, `list --deployed`, or reading Unity Catalog alone (`databricks_workspace`), adds `[databricks]` |
 | `semantic-views` | Reading and authoring Snowflake Semantic View YAML files, with no Snowflake connection; a governed query, or reading the account (`snowflake_account`), adds `[snowflake]` |
 | `cluster` | Bounded k-means exploration with `explore cluster` |
+| `dagster` | Running the dbt project under Dagster; combine with your connector, e.g. `exmergo-dex-core[duckdb,dagster]` |
 | `all` | Every connector and optional capability above; a substantially larger install |
 
 Combine extras as needed, for example `exmergo-dex-core[duckdb,semantic]`.
@@ -234,6 +235,23 @@ are counted. `diagram` reads that cache without connecting and returns Mermaid
 ER text under `data.mermaid`. Declared joins are solid, inferred joins dotted,
 and cardinality appears only where measured.
 
+`explore lineage` (`engine.lineage()`) reads the dbt manifest instead: sources,
+models, seeds, snapshots, semantic models and metrics with typed edges, dbt
+selection (`--select metric:revenue --upstream`), and, with `--for-plan`, which
+nodes a plan edited and reached and whether each was compared or built.
+`--columns` adds the columns each edge carries, read from dbt's compiled SQL, and
+`--column fct_orders.total` follows one column to its sources (or `--downstream`
+to what reads it). On a JSON column, `--json-paths` lists each path that is read and by
+what. What cannot be traced is listed with a reason. It is
+free and connectionless, and its payload validates against the JSON schema
+`exmergo_dex_core.explore.lineage.schema()` returns.
+
+`explore shape` (`engine.shape(relation, column=...)`) reads a text or JSON column
+that holds JSON documents and returns its structure: every path, its types and how
+many rows hold it, with no value. An object used as a map is reported without its
+keys. It runs on every connector, and its payload validates against the JSON schema
+`exmergo_dex_core.explore.json_shape.schema()` returns.
+
 Use `explore query` for ad-hoc SELECTs. Results are capped and returned as
 `columns`, `types`, and `cells`, with `shape: "columnar"`. An unprofiled table is
 profiled on demand before its columns can pass the firewall; on a metered
@@ -275,6 +293,8 @@ Other useful entry points:
   dev profile when none exists.
 - `transform references <name>` finds uses across SQL, YAML, macros, and packages,
   reporting any limits to its analysis.
+- `transform graph-check` compares the project graph read from the files with the
+  graph dbt runs (the manifest, or an orchestrator's graph file), edge for edge.
 - `transform rename`, `remove`, and `place` turn refactors into stored plans.
 - `semantic define|update|plan` authors dbt semantic YAML; `semantic ossie`,
   `semantic slayer` and `semantic cube` author native documents. Apply all of them with
@@ -478,7 +498,7 @@ uv run --no-project --script skills/explore/scripts/run.py --warm
 Add `--connector snowflake` to warm a named connector before config exists.
 Agents without skills can follow
 [AGENTS.md](https://github.com/exmergo/dex/blob/main/AGENTS.md) and call `dex` or
-`python -m exmergo_dex_core` directly.
+`python -P -m exmergo_dex_core` directly.
 
 Every command emits one sanitized JSON object to stdout; diagnostics go to
 stderr. Read these fields before deciding the next step:

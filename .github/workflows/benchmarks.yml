@@ -23,3 +23,14 @@ jobs:
           echo "ADE-bench plugin-set runner (vs none / vs all-dbt-skills),"
           echo "Spider2.0-DBT (lead) + Lite/Snow, and the SemBench seed are added"
           echo "with v0.3 under a cost ceiling. See benchmarks/ for the runbooks."
+
+  report-scheduled-result:
+    if: github.event_name == 'schedule' && !cancelled() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'success') || contains(needs.*.result, 'cancelled'))
+    needs:
+      - placeholder
+    permissions:
+      actions: read
+      issues: write
+    uses: ./.github/workflows/report-scheduled-result.yml
+    with:
+      failed: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}

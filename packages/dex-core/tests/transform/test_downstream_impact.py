@@ -625,7 +625,9 @@ def test_a_billed_build_folds_the_impact_into_its_one_estimate(monkeypatch, tmp_
     monkeypatch.setattr(build_mod, "needs_deps", lambda project: False)
     monkeypatch.setattr(build_mod, "_build_env", lambda *a, **k: {})
     monkeypatch.setattr(
-        build_mod, "compile_estimate", lambda *a, **k: (100.0, {"m": 100.0}, [])
+        build_mod,
+        "compile_estimate",
+        lambda *a, **k: build_mod.BuildEstimate(100.0, {"m": 100.0}, []),
     )
     monkeypatch.setattr(build_mod, "compiled_model_ids", lambda *a, **k: set())
     for name in ("price_verification", "price_declared_facts", "price_join_contract"):
@@ -649,7 +651,7 @@ def test_a_billed_build_folds_the_impact_into_its_one_estimate(monkeypatch, tmp_
         ),
         _adapter=lambda *a, **k: adapter,
     )
-    estimate, per_node, notes, _bounds, _adapter = commands._price_build(
+    estimate, per_node, notes, _bounds, _adapter, unpriced = commands._price_build(
         engine,
         tmp_path,
         "dev",
@@ -662,6 +664,26 @@ def test_a_billed_build_folds_the_impact_into_its_one_estimate(monkeypatch, tmp_
     assert estimate == 142.0
     assert per_node["(downstream impact)"] == 42.0
     assert seen == [tmp_path / "manifest.json"]
+    # Every phase priced, so nothing is left out of the estimate (#1099).
+    assert unpriced == ()
+
+    # An impact phase that could not be priced leaves the estimate a floor.
+    monkeypatch.setattr(
+        verify_mod,
+        "price_impact",
+        lambda *a, **k: (0.0, ["could not price the comparison upfront"]),
+    )
+    priced = commands._price_build(
+        engine,
+        tmp_path,
+        "dev",
+        None,
+        verify=True,
+        artifact_directory=tmp_path,
+        impact=object(),
+    )
+    assert priced.estimate == 100.0
+    assert priced.unpriced == ("verification",)
 
 
 # --- review follow-ups -------------------------------------------------------------

@@ -10,6 +10,7 @@ connection.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Sequence
 from typing import Any, NamedTuple
 
@@ -54,6 +55,36 @@ class IncrementalUnitTest(NamedTuple):
     unique_id: str
     name: str
     select: str
+    #: Which incremental run it pins, read from its ``overrides.vars``
+    #: (#1739): ``window`` where it sets both ``min_date`` and ``max_date``
+    #: (a partition's run), ``watermark`` where it sets neither (a run with no
+    #: partition), ``partial`` where it sets one, which is neither run.
+    kind: str = "watermark"
+
+
+#: The vars a partitioned run passes (#1738), as ``dagster/ejected.py`` names
+#: them.
+WINDOW_VARS = ("min_date", "max_date")
+
+
+def window_kind(unit: dict, inherited: Collection[str] = ()) -> str:
+    """``window``, ``watermark`` or ``partial``: which of a partitioned
+    model's incremental runs this unit test pins (#1739). A var counts as set
+    where the override gives it a value, or where the test leaves it out and
+    the project sets it (``inherited``: dbt keeps a project var a unit test does
+    not override); ``min_date: null`` passes none."""
+
+    overrides = (unit.get("overrides") or {}).get("vars") or {}
+    if not isinstance(overrides, dict):
+        overrides = {}
+    set_vars = {
+        name
+        for name in WINDOW_VARS
+        if (overrides[name] is not None if name in overrides else name in inherited)
+    }
+    if set_vars == set(WINDOW_VARS):
+        return "window"
+    return "partial" if set_vars else "watermark"
 
 
 def covers(unit: dict, node: dict) -> bool:
@@ -69,7 +100,9 @@ def covers(unit: dict, node: dict) -> bool:
     return node.get("version") is None and unit.get("model") == node.get("name")
 
 
-def incremental_unit_tests(manifest: dict, node: dict) -> list[IncrementalUnitTest]:
+def incremental_unit_tests(
+    manifest: dict, node: dict, inherited: Collection[str] = ()
+) -> list[IncrementalUnitTest]:
     """The unit tests on this model that run its ``is_incremental()`` branch.
 
     dbt runs the branch in a unit test only where the test overrides the
@@ -92,6 +125,7 @@ def incremental_unit_tests(manifest: dict, node: dict) -> list[IncrementalUnitTe
                 unique_id=unique_id,
                 name=unit["name"] if version is None else f"{unit['name']}_v{version}",
                 select=unit["name"],
+                kind=window_kind(unit, inherited),
             )
         )
     return sorted(found, key=lambda test: test.name)
@@ -155,8 +189,11 @@ def runs_full_build(
 
 #: The kinds a test is counted under, apart: a generic data test (a macro
 #: applied in YAML, ``test_metadata`` set), a singular data test (a SELECT file
-#: under the test paths), a native unit test, and a source's freshness check.
-TEST_KINDS = ("generic", "singular", "unit", "freshness")
+#: under the test paths), a native unit test, a source's freshness check, and
+#: an Elementary history monitor (#1656: a generic test that reaches one of
+#: the package's history tests, which judges this run against earlier runs'
+#: stored history and so asserts nothing about this run's rows).
+TEST_KINDS = ("generic", "singular", "unit", "freshness", "monitor")
 
 
 def data_test_kind(test: dict[str, Any]) -> str:
@@ -179,14 +216,31 @@ def generic_test_name(test: dict[str, Any]) -> str:
 
 
 def test_severity(test: dict[str, Any]) -> str:
-    """The configured severity, lowercased: dbt writes ``ERROR`` by default."""
+    """The configured severity, lowercased: dbt writes ``ERROR`` by default.
 
-    severity = str((test.get("config") or {}).get("severity") or "error").lower()
+    The one rule for a severity (#1725), which the Dex component's checks block
+    by too (:func:`~exmergo_dex_core.check_cadence.blocks`, for every test but
+    a held-out one, which never blocks): ``warn`` in any
+    case, padded or not, is ``warn``; anything else, absent, blank, or a value
+    dbt does not know (dbt refuses one at parse, so only a file read before dbt
+    renders it holds one), is dbt's own default, ``error``. Read as ``error``
+    rather than as not blocking, since a check that wrongly blocks stops a child
+    until someone looks, while one that wrongly does not lets it build on rows
+    a failed test flagged.
+    """
+
+    severity = str((test.get("config") or {}).get("severity") or "error")
+    severity = severity.strip().lower()
     return severity if severity in {"error", "warn"} else "error"
 
 
 def test_enabled(test: dict[str, Any]) -> bool:
     return (test.get("config") or {}).get("enabled") is not False
+
+
+#: The source a test is declared on, in the ``model`` argument dbt writes:
+#: ``{{ get_where_subquery(source('shop', 'orders')) }}``.
+_SOURCE_CALL = re.compile(r"""\bsource\(\s*(['"])(.+?)\1\s*,\s*(['"])(.+?)\3\s*\)""")
 
 
 def generic_test_targets(test: dict[str, Any]) -> list[str]:
@@ -195,7 +249,8 @@ def generic_test_targets(test: dict[str, Any]) -> list[str]:
     ``attached_node`` names it on a model, a seed or a snapshot. A test on a
     source carries none: it is the source's when the source is its only
     dependency, or the only source among several (a ``relationships`` test on a
-    source column also reads the model it points at).
+    source column also reads the model it points at). Where it reads several
+    sources, its ``model`` argument names the one it is declared on.
     """
 
     attached = test.get("attached_node")
@@ -207,6 +262,12 @@ def generic_test_targets(test: dict[str, Any]) -> list[str]:
     # A source column's `relationships` test reads the source and the model
     # it points at; it is the source's test.
     sources = [uid for uid in reads if str(uid).startswith("source.")]
+    if len(sources) > 1:
+        kwargs = (test.get("test_metadata") or {}).get("kwargs") or {}
+        declared = _SOURCE_CALL.search(str(kwargs.get("model") or ""))
+        name = f"{declared[2]}.{declared[4]}" if declared else None
+        # `source.<package>.<source>.<table>`
+        sources = [uid for uid in sources if uid.split(".", 2)[-1] == name]
     return sources if len(sources) == 1 else []
 
 
@@ -240,7 +301,9 @@ def freshness_policy(source: dict[str, Any]) -> str | None:
 # parses it, and must stay connectionless. So the fingerprint is taken from
 # what both manifests carry identically: a model's SQL as written (``raw_code``)
 # and each test's definition, never compiled SQL. A change in a macro the model
-# calls, or in a parent's SQL, does not change it.
+# calls, or in a parent's SQL, does not change it. What a generic test's macros
+# say is a digest of its own (#2145), so the test's definition keeps its digest
+# across an upgrade.
 
 #: The test config keys that change which rows a data test fails on.
 _TEST_CONFIG_KEYS = ("severity", "where", "limit", "warn_if", "error_if", "fail_calc")
@@ -295,6 +358,150 @@ def test_digest(test: dict[str, Any]) -> str:
     )
 
 
+def test_macro_digest(manifest: dict, test: dict[str, Any]) -> str | None:
+    """The bodies of the macro a generic test resolves to and of all it calls.
+
+    It changes when the project rewrites a generic test, or defines one that
+    dbt uses in place of a built-in, neither of which `test_digest` sees
+    (#2145). ``None`` for a singular or unit test, which resolves to no macro,
+    and where the manifest does not carry a body.
+
+    Only the test's own macro is taken from the node: dbt adds to that list
+    what it calls while it runs the test, so a run's manifest names more macros
+    there than a parse of the same project.
+    """
+
+    name = (test.get("test_metadata") or {}).get("name")
+    macros = manifest.get("macros") or {}
+    bodies: dict[str, str] = {}
+    pending = [
+        unique_id
+        for unique_id in (test.get("depends_on") or {}).get("macros") or ()
+        if name and str(unique_id).endswith(f".test_{name}")
+    ]
+    while pending:
+        unique_id = str(pending.pop())
+        if unique_id in bodies:
+            continue
+        macro = macros.get(unique_id) or {}
+        body = macro.get("macro_sql")
+        if not body:
+            return None
+        bodies[unique_id] = str(body).strip()
+        pending.extend((macro.get("depends_on") or {}).get("macros") or ())
+    return _digest(bodies) if bodies else None
+
+
+#: The check a coverage test id is derived under, so that it never equals the
+#: id of a verify claim (#2138).
+_TEST_ID_CHECK = "coverage_test"
+
+
+def resource_label(unique_id: str, node: dict[str, Any]) -> str:
+    """How ``maintain coverage`` labels a resource: a source as
+    ``<source_name>.<name>``, since two source groups can each hold a table of
+    one name, and any other node by :func:`.dbt_project.manifest_node_label`."""
+
+    from .dbt_project import manifest_node_label
+
+    if node.get("resource_type") == "source":
+        return f"{node.get('source_name')}.{node.get('name')}"
+    return manifest_node_label(unique_id, node)
+
+
+def _resource_label(manifest: dict, resource_id: str) -> str:
+    node = (manifest.get("nodes") or {}).get(resource_id)
+    if node is None:
+        node = (manifest.get("sources") or {}).get(resource_id) or {}
+    return resource_label(resource_id, node)
+
+
+def _test_owners(manifest: dict, test: dict[str, Any]) -> list[str]:
+    """The resources ``maintain coverage`` lists a test on: a generic test (a
+    monitor included) on the resources it is attached to, a singular test on
+    each resource it reads, and a unit test on each model it covers."""
+
+    if test.get("resource_type") == "test":
+        if data_test_kind(test) == "generic":
+            return generic_test_targets(test)
+        return sorted(set(test_reads(test)))
+    return [
+        uid
+        for uid, node in (manifest.get("nodes") or {}).items()
+        if node.get("resource_type") == "model" and covers(test, node)
+    ]
+
+
+def test_id(
+    manifest: dict, test: dict[str, Any], resource_id: str | None = None
+) -> str:
+    """Which test a ``maintain coverage`` entry is, on one resource (#2138).
+
+    Derived as a verify claim's id is (:func:`.transform.claims.claim_id`),
+    under a check name of its own, from the resource's label, the test as the
+    YAML names it, its column and :func:`test_digest`. It carries no argument
+    value and no node name, so it is allowed in values-free mode. It holds
+    across runs, checkouts and a moved YAML file, and changes with what the
+    test asserts: an argument, the column, or a configuration key that changes
+    which rows fail.
+
+    ``resource_id`` names the resource for a test listed on more than one (a
+    singular test is listed on each resource it reads, a unit test on each
+    model it covers). Without it, the one resource coverage lists the test on
+    is used, and a test listed on several, or on none, is refused.
+    """
+
+    from .transform.claims import claim_id
+
+    if resource_id is None:
+        owners = _test_owners(manifest, test)
+        if len(owners) != 1:
+            raise ValueError(
+                f"test {test.get('unique_id')!r} is not on exactly one resource; "
+                "pass resource_id"
+            )
+        resource_id = owners[0]
+    column = None
+    if test.get("resource_type") == "test" and data_test_kind(test) == "generic":
+        name = generic_test_name(test)
+        column = test.get("column_name")
+    else:
+        name = str(test.get("name") or "")
+    return claim_id(
+        _resource_label(manifest, resource_id),
+        _TEST_ID_CHECK,
+        [str(column)] if column else [],
+        {"test": name, "definition": test_digest(test)},
+    )
+
+
+def freshness_test_id(manifest: dict, source_id: str) -> str:
+    """A source's freshness check, identified as :func:`test_id` identifies a
+    test (#2138): its definition is the freshness policy the source declares
+    and the ``loaded_at_field`` or ``loaded_at_query`` it is measured by."""
+
+    from .transform.claims import claim_id
+
+    source = (manifest.get("sources") or {}).get(source_id) or {}
+    config = source.get("config") or {}
+    definition = _digest(
+        {
+            "freshness": source.get("freshness"),
+            "config_freshness": config.get("freshness"),
+            "loaded_at_field": source.get("loaded_at_field"),
+            "config_loaded_at_field": config.get("loaded_at_field"),
+            "loaded_at_query": source.get("loaded_at_query"),
+            "config_loaded_at_query": config.get("loaded_at_query"),
+        }
+    )
+    return claim_id(
+        _resource_label(manifest, source_id),
+        _TEST_ID_CHECK,
+        [],
+        {"test": "freshness", "definition": definition},
+    )
+
+
 def test_node(manifest: dict, unique_id: str) -> dict[str, Any] | None:
     """A test or unit test node by unique id, from either manifest table."""
 
@@ -304,14 +511,10 @@ def test_node(manifest: dict, unique_id: str) -> dict[str, Any] | None:
     return node
 
 
-def own_tests_digest(manifest: dict, node: dict[str, Any]) -> str:
-    """The set of tests attached to the model, each with its definition.
+def _own_tests(manifest: dict, node: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The enabled tests attached to the model, by unique id."""
 
-    Enabled tests only, keyed by unique id: a test added, removed, disabled or
-    rewritten changes it.
-    """
-
-    entries = {}
+    own = {}
     for unique_id in attached_tests(manifest, node):
         test = test_node(manifest, unique_id)
         if test is None or not test_enabled(test):
@@ -319,5 +522,28 @@ def own_tests_digest(manifest: dict, node: dict[str, Any]) -> str:
         units = manifest.get("unit_tests") or {}
         if unique_id in units and not covers(units[unique_id], node):
             continue
-        entries[unique_id] = test_digest(test)
-    return _digest(entries)
+        own[unique_id] = test
+    return own
+
+
+def own_tests_digest(manifest: dict, node: dict[str, Any]) -> str:
+    """The set of tests attached to the model, each with its definition.
+
+    Enabled tests only, keyed by unique id: a test added, removed, disabled or
+    rewritten changes it.
+    """
+
+    own = _own_tests(manifest, node)
+    return _digest({unique_id: test_digest(test) for unique_id, test in own.items()})
+
+
+def own_tests_macro_digest(manifest: dict, node: dict[str, Any]) -> str:
+    """The same tests, each with the digest of the macros it resolves to."""
+
+    own = _own_tests(manifest, node)
+    return _digest(
+        {
+            unique_id: test_macro_digest(manifest, test)
+            for unique_id, test in own.items()
+        }
+    )

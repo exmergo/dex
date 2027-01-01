@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
+from ...metric_annotations import AnnotatedMetric
 from ...semantic_catalog import SemanticCatalogView
 from .backend import BackendDescriptor, descriptor_from_backend
 
@@ -31,10 +32,22 @@ _ELIDED_KINDS = (
 )
 
 
+_DOCUMENTED_KINDS = (
+    "semantic_models",
+    "metrics",
+    "dimensions",
+    "entities",
+    "measures",
+)
+_DOCUMENTATION_FIELDS = ("label", "description")
+
+
 def _element_data(element: Any) -> dict[str, Any]:
     """Serialize one sparse catalog element, omitting unset optional fields."""
 
     def prune(value: Any) -> Any:
+        if isinstance(value, AnnotatedMetric):
+            return value.data()
         if isinstance(value, dict):
             kept = {key: prune(item) for key, item in value.items() if item is not None}
             return {key: item for key, item in kept.items() if item != {}}
@@ -140,6 +153,9 @@ class SemanticCatalog:
     #: (``full``, ``limited`` or ``refused``, with reasons). Only on a deployed
     #: read, so a permission-limited catalog is never presented as complete.
     coverage: list[dict[str, Any]] = field(default_factory=list)
+    #: How many elements of each kind carry a label and a description, counted by
+    #: :meth:`undocumented`. Empty (and absent from the payload) otherwise.
+    documentation: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def backend(self) -> str:
@@ -239,6 +255,61 @@ class SemanticCatalog:
         )
         return replace(self, view=view), unmatched
 
+    def undocumented(self) -> SemanticCatalog:
+        """This catalog narrowed to the elements missing a label or a description,
+        with ``documentation`` counting both per kind (#542).
+
+        A field the backend declares it cannot supply is named under ``unavailable``
+        rather than counted, because its absence says nothing about the project, and so
+        is a label the backend fills in itself. A dimension row that names no semantic
+        model is ``not_counted`` for the same reason: ``metric_time``, which no project
+        declares, and a path more than one declaration answers, each of which has a row
+        of its own.
+
+        A declaration several paths reach is one element, listed by its shortest
+        token, since writing its words once documents every path. A list column and
+        the row for its elements are one declaration too.
+        """
+
+        kept: dict[str, list[Any]] = {}
+        documentation: dict[str, dict[str, Any]] = {}
+        for kind in _DOCUMENTED_KINDS:
+            elements = list(getattr(self.view, kind))
+            counts: dict[str, Any] = {}
+            if kind == "dimensions":
+                declared: dict[tuple[str, str], Any] = {}
+                for row in sorted(elements, key=lambda d: (len(d.name), d.name)):
+                    if row.semantic_model:
+                        # SLayer adds a row for a list column's elements.
+                        source = (row.vendor_params or {}).get("element_of")
+                        key = (row.semantic_model, source or row.definition or row.name)
+                        declared.setdefault(key, row)
+                if skipped := sum(not row.semantic_model for row in elements):
+                    counts["not_counted"] = skipped
+                chosen = {id(row) for row in declared.values()}
+                elements = [row for row in elements if id(row) in chosen]
+            gaps = list(self.unavailable.get(kind, ()))
+            if kind in self.descriptor.filled_labels:
+                gaps.append("label")
+            fields = [name for name in _DOCUMENTATION_FIELDS if name not in gaps]
+            missing: set[int] = set()
+            for name in fields:
+                bare = [e for e in elements if not (getattr(e, name) or "").strip()]
+                counts[name] = len(elements) - len(bare)
+                missing.update(id(e) for e in bare)
+            if len(fields) < len(_DOCUMENTATION_FIELDS):
+                counts["unavailable"] = [
+                    name for name in _DOCUMENTATION_FIELDS if name in gaps
+                ]
+            kept[kind] = [e for e in elements if id(e) in missing]
+            documentation[kind] = {"total": len(elements), **counts}
+        notes = _scoped_metric_notes(self.notes, self.metrics, kept["metrics"])
+        return replace(
+            self,
+            view=replace(self.view, **kept, notes=notes),
+            documentation=documentation,
+        )
+
     def metrics_for_dimensions(
         self, dimensions: list[str]
     ) -> tuple[list[str], list[str]]:
@@ -275,6 +346,10 @@ class SemanticCatalog:
         )
         if self.source is not None:
             payload["source"] = self.source
+        if self.documentation:
+            payload["documentation"] = {
+                kind: dict(counts) for kind, counts in self.documentation.items()
+            }
         if self.coverage:
             payload["coverage"] = [dict(entry) for entry in self.coverage]
         if self.view.compiled_only:

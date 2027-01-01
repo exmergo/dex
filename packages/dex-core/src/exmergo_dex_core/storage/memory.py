@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 from ..cache import DexCache
 from ..errors import ConfigurationError
-from .base import Document, StoreContext, spend_total
+from .base import Document, LockScope, StoreContext, spend_total
 
 if TYPE_CHECKING:
     from ..maintain.drift import DriftReport
@@ -41,7 +41,13 @@ class MemoryStore:
     backend round-trips through JSON, so a caller cannot reach back into a
     document it already saved; holding live references here would diverge from
     that in ways that only show up as a confusing aliasing bug much later.
+
+    Its spend lock is a ``threading.RLock`` on the instance, so it excludes
+    threads of this process and nothing else (``lock_scope: process``).
     """
+
+    #: How far :meth:`spend_lock` reaches (see :class:`~.base.LockScope`).
+    lock_scope = LockScope.PROCESS
 
     def __init__(self) -> None:
         self._cache: DexCache | None = None
@@ -105,10 +111,10 @@ class MemoryStore:
     # --- ledgers --------------------------------------------------------------
 
     def append_query_log(self, entry: dict) -> None:
-        self._queries.append(dict(entry))
+        self._queries.append(copy.deepcopy(entry))
 
     def append_spend_log(self, entry: dict) -> None:
-        self._spend.append(dict(entry))
+        self._spend.append(copy.deepcopy(entry))
 
     def spend_since(
         self,
@@ -133,7 +139,7 @@ class MemoryStore:
         """
 
         matching = [
-            dict(entry)
+            copy.deepcopy(entry)
             for entry in self._spend
             if connector is None or entry.get("connector") == connector
         ]

@@ -1,0 +1,231 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/exmergo/dex/schemas/dagster-verify.v1.json",
+  "$defs": {
+    "Cadence": {
+      "description": "When a claim's check runs: after each materialization (free), or in the\nscheduled-checks job (paid).",
+      "enum": [
+        "materialization",
+        "scheduled"
+      ],
+      "title": "Cadence",
+      "type": "string"
+    },
+    "CheckStatus": {
+      "description": "What verify established about one claim.\n\n``passed``: measured, and nothing found. ``failed``: a finding is about it.\n``not_applicable``: verify's own record says there was nothing to judge\n(``reason``: ``empty_input``, ``before_deadline``, ``not_scheduled``,\n``no_equality_join``, ...). ``unchecked``: not measured, and ``reason`` says\nwhy; never a pass.",
+      "enum": [
+        "passed",
+        "failed",
+        "not_applicable",
+        "unchecked"
+      ],
+      "title": "CheckStatus",
+      "type": "string"
+    },
+    "ClaimKind": {
+      "enum": [
+        "relation",
+        "columns",
+        "row_population",
+        "joins",
+        "grain",
+        "unit",
+        "additivity",
+        "population_filter",
+        "population_parent",
+        "history",
+        "freshness",
+        "deadline"
+      ],
+      "title": "ClaimKind",
+      "type": "string"
+    },
+    "FindingCodes": {
+      "additionalProperties": false,
+      "description": "One finding about the claim: its code, severity, the columns it names and\nits counts.",
+      "properties": {
+        "code": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Code",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "columns": {
+          "default": [],
+          "items": {
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+            "type": "string"
+          },
+          "title": "Columns",
+          "type": "array"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "counts": {
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{0,63}$": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "title": "Counts",
+          "type": "object",
+          "additionalProperties": false
+        },
+        "ratios": {
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{0,63}$": {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          "title": "Ratios",
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "code",
+        "severity"
+      ],
+      "title": "FindingCodes",
+      "type": "object"
+    },
+    "Paradigm": {
+      "description": "Cost paradigm of the active connector. DuckDB is free/local.\n\n``FREE_LOCAL`` is DuckDB's own paradigm and never a stand-in for \"not\napplicable\": it is a positive claim that the connector in play bills\nnothing. A command with no connector to describe reports no paradigm at all\n(``Cost.paradigm is None``) rather than borrowing this one.",
+      "enum": [
+        "free_local",
+        "bytes_scanned",
+        "compute_time",
+        "db_load",
+        "hosted"
+      ],
+      "title": "Paradigm",
+      "type": "string"
+    },
+    "Severity": {
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "title": "Severity",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "One Dex verify check on a dbt model's asset: the claim it checks, what maintain verify established about it, and the findings' codes and counts. Codes, counts and manifest identifiers only: no warehouse value, no free text.",
+  "properties": {
+    "schema": {
+      "const": "dex.dagster.verify",
+      "default": "dex.dagster.verify",
+      "title": "Schema",
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "model": {
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+      "title": "Model",
+      "type": "string"
+    },
+    "claim": {
+      "pattern": "^[0-9a-f]{16}$",
+      "title": "Claim",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/ClaimKind"
+    },
+    "cadence": {
+      "$ref": "#/$defs/Cadence"
+    },
+    "column": {
+      "anyOf": [
+        {
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.$/@:\\-]{0,511}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Column"
+    },
+    "status": {
+      "$ref": "#/$defs/CheckStatus"
+    },
+    "reason": {
+      "anyOf": [
+        {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Reason"
+    },
+    "findings": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/FindingCodes"
+      },
+      "title": "Findings",
+      "type": "array"
+    },
+    "paradigm": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Paradigm"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "lock_scope": {
+      "default": "unknown",
+      "enum": [
+        "none",
+        "process",
+        "host",
+        "shared",
+        "unknown"
+      ],
+      "title": "Lock Scope",
+      "type": "string"
+    }
+  },
+  "required": [
+    "model",
+    "claim",
+    "kind",
+    "cadence",
+    "status"
+  ],
+  "title": "dex_verify, dex.dagster.verify version 1",
+  "type": "object"
+}

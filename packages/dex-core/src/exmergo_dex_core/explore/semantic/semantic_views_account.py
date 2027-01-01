@@ -278,6 +278,16 @@ class AccountSemanticViewLayer(LocalSemanticViewLayer):
             if self._governed is not None:
                 self._governed.release()
 
+    def prepare(self, q: SemanticQuery, adapter: Any):
+        """:meth:`query` up to its price. The read-back is scoped to the views one
+        request names, so each request starts from its own."""
+
+        self._load_result = self._resolved = self._view = None
+        self._read = None
+        self._command = "explore semantic query"
+        self._wanted = _views_named([*q.metrics, *q.group_by])
+        return super().prepare(q, adapter)
+
     def values(self, dimension: str, metrics: list[str]):
         """One dimension's values over the account's views."""
 

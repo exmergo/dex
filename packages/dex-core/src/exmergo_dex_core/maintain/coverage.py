@@ -12,9 +12,12 @@ What it counts, and against what:
   from every denominator and named under ``excluded`` with the reason. An
   ephemeral model is counted and marked: its tests run through its consumers.
 - **Own tests, by kind.** ``generic`` (attached to the resource), ``singular``
-  (a test file that reads it), ``unit`` (a unit test of that model) and
-  ``freshness`` (a source's declared check), with each data test's severity.
-  A disabled test counts nowhere but ``excluded``.
+  (a test file that reads it), ``unit`` (a unit test of that model),
+  ``freshness`` (a source's declared check) and ``monitor`` (an Elementary
+  history test, listed apart: it judges this run against earlier runs'
+  history, so it asserts neither the model nor any column (#1656)), and a
+  severity split of the data tests other than monitors. A disabled test
+  counts nowhere but ``excluded``.
 - **Downstream tests.** Data tests on the resources that read this one, listed
   apart and never counted toward its own coverage. A unit test on a downstream
   model is not one: it reads fixtures, not this resource.
@@ -41,6 +44,7 @@ from typing import Any
 
 from .. import dbt_tests
 from ..manifest_paths import posix
+from ..transform.claims import claim_in
 
 #: The resource types inventoried, and the section each one is reported in.
 SECTIONS: dict[str, str] = {
@@ -63,7 +67,15 @@ DOWNSTREAM_CAP = 10
 
 #: A test's status in the latest run results (#1285); ``not_run`` where the
 #: run did not include it.
-RUN_STATUSES = ("pass", "fail", "warn", "error", "skipped", "not_run")
+RUN_STATUSES = (
+    "pass",
+    "fail",
+    "warn",
+    "error",
+    "skipped",
+    "not_run",
+    "before_deadline",
+)
 
 #: What a recorded mutation score is called against the project (#1284).
 STRENGTH_STATUSES = ("fresh", "stale", "missing", "untestable")
@@ -98,6 +110,9 @@ class _Resource:
     undocumented_tested: set[str] = field(default_factory=set)
     downstream: set[str] = field(default_factory=set)
     downstream_via: set[str] = field(default_factory=set)
+    #: Downstream tests that assert something (#1656): monitors read a
+    #: resource without asserting it, so they never land here.
+    downstream_asserting: set[str] = field(default_factory=set)
     incremental_branch_tests: list[str] = field(default_factory=list)
     #: What singular tests read of this resource (#1282), by lowercased column.
     referenced: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -125,11 +140,8 @@ class Inventory:
 
 
 def _label(unique_id: str, node: dict[str, Any]) -> str:
-    from ..dbt_project import manifest_node_label
-
-    if node.get("resource_type") == "source":
-        return f"{node.get('source_name')}.{node.get('name')}"
-    return manifest_node_label(unique_id, node)
+    # One rule with the label a coverage test id is derived from (#2138).
+    return dbt_tests.resource_label(unique_id, node)
 
 
 def _ratio(numerator: int, denominator: int, of: str) -> dict[str, Any]:
@@ -196,6 +208,10 @@ def inventory(
     ``referenced`` is what singular tests read, by resource unique id (#1282);
     ``None`` means nothing was read, and no record lists referenced columns.
     """
+
+    # Deferred: transform's package import is heavy; only the monitor check
+    # below needs it.
+    from ..transform import elementary as elementary_mod
 
     project = (manifest.get("metadata") or {}).get("project_name")
     nodes: dict[str, dict] = manifest.get("nodes") or {}
@@ -293,7 +309,7 @@ def inventory(
     package_tests = 0
     tests_on_excluded = 0
     # Each data test, with what it reads, for the downstream walk below.
-    data_tests: list[tuple[str, dict, set[str], set[str]]] = []
+    data_tests: list[tuple[str, dict, set[str], set[str], str]] = []
     for unique_id, test in nodes.items():
         if test.get("resource_type") != "test":
             continue
@@ -304,8 +320,16 @@ def inventory(
             package_tests += 1
             continue
         kind = dbt_tests.data_test_kind(test)
+        if kind == "generic" and elementary_mod.reaches_history_test(manifest, test):
+            # An Elementary history monitor (#1656): it judges this run
+            # against earlier runs' history, so it is listed apart and
+            # asserts nothing.
+            kind = "monitor"
         reads = set(dbt_tests.test_reads(test))
-        if kind == "generic":
+        if kind in ("generic", "monitor"):
+            # A monitor is a generic test that wraps a history test (#1656):
+            # it keeps the generic ownership rule, so a wrapper attached to
+            # one model is not listed on every other model it happens to read.
             owners = set(dbt_tests.generic_test_targets(test))
         else:
             owners = reads
@@ -313,12 +337,13 @@ def inventory(
         if not mine:
             tests_on_excluded += 1
             continue
-        data_tests.append((unique_id, test, mine, reads))
+        data_tests.append((unique_id, test, mine, reads, kind))
         if not mine & selected:
             continue
         totals[kind] += 1
         severity = dbt_tests.test_severity(test)
-        severities[severity] += 1
+        if kind != "monitor":
+            severities[severity] += 1
         for owner in mine:
             resource = resources[owner]
             resource.test_ids.add(unique_id)
@@ -326,7 +351,17 @@ def inventory(
             if statuses is not None:
                 record["last_run"] = statuses.get(unique_id, "not_run")
                 summary_statuses[unique_id] = record["last_run"]
-            if kind == "generic":
+            if kind in ("generic", "monitor"):
+                record["macro_digest"] = dbt_tests.test_macro_digest(manifest, test)
+            if kind == "monitor":
+                # Listed apart, and it asserts neither the model nor any
+                # column it names (#1656): no asserted/undocumented
+                # bookkeeping, and no declared-fact claim.
+                record["test"] = dbt_tests.generic_test_name(test)
+                column = test.get("column_name")
+                if column:
+                    record["column"] = str(column)
+            elif kind == "generic":
                 record["test"] = dbt_tests.generic_test_name(test)
                 column = test.get("column_name")
                 if column:
@@ -337,8 +372,14 @@ def inventory(
                         resource.asserted.add(key)
                     else:
                         resource.undocumented_tested.add(str(column))
+                # The declared fact a rendered test checks (#1448, #1498).
+                claim = claim_in(test)
+                if claim is not None:
+                    record["claim"] = claim
             else:
                 record["name"] = test.get("name")
+            # Which test this is, across runs and checkouts (#2138).
+            record["test_id"] = dbt_tests.test_id(manifest, test, owner)
             resource.tests.append(record)
 
     for unique_id, unit in units.items():
@@ -372,6 +413,7 @@ def inventory(
                 record["is_incremental"] = takes_branch
                 if takes_branch:
                     resource.incremental_branch_tests.append(str(unit.get("name")))
+            record["test_id"] = dbt_tests.test_id(manifest, unit, owner)
             resource.tests.append(record)
 
     for unique_id in selected:
@@ -381,7 +423,13 @@ def inventory(
         policy = dbt_tests.freshness_policy(resource.node)
         if policy is not None:
             totals["freshness"] += 1
-            resource.tests.append({"kind": "freshness", "severity": policy})
+            resource.tests.append(
+                {
+                    "kind": "freshness",
+                    "severity": policy,
+                    "test_id": dbt_tests.freshness_test_id(manifest, unique_id),
+                }
+            )
 
     # Downstream: data tests on the resources that read this one, and tests
     # that read it without being attached to it (a relationships test points
@@ -389,11 +437,13 @@ def inventory(
     for unique_id in selected:
         resource = resources[unique_id]
         below = descendants(unique_id)
-        for test_id, _test, owners, reads in data_tests:
+        for test_id, _test, owners, reads, kind in data_tests:
             if test_id in resource.test_ids:
                 continue
             if reads & ({unique_id} | below):
                 resource.downstream.add(test_id)
+                if kind != "monitor":
+                    resource.downstream_asserting.add(test_id)
                 resource.downstream_via |= {
                     resources[owner].label for owner in owners if owner != unique_id
                 }
@@ -452,7 +502,7 @@ def inventory(
     if statuses is not None:
         by_status = dict.fromkeys(RUN_STATUSES, 0)
         for status in summary_statuses.values():
-            by_status[status] += 1
+            by_status[status] = by_status.get(status, 0) + 1
         summary["tests"]["by_last_run"] = by_status
     if records is not None:
         summary["models"]["strength"] = _strength_summary(
@@ -555,7 +605,9 @@ def _record(
     record: dict[str, Any] = {
         "name": resource.label,
         "resource_type": resource.resource_type,
-        "tested": any(own.values()),
+        # A monitor never counts as tested (#1656): it judges this run
+        # against earlier runs' history, not this run's rows.
+        "tested": any(count for kind, count in own.items() if kind != "monitor"),
         "own_tests": own,
         "severity": severity,
     }
@@ -613,7 +665,7 @@ def _record(
         counted = [t["last_run"] for t in resource.tests if "last_run" in t]
         record["last_run"] = dict.fromkeys(RUN_STATUSES, 0)
         for status in counted:
-            record["last_run"][status] += 1
+            record["last_run"][status] = record["last_run"].get(status, 0) + 1
     record["downstream_tests"] = {
         "count": len(resource.downstream),
         "on": sorted(resource.downstream_via),
@@ -636,7 +688,9 @@ def _summary(
         by_type[resources[unique_id].resource_type].append(resources[unique_id])
 
     def own_tested(resource: _Resource) -> bool:
-        return bool(resource.tests)
+        # A monitor is an own test in the listing, but not an asserting one
+        # (#1656).
+        return any(test["kind"] != "monitor" for test in resource.tests)
 
     def columns(group: list[_Resource], noun: str) -> dict[str, Any]:
         documented = sum(len(_documented(r.node)) for r in group)
@@ -644,7 +698,8 @@ def _summary(
         return _ratio(
             asserted,
             documented,
-            f"documented columns of {prefix}enabled project {noun}",
+            f"documented columns of {prefix}enabled project {noun}, "
+            "Elementary monitors excluded",
         )
 
     def referenced_only(group: list[_Resource], noun: str) -> dict[str, Any]:
@@ -669,7 +724,7 @@ def _summary(
             "with_own_tests": _ratio(
                 sum(1 for r in models if own_tested(r)),
                 len(models),
-                f"{prefix}enabled project models",
+                f"{prefix}enabled project models, Elementary monitors excluded",
             ),
             "with_unit_tests": _ratio(
                 sum(1 for r in models if any(t["kind"] == "unit" for t in r.tests)),
@@ -677,9 +732,9 @@ def _summary(
                 f"{prefix}enabled project models",
             ),
             "downstream_only": _ratio(
-                sum(1 for r in models if not own_tested(r) and r.downstream),
+                sum(1 for r in models if not own_tested(r) and r.downstream_asserting),
                 len(models),
-                f"{prefix}enabled project models",
+                f"{prefix}enabled project models, Elementary monitors excluded",
             ),
             "incremental_branch_tested": _ratio(
                 sum(1 for r in incremental if r.incremental_branch_tests),
@@ -699,7 +754,7 @@ def _summary(
             "with_own_tests": _ratio(
                 sum(1 for r in group if own_tested(r)),
                 len(group),
-                f"{prefix}enabled project {noun}",
+                f"{prefix}enabled project {noun}, Elementary monitors excluded",
             ),
             "columns_asserted": columns(group, noun),
         }
@@ -786,8 +841,13 @@ def _strength(
     changed: list[str] = []
     if record.get("sql_digest") != dbt_tests.model_sql_digest(resource.node):
         changed.append("model_sql")
+    # A record from before the macro digests (#2145) is judged without them.
     if record.get("tests_digest") != dbt_tests.own_tests_digest(
         manifest, resource.node
+    ) or (
+        "tests_macro_digest" in record
+        and record["tests_macro_digest"]
+        != dbt_tests.own_tests_macro_digest(manifest, resource.node)
     ):
         changed.append("own_tests")
     if record.get("refused"):
@@ -807,12 +867,18 @@ def _strength(
             "reason": str(record["refused"]),
             "recorded_at": record.get("recorded_at"),
         }
+    macro_digests = record.get("downstream_test_macros") or {}
     for unique_id, digest in (record.get("downstream_tests") or {}).items():
         test = dbt_tests.test_node(manifest, unique_id)
         if (
             test is None
             or not dbt_tests.test_enabled(test)
             or dbt_tests.test_digest(test) != digest
+            or (
+                unique_id in macro_digests
+                and macro_digests[unique_id]
+                != dbt_tests.test_macro_digest(manifest, test)
+            )
         ):
             changed.append("downstream_tests")
             break

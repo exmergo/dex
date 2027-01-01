@@ -407,6 +407,10 @@ class ProjectDefinitions(BaseModel):
     declared_keys: list[DeclaredKey] = Field(default_factory=list)
     declared_composite_keys: list[DeclaredCompositeKey] = Field(default_factory=list)
     model_relations: dict[str, str] = Field(default_factory=dict)
+    #: The keys of ``model_relations`` that are only a relation's alias (for dbt,
+    #: from the semantic manifest, which does not name the model). Another model
+    #: may have that name.
+    relation_aliases: set[str] = Field(default_factory=set)
     #: Each versioned model's bare name -> the label of the version an
     #: unversioned ``ref()`` resolves to (its ``latest_version``), so a reader
     #: that holds a bare name resolves it the way dbt does (#895).
@@ -415,6 +419,14 @@ class ProjectDefinitions(BaseModel):
     primary_entities: dict[str, str] = Field(default_factory=dict)
     declared_grains: dict[str, list[str]] = Field(default_factory=dict)
     model_declarations: dict[str, ModelDeclaration] = Field(default_factory=dict)
+    #: The source tables declared as append-only raw logs (#2112), one that could
+    #: not be read included, with why. Empty for a format that has no sources. Each
+    #: is a :class:`~.raw_log.DeclaredRawLog`, untyped here because this module
+    #: imports nothing of dex's own.
+    raw_logs: list[Any] = Field(default_factory=list)
+    #: The columns whose JSON shape is watched for drift (#2111), each a
+    #: :class:`~.payload_columns.DeclaredPayload`, a raw log's payload included.
+    payload_columns: list[Any] = Field(default_factory=list)
     #: What a native layer's ``dex`` metadata held that could not be read (#977).
     declaration_notes: list[str] = Field(default_factory=list)
     metric_models: list[str] = Field(default_factory=list)

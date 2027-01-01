@@ -47,6 +47,7 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import ConnectorError
 from ..guards.cost_guard import UPTIME_LINE, CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape_dialects
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -60,6 +61,7 @@ from .base import (
     is_blob_type,
     is_integer_type,
     is_string_type,
+    json_column_kind,
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
@@ -76,6 +78,7 @@ from .base import (
     warehouse_refusal,
     with_dev_target,
 )
+from .json_shape import JsonShapeStatement, walk_seconds
 
 PARADIGM = "compute_time"
 DIALECT = "snowflake"
@@ -488,12 +491,38 @@ class _WarehouseUptime:
             "statement before it suspends"
         )
 
-    def tail_advice(self, work: float) -> str | None:
+    def estimate_advice(
+        self,
+        estimate: float,
+        per_table: dict[str, float] | None,
+        *,
+        refusal: bool = False,
+    ) -> str | None:
+        """:meth:`tail_advice` for an estimate that already carries the
+        overhead: the work is the breakdown's lines other than
+        :data:`UPTIME_LINE`, or the estimate less the quote where there is no
+        breakdown. Read by the cost ask and by an over-ceiling refusal (#1672)."""
+
+        if self.quote() <= 0:
+            return None  # the estimate carries no tail to advise on
+        work = sum(
+            seconds
+            for line, seconds in (per_table or {}).items()
+            if line != UPTIME_LINE
+        )
+        return self.tail_advice(
+            work if per_table else estimate - self.quote(), refusal=refusal
+        )
+
+    def tail_advice(self, work: float, *, refusal: bool = False) -> str | None:
         """Name the fix where the idle tail, not the work, sets the price:
         what the work alone is, what AUTO_SUSPEND makes it bill, and what would
         bring it down. It recommends ``suspend_after_command`` only while the
         setting is off, and names the grant only once a suspend was refused for
-        lacking it (issue #1021). Advice only: dex never changes the warehouse."""
+        lacking it (issue #1021). A ``refusal`` names the grant with the setting,
+        as ``connect test`` does, and says the setting lowers no quote until a
+        run has suspended the warehouse (#1672). Advice only: dex never changes
+        the warehouse."""
 
         before = self.before
         if before is None or before.get("auto_suspend") is None:
@@ -505,19 +534,32 @@ class _WarehouseUptime:
         if auto_suspend <= _RESUME_MINIMUM_SECONDS or quoted <= max(work, 0.0):
             return None
         name = before["name"] or "the warehouse"
-        steps = [_ENABLE_SUSPEND] if self._suspend is None else []
-        if self._last_suspend() == "refused_grant":
-            steps.append(f"`{_grant(name, self._role)}`")
+        if refusal and self._suspend is None:
+            steps = [_adoption(name, self._role)]
+        else:
+            steps = [_ENABLE_SUSPEND] if self._suspend is None else []
+            if self._last_suspend() == "refused_grant":
+                steps.append(f"`{_grant(name, self._role)}`")
         fix = "A dedicated warehouse with AUTO_SUSPEND = 60"
         if steps:
             fix += f", or {' and '.join(steps)},"
-        return (
+        advice = (
             f"this command's own work is about {work:.0f} warehouse-seconds, and "
             f"{name}'s {auto_suspend}-second AUTO_SUSPEND makes it bill about "
             f"{work + quoted:.0f}. {fix} would bring it to about "
             f"{max(work, _RESUME_MINIMUM_SECONDS):.0f}. "
             "Dex never changes AUTO_SUSPEND itself"
         )
+        if refusal and self._last_suspend() != "suspended":
+            # The quote drops the tail only once a suspend is on record
+            # (`suspend_expected`), and only a command that ran, quoted the
+            # whole tail, records one.
+            advice += (
+                ". snowflake.suspend_after_command lowers the estimate only after "
+                f"a command whose budget covers this tail has suspended {name} "
+                "once, so the first run with it on still needs that budget"
+            )
+        return advice
 
     def settle(self) -> tuple[float, list[str]]:
         """Book the command's overhead once its statements are done.
@@ -886,6 +928,8 @@ class SnowflakeAdapter:
         wall_clock: Callable[[], float] = time.time,
         owns_connection: bool = True,
     ):
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self._conn = connection
         self._owns_connection = owns_connection
         self.cost_gate = cost_gate
@@ -1098,6 +1142,12 @@ class SnowflakeAdapter:
         if self._inventory_loaded:
             return
         for scope in self._scopes():
+            if "." not in scope:
+                # ``listing_covered`` answers from the schema list this same
+                # read saw (#1661): bound beside the SHOW batch it bounds, so
+                # a schema that only becomes visible afterward is never
+                # marked enumerated by this listing.
+                self._schemas(scope)
             in_clause = self._scope_clause(scope)
             # A database-wide SHOW lists that database's INFORMATION_SCHEMA
             # views too, which are never a source (see _RESERVED_SCHEMA): kept
@@ -1276,6 +1326,37 @@ class SnowflakeAdapter:
         """Whether a dotted namespace lies inside this Snowflake scope (#984)."""
         return scope_within(namespace, self._scopes())
 
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the resolved scopes this command's listing read covered
+        ``namespace`` — the same prefix containment ``in_scope`` answers for
+        the committed allowlist, but exact: quoted identifiers keep case on
+        Snowflake, so a coverage verdict cannot fold (#1661).
+
+        A database-wide scope lists the schemas the role can see, so a schema
+        it cannot see was never enumerated: coverage follows the listing, not
+        the database the schema sits in (#1661). The list it answers from is
+        the one the inventory read — a later ``SHOW SCHEMAS`` naming a schema
+        the listing could not yet see would call it enumerated anyway.
+        """
+
+        entry = namespace.strip()
+        for scope in self._scopes():
+            if entry == scope:
+                return True
+            if not entry.startswith(scope + "."):
+                continue
+            if "." in scope:
+                # An explicit schema scope covers exactly that schema.
+                return True
+            database, _, schema = entry.partition(".")
+            if schema in self._schemas(database):
+                # The database-wide listing enumerated this schema. The
+                # comparison is exact: Snowflake keeps a quoted identifier's
+                # case, so "public" and PUBLIC are two schemas and a visible
+                # uppercase one says nothing about a hidden lowercase one.
+                return True
+        return False
+
     def _resolve_scopes(self) -> list[str]:
         committed = self.target.databases
         if committed:
@@ -1292,7 +1373,9 @@ class SnowflakeAdapter:
 
         def exists(scope: str) -> bool:
             database, _, schema = scope.partition(".")
-            return database in self._databases() and schema in self._schemas(database)
+            return database in self._databases() and schema in {
+                name.upper() for name in self._schemas(database)
+            }
 
         if not self._scope_override:
             return with_dev_target(configured, self._dev_target, exists)
@@ -1349,7 +1432,7 @@ class SnowflakeAdapter:
                     f"{self._visible_hint()}"
                 )
             schemas = self._schemas(database)
-            if schema not in schemas:
+            if schema not in {name.upper() for name in schemas}:
                 raise SnowflakeConnectionError(
                     f"scope '{entry}' does not exist: database {database} has no "
                     f"schema {schema}; schemas there: {name_list(sorted(schemas))}"
@@ -1369,7 +1452,11 @@ class SnowflakeAdapter:
                 "narrow snowflake.databases in .dex/config.yml first"
             )
 
-        matches = sorted(db for db in searchable if token in self._schemas(db))
+        matches = sorted(
+            db
+            for db in searchable
+            if token in {name.upper() for name in self._schemas(db)}
+        )
         if len(matches) == 1:
             return f"{matches[0]}.{token}"
         if not matches:
@@ -1399,14 +1486,24 @@ class SnowflakeAdapter:
         return self._visible_databases
 
     def _schemas(self, database: str) -> set[str]:
-        """Every source schema of one database. Free, and cached: a bare scope
-        entry searches several databases and must not re-ask for each."""
+        """Every source schema of one database, as Snowflake spells them. Free,
+        and cached: a bare scope entry searches several databases and must not
+        re-ask for each.
+
+        A quoted identifier keeps its case, so ``"public"`` and ``PUBLIC`` are
+        two schemas. The set answers "which schemas exist" — the scope
+        resolution folds that question the way Snowflake folds an unquoted
+        identifier — while the coverage verdict compares the names exactly
+        (#1661).
+        """
 
         if database not in self._schemas_by_database:
             rows = self._show(f"SHOW SCHEMAS IN DATABASE {_quote_ident(database)}")
             self._schemas_by_database[database] = {
-                str(row["name"]).upper() for row in rows
-            } - {_RESERVED_SCHEMA}
+                str(row["name"])
+                for row in rows
+                if str(row["name"]).upper() != _RESERVED_SCHEMA
+            }
         return self._schemas_by_database[database]
 
     def _database_scope(self) -> list[str]:
@@ -1645,17 +1742,9 @@ class SnowflakeAdapter:
         uptime_note = uptime.estimate_note() if uptime is not None else None
         if uptime_note:
             data["notes"].append(uptime_note)
-        if uptime is not None:
-            work = sum(
-                seconds
-                for line, seconds in (per_table or {}).items()
-                if line != UPTIME_LINE
-            )
-            advice = uptime.tail_advice(
-                work if per_table else estimate - uptime.quote()
-            )
-            if advice:
-                data["notes"].append(advice)
+        advice = uptime.estimate_advice(estimate, per_table) if uptime else None
+        if advice:
+            data["notes"].append(advice)
         if per_table:
             data["per_table_seconds"] = per_table
         credits = self._to_credits(estimate)
@@ -1749,6 +1838,8 @@ class SnowflakeAdapter:
         return self._statement_estimate(checked)
 
     def _statement_estimate(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         total_bytes = 0
         known = 0
         self._load_inventory()
@@ -2120,6 +2211,47 @@ class SnowflakeAdapter:
         """
 
         self._utc_session = True
+
+    def json_column_kind(self, data_type: str) -> str | None:
+        """How ``explore shape`` reads a column of this type."""
+
+        return json_column_kind(data_type, frozenset({"VARIANT", "OBJECT", "ARRAY"}))
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``: the whole column, or
+        the block sample ``max_full_profile_bytes`` asks of a profile. The sample is
+        seeded, because the statement may read its source more than once."""
+
+        meta, _ = self.table_metadata(identifier)
+        percent = self._sample_percent(identifier, meta.byte_size)
+        source = self._quote(identifier)
+        if percent is not None:
+            source += f" SAMPLE SYSTEM ({percent}) SEED (0)"
+        statement = JsonShapeStatement(
+            json_shape_dialects.snowflake_statement(
+                source,
+                _quote_ident(column.name),
+                native=self.json_column_kind(column.data_type) == "native",
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+            percent,
+        )
+        self._walk_seconds[statement.sql] = walk_seconds(
+            self.name, meta.row_count, meta.byte_size, percent
+        )
+        return statement
 
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, compiled and not run: the connector's

@@ -4,7 +4,10 @@ The snapshot is a frozen fingerprint of two worlds at a moment the user vouched
 for. The warehouse side pins the explore cache wholesale (datasets with column
 profiles, grain verdicts, and verified relationships), so the grain baseline is
 the exact-distinct verdicts explore already computed and snapshotting from a
-cache opens no connection and spends nothing. Without a cache, a metadata-only
+cache spends nothing. It does read the free table metadata of each pinned
+relation and the dbt runs on disk, so a profile a later build left behind is
+pinned from the metadata rather than as it was (#1518, :mod:`.stale_profiles`).
+Without a cache, a metadata-only
 baseline is captured directly (free on every connector); that covers the schema
 and volume axes but leaves no grain or cardinality baseline until `explore map`
 runs.
@@ -17,16 +20,18 @@ the physical columns it references. Fingerprinting the definitions themselves
 and independent of whether the project was last compiled.
 
 Like the cache, the snapshot is never truth: the dbt project stays canonical,
-and deleting the snapshot loses only the baseline. No data value is stored here;
-cardinality baselines are distinct counts, and min/max stay whatever the profile
-pass deemed safe to record.
+and deleting the snapshot loses only the baseline. A baseline pinned from the
+cache holds what the cached profiles hold, which outside values-free mode includes
+each column's minimum, maximum and value domain. Pinned in the mode it holds names,
+types, nullability, counts and hashes only
+(:meth:`WarehouseBaseline.without_values`, #2047).
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
@@ -45,7 +50,16 @@ from ..dbt_project import (
     yaml_documents,
 )
 from ..guards.pii_meta import entry_meta
+from ..metric_annotations import AnnotatedMetric, AnnotationKind, native_annotations
 from ..model_versions import entry_variants, version_map
+from ..raw_log import FIELD as RAW_LOG_FIELD
+from ..raw_log import document_raw_logs
+from ..values_free import COLUMN_VALUE_FIELDS, withheld_type
+from .provenance import ConfigurationStamp, Revision
+from .shape_drift import PayloadShape
+
+if TYPE_CHECKING:
+    from ..project_graph import ProjectGraph
 
 #: The ``config.meta`` namespace a declaration lives under. The same string as
 #: ``transform.declarations.DEX_META_KEY``, restated rather than imported so
@@ -85,11 +99,111 @@ SNAPSHOT_SCHEMA_VERSION = 1
 SUPPORTED_SNAPSHOT_SCHEMA_VERSIONS = frozenset({SNAPSHOT_SCHEMA_VERSION})
 
 
+#: What a baseline pinned in values-free mode keeps of each dataset, column and
+#: join: names, types, nullability, counts, shares and times. An allowlist, so a
+#: field a later profile adds is left out until someone has reviewed it. No drift
+#: axis reads the fields left out.
+_KEPT_DATASET = frozenset(
+    {
+        "identifier",
+        "object_type",
+        "row_count",
+        "byte_size",
+        "row_count_exact",
+        "candidate_keys",
+        "grain",
+        "composite_keys",
+        "profiled_at",
+        "semantic_models",
+    }
+)
+_KEPT_COLUMN = frozenset(
+    {
+        "name",
+        "nullable",
+        "null_fraction",
+        "distinct_count",
+        "distinct_count_exact",
+        "is_unique",
+        "temporal_granularity",
+        "temporal_span",
+        "temporal_distinct_periods",
+        "temporal_missing_periods",
+        "temporal_largest_gap",
+    }
+)
+_KEPT_RELATIONSHIP = frozenset(
+    {
+        "from_dataset",
+        "from_columns",
+        "to_dataset",
+        "to_columns",
+        "kind",
+        "confidence",
+        "verified",
+        "orphan_fraction",
+        "declared_by",
+        "declaration_sources",
+    }
+)
+
+
+def _kept(model: BaseModel, fields: frozenset[str]) -> dict[str, Any]:
+    return {name: getattr(model, name) for name in fields}
+
+
+def without_values(dataset: Dataset) -> Dataset:
+    """``dataset`` as a value-free baseline holds it; the original is kept."""
+
+    return Dataset(
+        **_kept(dataset, _KEPT_DATASET),
+        columns=[
+            ColumnProfile(
+                **_kept(column, _KEPT_COLUMN),
+                data_type=withheld_type(column.data_type),
+            )
+            for column in dataset.columns
+        ],
+        values_withheld=True,
+    )
+
+
 class WarehouseBaseline(BaseModel):
     """The warehouse as last mapped: what schema/volume/grain drift diffs against."""
 
     datasets: list[Dataset] = Field(default_factory=list)
     relationships: list[Relationship] = Field(default_factory=list)
+    #: Pinned in values-free mode (#2047), so it holds no value read from a
+    #: table. ``False`` on every baseline pinned before the field existed.
+    values_withheld: bool = False
+    #: The shape of each watched JSON column (#2111): paths, types and counts, never a
+    #: value, so values-free mode keeps it. A declared column with none here was never
+    #: pinned, which every check says.
+    shapes: list[PayloadShape] = Field(default_factory=list)
+
+    def holds_values(self) -> bool:
+        """Whether any column holds a value: a minimum, a maximum, a value
+        domain, or a type that spells values out."""
+
+        return any(
+            withheld_type(column.data_type) != column.data_type
+            or any(getattr(column, name) is not None for name in COLUMN_VALUE_FIELDS)
+            for dataset in self.datasets
+            for column in dataset.columns
+        )
+
+    def without_values(self) -> WarehouseBaseline:
+        """This baseline with every value left out; the original is kept."""
+
+        return WarehouseBaseline(
+            datasets=[without_values(dataset) for dataset in self.datasets],
+            relationships=[
+                Relationship(**_kept(rel, _KEPT_RELATIONSHIP))
+                for rel in self.relationships
+            ],
+            values_withheld=True,
+            shapes=self.shapes,
+        )
 
     def without_column_detail(self) -> list[str]:
         """Identifiers whose columns this baseline never captured.
@@ -203,6 +317,10 @@ class TransformLayer(BaseModel):
     model_sources: dict[str, list[str]] = Field(default_factory=dict)
     model_refs: dict[str, list[str]] = Field(default_factory=dict)
     declarations: dict[str, DeclarationFingerprint] | None = None
+    #: Each source table's raw log declaration (#2112), by ``source.table``, one
+    #: hash per field of it. Apart from ``declarations``, which models key. ``None``
+    #: on a baseline pinned before it was read.
+    source_declarations: dict[str, DeclarationFingerprint] | None = None
     #: Each native dbt model version the project declares, by label
     #: (``dim_teams.v2``), which is how ``declarations`` keys a versioned model
     #: (#895). ``None`` on a baseline pinned before versions were read, whose
@@ -289,6 +407,30 @@ class MetricDef(BaseModel):
     content_sha256: str
     input_measures: list[str] = Field(default_factory=list)
     input_metrics: list[str] = Field(default_factory=list)
+    #: What Dex adds to the metric and where it was written (a declared limit,
+    #: #2055), as :meth:`~..metric_annotations.AnnotatedMetric.data` spells it.
+    annotations: dict[str, Any] | None = None
+
+    def annotate(
+        self, found: AnnotatedMetric | None, *, hashed: bool = True
+    ) -> MetricDef:
+        """Record ``found`` on this metric, and return it.
+
+        An annotation in the metric's own metadata is already in its content
+        hash, unless the layer leaves metadata out of it (``hashed=False``,
+        Cube). That one, and one in a companion file, is folded in here, so a
+        changed limit is ``definition_changed`` in every layer; a metric with none
+        keeps the hash an existing baseline pinned."""
+
+        if found is None:
+            return self
+        self.annotations = found.data()
+        if not hashed or found.source.kind is AnnotationKind.COMPANION_FILE:
+            stated = {k: v for k, v in self.annotations.items() if k != "source"}
+            self.content_sha256 = _definition_hash(
+                {"definition": self.content_sha256, "annotations": stated}
+            )
+        return self
 
 
 class RelationshipDef(BaseModel):
@@ -409,12 +551,42 @@ class SemanticLayerSnapshot(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
 
+class OrchestrationLayer(BaseModel):
+    """The orchestration project's fingerprint (#1736), the third project layer.
+
+    ``entries`` holds each entry of ``dex_schedule.yml`` by its identity
+    (``model:<name>``, ``source:<name>``) and the sha256 of its text as compared,
+    which is what Dex last wrote where no plan recorded a derivation since.
+    ``definitions`` holds each ``defs.yaml`` under ``orchestration.path`` by its
+    path from the repository root and its sha256. Read from the files alone:
+    no derivation, no connection.
+    """
+
+    schedule: str
+    schedule_sha256: str | None = None
+    entries: dict[str, str] = Field(default_factory=dict)
+    definitions: dict[str, str] = Field(default_factory=dict)
+    #: Why the schedule file was not fingerprinted, where it was not.
+    unread: str | None = None
+    #: Each ``defs.yaml`` found that could not be read, so it is never
+    #: compared as removed.
+    definitions_unread: list[str] = Field(default_factory=list)
+    #: ``False`` where the walk stopped short of the whole folder (the file
+    #: cap, or the depth limit), so an absent change proves nothing.
+    definitions_complete: bool = True
+
+
 class Snapshot(BaseModel):
     """The whole baseline in `.dex/snapshot.json`.
 
     ``warehouse_from`` records how the warehouse side was captured ("cache" or
     "metadata"), because a metadata-only baseline cannot back the grain or
     cardinality axes and `check` must say so instead of reporting a clean bill.
+
+    ``created_at`` is when this document was written, which is what a drift report
+    names its baseline by. How old the state in it is, relation by relation, is
+    :meth:`pinned_at`. On a partly advanced baseline ``warehouse_from``,
+    ``cache_updated_at`` and ``tool_version`` describe the part carried forward.
     """
 
     schema_version: int = SNAPSHOT_SCHEMA_VERSION
@@ -426,10 +598,120 @@ class Snapshot(BaseModel):
     cache_updated_at: str | None = None
     transform_layer: TransformLayer | None = None
     semantic_layer: SemanticLayerSnapshot | None = None
+    #: ``None`` where orchestration is off, or the baseline predates #1736.
+    orchestration_layer: OrchestrationLayer | None = None
+    #: When the warehouse block was last pinned whole, on a baseline written after
+    #: that: part of it advanced (#2049), or only the project's layers were
+    #: re-pinned. ``None`` where it was pinned at ``created_at``.
+    warehouse_pinned_at: str | None = None
+    #: Each relation pinned on its own since then, and when its columns and counts
+    #: were read. Its keys can rest on an earlier profile (``Dataset.profiled_at``).
+    #: One accepted as gone keeps its entry here and has none in ``warehouse``.
+    advanced: dict[str, str] = Field(default_factory=dict)
+    #: The commit and the configuration this was taken at (#2050). ``None`` on a
+    #: baseline that predates them, which reads as not recorded, never as matching.
+    revision: Revision | None = None
+    configuration: ConfigurationStamp | None = None
+
+    def warehouse_time(self) -> str:
+        """When the warehouse block as a whole was pinned."""
+
+        return self.warehouse_pinned_at or self.created_at
+
+    def pinned_at(self, relation: str) -> str:
+        """How old ``relation``'s part of the baseline is."""
+
+        return self.advanced.get(relation) or self.warehouse_time()
+
+    def without_values(self) -> Snapshot:
+        """This baseline as values-free mode stores and reads it (#2047).
+
+        The project layers hold names, paths and hashes, so only their ``notes``
+        go: a reader's own sentences, which can quote the file they describe and
+        which no comparison reads.
+        """
+
+        layers: dict[str, Any] = {
+            name: layer.model_copy(update={"notes": []})
+            for name in ("transform_layer", "semantic_layer")
+            if (layer := getattr(self, name)) is not None
+        }
+        return self.model_copy(
+            update={"warehouse": self.warehouse.without_values(), **layers}
+        )
+
+
+#: Folders a ``defs.yaml`` is never looked for in, and how deep it is looked for.
+_DEFS_SKIPPED = frozenset({"node_modules", "__pycache__", "build", "dist"})
+_DEFS_DEPTH = 8
+_MAX_DEFINITIONS = 500
+
+
+def orchestration_layer(config: Any, repo_root: Any) -> OrchestrationLayer | None:
+    """Fingerprint the orchestration project ``config`` names under
+    ``repo_root``, or ``None`` where orchestration is off."""
+
+    import hashlib
+    import os
+    from pathlib import Path
+
+    from ..orchestration_schedule import SCHEDULE_FILE, ScheduleFileError, load_schedule
+    from ..transform.orchestration_schedule_plan import entry_hash
+
+    orchestration = getattr(config, "orchestration", None)
+    if orchestration is None or not getattr(orchestration, "vendor", None):
+        return None
+    root = Path(repo_root)
+    folder = root / orchestration.path
+    layer = OrchestrationLayer(schedule=f"{orchestration.path}/{SCHEDULE_FILE}")
+    schedule = folder / SCHEDULE_FILE
+    if schedule.is_file():
+        try:
+            raw = schedule.read_bytes()
+            text = raw.decode("utf-8")
+            layer.schedule_sha256 = hashlib.sha256(raw).hexdigest()
+            layer.entries = {
+                f"{e.kind}:{e.name}": entry_hash(e.text)
+                for e in load_schedule(text).entries
+            }
+        except (OSError, UnicodeDecodeError, ScheduleFileError):
+            layer.unread = "unreadable"
+    else:
+        layer.unread = "absent"
+    if folder.is_dir():
+        found: dict[str, str] = {}
+        unread: list[str] = []
+        for current, dirs, files in os.walk(folder):
+            depth = len(Path(current).relative_to(folder).parts)
+            kept = sorted(
+                d for d in dirs if not d.startswith(".") and d not in _DEFS_SKIPPED
+            )
+            if depth >= _DEFS_DEPTH and kept:
+                layer.definitions_complete = False
+                kept = []
+            dirs[:] = kept
+            if "defs.yaml" not in files:
+                continue
+            path = Path(current) / "defs.yaml"
+            relative = path.relative_to(root).as_posix()
+            if len(found) + len(unread) >= _MAX_DEFINITIONS:
+                layer.definitions_complete = False
+                continue
+            try:
+                found[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                unread.append(relative)
+        layer.definitions_unread = sorted(unread)
+        layer.definitions = dict(sorted(found.items()))
+    return layer
 
 
 def warehouse_from_cache(cache: DexCache) -> WarehouseBaseline:
-    """Pin the explore cache as the warehouse baseline, verbatim."""
+    """The explore cache as a warehouse baseline, verbatim.
+
+    `maintain snapshot` then checks each profile against the relation as it is
+    now (:mod:`.stale_profiles`) before pinning it.
+    """
 
     return WarehouseBaseline(
         datasets=[d.model_copy(deep=True) for d in cache.datasets],
@@ -463,6 +745,59 @@ def warehouse_from_metadata(adapter: Adapter) -> WarehouseBaseline:
     return WarehouseBaseline(datasets=datasets)
 
 
+def model_refs_from_graph(
+    graph: ProjectGraph,
+    models: Iterable[str],
+    name_of: Callable[[str], str] = lambda node: node,
+) -> dict[str, list[str]]:
+    """``TransformLayer.model_refs`` as a project graph states it (#1713).
+
+    Each of ``models`` and the nodes it reads that are built (a model, seed or
+    snapshot, or a node of no known kind), each spelled by ``name_of``, which
+    turns a node id into the name ``models`` uses. A version pinned by an
+    expression dex could not read is a read of every version it could be:
+    drift traces a warehouse finding to the models it may reach, so a wider
+    list is the safe answer where a narrower one would be a guess.
+
+    A format implementing both :class:`~..adapters.project.GraphProject` and
+    ``transform_layer()`` fills ``model_refs`` from here, and
+    :class:`~..adapters.conformance.GraphProjectContract` checks the two agree.
+    """
+
+    from ..project_graph import BUILT_KINDS
+
+    wanted = set(models)
+    built = (*BUILT_KINDS, None)
+    refs: dict[str, set[str]] = {}
+
+    def add(child: str, parent: str) -> None:
+        if graph.kind_of(parent) not in built:
+            return
+        name, read = name_of(child), name_of(parent)
+        if name in wanted and read != name:
+            refs.setdefault(name, set()).add(read)
+
+    for edge in graph.edges:
+        add(edge.child, edge.parent)
+    for unread in graph.unread:
+        for parent in sorted(unread.among or ()):
+            add(unread.node, parent)
+    return {model: sorted(reads) for model, reads in sorted(refs.items())}
+
+
+def _model_refs(view: DbtProjectView, models: set[str]) -> dict[str, list[str]]:
+    """What each of ``models`` reads that dbt builds, from the project graph
+    rather than a second ``ref()`` pattern: a version is read by the file it
+    builds from (``dim_customers_v2``), so a ``ref()`` to a versioned model's
+    bare name lands on the version it resolves to, and a consumer in a
+    version's file is keyed by that file, as ``models`` is."""
+
+    from ..references import ReferenceIndex
+
+    index = ReferenceIndex(view, scan_packages=False)
+    return model_refs_from_graph(index.graph(), models, index.stem_of)
+
+
 def transform_layer(view: DbtProjectView) -> TransformLayer:
     """Fingerprint the transformation layer from the project view.
 
@@ -483,7 +818,6 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
     models: list[str] = []
     model_paths: dict[str, str] = {}
     model_sources: dict[str, list[str]] = {}
-    model_refs: dict[str, list[str]] = {}
     for path, source in node_files(view).items():
         model = node_name(path)
         models.append(model)
@@ -494,14 +828,10 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
                 for name, table in SOURCE_PATTERN.findall(source.content)
             }
         )
-        ref_calls = sorted(
-            {name for name, *_ in REF_PATTERN.findall(source.content)} - {model}
-        )
         if source_calls:
             model_sources[model] = source_calls
-        if ref_calls:
-            model_refs[model] = ref_calls
     models.sort()
+    model_refs = _model_refs(view, set(models))
     sources: list[SourceTable] = []
     documents = yaml_documents(view)
     for parsed, path in documents:
@@ -532,6 +862,7 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
         model_sources=model_sources,
         model_refs=model_refs,
         declarations=declaration_fingerprints(documents),
+        source_declarations=source_declaration_fingerprints(documents),
         versions=sorted(
             label
             for model in version_map(
@@ -583,6 +914,32 @@ def declaration_fingerprints(
                 out[name] = DeclarationFingerprint(
                     path=path, fields=fields, columns=columns
                 )
+    return out
+
+
+def source_declaration_fingerprints(
+    documents: list[tuple[dict[str, Any], str]],
+) -> dict[str, DeclarationFingerprint]:
+    """Each source table's raw log declaration (#2112), one hash per field.
+
+    Over the declaration as read, so two spellings of one statement (``26h`` and
+    ``1560m``, a value and a list of one) are not a change. One that cannot be
+    read is hashed as it stands, under the block's own name."""
+
+    out: dict[str, DeclarationFingerprint] = {}
+    for parsed, path in sorted(documents, key=lambda document: document[1]):
+        for log, _source, table in document_raw_logs(parsed, path):
+            if log.label in out:
+                continue
+            if log.raw_log is not None:
+                fields = {
+                    f"{RAW_LOG_FIELD}.{name}": _field_hash(value)
+                    for name, value in log.raw_log.canonical().items()
+                }
+            else:
+                stated = _dex_fields(entry_meta(table)).get(RAW_LOG_FIELD)
+                fields = {RAW_LOG_FIELD: _field_hash(_canonical(RAW_LOG_FIELD, stated))}
+            out[log.label] = DeclarationFingerprint(path=path, fields=fields)
     return out
 
 
@@ -789,4 +1146,4 @@ def _metric_def(entry: dict[str, Any], path: str) -> MetricDef:
         content_sha256=_definition_hash(entry),
         input_measures=measures,
         input_metrics=metrics,
-    )
+    ).annotate(native_annotations(entry_meta(entry)))

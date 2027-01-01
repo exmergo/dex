@@ -47,7 +47,7 @@ implementation is complete rather than partial.
 `isinstance` rather than declared, so a format cannot claim a tier it has not
 implemented.
 
-Two protocols sit beside the tiers rather than in them.
+Three protocols sit beside the tiers rather than in them.
 
 `PlacingProject` is one, and reaching `reconcile`'s write path means implementing it
 as well as tier 3. Its three methods are `load()`, `edit_path()` and
@@ -57,6 +57,36 @@ as well as tier 3. Its three methods are `load()`, `edit_path()` and
 `SemanticCatalogProject` is the other, one method, `semantic_catalog()`, and it is
 what `explore semantic list --local` reads. It is described under
 [Reading the semantic layer twice](#reading-the-semantic-layer-twice-for-two-different-questions).
+
+`GraphProject` is the third, one method, `graph()`, which returns the project as a
+`ProjectGraph` (`exmergo_dex_core.project_graph`, #1713): each node by id and kind,
+each edge as `GraphEdge(parent, child, kind)`, and each edge the format could not
+read as an `UnreadEdge` (the node it is written in, its path and line, and where a
+format knows it, the nodes it could reach). `above` and `below` are methods of the
+graph, so a format with no files (an orchestrator's asset graph, say) supplies its
+nodes and edges and every walk, with the completeness it reports, is the same code
+as dbt's. dbt's format builds the graph from the reference index's scan, and
+`maintain`'s `TransformLayer.model_refs` is read from it. `GraphProjectContract`
+checks a format: hand it a project in which one model reads another.
+
+Which readers ask the graph, and which stay on the dbt format's own reading:
+
+- **Reads the graph:** `maintain`'s drift, through `TransformLayer.model_refs`.
+  It is the reader a format with no files reaches. A format supplying both
+  `graph()` and `transform_layer()` fills `model_refs` from its graph with
+  `maintain.snapshot.model_refs_from_graph`, as dbt's does, and
+  `GraphProjectContract` checks that the two agree. A version pinned by an
+  expression is read there as every version it could be.
+- **Read the manifest, for what runs** (#1714): the walkers over dbt's
+  `child_map` in `transform build --verify` (downstream impact, finding
+  attribution) and in `transform test --mutate`. They walk test nodes and read
+  each node's compiled config, which only the manifest holds.
+- **Stay on `ReferenceIndex`:** every reader of a plan (change scope, placement,
+  propagation, retirement, toggles, grounding, the schedule's graph check),
+  since a plan is an edit to a format's files and a format with no files
+  receives none; and every reader of where a name is written (`references_to`,
+  `var()` reads, version pins), which is text a format with no files does not
+  have.
 
 It is here because a *dbt project* happens to hold a semantic layer, not because
 a semantic layer is a project. A repository can have a layer and no
@@ -545,6 +575,141 @@ verify` checks every key there as a built model, so a relation the project only
 reads belongs in `source_relations` instead. The dbt format keys a versioned model
 as `<name>.v<N>`, one entry per version, and a source as `source_name.table`.
 
+### Naming a node
+
+Those keys are the node id, and every format supplies the same one (#1710):
+
+- **Inside a project, a node is its model label.** `<name>` for an unversioned
+  model and `<name>.v<N>` for a version of a versioned one, as dbt spells it in its
+  `fqn`, in `dbt ls` and in `--select`. A format with no unique id of its own can
+  still supply a label, so the label is the one id every format shares.
+- **A versioned model's bare name is never a node.** `dim_customers` with versions 1
+  and 2 is the two nodes `dim_customers.v1` and `dim_customers.v2`. The bare name is
+  a name that resolves: to the latest version for an edge, as an unversioned `ref()`
+  does, and to every version for a selection, as dbt's `--select` does.
+- **Between projects, the join is the warehouse relation**, quote-stripped and
+  compared case-insensitively, as the exploration cache compares identifiers. It
+  needs no key aligned with an orchestrator's assets.
+- **A source is `source_name.table`; a semantic model or a metric is
+  `<kind>:<name>`** (#1711): `semantic_model:orders`, `metric:revenue`, the
+  spelling of dbt's selector methods. A semantic model and a metric may share a
+  name with each other and with a model, so the kind is part of the id.
+  `node_ids.semantic_id`, `parse_semantic_id`, `semantic_id_from_unique_id` and
+  `semantic_unique_id` are where it is spelled.
+
+`exmergo_dex_core.node_ids` holds every translation, so no reader spells a version,
+a stem or a unique id by hand. A `NodeIds` is built from a dbt manifest
+(`from_manifest`), from the project's files with no compile (`from_files`), or from
+your format's `ProjectDefinitions` (`from_definitions`), and sources combine with
+`merge`:
+
+| From | To the node id | Back |
+|---|---|---|
+| Manifest unique id (`model.shop.dim_customers.v2`) | `from_unique_id` | `to_unique_id` |
+| File stem (`dim_customers_v2`, or a `defined_in` stem) | `from_stem` | `to_stem` |
+| Warehouse relation (`dev.main.dim_customers_v2`) | `from_relation` | `to_relation` |
+| Bare base name, for an edge | `for_edge` (the latest version) | |
+| Bare base name, for a selection | `for_selection` (every version) | |
+| Any of the above | `resolve` | |
+
+`from_definitions` reads `model_relations` and `version_defaults`, so a format that
+fills those two maps gets every translation but the unique id and the stem, which
+only a format that has them can give. Each lookup returns a `Resolved`: the node ids
+it names, or none and a `reason`. Nothing is guessed:
+
+| `reason` | Meaning |
+|---|---|
+| `unknown_version` | The base is versioned and has no such version. |
+| `unknown_model` | Nothing in the project has that name. |
+| `bare_name` | A versioned model's bare name, asked for as one node. |
+| `ambiguous_relation` | Two models build relations that compare equal. |
+| `not_a_model` | A unique id of a node that is not a model. |
+
+A versioned model that states no `latest_version` still has a default: the greatest
+version, compared as numbers when every version is one, as dbt resolves it.
+
+### Which graph answers what
+
+Dex reads a project's graph in two places, and each answers a different question
+(#1714):
+
+- **The static index answers for a plan not yet applied.** `ReferenceIndex` reads the
+  project's files as they stand, or as a plan would leave them, with no compile. It is
+  always current, free, and needs no dbt, so everything that reasons about a proposed
+  edit asks it.
+- **The manifest answers for what runs.** dbt builds from the `depends_on` its parse
+  writes into `manifest.json`, and an orchestrator schedules from the graph it built
+  out of that manifest.
+- **A plan that depends on both runs the check.** Where something is derived on the
+  index and then run on the manifest's graph, or an orchestrator's, the two are
+  compared first, and each disagreement is reported rather than assumed away.
+
+The index's graph holds the edges dbt's `depends_on.nodes` states (#1711): every
+node carries its kind (`source`, `seed`, `snapshot`, `model`, `semantic_model`,
+`metric`, from `ReferenceIndex.graph_kind`), and every `ref()` and `source()` a
+model, seed or snapshot makes (a YAML snapshot's `relation:` included), every
+semantic model's `model:`, and every metric's inputs is an edge. A simple,
+cumulative or conversion metric reads the semantic model that owns each of its
+measures; a ratio or derived metric reads its input metrics; a measure with
+`create_metric: true` is a metric of its own. `above` and `below` (#1712) walk
+every edge, over adjacency built once, and `kinds=` narrows what they return: a
+caller asking about what dbt builds passes `project_graph.BUILT_KINDS`. The walk
+belongs to the `ProjectGraph` the index builds (`ReferenceIndex.graph()`), which is
+what `GraphProject.graph()` returns for a dbt project. Both are
+version-aware: a `ref()` to a versioned model is an edge to the version it resolves
+to, named by its label, and the bare name is no node. `depth=` stops after that
+many edges. Each answer says whether it is `complete`, and names under
+`indeterminate` each `ref()` Dex could not read that could add a node to it. An input nothing declares is no guessed
+edge (`undeclared_metric_inputs`), and a metric type whose inputs Dex does not read
+is an unresolved reference.
+
+`exmergo_dex_core.graph_check` is that check, and `dex transform graph-check` runs it
+from the command line. It names every endpoint with the node id above and reports
+each edge found on one side only. It reads identifiers, codes and counts, opens no
+connection and runs no dbt. `compare_project(view, manifest=..., graph=...)` runs it
+on a project held in memory, such as a plan's throwaway copy.
+
+The other side is the manifest on disk, or a **graph file**: how a process that holds
+a graph (an orchestrator's code location) hands it to Dex. The side that has the graph
+reduces it once and writes it down, and the side that checks reads text, as
+dagster-dex's `artifact.py` does. `graph_check.dump` writes one atomically and sorted,
+and `graph_check.loads` refuses any file it cannot vouch for, including one whose
+`schema_version` differs from its own:
+
+```json
+{"schema": "dex.project_graph", "schema_version": 1, "project": "shop",
+ "writer": "my-orchestrator 1.2", "generated_at": "2026-12-06T07:00:00Z",
+ "nodes": [
+   {"id": "raw.orders", "kind": "source", "depends_on": []},
+   {"id": "stg_orders", "kind": "model", "depends_on": ["raw.orders"]},
+   {"id": "dim_customers.v2", "kind": "model", "depends_on": []},
+   {"id": "fct_orders", "kind": "model", "depends_on": ["stg_orders", "dim_customers.v2"]}]}
+```
+
+`kind` is `model`, `seed`, `snapshot` or `source`. A model may be written as its
+label, its manifest unique id, its file stem or its warehouse relation; each is
+translated through `NodeIds`, with the relation read from the manifest on disk. A
+source is `source_name.table` or its unique id, never an asset key (`raw/orders` is
+`source_id_form`). A version's asset key is not a safe id: dagster-dbt names a
+version `<name>_v<N>` even when `defined_in` builds it from another file, so write
+the label or the unique id.
+
+What the check reports:
+
+| Field | Meaning |
+|---|---|
+| `status` | `agree` only when nothing below is listed. |
+| `disagreements[]` | Each edge on one side only: `code` `only_in_index` or `only_in_graph`, its `parent`, `child` and `kind` (`ref`, `source`, `semantic_model` or `metric_input`), and a `reason` where one is known: `child_disabled`, or `child_unresolved_in_index` or `child_unresolved_in_graph` where that side could not read the child's reads. |
+| `nodes.only_in_index`, `nodes.only_in_graph` | Each model, seed or snapshot one side builds and the other does not list, and against the manifest each semantic model and metric; `reason: disabled` where the manifest disables it. |
+| `nodes.kind_differs` | Each id both sides build under different kinds (a seed on one side, a model on the other), with both kinds. |
+| `unresolved[]` | Each edge an endpoint of which names no node, with its `side` and `reason_code`: `bare_name`, `unknown_version`, `not_a_node`, `unread_version_pin`, `indeterminate_ref`, `source_id_form`, `undeclared_input` (a metric input nothing declares) or `unread_metric_type` (a metric type whose inputs Dex does not read). |
+| `contracted` | Ephemeral models taken out of the index's graph because the graph file does not list them. dbt inlines an ephemeral model, so an orchestrator draws the edge straight through it. Where a project file is newer than the manifest, the manifest only translates relations, and ephemeral models are read from their own `config()`. |
+| `counts` | Edges on each side and shared, each list's length, and `out_of_scope`: a package's own edges, which are not the project's to compare, and against a graph file the index's edges into the semantic layer, which a graph file does not hold. |
+
+A versioned model's bare name is never translated quietly to its latest version
+here: an edge to it is `bare_name`, since the side that wrote it did not say which
+version it meant.
+
 Where your format's shape and this model's shape disagree, say so in `notes` rather
 than inventing a value. A fabricated field is indistinguishable from a measured one
 by the time a finding is shown to a human.
@@ -770,6 +935,10 @@ project:
 | shipped | `dbt` | dex's own formats, and never shadowable by anything installed |
 | dotted path | `mypkg.projects:my_project` | a factory reachable by import, with no packaging work |
 | entry point | `acme` | a name an installed distribution registered under `exmergo_dex_core.projects` |
+
+A dotted path names a module installed beside dex, or one in a directory the user
+put on `PYTHONPATH`. The repository dex runs in is not searched, so its committed
+configuration cannot by itself have dex import a file from it.
 
 A format published as its own package registers itself:
 

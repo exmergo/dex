@@ -33,6 +33,18 @@ file, comments included, is preserved byte for byte. Use `--edits-file` to
 create a file, move a definition between files, or empty one, and when the
 engine refuses a layout it will not splice into.
 
+### A file in dbt's latest YAML spec
+
+dbt 1.12 nests a semantic model under its model in `models:`, puts entities and
+dimensions on the columns, and drops `type_params`. Edit a file written that way
+as a whole file, with `semantic plan --edits-file`: `define` refuses the names it
+already holds. `--definitions-file` writes the older spelling only and refuses a
+definition nested under a model, one authored in the latest spec, and one that
+would start the older spelling in such a file. To remove a nested definition, send
+the file without it to `transform plan --edits-file` as `schema_yml`: a semantic
+edit refuses a file left with no definition. A file that already holds both
+spellings is edited as before, in its top-level blocks.
+
 ### Removing a definition
 
 ```json
@@ -55,7 +67,9 @@ emptying a file is a whole-file edit, done with `transform plan --edits-file` an
 
 Layered so a plan that validates will build:
 
-1. MetricFlow's schemas check the shape.
+1. MetricFlow's schemas check the shape. They describe the older spelling only,
+   so what a file writes in dbt's latest spec gets a structural check and a
+   warning, and layer 3 is what validates it.
 2. The engine resolves every metric input. Ratio and derived metrics reference
    **metrics**, not measures; a measure becomes a metric only through
    `create_metric: true`, and the error names that fix.
@@ -72,9 +86,14 @@ passes the same three layers before it is offered or added to a plan. Its parse
 is never skipped: not by `--no-parse`, and not for a missing time spine, which
 the throwaway copy alone borrows so dbt can parse it.
 
-A `cumulative` metric that omits `cumulative_type_params.period_agg` plans with a
-warning. MetricFlow defaults it to `first`, so at week or month grain the metric
-reports each period's first day. Set `period_agg: last` for a running total.
+A `cumulative` metric that omits `cumulative_type_params.period_agg` (in dbt's
+latest spec, `period_agg` on the metric) plans with a warning. MetricFlow
+defaults it to `first`, so at week or month grain the metric reports each
+period's first day. Set `period_agg: last` for a running total.
+
+A metric can carry a declared limit under `config.meta.dex.limit`, which
+`maintain verify` holds its live value to. How to write one in every layer:
+[declarations.md](declarations.md#a-limit-on-a-metric).
 
 ## Native Apache Ossie: `semantic ossie define|update|plan`
 

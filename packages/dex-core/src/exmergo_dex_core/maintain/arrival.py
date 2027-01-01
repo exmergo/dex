@@ -105,6 +105,18 @@ class ArrivalProbe:
     corroborated_by: tuple[dict[str, Any], ...] = ()
     #: The freshness test's own lag, which sets the windows where it has one.
     lag_seconds: int | None = None
+    #: The source as ``dex_schedule.yml`` names it, ``<source name>.<table>``,
+    #: so a confirmed cause can name the entry a schedule repair edits (#1735).
+    source: str | None = None
+
+
+def _schedule_name(source: Mapping[str, Any]) -> str | None:
+    """How ``dex_schedule.yml`` names a source: ``<source name>.<table name>``."""
+
+    source_name, name = source.get("source_name"), source.get("name")
+    if isinstance(source_name, str) and isinstance(name, str):
+        return f"{source_name}.{name}"
+    return None
 
 
 # --- the tests and the columns ------------------------------------------------------
@@ -490,6 +502,7 @@ def plan(
         probes.append(
             ArrivalProbe(
                 work=work,
+                source=_schedule_name(source),
                 relation=identifier,
                 identifier=identifier,
                 columns=ck.ArrivalColumns(capture, why, event, origin),

@@ -3,7 +3,10 @@ file that changes only when a person has seen the diff and confirmed it."""
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -206,6 +209,217 @@ def test_a_confirmed_set_writes_that_line_and_keeps_every_other(tmp_path, capsys
     )
     assert envelope["data"]["changed"] is False
     assert envelope["diffs"] == []
+
+
+def _is_temporary(name: str) -> bool:
+    return name.startswith(".config.yml.") and name.endswith(".dex-edit")
+
+
+def _full_disk(monkeypatch) -> list[str]:
+    """Make the write to the config's temporary file put down half its bytes and
+    raise ENOSPC, at the handle it is written through. Returns the names."""
+
+    real_open, real_fdopen = os.open, os.fdopen
+    handles: dict[int, str] = {}
+    failed: list[str] = []
+
+    class Short:
+        def __init__(self, handle, name):
+            self._handle, self._name = handle, name
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            self._handle.close()
+            return False
+
+        def write(self, text):
+            self._handle.write(text[: len(text) // 2])
+            self._handle.flush()
+            failed.append(self._name)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    def open_(path, *args, **kwargs):
+        handle = real_open(path, *args, **kwargs)
+        if isinstance(path, (str, os.PathLike)) and _is_temporary(Path(path).name):
+            handles[handle] = Path(path).name
+        return handle
+
+    def fdopen(handle, *args, **kwargs):
+        opened = real_fdopen(handle, *args, **kwargs)
+        name = handles.pop(handle, None)
+        return opened if name is None else Short(opened, name)
+
+    monkeypatch.setattr(os, "open", open_)
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    return failed
+
+
+def test_a_confirmed_set_whose_write_fails_leaves_the_file_and_nothing_beside_it(
+    tmp_path, capsys, monkeypatch
+):
+    """The new text goes to a sibling file first. A write that fails there (a
+    full disk) leaves the config as it was and takes the sibling away."""
+
+    path = _repo(tmp_path)
+    before = path.read_bytes()
+    failed = _full_disk(monkeypatch)
+    rc, envelope = _run(
+        capsys, tmp_path, "config", "set", "query.max_rows", "5", "--confirm"
+    )
+    assert [_is_temporary(name) for name in failed] == [True]
+    assert rc != 0, envelope
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in path.parent.iterdir()) == ["config.yml"]
+
+
+def test_a_folder_at_the_old_sibling_name_is_left_as_it_was(tmp_path, capsys):
+    """The temporary file's name is its own, so a folder at the fixed name dex
+    used before neither stops the write nor is touched by it."""
+
+    path = _repo(tmp_path)
+    folder = path.parent / ".config.yml.dex-edit"
+    folder.mkdir()
+    (folder / "theirs.txt").write_text("theirs\n", encoding="utf-8")
+    folder.chmod(0o755)
+    mode = folder.stat().st_mode
+    rc, envelope = _run(
+        capsys, tmp_path, "config", "set", "query.max_rows", "5", "--confirm"
+    )
+    assert rc == 0, envelope
+    assert "max_rows: 5" in path.read_text(encoding="utf-8")
+    assert folder.is_dir()
+    assert folder.stat().st_mode == mode
+    assert (folder / "theirs.txt").read_text(encoding="utf-8") == "theirs\n"
+
+
+@pytest.mark.parametrize("fails", [True, False], ids=["write_fails", "write_lands"])
+def test_a_file_at_the_old_sibling_name_is_not_dexs_to_take(
+    tmp_path, capsys, monkeypatch, fails
+):
+    """Only the file a write made is removed or moved, whether it lands or not."""
+
+    path = _repo(tmp_path)
+    theirs = path.parent / ".config.yml.dex-edit"
+    theirs.write_text("theirs\n", encoding="utf-8")
+    if fails:
+        _full_disk(monkeypatch)
+    rc, envelope = _run(
+        capsys, tmp_path, "config", "set", "query.max_rows", "5", "--confirm"
+    )
+    assert (rc != 0) is fails, envelope
+    assert theirs.read_text(encoding="utf-8") == "theirs\n"
+    assert sorted(p.name for p in path.parent.iterdir()) == [
+        ".config.yml.dex-edit",
+        "config.yml",
+    ]
+
+
+# --- symbolic links -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("confirm", [["--confirm"], []], ids=["confirmed", "proposed"])
+@pytest.mark.parametrize(
+    "change",
+    [["set", "query.max_rows", "5"], ["unset", "budget.session_celing"]],
+    ids=["set", "unset"],
+)
+def test_a_linked_config_is_refused_and_left_alone(
+    tmp_path, capsys, symlinks, change, confirm
+):
+    """Refused before the diff is shown too: no confirmation could write it."""
+
+    path = _repo(tmp_path)
+    shared = tmp_path / "shared.yml"
+    path.replace(shared)
+    path.symlink_to(Path("..") / "shared.yml")
+    before, mode = shared.read_bytes(), shared.stat().st_mode
+    rc, envelope = _run(capsys, tmp_path, "config", *change, *confirm)
+    assert (rc, envelope["status"], envelope["reason"]) == (1, "error", "configuration")
+    assert "'.dex/config.yml' is a symbolic link" in envelope["errors"][0]
+    assert envelope["diffs"] == []
+    assert os.readlink(path) == str(Path("..") / "shared.yml")  # noqa: PTH115
+    assert (shared.read_bytes(), shared.stat().st_mode) == (before, mode)
+    assert [p.name for p in path.parent.iterdir()] == ["config.yml"]
+
+
+def test_a_linked_config_is_still_read(tmp_path, capsys, symlinks):
+    path = _repo(tmp_path)
+    path.replace(tmp_path / "shared.yml")
+    path.symlink_to(tmp_path / "shared.yml")
+    rc, envelope = _run(capsys, tmp_path, "config", "get", "query.max_rows")
+    assert rc == 0, envelope
+    assert envelope["data"]["settings"][0]["value"] == 50
+
+
+def test_a_config_in_a_linked_dex_folder_is_written(tmp_path, capsys, symlinks):
+    """Only the config's own path is held to this: a linked folder above it is
+    a layout people choose, and keeps working."""
+
+    path = _repo(tmp_path / "elsewhere")
+    (tmp_path / "repo").mkdir()
+    folder = tmp_path / "repo/.dex"
+    folder.symlink_to(path.parent, target_is_directory=True)
+    rc, envelope = _run(
+        capsys, tmp_path / "repo", "config", "set", "query.max_rows", "5", "--confirm"
+    )
+    assert rc == 0, envelope
+    assert folder.is_symlink()
+    assert "max_rows: 5" in path.read_text(encoding="utf-8")
+
+
+def test_a_link_at_the_old_sibling_name_is_not_written_through(
+    tmp_path, capsys, symlinks
+):
+    path = _repo(tmp_path)
+    unrelated = tmp_path / "notes.txt"
+    unrelated.write_text("mine\n", encoding="utf-8")
+    unrelated.chmod(0o600)
+    mode = unrelated.stat().st_mode
+    planted = path.parent / ".config.yml.dex-edit"
+    planted.symlink_to(unrelated)
+    rc, envelope = _run(
+        capsys, tmp_path, "config", "set", "query.max_rows", "5", "--confirm"
+    )
+    assert rc == 0, envelope
+    assert unrelated.read_text(encoding="utf-8") == "mine\n"
+    assert unrelated.stat().st_mode == mode
+    assert planted.is_symlink()
+    assert not path.is_symlink()
+    assert "max_rows: 5" in path.read_text(encoding="utf-8")
+
+
+def test_a_set_over_a_read_only_config_leaves_nothing_beside_it(tmp_path, capsys):
+    """The sibling file takes the config's mode, read-only included. Windows
+    neither replaces a read-only file nor removes one, so there the write fails
+    and its read-only sibling has to be made writable to go."""
+
+    path = _repo(tmp_path)
+    before = path.read_bytes()
+    path.chmod(stat.S_IREAD)
+    try:
+        rc, envelope = _run(
+            capsys, tmp_path, "config", "set", "query.max_rows", "5", "--confirm"
+        )
+        beside = sorted(p.name for p in path.parent.iterdir())
+        after = path.read_bytes()
+    finally:
+        for leftover in path.parent.iterdir():
+            leftover.chmod(stat.S_IREAD | stat.S_IWRITE)
+    assert beside == ["config.yml"]
+    if sys.platform == "win32":
+        assert rc != 0, envelope
+        assert after == before
+
+
+def test_a_confirmed_set_leaves_nothing_beside_the_file(tmp_path, capsys):
+    path = _repo(tmp_path)
+    rc, envelope = _run(
+        capsys, tmp_path, "config", "set", "query.max_rows", "5", "--confirm"
+    )
+    assert (rc, envelope["status"]) == (0, "ok")
+    assert sorted(p.name for p in path.parent.iterdir()) == ["config.yml"]
 
 
 def test_settings_that_are_only_valid_together_are_set_together(tmp_path, capsys):
