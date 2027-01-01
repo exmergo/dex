@@ -368,10 +368,27 @@ def _attached_tests(
             "severity": None,
             "thresholds": None,
         }
-        for target in depends.get("nodes") or ():
-            if target in graph.nodes and graph.nodes[target].kind == "model":
-                attached.setdefault(str(target), []).append(item)
-                break
+        # A unit test names the model it tests in `model`. `depends_on` also
+        # lists the models its given inputs read, and those can sort first, so
+        # the first model there is not always the tested one.
+        targets = [
+            str(target)
+            for target in depends.get("nodes") or ()
+            if target in graph.nodes and graph.nodes[target].kind == "model"
+        ]
+        tested = unit.get("model")
+        chosen = next(
+            (
+                target
+                for target in targets
+                if isinstance(tested, str) and graph.nodes[target].name == tested
+            ),
+            None,
+        )
+        if chosen is None and targets:
+            chosen = targets[0]
+        if chosen is not None:
+            attached.setdefault(chosen, []).append(item)
     for unique_id, node in graph.nodes.items():
         if node.kind == "source" and (policy := freshness_policy(node.raw)):
             attached.setdefault(unique_id, []).append(
@@ -1769,6 +1786,14 @@ def compose(
                 "parse` after applying the plan to place them",
                 leaves_out=True,
                 count=len(overlay.unplaced),
+            )
+        if any(
+            node.raw.get("version") not in (None, "") for node in graph.nodes.values()
+        ):
+            notes.append(
+                "reached nodes are read from the manifest's graph, which follows "
+                "model versions; `transform plan`'s change_scope.downstream does not "
+                "yet, so the two can differ on this project"
             )
 
     if newer_files:
