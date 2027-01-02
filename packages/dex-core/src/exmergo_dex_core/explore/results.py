@@ -18,7 +18,13 @@ from typing import Any, ClassVar, Literal
 from pydantic import BaseModel, Field
 
 from ..adapters.base import VALUE_DOMAIN_CAP
-from ..cache import Dataset, DexCache, Relationship
+from ..cache import (
+    Dataset,
+    DexCache,
+    Relationship,
+    WarehouseValue,
+    spell_non_finite,
+)
 from ..errors import StatementStage
 from ..results import Result
 from ..values_free import COLUMN_VALUE_FIELDS
@@ -612,7 +618,7 @@ class QueryResult(Result):
     shape: Literal["columnar"] = "columnar"
     columns: list[str] = Field(default_factory=list)
     types: list[str] = Field(default_factory=list)
-    cells: list[list[Any]] = Field(default_factory=list)
+    cells: list[list[WarehouseValue]] = Field(default_factory=list)
     row_count: int = 0
     truncated: bool = False
     tables: list[str] = Field(default_factory=list)
@@ -625,7 +631,7 @@ class QueryResult(Result):
             "shape": self.shape,
             "columns": self.columns,
             "types": self.types,
-            "cells": self.cells,
+            "cells": spell_non_finite(self.cells),
             "row_count": self.row_count,
             "truncated": self.truncated,
             "tables": self.tables,
@@ -664,7 +670,7 @@ class QueryStatementResult(BaseModel):
     shape: Literal["columnar"] = "columnar"
     columns: list[str] = Field(default_factory=list)
     types: list[str] = Field(default_factory=list)
-    cells: list[list[Any]] = Field(default_factory=list)
+    cells: list[list[WarehouseValue]] = Field(default_factory=list)
     row_count: int = 0
     truncated: bool = False
     tables: list[str] = Field(default_factory=list)
@@ -801,7 +807,7 @@ class SemanticQueryResult(Result):
     execution: str = ""
     columns: list[str] = Field(default_factory=list)
     types: list[str] = Field(default_factory=list)
-    cells: list[list[Any]] = Field(default_factory=list)
+    cells: list[list[WarehouseValue]] = Field(default_factory=list)
     row_count: int = 0
     truncated: bool = False
     # dbt Cloud's handle for the executed query, for correlating with its own
@@ -834,7 +840,7 @@ class SemanticQueryResult(Result):
         payload = {
             "columns": self.columns,
             "types": self.types,
-            "cells": self.cells,
+            "cells": spell_non_finite(self.cells),
             "row_count": self.row_count,
             "truncated": self.truncated,
             "backend": self.backend,

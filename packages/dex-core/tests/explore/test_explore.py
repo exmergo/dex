@@ -2526,3 +2526,35 @@ def test_reserved_word_column_gets_a_quote_note(tmp_path: Path, command: str):
     assert len(reserved) == 1, notes
     assert "window" in reserved[0] and "kind" not in reserved[0]
     assert "quote: true" in reserved[0]
+
+
+def test_profile_spells_non_finite_numbers_apart_from_null():
+    dataset = Dataset(
+        identifier="db.main.t",
+        row_count=5,
+        columns=[
+            ColumnProfile(
+                name="ratio",
+                data_type="DOUBLE",
+                min_value=float("-inf"),
+                max_value=float("nan"),
+                value_domain=ValueDomain(
+                    values=[
+                        ValueCount(value=float("inf"), count=3),
+                        ValueCount(value=None, count=1),
+                        ValueCount(value=1.5, count=1),
+                    ]
+                ),
+            )
+        ],
+    )
+
+    column = ProfileResult(datasets=[dataset]).data()["datasets"][0]["columns"][0]
+    assert (column["min_value"], column["max_value"]) == ("-Infinity", "NaN")
+    assert column["value_domain"]["values"] == [
+        {"value": "Infinity", "count": 3},
+        {"value": None, "count": 1},
+        {"value": 1.5, "count": 1},
+    ]
+    # Only the JSON is spelled: a comparison in Python still reads a number.
+    assert dataset.model_dump()["columns"][0]["min_value"] == float("-inf")
