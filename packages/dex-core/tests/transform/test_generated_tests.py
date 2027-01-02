@@ -186,6 +186,30 @@ def test_the_switch_is_off_by_default():
     assert DexConfig().declarations.render_tests is False
 
 
+def test_withheld_generated_test_names_missing_column_in_notes(kinds):
+    [declaration] = parse_declarations(
+        [{"model": "fct_lines", "grain": ["order_id", "line_number"]}]
+    )
+    notes: list[str] = []
+    generated: list = []
+    render(
+        None,
+        declaration,
+        render_tests=True,
+        outputs=frozenset(),
+        notes=notes,
+        generated=generated,
+    )
+    assert any(
+        "fct_lines" in note
+        and COMBO in note
+        and "order_id" in note
+        and "line_number" in note
+        for note in notes
+    )
+    assert any(row["reason"] == gt.COLUMN_NOT_OUTPUT for row in generated)
+
+
 def test_the_switch_takes_a_boolean_or_a_list():
     assert DexConfig.model_validate(
         {"declarations": {"render_tests": True}}
