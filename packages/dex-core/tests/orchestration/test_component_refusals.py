@@ -149,6 +149,7 @@ def test_the_backend_rule_keeps_its_wording():
         "store_backend_not_a_name"
     )
     assert store_backend_problem("filesystem") is None
+    assert store_backend_problem("tenant+eu") is None
 
 
 def test_the_longest_id_list_the_component_writes_is_read_back():
