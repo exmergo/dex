@@ -607,6 +607,54 @@ def test_change_scope_names_the_unedited_models_below_each_rewrite(tmp_path):
     )
 
 
+@pytest.mark.parametrize("snapshot_file", ["snap_b.sql", "y.sql"])
+def test_change_scope_walks_through_snapshot_with_different_filename(
+    tmp_path, snapshot_file
+):
+    from exmergo_dex_core.dbt_project import load
+    from exmergo_dex_core.transform import change_scope
+
+    root = tmp_path / "p"
+    (root / "models").mkdir(parents=True)
+    (root / "snapshots").mkdir(parents=True)
+    (root / "dbt_project.yml").write_text(
+        'name: p\nversion: "1.0.0"\nprofile: p\nmodel-paths: ["models"]\n'
+        'snapshot-paths: ["snapshots"]\n',
+        encoding="utf-8",
+    )
+    (root / "models" / "stg_b.sql").write_text("select 1 as id\n", encoding="utf-8")
+    (root / "snapshots" / snapshot_file).write_text(
+        "{% snapshot snap_b %}\nselect * from {{ ref('stg_b') }}\n{% endsnapshot %}\n",
+        encoding="utf-8",
+    )
+    (root / "models" / "mart.sql").write_text(
+        "select * from {{ ref('snap_b') }}\n", encoding="utf-8"
+    )
+
+    found = change_scope.downstream(
+        {"models": [{"model": "stg_b"}]},
+        load(root),
+        [PlanEdit(path="models/stg_b.sql", new_content="x", kind=EditKind.MODEL_SQL)],
+    )
+    assert found["models"] == {"stg_b": {"count": 2, "models": ["mart", "snap_b"]}}
+    assert found["completeness"] == "complete"
+
+    # Editing the snapshot file excludes its block name from downstream.
+    edited = change_scope.downstream(
+        {"models": [{"model": "stg_b"}]},
+        load(root),
+        [
+            PlanEdit(path="models/stg_b.sql", new_content="x", kind=EditKind.MODEL_SQL),
+            PlanEdit(
+                path=f"snapshots/{snapshot_file}",
+                new_content="x",
+                kind=EditKind.MODEL_SQL,
+            ),
+        ],
+    )
+    assert edited["models"] == {"stg_b": {"count": 1, "models": ["mart"]}}
+
+
 def test_git_is_not_required(tmp_path: Path):
     assert impact._git_head(tmp_path / "missing", ".", "models/a.sql") is None
 
