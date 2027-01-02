@@ -14,6 +14,8 @@ is where it runs.
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -850,6 +852,193 @@ def test_a_file_changed_after_planning_refuses_the_whole_multi_file_plan(
     assert "SLayer's own storage" in hint and "semantic slayer plan" in hint
     assert read(root, ORDERS) == orders_before
     assert read(root, CUSTOMERS) == rewritten
+
+
+# --- apply: the written file's mode and planning's rules -------------------------
+
+REFUNDS = "models/wh/refunds.yaml"
+
+
+def layered(root: Path, *extra: str) -> Path:
+    """Orders and customers on disk, configured with ``extra`` models too."""
+
+    return repo(
+        root,
+        [ORDERS, CUSTOMERS, *extra],
+        **{ORDERS: dump(orders()), CUSTOMERS: dump(customers())},
+    )
+
+
+def _edit(layer: SlayerSemanticLayer, name: str, content: str) -> PlanEdit:
+    current = layer.semantic_edit_view().files.get(name)
+    return PlanEdit(
+        path=name,
+        kind=EditKind.SEMANTIC_DOCUMENT,
+        old_content_hash=current.sha256 if current is not None else None,
+        new_content=content,
+    )
+
+
+def test_apply_holds_a_written_file_to_the_strict_rules(tmp_path):
+    """A plan document applied elsewhere never ran planning's checks (#1270)."""
+
+    root = layered(tmp_path)
+    layer = SlayerSemanticLayer(root, BASE, [ORDERS, CUSTOMERS])
+    before = read(root, ORDERS)
+    from exmergo_dex_core.errors import ProjectError
+
+    with pytest.raises(ProjectError, match=r"\[unknown_key\]") as refused:
+        layer.write_semantic_edits([_edit(layer, ORDERS, dump(orders(owner="data")))])
+    assert "nothing was written" in str(refused.value)
+    assert read(root, ORDERS) == before
+
+
+def test_apply_refuses_a_measure_formula_that_does_not_parse(tmp_path):
+    """The formula check is a planning rule too, so apply runs it."""
+
+    root = layered(tmp_path)
+    layer = SlayerSemanticLayer(root, BASE, [ORDERS, CUSTOMERS])
+    before = read(root, ORDERS)
+    unparseable = orders(measures=[{"name": "revenue", "formula": "sum(amount"}])
+    from exmergo_dex_core.errors import ProjectError
+
+    with pytest.raises(ProjectError, match=r"\[formula\]") as refused:
+        layer.write_semantic_edits([_edit(layer, ORDERS, dump(unparseable))])
+    assert "nothing was written" in str(refused.value)
+    assert read(root, ORDERS) == before
+
+
+def test_apply_lets_an_unknown_key_in_an_unwritten_file_through(tmp_path):
+    """Only the files apply writes are held to the strict rules, as at planning."""
+
+    root = repo(
+        tmp_path,
+        [ORDERS, CUSTOMERS],
+        **{ORDERS: dump(orders()), CUSTOMERS: dump(customers(owner="data"))},
+    )
+    layer = SlayerSemanticLayer(root, BASE, [ORDERS, CUSTOMERS])
+    content = dump(orders(measures=[{"name": "revenue", "formula": "sum(amount) / 2"}]))
+
+    result = layer.write_semantic_edits([_edit(layer, ORDERS, content)])
+
+    assert result.written == [ORDERS]
+    assert read(root, ORDERS) == content
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX permission bits")
+def test_apply_keeps_the_file_mode(tmp_path):
+    root = layered(tmp_path)
+    target = root / BASE / ORDERS
+    target.chmod(0o644)
+    layer = SlayerSemanticLayer(root, BASE, [ORDERS, CUSTOMERS])
+
+    result = layer.write_semantic_edits(
+        [_edit(layer, ORDERS, dump(orders(), "# authored\n"))]
+    )
+
+    assert result.written == [ORDERS]
+    assert target.stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX permission bits")
+def test_apply_gives_a_new_file_the_umask_mode(tmp_path):
+    root = layered(tmp_path, REFUNDS)
+    layer = SlayerSemanticLayer(root, BASE, [ORDERS, CUSTOMERS, REFUNDS])
+    created = model(
+        "refunds", columns=[{"name": "refund_id", "type": "INT", "primary_key": True}]
+    )
+    previous = os.umask(0o022)
+    try:
+        result = layer.write_semantic_edits([_edit(layer, REFUNDS, dump(created))])
+    finally:
+        os.umask(previous)
+
+    assert result.written == [REFUNDS]
+    assert (root / BASE / REFUNDS).stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX permission bits")
+def test_apply_gives_a_new_file_a_restrictive_umask_mode(tmp_path):
+    root = layered(tmp_path, REFUNDS)
+    layer = SlayerSemanticLayer(root, BASE, [ORDERS, CUSTOMERS, REFUNDS])
+    created = model(
+        "refunds", columns=[{"name": "refund_id", "type": "INT", "primary_key": True}]
+    )
+    previous = os.umask(0o027)
+    try:
+        result = layer.write_semantic_edits([_edit(layer, REFUNDS, dump(created))])
+        after = os.umask(0o027)
+    finally:
+        os.umask(previous)
+
+    assert result.written == [REFUNDS]
+    assert (root / BASE / REFUNDS).stat().st_mode & 0o777 == 0o640
+    assert after == 0o027
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX permission bits")
+@pytest.mark.parametrize("with_fchmod", [True, False], ids=["fchmod", "chmod-by-path"])
+def test_apply_keeps_the_setgid_bit(tmp_path, monkeypatch, with_fchmod):
+    root = layered(tmp_path)
+    target = root / BASE / ORDERS
+    target.chmod(0o2644)
+    layer = SlayerSemanticLayer(root, BASE, [ORDERS, CUSTOMERS])
+    edits = [_edit(layer, ORDERS, dump(orders(), "# authored\n"))]
+    if not with_fchmod:
+        # Older Windows Pythons have no os.fchmod; the write falls back to chmod.
+        monkeypatch.delattr(os, "fchmod")
+
+    layer.write_semantic_edits(edits)
+
+    assert target.stat().st_mode & 0o7777 == 0o2644
+
+
+def test_apply_removes_the_staged_file_when_setting_its_mode_fails(
+    tmp_path, monkeypatch
+):
+    root = layered(tmp_path)
+    layer = SlayerSemanticLayer(root, BASE, [ORDERS, CUSTOMERS])
+    edits = [_edit(layer, ORDERS, dump(orders(), "# authored\n"))]
+
+    def refuse(*_args, **_kwargs):
+        raise PermissionError("mode change refused")
+
+    monkeypatch.setattr("os.chmod", refuse)
+    if hasattr(os, "fchmod"):
+        monkeypatch.setattr("os.fchmod", refuse)
+    with pytest.raises(OSError):
+        layer.write_semantic_edits(edits)
+
+    assert not [p for p in root.rglob("*.dex") if p.is_file()]
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "fchmod") or sys.platform == "win32",
+    reason="needs os.fchmod and POSIX permission bits",
+)
+def test_apply_sets_the_mode_through_the_open_descriptor(tmp_path, monkeypatch):
+    root = layered(tmp_path)
+    target = root / BASE / ORDERS
+    target.chmod(0o644)
+    layer = SlayerSemanticLayer(root, BASE, [ORDERS, CUSTOMERS])
+    edits = [_edit(layer, ORDERS, dump(orders(), "# authored\n"))]
+    real_fchmod = os.fchmod
+    seen: list[int] = []
+
+    def record(fd, mode):
+        seen.append(mode)
+        real_fchmod(fd, mode)
+
+    def no_path_chmod(*_args, **_kwargs):  # pragma: no cover - fails the test
+        raise AssertionError("the mode was set by path, not by descriptor")
+
+    monkeypatch.setattr("os.fchmod", record)
+    monkeypatch.setattr("os.chmod", no_path_chmod)
+
+    layer.write_semantic_edits(edits)
+
+    assert seen == [0o644]
+    assert target.stat().st_mode & 0o777 == 0o644
 
 
 def test_formulas_are_skipped_by_name_without_the_sql_extra(
