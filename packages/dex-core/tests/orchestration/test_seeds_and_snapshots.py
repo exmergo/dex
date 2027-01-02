@@ -186,7 +186,7 @@ def test_a_mart_over_a_seed_builds_once_the_seed_is_loaded(location, project):
 
 
 def test_the_graph_file_names_a_models_seed_and_keeps_the_sources_apart(project):
-    load_definitions(project, refresh=False)
+    load_definitions(project)
     graph = json.loads((project.orchestration_dir / GRAPH).read_text(encoding="utf-8"))
     assert graph["ignored_sources"] == ["shop/order_items", "shop/orders"]
     ignored = {asset["key"]: asset["ignored_deps"] for asset in graph["assets"]}
