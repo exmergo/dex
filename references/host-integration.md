@@ -631,9 +631,10 @@ The refusals the transform and semantic methods raise are importable from
 `EditValidationError`, `DbtParseError`, `DevTargetError`, `DbtProjectError`,
 `DbtRunError` and `BuildFailedError`. `BuildFailedError.result` is the failed
 build's `BuildResult`, with its spend and evidence, and `DbtParseError.warnings`
-holds dbt's other messages. `PlanNotFoundError` from a call that passed no plan
-id means nothing is pending; from a call that passed one, that no stored plan has
-that id.
+holds dbt's other messages. `EditValidationError` needs the `sql` extra to import,
+as the methods that raise it do to run. `PlanNotFoundError` from a call that
+passed no plan id means nothing is pending; from a call that passed one, that no
+stored plan has that id.
 
 `Reason` is the envelope's bucket. `RefusalReason`, above, is the narrower answer
 `NotSelectOnlyError` carries about one statement, and a warehouse refusal's door

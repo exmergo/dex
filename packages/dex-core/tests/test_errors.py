@@ -195,10 +195,11 @@ INTERNAL_REFUSALS = {
     # The same, one level up: `transform compare` reports it as a reason_code.
     "_NotComparableError",
     # The rest of the transform surface. A host that drives transform in process
-    # can hit most of these, and catches them as DexError or as the exported
-    # parent they have; each leaves this list when a host has to tell it apart.
-    # The scaffold refusals left that way (#514), then the ones the authoring
-    # and build methods raise (#583).
+    # can hit InitError, MutationError, PlacementRefusedError,
+    # ProdTargetRefusedError and PropagationRefusedError, and catches them as
+    # DexError, or RequestError where they are one. Each leaves this list when a
+    # host has to tell it apart, as the scaffold refusals did (#514) and then the
+    # ones the authoring and build methods raise (#583).
     # Transform/artifact isolation control flow (hosts catch DexError or
     # use isolate_on_collision=True). ForeignInvocationError is the same
     # family: the artifacts belong to another invocation.
