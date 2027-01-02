@@ -1714,6 +1714,33 @@ entries:
     assert report["credits"] == {"materializations_per_month": total}
 
 
+def test_a_packages_snapshot_behind_another_one_counts_too(tmp_path, monkeypatch):
+    """The project reads only the second; Dagster runs both with the mart."""
+
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"mart": "select * from {{ ref('second') }}\n"})
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "snapshots").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nsnapshot-paths: [snapshots]\n", encoding="utf-8"
+    )
+    (package / "snapshots/first.sql").write_text(
+        "{% snapshot first %}\nselect 1 as id\n{% endsnapshot %}\n", encoding="utf-8"
+    )
+    (package / "snapshots/second.sql").write_text(
+        _SNAPSHOT.format(name="second", parent="first"), encoding="utf-8"
+    )
+    schedule = """version: 1
+entries:
+  - model: mart
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": 90}
+
+
 def test_a_derived_plan_counts_a_shared_model_once_where_two_lags_meet(
     tmp_path, monkeypatch
 ):

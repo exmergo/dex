@@ -808,6 +808,9 @@ What the estimate leaves out:
 - **Builds between ticks.** A model with a deadline is built once more when its
   source loads after the tick and before the deadline. The count leaves these
   builds out, so it is too low where a source often loads late.
+- **A snapshot's own condition.** A snapshot whose own `meta.dagster` gives it an
+  `auto_materialize_policy` is counted as if it ran with the models that read
+  it, so the count can be too high or too low for it.
 
 ### What the plan shows of the schedule it leaves
 

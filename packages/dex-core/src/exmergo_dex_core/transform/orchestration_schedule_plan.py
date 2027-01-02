@@ -463,8 +463,8 @@ class _Read:
     #: derivation's own graph leaves out: a ``downstream`` entry's condition
     #: reaches a project model below a package's model too.
     run_children: Mapping[str, frozenset[str]] = field(default_factory=dict)
-    #: The snapshots, by block name, a package's included where the project
-    #: reads it: each runs with the models below it (#2257).
+    #: The snapshots, installed packages' included: each runs with the models
+    #: below it (#2257).
     snapshots: frozenset[str] = frozenset()
     #: The models that build nothing, case-folded. A package's are known only
     #: from a manifest, so ``manifest_read`` says whether there was one.
@@ -507,9 +507,17 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     # Read before the contraction: a package's model can read a project's
     # snapshot, which the contraction takes out with the edges into it.
     reads = [(p, c) for p, c, kind in side.edges if kind in ("ref", "source")]
-    snapshots = frozenset(
+    # By block name, a package's too where the project reads it. One behind it is
+    # in the index alone.
+    snapshots = {
         node_id for node_id, kind, _scope in side.nodes.values() if kind == "snapshot"
-    )
+    }
+    packaged = {
+        name: node[0]
+        for name in index.defined_nodes()
+        if (node := index.package_node_kind(name))
+    }
+    snapshots |= {name for name, kind in packaged.items() if kind == "snapshot"}
     graph_check.contract_ephemeral(side, through, keep=set())
 
     disabled = _configured(index, nodes, files, manifest, "disabled", superseded)
@@ -563,12 +571,10 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
         warnings=warnings,
         known_models=known_models,
         package_models=frozenset(
-            name
-            for name in index.defined_nodes()
-            if (node := index.package_node_kind(name)) and node[0] == "model"
+            name for name, kind in packaged.items() if kind == "model"
         ),
         run_children={k: frozenset(v) for k, v in run_children.items()},
-        snapshots=snapshots,
+        snapshots=frozenset(snapshots),
         ephemeral=frozenset(ephemeral),
         manifest_read=manifest is not None,
         version_of=_version_of(files),
