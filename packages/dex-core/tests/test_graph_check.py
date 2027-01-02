@@ -703,7 +703,7 @@ def test_each_block_of_a_snapshot_file_is_a_node_with_its_own_reads(tmp_path: Pa
 
     files = dict(FILES)
     files["snapshots/orders.sql"] = (
-        "{# {% snapshot retired %} #}\n"
+        "{# {% snapshot retired %} #}\n{{ log('{% snapshot quoted ') }}\n"
         + _block("orders_snapshot", "ref('stg_orders')")
         + _block(
             "customers_snapshot",

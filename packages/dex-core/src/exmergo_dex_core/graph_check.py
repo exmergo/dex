@@ -116,7 +116,7 @@ UNRESOLVED_REASONS = (
 #: Entries a disagreement list carries before the rest are counted.
 _CAP = 100
 
-_SNAPSHOT_BLOCK = re.compile(r"\{%-?\s*snapshot\s+([A-Za-z_][A-Za-z0-9_]*)")
+_SNAPSHOT_BLOCK = re.compile(r"-?\s*snapshot\s+([A-Za-z_][A-Za-z0-9_]*)")
 
 
 class GraphFileError(DexError, ValueError):
@@ -341,8 +341,13 @@ def _snapshot_blocks(
     A call before the first block counts as the first one's.
     """
 
-    regions, masked = jinja_regions(content)
-    blocks = [(m.start(), m.group(1)) for m in _SNAPSHOT_BLOCK.finditer(masked)]
+    regions, _masked = jinja_regions(content)
+    blocks = [
+        (region.start, opening.group(1))
+        for region in regions
+        if region.kind == "statement"
+        and (opening := _SNAPSHOT_BLOCK.match(region.body))
+    ]
     names = [name for _start, name in blocks]
     held: dict[tuple[int, str | None], set[str]] = {}
     for region in regions:
