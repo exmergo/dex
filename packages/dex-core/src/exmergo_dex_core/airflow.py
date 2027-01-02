@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,8 +34,8 @@ if TYPE_CHECKING:
 __all__ = ["build_dags"]
 
 
-#: One clock's models by manifest unique id, each with the selected models it
-#: waits for.
+#: One clock's models and snapshots by manifest unique id, each with the selected
+#: ones it waits for.
 _Selected = dict[str, set[str]]
 
 
@@ -80,9 +81,8 @@ def _entry_models(
 
 
 def _parents(name: str, key: str, nodes: Mapping[str, Any]) -> set[str]:
-    """The materialized models ``key`` reads, directly or through nodes that have
-    no schedule entry (an ephemeral model, a snapshot, a seed), as the schedule's
-    derivation draws them. A source ends the walk."""
+    """The materialized models and the snapshots ``key`` reads, directly or through
+    nodes that get no task (an ephemeral model, a seed). A source ends the walk."""
 
     found: set[str] = set()
     seen: set[str] = set()
@@ -98,7 +98,9 @@ def _parents(name: str, key: str, nodes: Mapping[str, Any]) -> set[str]:
                 raise ConfigurationError(
                     f"{name} depends on missing manifest node {parent}"
                 )
-        elif node["resource_type"] == "model" and not _is_ephemeral(node):
+        elif node["resource_type"] == "snapshot" or (
+            node["resource_type"] == "model" and not _is_ephemeral(node)
+        ):
             found.add(parent)
         else:
             # A seed's depends_on holds macros alone.
@@ -126,7 +128,8 @@ def _unscheduled(name: str, label: str, node: Mapping[str, Any], project: Any) -
 def _groups(
     schedule: ScheduleFile, nodes: Mapping[str, Any], project: str | None = None
 ) -> dict[tuple[str, str], _Selected]:
-    """Follow each clock back through its downstream-triggered parents.
+    """Follow each clock back through its downstream-triggered parents and the
+    snapshots between them, which no schedule entry names.
 
     A shared parent runs once per clock. Refuse a dependency that would
     need a separate DAG run rather than silently severing its edge.
@@ -140,14 +143,18 @@ def _groups(
             raise ConfigurationError(f"Missing cron or time zone for {entry.name}")
         clock = (entry.cron, entry.tz)
         selected = groups.setdefault(clock, {})
-        pending = [root]
+        # Each node with the model a refusal names: a snapshot's is its reader.
+        pending = [(root, root)]
         while pending:
-            key = pending.pop()
+            key, model = pending.pop()
             if key in selected:
                 continue
-            name = manifest_node_label(key, nodes[key])
+            name = manifest_node_label(model, nodes[model])
             selected[key] = _parents(name, key, nodes)
             for parent in selected[key]:
+                if nodes[parent]["resource_type"] == "snapshot":
+                    pending.append((parent, model))
+                    continue
                 label = manifest_node_label(parent, nodes[parent])
                 upstream = entries.get(parent)
                 if upstream is None or upstream.trigger == "none":
@@ -165,8 +172,32 @@ def _groups(
                         f"time zone, or {label} `trigger: downstream`; `dex "
                         "maintain verify` names every such pair"
                     )
-                pending.append(parent)
+                pending.append((parent, parent))
     return dict(sorted(groups.items()))
+
+
+def _task_ids(
+    selected: _Selected, nodes: Mapping[str, Any]
+) -> Callable[[Any], str] | None:
+    """Cosmos's own task ids, with the package in front where two packages'
+    snapshots share a name, which would stop the DAG from loading. ``None`` leaves
+    the ids to Cosmos."""
+
+    names = Counter(
+        nodes[key]["name"]
+        for key in selected
+        if nodes[key]["resource_type"] == "snapshot"
+    )
+    if max(names.values(), default=0) < 2:
+        return None
+
+    def task_id(node: Any) -> str:
+        if nodes[node.unique_id]["resource_type"] != "snapshot":
+            return f"{node.name}_run"
+        package = f"{node.package_name}." if names[node.name] > 1 else ""
+        return f"{package}{node.name}_snapshot"
+
+    return task_id
 
 
 def build_dags(
@@ -182,7 +213,8 @@ def build_dags(
     """Return DAGs by stable ID for an Airflow module's globals.
 
     Use an aware start date and a manifest built for the named dbt target.
-    Only the scheduled model graph is rendered, with no tests or probes.
+    Only the scheduled models and the snapshots they read are rendered, with no
+    seeds, tests or probes.
 
     Each task runs ``dbt_executable_path``, never a dbt installed beside Airflow,
     with the packages already installed in the project: no task runs ``dbt deps``.
@@ -279,6 +311,7 @@ def build_dags(
                     # package it names, and every version of a model.
                     select=sorted(rendered[key] for key in selected),
                     test_behavior=TestBehavior.NONE,
+                    normalize_task_id=_task_ids(selected, nodes),
                 ),
             )
             # Cosmos matches a full name exactly when it renders, and dbt, when the

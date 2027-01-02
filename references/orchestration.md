@@ -234,14 +234,15 @@ globals().update(
 )
 ```
 
-Each distinct cron and time zone gets a stable DAG ID. Its model tasks
-include the `downstream` parents needed by the scheduled models. A shared
-parent runs once in each DAG that needs it. Catchup is off. The renderer
-refuses ambiguous model names, partitions and model dependencies that would
-cross clocks or require an unscheduled model. One refusal stops every DAG of
-the project, unrelated ones included: `maintain verify` names each refused
-dependency and partitioned model beforehand. Source observations, freshness
-policies, check jobs and run history are outside this renderer.
+Each distinct cron and time zone gets a stable DAG ID. Its tasks include the
+`downstream` parents and the snapshots that the scheduled models need. A
+shared parent or snapshot runs once in each DAG that needs it. Catchup is
+off. The renderer refuses ambiguous model names, partitions and model
+dependencies that would cross clocks or require an unscheduled model. One
+refusal stops every DAG of the project, unrelated ones included: `maintain
+verify` names each refused dependency and partitioned model beforehand.
+Source observations, freshness policies, check jobs and run history are
+outside this renderer.
 
 **Dependencies across clocks.** A model and every model it reads run in one DAG,
 so on one cron and time zone. Declarations alone can split them: a
@@ -264,10 +265,25 @@ hand, and one for each package model it reads in turn. Later plans keep them:
 ```
 
 A version is scheduled by its label (`orders.v2`), and a versioned model's
-bare name is its `latest_version`. An ephemeral model, a seed and a snapshot
-have no entry and get no task: a model below one waits for the models above
-it, and the refusals reach through it too. **The DAGs do not run snapshots or
-seeds**, so run them separately.
+bare name is its `latest_version`. An ephemeral model and a seed have no entry
+and get no task: a model below one waits for the models above it. A snapshot has
+no entry either, and gets a task. The refusals reach through all three: a model
+and the models above a snapshot it reads still need one cron and time zone.
+
+**Snapshots and seeds on Airflow** (#2258).
+
+- **A snapshot runs with the models that read it**, directly or through a
+  `downstream` or an ephemeral model: once in each run of their DAG, after the
+  models it reads and before the models that read it. A failed snapshot stops
+  the models below it for that run. A snapshot that no scheduled model reads has
+  no task.
+- **A snapshot read on two crons runs in both DAGs.** If both can run at the same
+  time, two tasks write one snapshot table at once. To avoid that, run one task
+  at a time, for example with a single slot in Airflow's `default_pool`.
+- **A project that also runs its snapshots in a DAG of its own runs them twice.**
+  Drop that DAG, or keep in it only the snapshots that no scheduled model reads.
+- **No DAG loads a seed.** Run `dbt seed` once before the first run, and again
+  when its CSV changes.
 
 **The DAGs run no dbt tests.** A model whose `unique` test would fail is still
 built, and so is every model that reads it. Run `dbt test` separately.
