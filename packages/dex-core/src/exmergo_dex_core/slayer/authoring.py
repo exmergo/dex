@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import stat
 import tempfile
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -297,11 +298,12 @@ def write_edits(
             "configured SLayer model files are missing at apply time, so nothing "
             "was written: " + ", ".join(missing)
         )
-    from .loader import validate_model_contents
-
-    validated = validate_model_contents(prospective)
-    if validated.errors:
-        listed = "\n  ".join(d.render() for d in validated.errors)
+    # The same checks a plan is stored under, strict warnings and formulas
+    # included: a plan document applied in another checkout never ran this
+    # layer's planning.
+    _, refusals, _ = refusals_for(prospective, {edit.path for _, edit in staged})
+    if refusals:
+        listed = "\n  ".join(d.render() for d in refusals)
         raise ProjectError(
             "the SLayer models this apply would leave are invalid, so nothing was "
             f"written:\n  {listed}"
@@ -332,6 +334,14 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
             temporaries.append((Path(name), target, edit))
             with os.fdopen(handle, "wb") as out:
                 out.write(edit.new_content.encode("utf-8"))
+                # Flush before fchmod: write(2) clears setuid/setgid bits on
+                # Linux, so the target's mode must be applied after all writes.
+                out.flush()
+                # mkstemp creates the file owner-only; the written file keeps
+                # the target's mode (special bits included), or a new file's
+                # usual mode under the umask.
+                if hasattr(os, "fchmod"):  # absent on Windows before Python 3.13
+                    os.fchmod(out.fileno(), _mode_for(target))
         for temporary, target, edit in temporaries:
             temporary.replace(target)
             written.append(edit.path)
@@ -341,6 +351,17 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
                 temporary.unlink()
         raise
     return written
+
+
+def _mode_for(target: Path) -> int:
+    """The permission bits a write to ``target`` should leave."""
+
+    try:
+        return stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
 
 
 def _roots(layer: SlayerSemanticLayer) -> tuple[Path, Path]:

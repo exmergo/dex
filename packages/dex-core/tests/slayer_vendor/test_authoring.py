@@ -14,6 +14,8 @@ is where it runs.
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,7 @@ from exmergo_dex_core.adapters.project import EditableProject
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.edits import EditOp, SemanticEditTarget, content_hash
 from exmergo_dex_core.edits_conformance import SemanticEditTargetContract
+from exmergo_dex_core.errors import ProjectError
 from exmergo_dex_core.semantic_source import SemanticSourceContext
 from exmergo_dex_core.slayer.loader import FORMAT_VERSION
 from exmergo_dex_core.slayer.project import SlayerSemanticLayer
@@ -850,6 +853,140 @@ def test_a_file_changed_after_planning_refuses_the_whole_multi_file_plan(
     assert "SLayer's own storage" in hint and "semantic slayer plan" in hint
     assert read(root, ORDERS) == orders_before
     assert read(root, CUSTOMERS) == rewritten
+
+
+@pytest.mark.parametrize(
+    ("authored", "expected"),
+    [
+        pytest.param(orders(owner="data team"), r"\[unknown_key\]", id="unknown-key"),
+        pytest.param(
+            orders(measures=[{"name": "revenue", "formula": "sum(amount"}]),
+            r"measures\['revenue'\]\.formula",
+            id="unparseable-formula",
+        ),
+        pytest.param(
+            orders(default_time_dimension="placed_at"),
+            r"\[unknown_column\]",
+            id="unknown-time-dimension",
+        ),
+        pytest.param(
+            _text_amount(),
+            r"\[aggregation_not_applicable\]",
+            id="aggregation-not-applicable",
+        ),
+    ],
+)
+def test_apply_holds_a_written_file_to_the_strict_rules(
+    tmp_path, authored, expected
+):
+    """A plan document applied elsewhere never ran planning's checks."""
+
+    root = repo(
+        tmp_path,
+        [ORDERS, CUSTOMERS],
+        **{ORDERS: dump(orders()), CUSTOMERS: dump(customers())},
+    )
+    layer = SlayerSemanticLayer(root, BASE, [ORDERS, CUSTOMERS])
+    current = layer.semantic_edit_view().files[ORDERS]
+    edit = PlanEdit(
+        path=ORDERS,
+        kind=EditKind.SEMANTIC_DOCUMENT,
+        old_content_hash=current.sha256,
+        new_content=dump(authored),
+    )
+
+    with pytest.raises(ProjectError, match=expected):
+        layer.write_semantic_edits([edit])
+    assert read(root, ORDERS) == current.content
+
+
+def test_apply_allows_an_unknown_key_in_a_file_it_does_not_write(tmp_path):
+    """Apply holds the files it writes to the strict rules, not their neighbours."""
+
+    root = repo(
+        tmp_path,
+        [ORDERS, CUSTOMERS],
+        **{ORDERS: dump(orders()), CUSTOMERS: dump(customers(owner="crm"))},
+    )
+    layer = SlayerSemanticLayer(root, BASE, [ORDERS, CUSTOMERS])
+    current = layer.semantic_edit_view().files[ORDERS]
+    revised = dump(orders(), "# updated\n")
+    edit = PlanEdit(
+        path=ORDERS,
+        kind=EditKind.SEMANTIC_DOCUMENT,
+        old_content_hash=current.sha256,
+        new_content=revised,
+    )
+
+    result = layer.write_semantic_edits([edit])
+
+    assert result.written == [ORDERS]
+    assert read(root, ORDERS) == revised
+
+
+@pytest.mark.skipif(os.name != "posix", reason="mode bits are synthetic on Windows")
+@pytest.mark.parametrize(
+    "mode",
+    [0o644, 0o640, 0o600, 0o1644, 0o2644, 0o4644, 0o7644],
+)
+def test_apply_keeps_the_file_mode(tmp_path, capsys, mode):
+    root = repo(
+        tmp_path,
+        [ORDERS, CUSTOMERS],
+        **{ORDERS: dump(orders()), CUSTOMERS: dump(customers())},
+    )
+    target = root / BASE / ORDERS
+    target.chmod(mode)
+    expected = stat.S_IMODE(target.stat().st_mode)
+    assert expected & 0o777 == mode & 0o777
+    if mode & 0o7000 and expected != mode:
+        pytest.skip(f"filesystem did not keep mode {oct(mode)}")
+    revised = dump(orders(), "# updated\n")
+    rc, planned = plan(capsys, root, "update", {ORDERS: revised})
+    assert rc == 0, planned["errors"]
+
+    rc, applied = run(capsys, root, "transform", "apply")
+
+    assert rc == 0, applied["errors"]
+    assert applied["data"]["written"] == [ORDERS]
+    assert stat.S_IMODE(target.stat().st_mode) == expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="mode bits are synthetic on Windows")
+@pytest.mark.parametrize(("umask", "mode"), [(0o022, 0o644), (0o077, 0o600)])
+def test_apply_gives_a_new_file_the_umask_mode(tmp_path, capsys, umask, mode):
+    root = repo(tmp_path, [ORDERS, CUSTOMERS], **{CUSTOMERS: dump(customers())})
+    rc, planned = plan(capsys, root, "define", {ORDERS: dump(orders())})
+    assert rc == 0, planned["errors"]
+    previous = os.umask(umask)
+    try:
+        rc, applied = run(capsys, root, "transform", "apply")
+    finally:
+        os.umask(previous)
+
+    assert rc == 0, applied["errors"]
+    assert applied["data"]["written"] == [ORDERS]
+    assert stat.S_IMODE((root / BASE / ORDERS).stat().st_mode) == mode
+
+
+def test_apply_writes_where_python_has_no_fchmod(tmp_path, capsys, monkeypatch):
+    """Windows before Python 3.13."""
+
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    root = repo(
+        tmp_path,
+        [ORDERS, CUSTOMERS],
+        **{ORDERS: dump(orders()), CUSTOMERS: dump(customers())},
+    )
+    revised = dump(orders(), "# updated\n")
+    rc, planned = plan(capsys, root, "update", {ORDERS: revised})
+    assert rc == 0, planned["errors"]
+
+    rc, applied = run(capsys, root, "transform", "apply")
+
+    assert rc == 0, applied["errors"]
+    assert read(root, ORDERS) == revised
+    assert not list((root / BASE / ORDERS).parent.glob(".*.dex*"))
 
 
 def test_formulas_are_skipped_by_name_without_the_sql_extra(
