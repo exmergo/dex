@@ -2354,6 +2354,37 @@ def test_invalid_nested_name_warns_when_editing_another_file(
     assert any(_LATEST_PATH in w and "name" in w for w in envelope["warnings"])
 
 
+@pytest.mark.parametrize("semantic", ["{}", "{enabled: true}"])
+def test_invalid_model_name_warns_for_every_enabled_semantic_form(
+    semantic: str, dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    content = _changed(
+        _LATEST_YAML,
+        "    semantic_model:\n      enabled: true\n      name: orders\n",
+        f"    semantic_model: {semantic}\n",
+    )
+    content = _changed(content, "  - name: stg_orders", "  - name: [bad]")
+    _write_latest(dbt_project_dir, content)
+    rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)
+    assert rc == 0, envelope
+    assert any(_LATEST_PATH in w and "name" in w for w in envelope["warnings"])
+
+
+def test_disabled_semantic_model_does_not_warn_about_model_name(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    content = _changed(
+        _LATEST_YAML,
+        "    semantic_model:\n      enabled: true\n      name: orders\n",
+        "    semantic_model: {enabled: false}\n",
+    )
+    content = _changed(content, "  - name: stg_orders", "  - name: [bad]")
+    _write_latest(dbt_project_dir, content)
+    rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)
+    assert rc == 0, envelope
+    assert not any(_LATEST_PATH in w and "name" in w for w in envelope["warnings"])
+
+
 def test_repair_preserves_valid_nested_metrics(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):
@@ -2460,6 +2491,10 @@ def test_a_metric_moved_to_another_model_reads_as_updated(
             "a model with a semantic_model needs a name",
         ),
         (
+            "models:\n  - name: [bad]\n    semantic_model: {}\n",
+            "a model with a semantic_model needs a name",
+        ),
+        (
             _LATEST_YAML + "  - {name: a, metrics: {name: b, agg: count}}\n",
             "metrics under model 'a' must be a list of metric entries",
         ),
@@ -2476,6 +2511,7 @@ def test_a_metric_moved_to_another_model_reads_as_updated(
         "text input",
         "number input",
         "nameless model",
+        "empty semantic mapping",
         "metrics mapping",
         "metric text",
     ],

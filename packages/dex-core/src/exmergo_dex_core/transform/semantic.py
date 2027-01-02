@@ -215,6 +215,15 @@ def _readable_entries(parsed: Any) -> tuple[Any, str | None]:
     return clean, problem
 
 
+def _latest_semantic_enabled(model: dict[str, Any]) -> bool:
+    """Whether the latest-spec reader takes a model's nested semantics."""
+
+    semantic = model.get("semantic_model")
+    if isinstance(semantic, dict):
+        semantic = semantic.get("enabled", True)
+    return semantic is True
+
+
 def _nested_invalid_name(parsed: Any) -> str | None:
     """Find malformed nested names the reader filters out before callers see them."""
 
@@ -226,7 +235,7 @@ def _nested_invalid_name(parsed: Any) -> str | None:
             continue
         semantic = model.get("semantic_model")
         metrics = model.get("metrics")
-        if (semantic or metrics) and (
+        if _latest_semantic_enabled(model) and (
             not isinstance(model.get("name"), str) or not model.get("name")
         ):
             return (
@@ -266,7 +275,7 @@ def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
             )
         # The reader passes over what it cannot read, so an entry of any other
         # shape would leave the plan with nothing said.
-        if semantic and not isinstance(model.get("name"), str):
+        if _latest_semantic_enabled(model) and not isinstance(model.get("name"), str):
             raise EditValidationError(
                 f"{path}: a model with a semantic_model needs a name that is text, "
                 f"got {model.get('name')!r}"
