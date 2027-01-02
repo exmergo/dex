@@ -842,6 +842,16 @@ def plan_overlay(
     owned_paths = {graph.nodes[uid].path for uid in roots} | {
         graph.nodes[uid].patch_path for uid in roots
     }
+    if bounded:
+        for edit in edits:
+            if (
+                _edit_op(edit) != "delete"
+                and _edit_kind(edit) == "schema_yml"
+                and getattr(edit, "changed_entries", None) is not None
+            ):
+                p = posix(str(getattr(edit, "path", "")))
+                placed.add(p)
+                owned_paths.add(p)
     for edit in edits:
         path = posix(str(getattr(edit, "path", "")))
         if (

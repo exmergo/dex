@@ -122,6 +122,7 @@ _EXPORTS = {
     "content_hash": "edits",
     "EditKind": "transform.plans",
     "PlanEdit": "transform.plans",
+    "SchemaEntryChanges": "transform.plans",
     "PlanError": "transform.plans",
     "PlanNotFoundError": "transform.plans",
     "TransformPlan": "transform.plans",
@@ -201,6 +202,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
         PlanEdit,
         PlanError,
         PlanNotFoundError,
+        SchemaEntryChanges,
         TransformPlan,
     )
     from ..transform.portable import (
@@ -263,6 +265,7 @@ __all__ = [
     "RefusalReason",
     "RepairRefusedError",
     "RequiredNodes",
+    "SchemaEntryChanges",
     "StatementVerdict",
     "TransformPlan",
     "UnresolvedReference",

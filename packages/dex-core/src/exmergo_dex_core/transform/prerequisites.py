@@ -46,6 +46,8 @@ _DESCRIBING_KEYS = frozenset(
     {
         "version",
         "models",
+        "seeds",
+        "snapshots",
         "unit_tests",
         "semantic_models",
         "metrics",
@@ -167,6 +169,8 @@ def _reaches_any_node(edit: PlanEdit) -> bool:
         return True
     if edit.kind is not EditKind.SCHEMA_YML:
         return False
+    if edit.changed_entries is not None:
+        return bool(edit.changed_entries.sources or edit.changed_entries.other)
     try:
         parsed = yaml.safe_load(edit.new_content or "")
     except yaml.YAMLError:

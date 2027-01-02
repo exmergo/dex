@@ -45,7 +45,14 @@ from pydantic import BaseModel, Field
 from .. import __version__
 from ..edits import ApplyResult, Edit, EditOp, SemanticEditTarget, content_hash
 from .classify import ArtifactClassification, classify_content
-from .plans import EditKind, PlanEdit, PlanError, TransformPlan, contained_key
+from .plans import (
+    EditKind,
+    PlanEdit,
+    PlanError,
+    SchemaEntryChanges,
+    TransformPlan,
+    contained_key,
+)
 
 #: Bumped when the document's own shape changes in a way a reader must notice.
 #: A reader that does not recognize a version refuses rather than reading the
@@ -90,6 +97,7 @@ class PortableEdit(BaseModel):
     new_content_hash: str | None = None
     new_content: str | None = None
     classification: ArtifactClassification | None = None
+    changed_entries: SchemaEntryChanges | None = None
 
     def __getitem__(self, key: str) -> Any:
         if key in type(self).model_fields:
@@ -113,6 +121,7 @@ class PortableEdit(BaseModel):
             old_content_hash=self.old_content_hash,
             op=self.op,
             kind=self.kind,
+            changed_entries=self.changed_entries,
         )
 
 
@@ -268,6 +277,7 @@ def plan_document(
                 ),
                 new_content=edit.new_content,
                 classification=classification,
+                changed_entries=edit.changed_entries,
             )
         )
 
