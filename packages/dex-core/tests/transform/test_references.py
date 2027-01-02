@@ -1264,3 +1264,63 @@ def test_a_package_statement_sqlglot_cannot_read_logs_nothing(project, caplog):
     assert not [r for r in caplog.records if r.name.startswith("sqlglot")]
     # What sqlglot read as an opaque command hides its columns: a limit.
     assert "dbt_packages/utils/macros/grants.sql" in index.column_unread
+
+
+def test_snapshot_blocks_are_indexed_by_block_name_and_owner(tmp_path):
+    """Snapshot files whose name differs from their block, multi-block files,
+    installed-package snapshots, and raw/quoted boundaries (#2267)."""
+
+    root = tmp_path / "shop"
+    _write(
+        root / "dbt_project.yml",
+        'name: shop\nversion: "1.0"\nprofile: shop\n',
+    )
+    _write(root / "models" / "stg_a.sql", "select 1 as id\n")
+    _write(root / "models" / "stg_b.sql", "select 2 as id\n")
+    _write(
+        root / "snapshots" / "bundle.sql",
+        "{% raw %}{% snapshot phantom %}{% endraw %}\n"
+        "{{ log('{% snapshot quoted %}') }}\n"
+        "{% snapshot snap_a %}\nselect * from {{ ref('stg_a') }}\n{% endsnapshot %}\n"
+        "{% snapshot snap_b %}\nselect * from {{ ref('stg_b') }}\n{% endsnapshot %}\n",
+    )
+    _write(
+        root / "snapshots" / "plain.sql",
+        "select * from {{ ref('stg_a') }}\n",
+    )
+    _write(root / "models" / "mart_a.sql", "select * from {{ ref('snap_a') }}\n")
+    _write(root / "models" / "mart_b.sql", "select * from {{ ref('snap_b') }}\n")
+    _write(
+        root / "dbt_packages" / "pkg" / "dbt_project.yml",
+        'name: pkg\nversion: "1.0"\nprofile: pkg\n',
+    )
+    _write(
+        root / "dbt_packages" / "pkg" / "snapshots" / "renamed.sql",
+        "{% snapshot pkg_snap %}\n"
+        "select * from {{ ref('stg_b') }}\n"
+        "{% endsnapshot %}\n",
+    )
+    _write(
+        root / "dbt_packages" / "pkg" / "snapshots" / "shadowed.sql",
+        "{% snapshot snap_b %}\nselect * from {{ ref('stg_a') }}\n{% endsnapshot %}\n",
+    )
+    _write(root / "models" / "mart_pkg.sql", "select * from {{ ref('pkg_snap') }}\n")
+
+    index = ReferenceIndex(load(root))
+    assert index.below("stg_a").nodes == {"plain", "snap_a", "mart_a"}
+    assert index.below("stg_b").nodes == {"snap_b", "mart_b", "pkg_snap", "mart_pkg"}
+    assert index.above("mart_a").nodes == {"snap_a", "stg_a"}
+    assert index.above("mart_b").nodes == {"snap_b", "stg_b"}
+    assert index.package_node_kind("pkg_snap") == ("snapshot", "pkg")
+    assert index.node_kind("phantom") is None
+    assert index.node_kind("quoted") is None
+    assert index.node_kind("bundle") is None
+    assert index.nodes_in_file("snapshots/bundle.sql") == ["snap_a", "snap_b"]
+    assert index.nodes_in_file("snapshots/plain.sql") == ["plain"]
+    assert "models/mart_pkg.sql" in index.readers_of("pkg_snap")
+    assert "dbt_packages/pkg/snapshots/renamed.sql" in index.readers_of(
+        "stg_b", packages=True
+    )
+    assert "dbt_packages/pkg/snapshots/shadowed.sql" not in index.readers_of(
+        "stg_a", packages=True
+    )

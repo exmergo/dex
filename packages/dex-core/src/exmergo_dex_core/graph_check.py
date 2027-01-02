@@ -63,10 +63,12 @@ from pydantic import Field
 from . import model_versions as mv
 from .dbt_project import (
     DbtProjectView,
-    _blank_like,
     jinja_regions,
     node_files,
     node_name,
+    path_family,
+    snapshot_block_owner,
+    snapshot_blocks,
 )
 from .errors import DexError, PrerequisiteError, RequestError
 from .node_ids import (
@@ -121,15 +123,6 @@ UNRESOLVED_REASONS = (
 
 #: Entries a disagreement list carries before the rest are counted.
 _CAP = 100
-
-_SNAPSHOT_BLOCK = re.compile(r"-?\s*snapshot\s+([A-Za-z_][A-Za-z0-9_]*)")
-#: A whole ``{% raw %}`` block (group 1), or any other region: matching those too
-#: steps over a ``{% raw %}`` that is only quoted inside one.
-_RAW_OR_REGION = re.compile(
-    r"(\{%[-+]?\s*raw\s*[-+]?%\}.*?\{%[-+]?\s*endraw\s*[-+]?%\})"
-    r"|\{\{.*?\}\}|\{%.*?%\}",
-    re.DOTALL,
-)
 
 
 class GraphFileError(DexError, ValueError):
@@ -354,18 +347,9 @@ def _snapshot_blocks(
     A call before the first block counts as the first one's.
     """
 
-    regions, masked = jinja_regions(content)
-    # A raw block is text, so a declaration in one opens nothing.
-    unraw = _RAW_OR_REGION.sub(
-        lambda m: _blank_like(m.group(0)) if m.group(1) else m.group(0), masked
-    )
-    blocks = [
-        (region.start, opening.group(1))
-        for region in jinja_regions(unraw)[0]
-        if region.kind == "statement"
-        and (opening := _SNAPSHOT_BLOCK.match(region.body))
-    ]
-    names = [name for _start, name in blocks]
+    regions, _masked = jinja_regions(content)
+    blocks = snapshot_blocks(content)
+    names = [name for _start, name, _line in blocks]
     held: dict[tuple[int, str | None], set[str]] = {}
     for region in regions:
         for call in region.calls:
@@ -377,10 +361,9 @@ def _snapshot_blocks(
             # The call's own offset: a lone `{{` in a raw block makes a region
             # that runs on into the next block.
             at = call.callee_span[0] if call.callee_span else region.start
-            opened = [name for start, name in blocks if start < at]
             held.setdefault(
                 (call.line, ".".join(read) if complete else None), set()
-            ).add(opened[-1] if opened else names[0])
+            ).add(snapshot_block_owner(blocks, at))
     return names, held
 
 
@@ -400,13 +383,14 @@ def from_index(index: ReferenceIndex, *, semantic: bool = True) -> GraphSide:
 
     view = index.view
     side = GraphSide(origin="index")
-    kinds = index.project_node_kinds()
     versions = index.versions
+    root = Path(view.root)
     child_of_path: dict[str, str] = {}
     blocks_of_path: dict[str, dict[tuple[int, str | None], set[str]]] = {}
     for path, source in sorted(node_files(view).items()):
         stem = node_name(path)
-        kind = kinds.get(stem, "model")
+        family = path_family(root, path, view)
+        kind = family if family in ("seed", "snapshot") else "model"
         node_id = stem
         if kind == "model":
             label = index.version_label_of_file(path)

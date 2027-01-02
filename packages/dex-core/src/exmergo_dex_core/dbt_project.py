@@ -1183,6 +1183,43 @@ def jinja_regions(content: str) -> tuple[list[JinjaRegion], str]:
     return regions, masked_source
 
 
+_SNAPSHOT_BLOCK = re.compile(r"-?\s*snapshot\s+([A-Za-z_][A-Za-z0-9_]*)")
+#: A whole ``{% raw %}`` block (group 1), or any other region: matching those too
+#: steps over a ``{% raw %}`` that is only quoted inside one.
+_RAW_OR_REGION = re.compile(
+    r"(\{%[-+]?\s*raw\s*[-+]?%\}.*?\{%[-+]?\s*endraw\s*[-+]?%\})"
+    r"|\{\{.*?\}\}|\{%.*?%\}",
+    re.DOTALL,
+)
+
+
+def snapshot_blocks(content: str) -> list[tuple[int, str, int]]:
+    """Every ``{% snapshot <name> %}`` declaration outside comments and ``raw`` blocks.
+
+    Returns ``(start_offset, name, line)`` in file order. Offsets and line
+    numbers index the original file (comment/raw masking preserves length and
+    newlines).
+    """
+
+    _regions, masked = jinja_regions(content)
+    unraw = _RAW_OR_REGION.sub(
+        lambda m: _blank_like(m.group(0)) if m.group(1) else m.group(0), masked
+    )
+    return [
+        (region.start, opening.group(1), region.line)
+        for region in jinja_regions(unraw)[0]
+        if region.kind == "statement"
+        and (opening := _SNAPSHOT_BLOCK.match(region.body))
+    ]
+
+
+def snapshot_block_owner(blocks: list[tuple[int, str, int]], offset: int) -> str:
+    """The snapshot block holding ``offset`` (the first block for calls before it)."""
+
+    opened = [name for start, name, _line in blocks if start < offset]
+    return opened[-1] if opened else blocks[0][1]
+
+
 def jinja_calls(content: str) -> list[JinjaCall]:
     """Every call inside every jinja region of ``content``, in document order."""
 

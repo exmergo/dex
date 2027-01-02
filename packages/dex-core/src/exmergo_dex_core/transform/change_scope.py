@@ -218,8 +218,9 @@ def downstream(
 
     index = ReferenceIndex(view)
     edited = {
-        index.node_id(PurePosixPath(str(getattr(edit, "path", ""))).stem).lower()
+        index.node_id(name).lower()
         for edit in edits
+        for name in index.nodes_in_file(str(getattr(edit, "path", "")))
     }
     per_model: dict[str, Any] = {}
     every: set[str] = set()

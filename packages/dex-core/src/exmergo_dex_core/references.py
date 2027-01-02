@@ -77,6 +77,8 @@ from .dbt_project import (
     path_family,
     physical_column,
     semantic_yaml_entries,
+    snapshot_block_owner,
+    snapshot_blocks,
     yaml_documents,
 )
 from .dbt_project import load as load_project
@@ -249,6 +251,9 @@ class ReferenceIndex:
         #: out: the graph accessors answer questions about the project a caller
         #: can edit, and a packaged model is not one.
         self._node_kinds: dict[str, str] = {}
+        #: SQL snapshot file path (package-prefixed) -> its snapshot block names
+        #: when declared by ``{% snapshot %}`` blocks.
+        self._file_nodes: dict[str, list[str]] = {}
         #: Names dbt resolves that no file dex edits defines: a Python model, the
         #: base name a versioned model declares in YAML, a snapshot declared in
         #: YAML. Kept out of `_by_name`, which every other query answers from,
@@ -282,10 +287,11 @@ class ReferenceIndex:
         #: Versioned base name -> each `path:line` whose `ref()` pins a version
         #: with an expression dex cannot read (`v=var('x')`).
         self._unread_pins: dict[str, list[str]] = defaultdict(list)
-        #: Each of those ``path:line`` sites -> the node that reads through it,
-        #: where the file does not name it (a semantic model in a YAML file, a
-        #: YAML snapshot). A walk places an unread pin by this node.
-        self._unread_pin_owners: dict[str, str] = {}
+        #: Each of those ``path:line`` sites -> the node(s) that read through it,
+        #: where the file does not name them (a semantic model in a YAML file, a
+        #: YAML snapshot, or a SQL snapshot block). A walk places an unread pin
+        #: by these nodes.
+        self._unread_pin_owners: dict[str, list[str]] = defaultdict(list)
         #: Versions an unshadowed package model pins with an expression, as
         #: ``(base, site, reader)``: a limit of the walk only, never one of the
         #: project's own pins :meth:`unread_version_pins` reports (#2024).
@@ -611,7 +617,9 @@ class ReferenceIndex:
                     # project does not shadow the model it defines.
                     or (
                         packages
-                        and not self._project_defines(node_name(reference.path))
+                        and not self._project_defines(
+                            reference.owner or node_name(reference.path)
+                        )
                     )
                 )
             )
@@ -692,8 +700,10 @@ class ReferenceIndex:
             return self.node_id(name)
         stem = self.stem_of(self.node_id(reader))
         if any(
-            self._unread_pin_owners.get(site, self.reader_of(site.rpartition(":")[0]))
-            == stem
+            stem
+            in self._unread_pin_owners.get(
+                site, [self.reader_of(site.rpartition(":")[0])]
+            )
             for site in self._unread_pins.get(model.base, ())
         ):
             return None
@@ -832,10 +842,11 @@ class ReferenceIndex:
         # the scan placed it (a YAML snapshot's, a semantic model's): one in a
         # macro, a test or an analysis is read by whoever calls it (#2024).
         built = self._node_paths | set(self.python_models().values())
-        pins = [
-            (base, site, self._unread_pin_owners.get(site))
+        pins: list[tuple[str, str, str | None]] = [
+            (base, site, owner)
             for base, where in sorted(self._unread_pins.items())
             for site in where
+            for owner in (self._unread_pin_owners.get(site) or (None,))
         ]
         # Recorded only for a file that builds a node, so its reader is one.
         pins.extend(
@@ -963,11 +974,19 @@ class ReferenceIndex:
         ]
 
     def project_node_kinds(self) -> dict[str, str]:
-        """Each node file this project holds, by node name (its stem): ``model``,
-        ``seed`` or ``snapshot``. Python models are not here (dex does not read
-        them as files it edits); :meth:`python_models` has them."""
+        """Each node file this project holds, by node name (its stem, or each
+        block name for a SQL snapshot): ``model``, ``seed`` or ``snapshot``.
+        Python models are not here (dex does not read them as files it edits);
+        :meth:`python_models` has them."""
 
         return dict(self._node_kinds)
+
+    def nodes_in_file(self, path: str) -> list[str]:
+        """The graph node names built by ``path`` (snapshot block names when the
+        file declares ``{% snapshot %}`` blocks, else its file stem)."""
+
+        names = self._file_nodes.get(path)
+        return list(names) if names else [node_name(path)]
 
     def python_models(self) -> dict[str, str]:
         """This project's Python models: node name -> file path."""
@@ -1009,7 +1028,14 @@ class ReferenceIndex:
 
         return self._node_kinds.get(node) or self._node_kinds.get(self.stem_of(node))
 
-    def _add_edge(self, path: str, target: str, *, package: str | None) -> None:
+    def _add_edge(
+        self,
+        path: str,
+        target: str,
+        *,
+        package: str | None,
+        source: str | None = None,
+    ) -> None:
         """Record that the node ``path`` defines reads ``target`` through ``ref()``.
 
         A package model the project shadows with its own of the same name is
@@ -1019,7 +1045,7 @@ class ReferenceIndex:
         nodes are known by the time a package's are read.
         """
 
-        source = node_name(path)
+        source = source or node_name(path)
         if source == target:
             return
         if package is not None and self._project_defines(source):
@@ -1157,9 +1183,29 @@ class ReferenceIndex:
     ) -> None:
         nodes = node_files(view)
         self._node_paths.update(f"{prefix}{path}" for path in nodes)
-        file_node_kinds = {
-            node_name(path): self._node_kind(view, path) for path in nodes
-        }
+        file_blocks: dict[str, list[tuple[int, str, int]]] = {}
+        file_def_lines: dict[str, dict[str, int]] = {}
+        file_names: dict[str, list[str]] = {}
+        file_node_kinds: dict[str, str] = {}
+        for raw_path in sorted(nodes):
+            kind = self._node_kind(view, raw_path)
+            blocks: list[tuple[int, str, int]] = []
+            if kind == "snapshot" and raw_path.endswith(".sql"):
+                blocks = snapshot_blocks(view.files[raw_path].content)
+            if blocks:
+                names = list(dict.fromkeys(name for _start, name, _line in blocks))
+                def_lines: dict[str, int] = {}
+                for _start, name, line in blocks:
+                    def_lines.setdefault(name, line)
+                file_blocks[raw_path] = blocks
+                self._file_nodes[f"{prefix}{raw_path}"] = names
+            else:
+                names = [node_name(raw_path)]
+                def_lines = {names[0]: 1}
+            file_names[raw_path] = names
+            file_def_lines[raw_path] = def_lines
+            for name in names:
+                file_node_kinds[name] = kind
         if package is None:
             self._node_kinds = dict(file_node_kinds)
             self.versions = mv.version_map(
@@ -1182,18 +1228,25 @@ class ReferenceIndex:
             path = f"{prefix}{raw_path}"
             family = path_family(Path(view.root), raw_path, view)
             if raw_path in nodes:
-                self._record(
-                    Reference(
-                        path=path,
-                        line=1,
-                        form="definition",
-                        kind=node_kinds[node_name(path)],
-                        name=node_name(path),
-                        package=package,
+                for name in file_names[raw_path]:
+                    self._record(
+                        Reference(
+                            path=path,
+                            line=file_def_lines[raw_path].get(name, 1),
+                            form="definition",
+                            kind=node_kinds[name],
+                            name=name,
+                            package=package,
+                        )
                     )
-                )
             if path.endswith(".sql"):
-                self._scan_sql(source.content, path, node_kinds, package=package)
+                self._scan_sql(
+                    source.content,
+                    path,
+                    node_kinds,
+                    package=package,
+                    blocks=file_blocks.get(raw_path, ()),
+                )
             elif family == "seed" and path.endswith(".csv"):
                 self._scan_seed_header(source.content, path, package=package)
             elif path.endswith((".yml", ".yaml")):
@@ -1381,6 +1434,7 @@ class ReferenceIndex:
         node_kinds: dict[str, str],
         *,
         package: str | None,
+        blocks: list[tuple[int, str, int]] | tuple[tuple[int, str, int], ...] = (),
     ) -> None:
         regions, masked = jinja_regions(content)
         defined: set[int] = set()
@@ -1406,10 +1460,21 @@ class ReferenceIndex:
                         )
                     )
 
-        for call in (c for region in regions for c in region.calls):
-            if id(call) in defined:
-                continue
-            self._record_call(call, path, node_kinds, package=package, text=masked)
+        block_list = list(blocks)
+        for region in regions:
+            for call in region.calls:
+                if id(call) in defined:
+                    continue
+                at = call.callee_span[0] if call.callee_span else region.start
+                owner = snapshot_block_owner(block_list, at) if block_list else None
+                self._record_call(
+                    call,
+                    path,
+                    node_kinds,
+                    package=package,
+                    text=masked,
+                    owner=owner,
+                )
 
         self._scan_columns(content, path, package=package)
 
@@ -1421,6 +1486,7 @@ class ReferenceIndex:
         *,
         package: str | None,
         text: str = "",
+        owner: str | None = None,
     ) -> None:
         if call.callee == "config":
             return
@@ -1440,12 +1506,14 @@ class ReferenceIndex:
                     resolution=RESOLVED if target else INDETERMINATE,
                     package=package,
                     qualifier=call.args[0] if target and len(call.args) > 1 else None,
+                    owner=owner,
                     versions=self._ref_versions(
                         path,
                         call.line,
                         target,
                         _written_version(text, call),
                         package=package,
+                        owner=owner,
                     ),
                 )
             )
@@ -1453,7 +1521,7 @@ class ReferenceIndex:
             # an analysis is read by whichever node calls it, never by a node
             # named after that file, as a source() is not (#2024).
             if target and path in self._node_paths:
-                self._add_edge(path, target, package=package)
+                self._add_edge(path, target, package=package, source=owner)
             elif target:
                 self._file_refs[path].add(target)
             return
@@ -1468,11 +1536,14 @@ class ReferenceIndex:
                     name=f"{call.args[-2]}.{call.args[-1]}" if resolved else None,
                     resolution=RESOLVED if resolved else INDETERMINATE,
                     package=package,
+                    owner=owner,
                 )
             )
             if resolved and path in self._node_paths:
                 self._add_source_edge(
-                    f"{call.args[-2]}.{call.args[-1]}", node_name(path), package
+                    f"{call.args[-2]}.{call.args[-1]}",
+                    owner or node_name(path),
+                    package,
                 )
             return
         if call.callee == "var":
@@ -1507,7 +1578,9 @@ class ReferenceIndex:
             # whether the string names a column is only knowable once every
             # column in the project is known.
             self._macro_args.extend(
-                (path, call.line, arg, node_name(path)) for arg in call.args if arg
+                (path, call.line, arg, owner or node_name(path))
+                for arg in call.args
+                if arg
             )
 
     def _ref_versions(
@@ -1518,6 +1591,7 @@ class ReferenceIndex:
         version: str | None,
         *,
         package: str | None,
+        owner: str | None = None,
     ) -> list[str] | None:
         """The version a ``ref()`` to a versioned model resolves to, recorded as
         an edge from the node ``path`` builds to that version (#1126).
@@ -1537,17 +1611,17 @@ class ReferenceIndex:
                 return None
             self._file_version_refs[path].add(label)
             return [label] if package is None else None
+        reader = owner or node_name(path)
         if package is not None:
             # A package model reading this project's versioned model reaches a
             # version too (#1712): the edge, never the reported occurrence, and
             # never for a package model the project shadows (its edges are not
             # the project's lineage, as on :meth:`_add_edge`).
-            reader = node_name(path)
             if self._project_defines(reader):
                 return None
             if version == mv.UNREAD_VERSION:
                 model = mv.lookup(self.versions, target)
-                if model is not None and self.reader_of(path) == reader:
+                if model is not None and self.reader_of(path) == node_name(path):
                     self._package_unread_pins.append(
                         (model.base, f"{path}:{line}", reader)
                     )
@@ -1559,12 +1633,15 @@ class ReferenceIndex:
         if version == mv.UNREAD_VERSION:
             model = mv.lookup(self.versions, target)
             if model is not None:
-                self._unread_pins[model.base].append(f"{path}:{line}")
+                site = f"{path}:{line}"
+                self._unread_pins[model.base].append(site)
+                if owner is not None and owner not in self._unread_pin_owners[site]:
+                    self._unread_pin_owners[site].append(owner)
             return None
         label = mv.ref_target(target, version, self.versions)
         if label is None:
             return None
-        self._version_refs[node_name(path)].add(label)
+        self._version_refs[reader].add(label)
         return [label]
 
     def _resolve_metric_edges(self) -> None:
@@ -1949,8 +2026,8 @@ class ReferenceIndex:
         version = _written_version(expression, call) if call is not None else None
         if version == mv.UNREAD_VERSION:
             self._unread_pins[model.base].append(site)
-            if owner is not None:
-                self._unread_pin_owners[site] = owner
+            if owner is not None and owner not in self._unread_pin_owners[site]:
+                self._unread_pin_owners[site].append(owner)
             return None
         label = mv.ref_target(target, version, self.versions)
         # An empty list: the pin names a version the model does not have.
@@ -2274,8 +2351,8 @@ class ReferenceIndex:
                 # names it, and the semantic model's edge lands on none.
                 site = f"{path}:{model_line}"
                 self._unread_pins[model.base].append(site)
-                if node is not None:
-                    self._unread_pin_owners[site] = node
+                if node is not None and node not in self._unread_pin_owners[site]:
+                    self._unread_pin_owners[site].append(node)
         if node is not None:
             self._record(
                 Reference(
