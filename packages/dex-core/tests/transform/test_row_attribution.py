@@ -9,12 +9,14 @@ import re
 from pathlib import Path
 
 import pytest
+import sqlglot
 import yaml
 
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.transform.row_attribution import (
     MAX_CHANGES_PER_MODEL,
     UnattributableError,
+    _variant,
     classify,
     naming_resolver,
     render_model_sql,
@@ -346,6 +348,17 @@ def test_a_grain_change_is_reported(attributable_project, plan_edit, capsys):
     distinct = _by_kind(model, "distinct_added")
     assert len(distinct) == 1, model["changes"]
     assert distinct[0]["delta"] < 0, "deduplicating to one row per customer loses rows"
+
+
+def test_a_replaced_predicate_is_counted_in_the_connector_dialect():
+    # The variant re-reads the predicate as it is shown. Shown in the generic
+    # dialect, BigQuery's `Status` came back as "Status", which BigQuery reads as
+    # a string, so the variant compared two strings and counted no rows (#1667).
+    prior = "select id from orders where `Status` = 'open'"
+    authored = "select id from orders where `Status` = 'shipped'"
+    (change,), _ = classify(prior, authored, "bigquery")
+    variant = _variant(sqlglot.parse_one(prior, read="bigquery"), change, "bigquery")
+    assert "WHERE `Status` = 'shipped'" in variant
 
 
 # --- what must stay silent -------------------------------------------------------

@@ -13,7 +13,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import duckdb
 import pytest
+import sqlglot
 
 from exmergo_dex_core.cli import main
 from exmergo_dex_core.transform import change_scope as cs
@@ -892,6 +894,111 @@ def test_a_broad_filter_report_says_which_populations_change_and_which_stay():
         "unchecked": [],
     }
     assert report["undeclared"] == 1
+
+
+# --- shown in the connector's dialect (#1667) --------------------------------------
+
+FROM_ORDERS = "from {{ ref('stg_orders') }}"
+WEEK = "cast(date_trunc('week', strptime(placed_at, '%Y-%m-%d %H:%M:%S')) as date)"
+MONTH = WEEK.replace("'week'", "'month'")
+
+
+def _as_written(fragment: str, dialect: str) -> str:
+    """A fragment as the dialect spells it, which the generic dialect does not."""
+
+    tree = sqlglot.parse_one(fragment, read=dialect)
+    # A case the generic dialect spells the same way would test nothing.
+    assert tree.sql(dialect=dialect) != tree.sql()
+    return tree.sql(dialect=dialect)
+
+
+def _shown_as_written(dialect: str, prior: str, authored: str, was: str, now: str):
+    """The one change between two versions, whose prior and authored text must
+    be ``was`` and ``now`` as the dialect spells them."""
+
+    (change,) = cs.scope_for(PATH, prior, authored, dialect, []).changes
+    assert (change.prior, change.authored) == (
+        _as_written(was, dialect),
+        _as_written(now, dialect),
+    )
+    return change
+
+
+@pytest.mark.parametrize(
+    ("prior", "authored", "was", "now"),
+    [
+        # The issue's example, as an output column.
+        (
+            f"select {MONTH} as placed_on {FROM_ORDERS}",
+            f"select {WEEK} as placed_on {FROM_ORDERS}",
+            MONTH,
+            WEEK,
+        ),
+        # The same expression in a predicate and a GROUP BY, which row
+        # attribution reads.
+        (
+            f"select order_id {FROM_ORDERS} where {MONTH} >= '2024-01-01'",
+            f"select order_id {FROM_ORDERS} where {WEEK} >= '2024-01-01'",
+            f"{MONTH} >= '2024-01-01'",
+            f"{WEEK} >= '2024-01-01'",
+        ),
+        (
+            f"select count(*) as orders {FROM_ORDERS} group by {MONTH}",
+            f"select count(*) as orders {FROM_ORDERS} group by {WEEK}",
+            MONTH,
+            WEEK,
+        ),
+    ],
+    ids=["output", "predicate", "group_by"],
+)
+def test_duckdb_sql_is_shown_as_duckdb_spells_it(prior, authored, was, now):
+    # The generic dialect prints TIMESTAMP_TRUNC(STR_TO_TIME(...), WEEK), which
+    # DuckDB cannot run.
+    change = _shown_as_written("duckdb", prior, authored, was, now)
+    row = "select '2024-01-03 10:00:00' as placed_at"
+    for text in (change.prior, change.authored):
+        duckdb.connect().execute(f"select {text} from ({row})").fetchall()
+
+
+@pytest.mark.parametrize(
+    ("prior", "authored", "was", "now"),
+    [
+        # Renamed: the generic dialect prints DATE_ADD(placed_at, 1, 'DAY').
+        (
+            f"select dateadd(day, 1, placed_at) as due_at {FROM_ORDERS}",
+            f"select dateadd(day, 7, placed_at) as due_at {FROM_ORDERS}",
+            "dateadd(day, 1, placed_at)",
+            "dateadd(day, 7, placed_at)",
+        ),
+        # Rewritten: the generic dialect prints `iff` as a CASE expression.
+        (
+            f"select order_id {FROM_ORDERS} where iff(paid, amount, 0) > 0",
+            f"select order_id {FROM_ORDERS} where iff(paid, amount, 1) > 0",
+            "iff(paid, amount, 0) > 0",
+            "iff(paid, amount, 1) > 0",
+        ),
+    ],
+    ids=["renamed_output", "rewritten_predicate"],
+)
+def test_snowflake_sql_is_shown_as_snowflake_spells_it(prior, authored, was, now):
+    _shown_as_written("snowflake", prior, authored, was, now)
+
+
+def test_a_join_condition_is_shown_in_the_connector_dialect():
+    def on(days: int) -> str:
+        window = f"p.paid_at <= dateadd(day, {days}, o.placed_at)"
+        return f"p.order_id = o.order_id and {window}"
+
+    def joined(days: int) -> str:
+        payments = "left join {{ ref('stg_payments') }} as p"
+        return f"select o.order_id {FROM_ORDERS} as o {payments} on {on(days)}"
+
+    (change,) = cs.scope_for(PATH, joined(1), joined(7), "snowflake", []).changes
+    assert change.kind == "join_condition_changed"
+    assert (change.prior, change.authored) == tuple(
+        f"left join stg_payments AS p on {_as_written(on(days), 'snowflake')}"
+        for days in (1, 7)
+    )
 
 
 # --- settling --------------------------------------------------------------------
