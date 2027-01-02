@@ -182,6 +182,19 @@ def test_a_table_function_is_refused_by_name(sql: str, fragment: str, cache: Dex
 
 
 @pytest.mark.parametrize(
+    ("function", "fragment"),
+    [("duckdb_tables()", "duckdb_tables"), ("generate_series(1, 3)", "GenerateSeries")],
+)
+def test_a_bare_from_table_function_is_refused_by_function_name(
+    function: str, fragment: str, cache: DexCache
+):
+    message = _refusal_in(f"SELECT * FROM {function}", cache, "duckdb")  # noqa: S608
+    assert "table function" in message
+    assert fragment in message
+    assert "Anonymous" not in message
+
+
+@pytest.mark.parametrize(
     ("sql", "expected_tables"),
     [
         (
