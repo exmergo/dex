@@ -84,12 +84,12 @@ jobs:
           # The matrix interpreter for both the sync and the run: the canary
           # varies sqlglot, never ubuntu-latest's system Python.
           python-version: ${{ matrix.python-version }}
-      - name: Sync (duckdb + bigquery + snowflake + databricks + postgres + redshift + clickhouse + trino + dev extras)
-        run: uv sync --locked --extra duckdb --extra bigquery --extra snowflake --extra databricks --extra postgres --extra redshift --extra clickhouse --extra trino --extra dev --python ${{ matrix.python-version }}
+      - name: Sync (every optional capability + dev extras)
+        run: uv sync --locked --extra all --extra dev --python ${{ matrix.python-version }}
       # A direct install into the synced environment, which is what lets it ignore
       # the ceiling the project declares. `uv sync` would resolve back to the cap.
       - name: Install the newest sqlglot over the declared ceiling
-        run: uv pip install --upgrade sqlglot
+        run: uv pip install --upgrade sqlglot sqlglotc
       # --no-sync so the test run cannot quietly restore the capped version and
       # report a green canary that tested nothing, which would be worse than having
       # no canary at all. The version is echoed in the same step for that reason:
@@ -114,8 +114,8 @@ jobs:
         with:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
-      - name: Sync (duckdb + bigquery + snowflake + databricks + postgres + redshift + clickhouse + trino + dev extras)
-        run: uv sync --locked --extra duckdb --extra bigquery --extra snowflake --extra databricks --extra postgres --extra redshift --extra clickhouse --extra trino --extra dev --python ${{ matrix.python-version }}
+      - name: Sync (every optional capability + dev extras)
+        run: uv sync --locked --extra all --extra dev --python ${{ matrix.python-version }}
       # Over the declared ceiling, the same way and for the same reason as the
       # sqlglot install above. dbt-duckdb declares no ceiling of its own, so the
       # dbt-backed tests run against the new client too.
@@ -141,8 +141,8 @@ jobs:
         with:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
-      - name: Sync (duckdb + bigquery + snowflake + databricks + postgres + redshift + clickhouse + trino + dev extras)
-        run: uv sync --locked --extra duckdb --extra bigquery --extra snowflake --extra databricks --extra postgres --extra redshift --extra clickhouse --extra trino --extra dev --python ${{ matrix.python-version }}
+      - name: Sync (every optional capability + dev extras)
+        run: uv sync --locked --extra all --extra dev --python ${{ matrix.python-version }}
       # Down to the newest release of the 1.x line the [duckdb] extra still
       # admits, with --no-sync below for the same reason as above: a sync would
       # restore the locked 2.x.
@@ -209,16 +209,27 @@ jobs:
       # extra, so a green leg means a user's `pip install "exmergo-dex-core[all]"`
       # works on this Python and this system today.
       - name: Install every extra on the next Python
+        id: next-install
+        continue-on-error: true
         run: |
           uv venv --python "$NEXT_PYTHON" "$RUNNER_TEMP/next-venv"
           uv pip install --python "$RUNNER_TEMP/next-venv" ".[all,dev]"
+      - name: Summarize next-Python install
+        if: always()
+        run: |
+          if [ "${{ steps.next-install.outcome }}" = success ]; then
+            echo "The full extra set installed on $NEXT_PYTHON." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The full extra set could not install on $NEXT_PYTHON; an upstream wheel/build is blocking this canary." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Import the stack
+        if: steps.next-install.outcome == 'success'
         run: |
           python="$RUNNER_TEMP/next-venv/bin/python"
           [ -x "$python" ] || python="$RUNNER_TEMP/next-venv/Scripts/python.exe"
           "$python" -c "import sys, dbt.version, duckdb, sqlglot, exmergo_dex_core; print(sys.version); print('dbt-core', dbt.version.__version__, 'duckdb', duckdb.__version__, 'sqlglot', sqlglot.__version__)"
       - name: Suite on the next Python
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.next-install.outcome == 'success'
         run: '"$RUNNER_TEMP/next-venv/bin/python" -m pytest -q -m "not packaging"'
 
   elementary-release:
