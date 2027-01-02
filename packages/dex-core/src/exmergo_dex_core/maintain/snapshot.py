@@ -31,6 +31,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable
+from contextlib import suppress
+from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
@@ -38,14 +41,20 @@ from pydantic import BaseModel, Field
 from ..adapters.base import Adapter
 from ..cache import ColumnProfile, Dataset, DexCache, Relationship, tool_version
 from ..dbt_project import (
+    PROFILES_FILE,
+    PROJECT_FILE,
     REF_PATTERN,
     SOURCE_PATTERN,
+    DbtProjectError,
     DbtProjectView,
     content_hash,
+    manifest_freshness,
     metric_inputs,
     node_files,
     node_name,
+    path_family,
     physical_column,
+    profiles_dir,
     semantic_yaml_entries,
     yaml_documents,
 )
@@ -316,6 +325,10 @@ class TransformLayer(BaseModel):
     sources: list[SourceTable] = Field(default_factory=list)
     model_sources: dict[str, list[str]] = Field(default_factory=dict)
     model_refs: dict[str, list[str]] = Field(default_factory=dict)
+    # Physical identities available at capture time, separate from the file
+    # fingerprint. Older and uncompiled baselines have no compiled identities.
+    model_relations: dict[str, str] = Field(default_factory=dict)
+    source_relations: dict[str, str] = Field(default_factory=dict)
     declarations: dict[str, DeclarationFingerprint] | None = None
     #: Each source table's raw log declaration (#2112), by ``source.table``, one
     #: hash per field of it. Apart from ``declarations``, which models key. ``None``
@@ -798,6 +811,42 @@ def _model_refs(view: DbtProjectView, models: set[str]) -> dict[str, list[str]]:
     return model_refs_from_graph(index.graph(), models, index.stem_of)
 
 
+def _relation_capture_is_current(view: DbtProjectView) -> bool:
+    """An extra freshness guard for pinned physical identities, not dbt evidence.
+
+    A project/target setting or naming macro can move a relation without
+    editing a model file. Snapshots and seeds can also move via their own
+    declarations. Check the additional inputs here rather than changing the
+    model-source freshness signal used by other readers. Retain the existing
+    behavior when the manifest does not record its generation timestamp.
+    """
+
+    freshness = manifest_freshness(view)
+    if freshness["stale"] is True:
+        return False
+    generated = freshness["generated_at"]
+    if generated is None:
+        return True
+    generated_at = datetime.fromisoformat(generated).timestamp()
+    root = Path(view.root)
+    inputs = {root / PROJECT_FILE}
+    with suppress(DbtProjectError):
+        inputs.add(profiles_dir(root) / PROFILES_FILE)
+    inputs.update(
+        root / path
+        for path in view.files
+        if path_family(root, path, view) in ("macro", "snapshot", "seed")
+    )
+    for path in inputs:
+        try:
+            if path.stat().st_mtime > generated_at:
+                return False
+        except OSError:
+            # A vanished or unreadable input cannot establish freshness.
+            return False
+    return True
+
+
 def transform_layer(view: DbtProjectView) -> TransformLayer:
     """Fingerprint the transformation layer from the project view.
 
@@ -854,6 +903,92 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
                         path=path,
                     )
                 )
+    from ..node_ids import NodeIds, strip_relation_quoting
+
+    model_relations: dict[str, str] = {}
+    source_relations: dict[str, str] = {}
+    if view.manifest and _relation_capture_is_current(view):
+        # Only the root project's editable nodes belong to this layer.
+        # NodeIds resolves by logical name/stem, so package collisions could
+        # otherwise pin the package's relation even for a root-project model.
+        root_nodes = {
+            uid: node
+            for uid, node in (view.manifest.get("nodes") or {}).items()
+            if isinstance(node, dict)
+            and node.get("resource_type") in ("model", "snapshot", "seed")
+            and (
+                node.get("package_name") == view.project_name
+                or (
+                    not node.get("package_name")
+                    and uid.startswith(f"{node['resource_type']}.{view.project_name}.")
+                )
+            )
+        }
+        identities = NodeIds.from_manifest({"nodes": root_nodes})
+        root = Path(view.root)
+        for model in models:
+            if path_family(root, model_paths[model], view) != "model":
+                continue
+            label = identities.from_stem(model).label
+            relation = identities.to_relation(label) if label else None
+            if relation:
+                model_relations[model] = relation
+        # NodeIds deliberately resolves only models. For snapshots and seeds,
+        # the compiled node's project-relative file is the same identity used
+        # by this layer. Don't guess when a file builds several relations.
+        non_model_relations: dict[str, set[str]] = {}
+        for node in root_nodes.values():
+            kind = node.get("resource_type")
+            config = node.get("config")
+            if kind not in ("snapshot", "seed") or (
+                isinstance(config, dict) and config.get("enabled") is False
+            ):
+                continue
+            node_path = node.get("original_file_path") or node.get("path")
+            relation = node.get("relation_name")
+            if (
+                not isinstance(node_path, str)
+                or not node_path
+                or not isinstance(relation, str)
+            ):
+                continue
+            node_path = node_path.replace("\\", "/")
+            non_model_name = node_name(node_path)
+            if (
+                model_paths.get(non_model_name) != node_path
+                or path_family(root, node_path, view) != kind
+            ):
+                continue
+            plain = strip_relation_quoting(relation)
+            if plain:
+                non_model_relations.setdefault(non_model_name, set()).add(plain)
+        model_relations.update(
+            (name, next(iter(relations)))
+            for name, relations in non_model_relations.items()
+            if len(relations) == 1
+        )
+        for node in (view.manifest.get("sources") or {}).values():
+            # The editable sources and source() calls above are root-project
+            # identities. A package's same-named source must not replace one.
+            if (
+                not isinstance(node, dict)
+                or node.get("package_name") != view.project_name
+            ):
+                continue
+            name, table, relation = (
+                node.get("source_name"),
+                node.get("name"),
+                node.get("relation_name"),
+            )
+            if (
+                isinstance(name, str)
+                and name
+                and isinstance(table, str)
+                and table
+                and isinstance(relation, str)
+                and relation
+            ):
+                source_relations[f"{name}.{table}"] = strip_relation_quoting(relation)
     return TransformLayer(
         files={path: source.sha256 for path, source in view.files.items()},
         models=models,
@@ -861,6 +996,8 @@ def transform_layer(view: DbtProjectView) -> TransformLayer:
         sources=sources,
         model_sources=model_sources,
         model_refs=model_refs,
+        model_relations=model_relations,
+        source_relations=source_relations,
         declarations=declaration_fingerprints(documents),
         source_declarations=source_declaration_fingerprints(documents),
         versions=sorted(

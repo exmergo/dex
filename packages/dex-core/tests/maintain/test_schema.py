@@ -95,6 +95,437 @@ def test_induced_column_drift_is_detected_and_traced(maintain_repo):
     }
 
 
+def test_schema_drift_traces_only_the_declared_source_schema(maintain_repo):
+    maintain_repo.sql(
+        "CREATE SCHEMA archive",
+        "CREATE TABLE archive.orders AS SELECT * FROM main.orders",
+    )
+    # The source call's logical name is not its physical schema.
+    maintain_repo.edit(
+        "models/staging/_dex_sources.yml",
+        "version: 2\nsources:\n  - name: live\n    schema: main\n"
+        "    tables:\n      - name: orders\n",
+    )
+    maintain_repo.edit(
+        "models/staging/stg_orders.sql",
+        "select * from {{ source('live', 'orders') }}\n",
+    )
+    rc, payload = maintain_repo.dex("explore", "map", "--verify")
+    assert rc == 0, payload
+    maintain_repo.snapshot()
+    maintain_repo.sql(
+        "ALTER TABLE archive.orders ALTER amount TYPE VARCHAR",
+        "ALTER TABLE main.orders ALTER amount TYPE VARCHAR",
+    )
+    rc, payload = maintain_repo.dex("maintain", "schema")
+    assert rc == 0, payload
+    findings = {
+        f["identifier"]: f
+        for f in _by_code(payload)["column_retyped"]
+        if f["column"] == "amount"
+    }
+    assert findings["warehouse.archive.orders"]["impacted_models"] == []
+    assert findings["warehouse.archive.orders"]["impacted_metrics"] == []
+    assert findings["warehouse.main.orders"]["impacted_models"] == ["stg_orders"]
+    assert findings["warehouse.main.orders"]["impacted_metrics"] == ["revenue"]
+
+
+def test_schema_drift_uses_compiled_relations_for_same_named_models_and_sources(
+    maintain_repo,
+):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    maintain_repo.sql(
+        "CREATE SCHEMA archive",
+        "CREATE TABLE archive.orders AS SELECT * FROM main.orders",
+    )
+    maintain_repo.edit(
+        "models/staging/_dex_sources.yml",
+        "version: 2\nsources:\n  - name: live\n    schema: main\n"
+        "    tables:\n      - name: orders\n"
+        "  - name: historical\n    schema: archive\n"
+        "    tables:\n      - name: orders\n",
+    )
+    maintain_repo.edit(
+        "models/staging/stg_orders.sql",
+        "select * from {{ source('live', 'orders') }}\n",
+    )
+    maintain_repo.edit(
+        "models/staging/stg_archive.sql",
+        "select * from {{ source('historical', 'orders') }}\n",
+    )
+    maintain_repo.edit(
+        "models/staging/orders.sql",
+        "select * from {{ ref('stg_archive') }}\n",
+    )
+    maintain_repo.edit(
+        "profiles.yml",
+        "maintain_test:\n  target: dev\n  outputs:\n    dev:\n"
+        "      type: duckdb\n"
+        f"      path: {maintain_repo.db_path}\n      schema: analytics\n",
+    )
+    maintain_repo.edit(
+        "dbt_project.yml",
+        "name: maintain_test\nversion: '1.0.0'\nprofile: maintain_test\n"
+        "models:\n  +materialized: table\n",
+    )
+    # This fixture's semantic definitions do not include dbt's time spine.
+    maintain_repo.edit("models/marts/orders_semantic.yml", "version: 2\n")
+    result = subprocess.run(  # noqa: S603 - fixed executable and local test project
+        [str(Path(sys.executable).with_name("dbt")), "run", "--profiles-dir", "."],
+        cwd=maintain_repo.root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rc, payload = maintain_repo.dex("explore", "map", "--verify")
+    assert rc == 0, payload
+    maintain_repo.snapshot()
+    maintain_repo.sql(
+        "ALTER TABLE main.orders ADD COLUMN device VARCHAR",
+        "ALTER TABLE archive.orders ADD COLUMN device VARCHAR",
+        "ALTER TABLE analytics.orders ADD COLUMN device VARCHAR",
+    )
+    rc, payload = maintain_repo.dex("maintain", "schema")
+    assert rc == 0, payload
+    findings = {
+        f["identifier"]: f["impacted_models"]
+        for f in _by_code(payload)["column_added"]
+        if f["column"] == "device"
+    }
+    assert findings == {
+        "warehouse.main.orders": ["stg_orders"],
+        "warehouse.archive.orders": ["orders", "stg_archive"],
+        "warehouse.analytics.orders": ["orders"],
+    }
+
+
+def test_impact_lookup_distinguishes_database_and_physical_aliases():
+    from exmergo_dex_core.maintain.drift import DriftFinding, annotate_impacts
+    from exmergo_dex_core.maintain.snapshot import Snapshot
+
+    snap = Snapshot(
+        created_at="2026-01-01T00:00:00+00:00",
+        transform_layer=TransformLayer(
+            models=["consumer", "read_archive"],
+            model_sources={
+                "consumer": ["live.sessions"],
+                "read_archive": ["archive.sessions"],
+            },
+            source_relations={
+                "live.sessions": "current.raw.session_events",
+                "archive.sessions": "history.raw.session_events",
+            },
+            model_relations={
+                "consumer": "current.analytics.sessions",
+                "read_archive": "history.analytics.sessions",
+            },
+        ),
+    )
+    findings = [
+        DriftFinding(
+            axis="schema",
+            code="column_added",
+            identifier=relation,
+            column="new_col",
+            detail="column added",
+        )
+        for relation in (
+            "current.raw.session_events",
+            "history.raw.session_events",
+            "current.analytics.sessions",
+            "history.analytics.sessions",
+            "other.raw.session_events",
+        )
+    ]
+    annotate_impacts(findings, snap)
+    assert [finding.impacted_models for finding in findings] == [
+        ["consumer"],
+        ["read_archive"],
+        ["consumer"],
+        ["read_archive"],
+        [],
+    ]
+
+
+def test_logical_model_change_keeps_dependents_and_metrics():
+    from exmergo_dex_core.maintain.drift import (
+        DriftFinding,
+        annotate_impacts,
+        transform_drift,
+    )
+    from exmergo_dex_core.maintain.snapshot import (
+        MetricDef,
+        SemanticLayer,
+        SemanticModelDef,
+        Snapshot,
+    )
+
+    layer = TransformLayer(
+        models=["orders", "downstream", "unrelated"],
+        files={"models/orders.sql": "old"},
+        model_paths={"orders": "models/orders.sql"},
+        model_refs={"downstream": ["orders"]},
+        model_relations={
+            "orders": "warehouse.analytics.orders",
+            "downstream": "warehouse.analytics.downstream",
+            "unrelated": "warehouse.other.orders",
+        },
+    )
+    snap = Snapshot(
+        created_at="2026-01-01T00:00:00+00:00",
+        transform_layer=layer,
+        semantic_layer=SemanticLayer(
+            semantic_models=[
+                SemanticModelDef(
+                    name="order_metrics",
+                    content_sha256="hash",
+                    model_ref="downstream",
+                    measures={"amount": "total"},
+                ),
+            ],
+            metrics=[
+                MetricDef(
+                    name="revenue", content_sha256="hash", input_measures=["amount"]
+                ),
+            ],
+        ),
+    )
+    current = layer.model_copy(update={"files": {"models/orders.sql": "new"}})
+    findings = transform_drift(current, snap)
+    assert [finding.code for finding in findings] == ["model_changed"]
+    physical = DriftFinding(
+        axis="schema",
+        code="column_added",
+        identifier="warehouse.other.orders",
+        detail="column added",
+    )
+    annotate_impacts([*findings, physical], snap)
+    assert findings[0].impacted_models == ["downstream", "orders"]
+    assert findings[0].impacted_metrics == ["revenue"]
+    assert physical.impacted_models == ["unrelated"]
+    assert physical.impacted_metrics == []
+
+
+def test_unresolved_source_schema_retains_name_fallback():
+    from exmergo_dex_core.maintain.drift import DriftFinding, annotate_impacts
+    from exmergo_dex_core.maintain.snapshot import Snapshot
+
+    snap = Snapshot(
+        created_at="2026-01-01T00:00:00+00:00",
+        transform_layer=TransformLayer(
+            models=["reader"],
+            model_sources={"reader": ["raw.orders"]},
+            sources=[
+                SourceTable(
+                    source_name="raw",
+                    table="orders",
+                    schema_name="{{ target.schema }}",
+                )
+            ],
+        ),
+    )
+    finding = DriftFinding(
+        axis="schema",
+        code="column_added",
+        identifier="warehouse.main.orders",
+        detail="column added",
+    )
+    annotate_impacts([finding], snap)
+    assert finding.impacted_models == ["reader"]
+
+
+def test_manifest_package_source_does_not_replace_root_identity(maintain_repo):
+    from exmergo_dex_core.dbt_project import load as load_project
+    from exmergo_dex_core.maintain.snapshot import transform_layer
+
+    view = load_project(maintain_repo.root)
+    view.manifest = {
+        "sources": {
+            "source.maintain_test.main.orders": {
+                "source_name": "main",
+                "name": "orders",
+                "package_name": "maintain_test",
+                "relation_name": '"warehouse"."main"."orders"',
+            },
+            "source.dependency.main.orders": {
+                "source_name": "main",
+                "name": "orders",
+                "package_name": "dependency",
+                "relation_name": '"warehouse"."archive"."orders"',
+            },
+        },
+    }
+    assert (
+        transform_layer(view).source_relations["main.orders"] == "warehouse.main.orders"
+    )
+    # A dependency alone does not establish a root-project relation.
+    del view.manifest["sources"]["source.maintain_test.main.orders"]
+    assert "main.orders" not in transform_layer(view).source_relations
+
+
+def test_manifest_package_model_does_not_replace_root_identity(maintain_repo):
+    from exmergo_dex_core.dbt_project import load as load_project
+    from exmergo_dex_core.maintain.snapshot import transform_layer
+
+    view = load_project(maintain_repo.root)
+    view.manifest = {
+        "nodes": {
+            "model.dependency.stg_orders": {
+                "resource_type": "model",
+                "name": "stg_orders",
+                "package_name": "dependency",
+                "original_file_path": "models/stg_orders.sql",
+                "relation_name": '"warehouse"."archive"."stg_orders"',
+            },
+            "model.maintain_test.stg_orders": {
+                "resource_type": "model",
+                "name": "stg_orders",
+                "package_name": "maintain_test",
+                "original_file_path": "models/staging/stg_orders.sql",
+                "relation_name": '"warehouse"."main"."stg_orders"',
+            },
+        },
+    }
+    assert (
+        transform_layer(view).model_relations["stg_orders"]
+        == "warehouse.main.stg_orders"
+    )
+    del view.manifest["nodes"]["model.maintain_test.stg_orders"]
+    assert "stg_orders" not in transform_layer(view).model_relations
+
+
+def test_selective_model_advance_updates_only_selected_physical_identity():
+    from exmergo_dex_core.maintain.advance import advance_models
+    from exmergo_dex_core.maintain.drift import DriftFinding, annotate_impacts
+    from exmergo_dex_core.maintain.snapshot import Snapshot
+
+    before = TransformLayer(
+        models=["orders", "other"],
+        model_relations={
+            "orders": "warehouse.old.orders",
+            "other": "warehouse.old.other",
+        },
+    )
+    current = before.model_copy(
+        update={
+            "model_relations": {
+                "orders": "warehouse.new.orders",
+                "other": "warehouse.new.other",
+            }
+        }
+    )
+    after = advance_models(before, current, {"orders"})
+    assert after is not None
+    assert after.model_relations == {
+        "orders": "warehouse.new.orders",
+        "other": "warehouse.old.other",
+    }
+    snap = Snapshot(created_at="2026-01-01T00:00:00+00:00", transform_layer=after)
+    findings = [
+        DriftFinding(
+            axis="schema", code="column_added", identifier=relation, detail="added"
+        )
+        for relation in ("warehouse.old.orders", "warehouse.new.orders")
+    ]
+    annotate_impacts(findings, snap)
+    assert [finding.impacted_models for finding in findings] == [[], ["orders"]]
+    no_compiled_id = current.model_copy(
+        update={"model_relations": {"other": "warehouse.new.other"}}
+    )
+    after = advance_models(before, no_compiled_id, {"orders"})
+    assert after is not None
+    assert after.model_relations == {"other": "warehouse.old.other"}
+    assert before.model_relations["orders"] == "warehouse.old.orders"
+
+
+def test_selective_snapshot_advance_traces_recompiled_relation(maintain_repo):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from exmergo_dex_core.storage import FilesystemStore
+
+    repo = maintain_repo
+    repo.sql(
+        "CREATE SCHEMA main_old",
+        "CREATE SCHEMA main_new",
+        "CREATE TABLE main_old.stg_orders AS SELECT * FROM main.orders",
+        "CREATE TABLE main_new.stg_orders AS SELECT * FROM main.orders",
+    )
+    repo.edit(
+        "profiles.yml",
+        "maintain_test:\n  target: dev\n  outputs:\n    dev:\n"
+        "      type: duckdb\n"
+        f"      path: {repo.db_path}\n      schema: main\n",
+    )
+    repo.edit("models/marts/orders_semantic.yml", "version: 2\n")
+    model_path = "models/staging/stg_orders.sql"
+
+    def compile_model(schema):
+        repo.edit(
+            model_path,
+            "{{ config(schema='" + schema + "') }}\n"  # noqa: S608 - fixed fixture schema
+            "select * from {{ source('main', 'orders') }}\n",
+        )
+        result = subprocess.run(  # noqa: S603 - fixed executable, local fixture
+            [
+                str(Path(sys.executable).with_name("dbt")),
+                "parse",
+                "--profiles-dir",
+                ".",
+                "--no-partial-parse",
+            ],
+            cwd=repo.root,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    compile_model("old")
+    rc, payload = repo.dex("explore", "map", "--verify")
+    assert rc == 0, payload
+    repo.snapshot()
+    store = FilesystemStore(repo.root)
+    baseline = store.load_snapshot()
+    assert (
+        baseline.transform_layer.model_relations["stg_orders"]
+        == "warehouse.main_old.stg_orders"
+    )
+
+    compile_model("new")
+    rc, payload = repo.dex("maintain", "check")
+    assert rc == 0, payload
+    [changed] = _by_code(payload)["model_changed"]
+    assert changed["impacted_models"] == ["stg_orders"]
+    rc, payload = repo.dex("maintain", "snapshot", "--finding", changed["finding_id"])
+    assert rc == 0, payload
+    assert changed["finding_id"] in payload["data"]["advance"]["accepted_findings"]
+    advanced = store.load_snapshot()
+    assert (
+        advanced.transform_layer.model_relations["stg_orders"]
+        == "warehouse.main_new.stg_orders"
+    )
+
+    repo.sql(
+        "ALTER TABLE main_old.stg_orders ADD COLUMN note VARCHAR",
+        "ALTER TABLE main_new.stg_orders ADD COLUMN note VARCHAR",
+    )
+    rc, payload = repo.dex("maintain", "schema")
+    assert rc == 0, payload
+    findings = {
+        f["identifier"]: f["impacted_models"]
+        for f in _by_code(payload)["column_added"]
+        if f["column"] == "note"
+    }
+    assert findings == {
+        "warehouse.main_old.stg_orders": [],
+        "warehouse.main_new.stg_orders": ["stg_orders"],
+    }
+
+
 def test_dropped_source_table_is_flagged_dangling(maintain_repo):
     maintain_repo.snapshot()
     maintain_repo.sql("DROP TABLE orders")
