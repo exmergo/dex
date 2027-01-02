@@ -429,9 +429,7 @@ def test_other_dbt_resource_paths_are_installed(
 
 
 @pytest.mark.parametrize("filename", ["packages.yml", "dependencies.yml"])
-def test_dependency_only_package_is_installed(
-    dbt_project_dir: Path, filename: str
-):
+def test_dependency_only_package_is_installed(dbt_project_dir: Path, filename: str):
     (dbt_project_dir / "packages.yml").write_text(
         "packages:\n  - package: a/b\n    version: 1.0.0\n", encoding="utf-8"
     )

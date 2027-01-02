@@ -1651,8 +1651,16 @@ def installed_packages(
             "source-paths",
         )
         defaults = (
-            "models", "macros", "seeds", "tests", "snapshots", "analyses",
-            "functions", "docs", "data", "models",
+            "models",
+            "macros",
+            "seeds",
+            "tests",
+            "snapshots",
+            "analyses",
+            "functions",
+            "docs",
+            "data",
+            "models",
         )
         paths = (
             path
