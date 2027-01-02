@@ -626,10 +626,10 @@ Catch `ConfirmationRequiredError` first. It is a `CostGuardError`, so
 `reason_for` reads it as `guard`, but it asks for a confirmation rather than
 refusing, and the CLI's envelope for it carries no `reason`.
 
-The refusals the transform and semantic methods raise are importable from
-`exmergo_dex_core` by name, for a host that answers one of them differently:
+Six refusals of the transform and semantic methods are importable from
+`exmergo_dex_core` for a host that answers one of them differently:
 `EditValidationError`, `DbtParseError`, `DevTargetError`, `DbtProjectError`,
-`DbtRunError` and `BuildFailedError`. `BuildFailedError.result` is the failed
+`DbtRunError` and `BuildFailedError`. Catch the ones not exported as `DexError`. `BuildFailedError.result` is the failed
 build's `BuildResult`, with its spend and evidence, and `DbtParseError.warnings`
 holds dbt's other messages. `EditValidationError` needs the `sql` extra to import,
 as the methods that raise it do to run. `PlanNotFoundError` from a call that

@@ -3,9 +3,10 @@ methods refuse with.** `BuildFailedError`, `DbtParseError`, `DbtRunError`,
 `EditValidationError`, `DevTargetError` and `DbtProjectError` are importable from
 `exmergo_dex_core`, and two kinds of builtin exception no longer escape:
 
-- A semantic payload whose `metrics:`, `semantic_models:` or `models:` is present
-  and not a list (`metrics: 3`) is refused with `EditValidationError`, naming the
-  file and the key. It raised `TypeError`, and the CLI reported `reason: internal`;
+- A semantic payload whose `metrics:` or `semantic_models:` is present and not a
+  list (`metrics: 3`) is refused with `EditValidationError`, naming the file and
+  the key, and so is a `models:` that is not one on `semantic define`, `update`
+  and `plan`. It raised `TypeError`, and the CLI reported `reason: internal`;
   the reason is now `request`. An empty key still reads as an absent one. A section
   written as `{}`, `0`, `false` or `''` is refused too, where it was read as
   absent: delete the key, or write `[]`. dbt refuses each of these as well.

@@ -246,11 +246,14 @@ def test_a_bad_section_already_in_the_project_is_named_not_raised(
 ):
     """Another file's `metrics: 3` is not this payload's to fix, so the plan is
     stored and says which file it could not check against. A payload that
-    rewrites the file is the fix, so it says nothing of it. Nor is
-    `dbt_project.yml` such a file: it configures resources under the same keys."""
+    rewrites the file is the fix, so it says nothing of it. Nor is a root config
+    file one: `dbt_project.yml` configures resources under the same keys, and a
+    profile can have any name."""
 
     with (dbt_project_dir / "dbt_project.yml").open("a", encoding="utf-8") as config:
         config.write(f"{key}:\n  dex_test:\n    +enabled: true\n")
+    with (dbt_project_dir / "profiles.yml").open("a", encoding="utf-8") as profiles:
+        profiles.write(f"{key}:\n  target: dev\n  outputs: {{}}\n")
     semantic = dbt_project_dir / "models" / "semantic"
     semantic.mkdir(exist_ok=True)
     (semantic / "old.yml").write_text(f"{key}: 3\n", encoding="utf-8")
@@ -261,6 +264,13 @@ def test_a_bad_section_already_in_the_project_is_named_not_raised(
     assert named[0].startswith(
         f"models/semantic/old.yml could not be read (not a list: {key})"
     )
+
+    # A name the payload reads may be in that file, so the refusal names it too.
+    unknown = _VALID_SEMANTIC_YAML.replace("measure: customer_count", "measure: gone")
+    rc, envelope = _plan_file(tmp_path, capsys, unknown)
+    assert rc == 1
+    assert "unknown measure 'gone'" in envelope["errors"][0]
+    assert f"old.yml could not be read (not a list: {key})" in envelope["errors"][0]
 
     (semantic / "old.yml").rename(semantic / "customers.yml")
     rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)

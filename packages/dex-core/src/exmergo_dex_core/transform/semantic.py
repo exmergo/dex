@@ -44,7 +44,7 @@ from typing import Any, NamedTuple
 import yaml
 
 from ..dbt_project import (
-    PROJECT_FILE,
+    _ALLOWED_ROOT_FILES,
     DbtProjectView,
     EditOp,
     SourceFile,
@@ -164,10 +164,11 @@ def _spellings(parsed: Any) -> set[bool]:
 def _not_lists(path: str, parsed: Any) -> list[str]:
     """The sections a document writes as something other than a list, each of
     which dbt refuses. An empty key (``metrics:`` with no value) reads as an
-    absent one, and ``dbt_project.yml`` has none: there the same keys configure
-    resources, as mappings."""
+    absent one. A root config file has no sections: in ``dbt_project.yml`` the
+    same keys configure resources, and in ``profiles.yml`` one can name a
+    profile."""
 
-    if path == PROJECT_FILE or not isinstance(parsed, dict):
+    if path in _ALLOWED_ROOT_FILES or not isinstance(parsed, dict):
         return []
     return [
         key
@@ -547,7 +548,7 @@ def unread_file_warnings(view: DbtProjectView, edited: set[str]) -> list[str]:
 
     return [
         f"{skipped.path} could not be read ({skipped.reason}), so this plan was "
-        "not checked against what it declares; dbt cannot parse it either"
+        "not checked against what it declares"
         for skipped in project_definitions(view).skipped
         if skipped.path not in edited
     ]
@@ -773,7 +774,9 @@ def check_references(parsed_edits: list[dict[str, Any]], view: DbtProjectView) -
             for read in metric_inputs(entry)[1]:
                 metric_ref(str(entry.get("name")), "input metric", read)
     if problems:
-        raise EditValidationError("; ".join(problems))
+        raise EditValidationError(
+            "; ".join(problems) + _unreadable_note(project_definitions(view).skipped)
+        )
 
 
 def cumulative_period_agg_warnings(parsed_edits: list[dict[str, Any]]) -> list[str]:
