@@ -1399,6 +1399,38 @@ def test_a_snapshot_between_models_is_drawn_through(tmp_path, monkeypatch):
     assert entries["shop.orders"]["probe"]["rung"] == "scan"
 
 
+@pytest.mark.parametrize("one_file", [False, True])
+def test_a_second_snapshot_in_a_file_is_drawn_through_too(
+    tmp_path, monkeypatch, one_file
+):
+    """Unseen, `stg_b` had a cron of its own, hours after the mart's (#2263)."""
+
+    blocks = {
+        name: f"{{% snapshot snap_{name} %}}\n"
+        "{{ config(unique_key='id', strategy='check', check_cols='all') }}\n"
+        f"select * from {{{{ ref('stg_{name}') }}}}\n{{% endsnapshot %}}\n"
+        for name in ("a", "b")
+    }
+    root = _graph_repo(
+        tmp_path,
+        monkeypatch,
+        {
+            "stg_a": "select * from {{ source('shop', 'orders') }}\n",
+            "stg_b": "select * from {{ source('shop', 'orders') }}\n",
+            "mart": "select * from {{ ref('snap_b') }}\n",
+        },
+        {"snapshots/snaps.sql": "".join(blocks.values())}
+        if one_file
+        else {f"snapshots/snap_{name}.sql": text for name, text in blocks.items()},
+    )
+    deadline_yml = schema(
+        {"mart": {"loaded_at": {"deadline": "04:00", "timezone": "UTC"}}}
+    )
+    entries = _entries(plan(root, yml(deadline_yml)))
+    assert entries["mart"]["trigger"] == "on_cron"
+    assert entries["stg_b"]["trigger"] == "downstream"
+
+
 def test_a_package_model_the_project_reads_gets_no_entry_and_a_note(
     tmp_path, monkeypatch
 ):
