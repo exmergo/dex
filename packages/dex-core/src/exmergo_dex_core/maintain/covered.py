@@ -13,7 +13,7 @@ the column all along are none of them credited.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -198,14 +198,9 @@ def sole_reader(
     relation is not taken either: a column of that name may be the other side's.
     """
 
-    parts = identifier.lower().split(".")
-    if len(parts) < 2:
+    wanted = _relation_parts(identifier, known)
+    if wanted is None:
         return None
-    database = parts[-3] if len(parts) > 2 else None
-    schema, table = parts[-2:]
-    twins = {
-        name.lower() for name in known if name.lower().split(".")[-2:] == parts[-2:]
-    }
     declared = source_relations(view)
     root = Path(view.root)
     readers: list[tuple[str, str]] = []
@@ -215,30 +210,97 @@ def sole_reader(
         for call in jinja_calls(source.content):
             if call.callee != "source":
                 continue
-            name = tuple(call.args[:2])
-            if len(name) < 2 or None in name:
+            reads = _call_reads(call.args, declared, wanted)
+            if reads is None:
                 return None
-            relation = declared.get(name)
-            if relation is None:
-                if (name[1] or "").lower() == table:
-                    return None
-                continue
-            if relation.table != table:
-                continue
-            if "{" in relation.schema or "{" in relation.database:
-                return None
-            if relation.schema != schema:
-                continue
-            if relation.database:
-                if database is not None and relation.database != database:
-                    continue
-            elif len(twins | {identifier.lower()}) > 1:
-                return None
-            readers.append((path, source.content))
-            break
+            if reads:
+                readers.append((path, source.content))
+                break
     if len(readers) != 1 or not _reads_one_relation(readers[0][1]):
         return None
     return readers[0][0]
+
+
+def reads_relation(
+    view: DbtProjectView, content: str, identifier: str, known: Iterable[str] = ()
+) -> bool | None:
+    """Whether a model's SQL reads the source ``identifier`` through one of its
+    ``source()`` calls, each matched as :func:`sole_reader` matches it (#2213).
+
+    ``None`` when no call reads it and one cannot be settled: a name written in
+    Jinja, an undeclared source of that table name, a schema or database written
+    in Jinja, or no declared database where ``known`` holds the schema and table
+    in more than one. Source and table names are compared case-insensitively.
+    """
+
+    wanted = _relation_parts(identifier, known)
+    if wanted is None:
+        return None
+    declared: dict[tuple[str | None, ...], _SourceRelation] = {
+        tuple(part.casefold() for part in name if part is not None): relation
+        for name, relation in source_relations(view).items()
+    }
+    open_call = False
+    for call in jinja_calls(content):
+        if call.callee != "source":
+            continue
+        args = [arg.casefold() if arg is not None else None for arg in call.args]
+        reads = _call_reads(args, declared, wanted)
+        if reads:
+            return True
+        if reads is None:
+            open_call = True
+    return None if open_call else False
+
+
+class _Wanted(NamedTuple):
+    """The finding's relation, lowered, and whether its schema and table name a
+    relation in more than one database of the warehouse."""
+
+    database: str | None
+    schema: str
+    table: str
+    ambiguous: bool
+
+
+def _relation_parts(identifier: str, known: Iterable[str]) -> _Wanted | None:
+    parts = identifier.lower().split(".")
+    if len(parts) < 2:
+        return None
+    twins = {
+        name.lower() for name in known if name.lower().split(".")[-2:] == parts[-2:]
+    }
+    return _Wanted(
+        database=parts[-3] if len(parts) > 2 else None,
+        schema=parts[-2],
+        table=parts[-1],
+        ambiguous=len(twins | {identifier.lower()}) > 1,
+    )
+
+
+def _call_reads(
+    args: Sequence[str | None],
+    declared: Mapping[tuple[str | None, ...], _SourceRelation],
+    wanted: _Wanted,
+) -> bool | None:
+    """Whether one ``source()`` call reads ``wanted``; ``None`` when its
+    declaration cannot settle it."""
+
+    name = tuple(args[:2])
+    if len(name) < 2 or None in name:
+        return None
+    relation = declared.get(name)
+    if relation is None:
+        return None if (name[1] or "").lower() == wanted.table else False
+    if relation.table != wanted.table:
+        return False
+    if "{" in relation.schema or "{" in relation.database:
+        return None
+    if relation.schema != wanted.schema:
+        return False
+    if relation.database:
+        return wanted.database is None or relation.database == wanted.database
+    return None if wanted.ambiguous else True
 
 
 def _reads_one_relation(content: str) -> bool:

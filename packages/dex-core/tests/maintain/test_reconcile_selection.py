@@ -373,6 +373,11 @@ def test_a_test_change_the_project_already_holds_is_not_an_answer():
     contents = {
         _CUSTOMERS_SQL: _CUSTOMERS_MODEL,
         _CUSTOMERS_YML: f"version: 2\n\nmodels:\n{_CUSTOMERS_ENTRY}",
+        # The model's source() resolves through its declaration (#2213).
+        "models/staging/_dex_sources.yml": (
+            "version: 2\n\nsources:\n  - name: main\n    schema: main\n"
+            "    tables:\n      - name: customers\n"
+        ),
     }
     view = DbtProjectView(
         root=".",
