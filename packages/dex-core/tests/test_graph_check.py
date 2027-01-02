@@ -737,6 +737,29 @@ def test_snapshot_blocks_on_one_line_keep_their_own_reads(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "{% raw %}{% snapshot phantom %}{% endraw %}",
+        "{%- raw -%}\n{% snapshot phantom %}\n{%- endraw -%}",
+        "{% raw %}{{{% endraw %}",
+        "{{ log('{% raw %}') }}",
+    ],
+)
+def test_a_raw_block_opens_no_snapshot(tmp_path: Path, text: str):
+    files = dict(FILES)
+    files["snapshots/orders.sql"] = (
+        f"{{% snapshot orders_snapshot %}}\n{text}\n"
+        f"select * from {{{{ ref('stg_orders') }}}}\n{text}\n{{% endsnapshot %}}\n"
+        f"{{% snapshot codes %}}\n{text}\n"
+        f"select * from {{{{ ref('country_codes') }}}}\n{text}\n{{% endsnapshot %}}\n"
+        "{% raw %}{% endraw %}\n"
+    )
+    side = _index_side(_project(tmp_path, files))
+    assert _edges(side) == EXPECTED | {("country_codes", "codes")}
+    assert "phantom" not in side.nodes
+
+
+@pytest.mark.parametrize(
     ("call", "reason"),
     [
         ("ref(var('which'))", "indeterminate_ref"),

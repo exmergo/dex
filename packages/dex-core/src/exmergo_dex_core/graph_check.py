@@ -61,7 +61,13 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from pydantic import Field
 
 from . import model_versions as mv
-from .dbt_project import DbtProjectView, jinja_regions, node_files, node_name
+from .dbt_project import (
+    DbtProjectView,
+    _blank_like,
+    jinja_regions,
+    node_files,
+    node_name,
+)
 from .errors import DexError, PrerequisiteError, RequestError
 from .node_ids import (
     SEMANTIC_KINDS,
@@ -117,6 +123,13 @@ UNRESOLVED_REASONS = (
 _CAP = 100
 
 _SNAPSHOT_BLOCK = re.compile(r"-?\s*snapshot\s+([A-Za-z_][A-Za-z0-9_]*)")
+#: A whole ``{% raw %}`` block (group 1), or any other region: matching those too
+#: steps over a ``{% raw %}`` that is only quoted inside one.
+_RAW_OR_REGION = re.compile(
+    r"(\{%[-+]?\s*raw\s*[-+]?%\}.*?\{%[-+]?\s*endraw\s*[-+]?%\})"
+    r"|\{\{.*?\}\}|\{%.*?%\}",
+    re.DOTALL,
+)
 
 
 class GraphFileError(DexError, ValueError):
@@ -341,10 +354,14 @@ def _snapshot_blocks(
     A call before the first block counts as the first one's.
     """
 
-    regions, _masked = jinja_regions(content)
+    regions, masked = jinja_regions(content)
+    # A raw block is text, so a declaration in one opens nothing.
+    unraw = _RAW_OR_REGION.sub(
+        lambda m: _blank_like(m.group(0)) if m.group(1) else m.group(0), masked
+    )
     blocks = [
         (region.start, opening.group(1))
-        for region in regions
+        for region in jinja_regions(unraw)[0]
         if region.kind == "statement"
         and (opening := _SNAPSHOT_BLOCK.match(region.body))
     ]
@@ -357,7 +374,10 @@ def _snapshot_blocks(
             parts = call.args[-1:] if call.callee == "ref" else call.args[-2:]
             read = [part.lower() for part in parts if part]
             complete = len(read) == (1 if call.callee == "ref" else 2)
-            opened = [name for start, name in blocks if start < region.start]
+            # The call's own offset: a lone `{{` in a raw block makes a region
+            # that runs on into the next block.
+            at = call.callee_span[0] if call.callee_span else region.start
+            opened = [name for start, name in blocks if start < at]
             held.setdefault(
                 (call.line, ".".join(read) if complete else None), set()
             ).add(opened[-1] if opened else names[0])
