@@ -628,6 +628,42 @@ def test_apply_gives_a_new_file_the_umask_mode(tmp_path):
     assert (root / VIEWS_FILE).stat().st_mode & 0o777 == 0o644
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX permission bits")
+def test_apply_gives_a_new_file_a_restrictive_umask_mode(tmp_path):
+    root = layered(tmp_path, VIEWS_FILE)
+    layer = CubeSemanticLayer(root, [ORDERS_FILE, CUSTOMERS_FILE, VIEWS_FILE])
+    a_view = view("sales", {"join_path": "orders", "includes": ["status"]})
+    previous = os.umask(0o027)
+    try:
+        result = layer.write_semantic_edits(
+            [_edit(layer, VIEWS_FILE, dump(views=(a_view,)))]
+        )
+        after = os.umask(0o027)
+    finally:
+        os.umask(previous)
+
+    assert result.written == [VIEWS_FILE]
+    assert (root / VIEWS_FILE).stat().st_mode & 0o777 == 0o640
+    assert after == 0o027
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX permission bits")
+@pytest.mark.parametrize("with_fchmod", [True, False], ids=["fchmod", "chmod-by-path"])
+def test_apply_keeps_the_setgid_bit(tmp_path, monkeypatch, with_fchmod):
+    root = layered(tmp_path)
+    target = root / ORDERS_FILE
+    target.chmod(0o2644)
+    layer = CubeSemanticLayer(root, [ORDERS_FILE, CUSTOMERS_FILE])
+    edits = [_edit(layer, ORDERS_FILE, dump(dict(ORDERS, title="Orders, revised")))]
+    if not with_fchmod:
+        # Older Windows Pythons have no os.fchmod; the write falls back to chmod.
+        monkeypatch.delattr(os, "fchmod")
+
+    layer.write_semantic_edits(edits)
+
+    assert target.stat().st_mode & 0o7777 == 0o2644
+
+
 def test_authoring_opens_no_connection_and_no_cube_server(
     tmp_path, capsys, no_warehouse
 ):

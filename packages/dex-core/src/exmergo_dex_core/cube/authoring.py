@@ -421,15 +421,15 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
                     os.fchmod(out.fileno(), mode)
             if not hasattr(os, "fchmod"):
                 temporary.chmod(mode)
+        written: list[str] = []
+        for temporary, target, edit in temporaries:
+            temporary.replace(target)
+            written.append(edit.path)
     except OSError:
         for temporary, _, _ in temporaries:
             with contextlib.suppress(OSError):
                 temporary.unlink()
         raise
-    written: list[str] = []
-    for temporary, target, edit in temporaries:
-        temporary.replace(target)
-        written.append(edit.path)
     return written
 
 
