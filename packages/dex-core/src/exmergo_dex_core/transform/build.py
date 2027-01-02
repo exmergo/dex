@@ -1663,12 +1663,13 @@ def installed_packages(
             "models",
         )
         paths = (
-            path
+            resolved
             for key, default in zip(resource_paths, defaults, strict=True)
             for path in (
                 parsed.get(key) if isinstance(parsed.get(key), list) else [default]
             )
             if isinstance(path, str)
+            if (resolved := _resource_path(path)) is not None
         )
         if not any(
             file.is_file() for path in paths for file in (child / path).rglob("*")
@@ -1680,6 +1681,21 @@ def installed_packages(
         if isinstance(parsed.get("name"), str):
             installed.add(parsed["name"])
     return installed
+
+
+_RESOURCE_ENV_VAR = re.compile(
+    r"\{\{\s*env_var\(\s*['\"]([^'\"]+)['\"]\s*"
+    r"(?:,\s*['\"]([^'\"]*)['\"]\s*)?\)\s*\}\}"
+)
+
+
+def _resource_path(value: str) -> str | None:
+    """Resolve a simple dbt env_var path without evaluating package code."""
+
+    match = _RESOURCE_ENV_VAR.fullmatch(value.strip())
+    if match:
+        return os.environ.get(match.group(1), match.group(2))
+    return None if _is_templated(value) else value
 
 
 def missing_packages(

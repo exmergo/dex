@@ -452,3 +452,22 @@ def test_unreadable_package_manifest_is_missing(dbt_project_dir: Path):
     (package / "dbt_project.yml").write_bytes(b"\xff\xfe")
     assert [p.name for p in missing_packages(dbt_project_dir)] == ["a/b"]
     assert needs_deps(dbt_project_dir)
+
+
+def test_templated_macro_path_uses_env_var_default(dbt_project_dir: Path, monkeypatch):
+    from exmergo_dex_core.transform.build import needs_deps
+
+    monkeypatch.delenv("MACRO_DIR", raising=False)
+    (dbt_project_dir / "packages.yml").write_text(
+        "packages:\n  - package: a/b\n    version: 1.0.0\n", encoding="utf-8"
+    )
+    package = dbt_project_dir / "dbt_packages" / "b"
+    (package / "custom_macros").mkdir(parents=True)
+    (package / "custom_macros" / "example.sql").write_text(
+        "{% macro example() %}1{% endmacro %}\n", encoding="utf-8"
+    )
+    (package / "dbt_project.yml").write_text(
+        "name: b\nmacro-paths: [\"{{ env_var('MACRO_DIR', 'custom_macros') }}\"]\n",
+        encoding="utf-8",
+    )
+    assert not needs_deps(dbt_project_dir)
