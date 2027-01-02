@@ -193,6 +193,11 @@ def _canonical(plan: PortablePlan) -> str:
                 "kind": edit.kind.value,
                 "old_content_hash": edit.old_content_hash,
                 "new_content_hash": edit.new_content_hash,
+                **(
+                    {"changed_entries": edit.changed_entries.model_dump(mode="json")}
+                    if edit.changed_entries is not None
+                    else {}
+                ),
             }
             for edit in sorted(plan.edits, key=lambda e: e.path)
         ],

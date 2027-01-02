@@ -111,8 +111,21 @@ def _required_names(unique_id: str, node: Any) -> set[str]:
     so it never matches a sibling version."""
 
     parts = unique_id.split(".")
-    if len(parts) < 3 or parts[0] in ("test", "unit_test"):
+    if len(parts) < 3 or parts[0] == "test":
         return set()
+    if parts[0] == "unit_test":
+        names: set[str] = set()
+        if isinstance(node, Mapping):
+            name = node.get("name")
+            model = node.get("model")
+            if isinstance(name, str) and name:
+                names.add(name.lower())
+                if isinstance(model, str) and model:
+                    names.add(f"{model}.{name}".lower())
+        if len(parts) >= 4:
+            names.add(parts[-1].lower())
+            names.add(f"{parts[2]}.{parts[-1]}".lower())
+        return names
     label = _label(unique_id, node)
     names = {label.lower()}
     base, version = parse_label(label)

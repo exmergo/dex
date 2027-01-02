@@ -160,6 +160,21 @@ _SCHEMA_DIFF_SECTIONS = frozenset(
 )
 
 
+def _yaml_equal(a: Any, b: Any) -> bool:
+    """Type-preserving structural equality for parsed YAML values (True != 1)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return False
+        return all(_yaml_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(
+            _yaml_equal(x, y) for x, y in zip(a, b, strict=True)
+        )
+    return bool(a == b)
+
+
 def diff_schema_entries(
     before: str | None, after: str | None
 ) -> SchemaEntryChanges | None:
@@ -220,10 +235,10 @@ def diff_schema_entries(
     for section in ("models", "seeds", "snapshots"):
         old_map, old_un = _named_map(old_docs, section)
         new_map, new_un = _named_map(new_docs, section)
-        if old_un != new_un:
+        if not _yaml_equal(old_un, new_un):
             other = True
         for name, entries in new_map.items():
-            if old_map.get(name) != entries:
+            if not _yaml_equal(old_map.get(name), entries):
                 models.add(name)
         for name in old_map:
             if name not in new_map:
@@ -252,10 +267,10 @@ def diff_schema_entries(
 
     old_ut, old_ut_un = _ut_map(old_docs)
     new_ut, new_ut_un = _ut_map(new_docs)
-    if old_ut_un != new_ut_un:
+    if not _yaml_equal(old_ut_un, new_ut_un):
         other = True
     for (m_key, t_name), entries in new_ut.items():
-        if old_ut.get((m_key, t_name)) != entries:
+        if not _yaml_equal(old_ut.get((m_key, t_name)), entries):
             unit_tests.add(f"{m_key}::{t_name}" if m_key else t_name)
     for m_key, t_name in old_ut:
         if (m_key, t_name) not in new_ut:
@@ -263,13 +278,13 @@ def diff_schema_entries(
 
     old_src, old_src_un = _named_map(old_docs, "sources")
     new_src, new_src_un = _named_map(new_docs, "sources")
-    if old_src_un != new_src_un:
+    if not _yaml_equal(old_src_un, new_src_un):
         other = True
     for src_name in set(old_src) | set(new_src):
         old_entries = old_src.get(src_name, [])
         new_entries = new_src.get(src_name, [])
         if len(old_entries) != 1 or len(new_entries) != 1:
-            if old_entries != new_entries:
+            if not _yaml_equal(old_entries, new_entries):
                 for entries in (old_entries, new_entries):
                     for s_entry in entries:
                         tbls = s_entry.get("tables")
@@ -305,10 +320,10 @@ def diff_schema_entries(
     ):
         old_m, old_m_un = _named_map(old_docs, section)
         new_m, new_m_un = _named_map(new_docs, section)
-        if old_m_un != new_m_un:
+        if not _yaml_equal(old_m_un, new_m_un):
             other = True
         for name, entries in new_m.items():
-            if old_m.get(name) != entries:
+            if not _yaml_equal(old_m.get(name), entries):
                 target_set.add(name)
         for name in old_m:
             if name not in new_m:

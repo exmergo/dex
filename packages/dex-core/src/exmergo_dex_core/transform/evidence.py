@@ -510,8 +510,8 @@ def required_nodes(
     return RequiredNodes(sorted(required), kinds=kinds), basis, undetermined
 
 
-def _package_install_dirs(project: Path) -> set[str]:
-    dirs = {"dbt_packages", "dbt_modules"}
+def _package_install_dirs(project: Path) -> set[tuple[str, ...]]:
+    dirs: set[tuple[str, ...]] = {("dbt_packages",), ("dbt_modules",)}
     cfg = project / "dbt_project.yml"
     if cfg.is_file():
         try:
@@ -521,14 +521,20 @@ def _package_install_dirs(project: Path) -> set[str]:
         if isinstance(raw, dict):
             custom = raw.get("packages-install-path")
             if isinstance(custom, str) and custom.strip():
-                dirs.add(custom.strip().strip("/").split("/")[0])
+                parts = tuple(
+                    p
+                    for p in Path(custom.strip().replace("\\", "/")).parts
+                    if p not in {"", ".", "/"}
+                )
+                if parts:
+                    dirs.add(parts)
     return dirs
 
 
 def _iter_project_yaml_files(project: Path) -> list[Path]:
     if not project.is_dir():
         return []
-    skip_roots = _package_install_dirs(project)
+    skip_paths = _package_install_dirs(project)
     found: list[Path] = []
     for path in project.rglob("*"):
         if path.suffix not in {".yml", ".yaml"} or not path.is_file():
@@ -537,7 +543,7 @@ def _iter_project_yaml_files(project: Path) -> list[Path]:
             rel = path.relative_to(project)
         except ValueError:
             continue
-        if rel.parts and rel.parts[0] in skip_roots:
+        if any(rel.parts[: len(skip)] == skip for skip in skip_paths):
             continue
         found.append(path)
     return found
@@ -902,6 +908,18 @@ def _requirements_from_yaml(
             unresolved_metrics
         )
         return set(), set(), detail, True
+    if (
+        changed_entries is not None
+        and (changed_entries.removed_models or changed_entries.removed_unit_tests)
+        and not changed_entries.sources
+        and not changed_entries.other
+    ):
+        return (
+            set(),
+            set(),
+            "removes entries for nodes no longer in the project, requiring no node",
+            False,
+        )
     return set(), set(), "names no buildable node", True
 
 
