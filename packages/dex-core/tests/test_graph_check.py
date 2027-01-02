@@ -693,6 +693,69 @@ def _yaml_snapshot(relation: str) -> dict[str, str]:
     return files
 
 
+def _block(name: str, *calls: str) -> str:
+    body = "".join(f"{{{{ {call} }}}}\n" for call in calls)
+    return f"{{% snapshot {name} %}}\n{body}{{% endsnapshot %}}\n"
+
+
+def test_each_block_of_a_snapshot_file_is_a_node_with_its_own_reads(tmp_path: Path):
+    """dbt builds every ``{% snapshot %}`` block of a file (#2263)."""
+
+    files = dict(FILES)
+    files["snapshots/orders.sql"] = (
+        "{# {% snapshot retired %} #}\n"
+        + _block("orders_snapshot", "ref('stg_orders')")
+        + _block(
+            "customers_snapshot",
+            "source('raw', 'customers')",
+            "ref('dim_customers', v=1)",
+        )
+    )
+    files["models/history.sql"] = "select * from {{ ref('customers_snapshot') }}\n"
+    side = _index_side(_project(tmp_path, files))
+
+    assert _edges(side) == EXPECTED | {
+        ("raw.customers", "customers_snapshot"),
+        ("dim_customers.v1", "customers_snapshot"),
+        ("customers_snapshot", "history"),
+    }
+    assert {node for node, kind, _ in side.nodes.values() if kind == "snapshot"} == {
+        "orders_snapshot",
+        "customers_snapshot",
+    }
+
+
+def test_snapshot_blocks_on_one_line_keep_their_own_reads(tmp_path: Path):
+    files = dict(FILES)
+    files["snapshots/orders.sql"] = (
+        "{% snapshot orders_snapshot %}select * from {{ ref('stg_orders') }}"
+        "{% endsnapshot %}{%- snapshot codes -%}select * from "
+        "{{ ref('country_codes') }}{% endsnapshot %}\n"
+    )
+    side = _index_side(_project(tmp_path, files))
+    assert _edges(side) == EXPECTED | {("country_codes", "codes")}
+
+
+@pytest.mark.parametrize(
+    ("call", "reason"),
+    [
+        ("ref(var('which'))", "indeterminate_ref"),
+        ("source('raw', var('which'))", "indeterminate_ref"),
+        ("ref('dim_customers', v=var('which'))", "unread_version_pin"),
+        ("ref('dim_customers', v=9)", "unknown_version"),
+    ],
+)
+def test_a_read_dex_cannot_place_names_the_block_that_holds_it(
+    tmp_path: Path, call: str, reason: str
+):
+    files = dict(FILES)
+    files["snapshots/orders.sql"] += _block("other", call)
+    side = _index_side(_project(tmp_path, files))
+    assert [(r["child"], r["reason_code"]) for r in side.unresolved] == [
+        ("other", reason)
+    ]
+
+
 def test_a_yaml_snapshot_keeps_the_version_its_relation_pins(tmp_path: Path):
     side = _index_side(_project(tmp_path, _yaml_snapshot("ref('dim_customers', v=1)")))
     assert ("dim_customers.v1", "customers_snap") in _edges(side)

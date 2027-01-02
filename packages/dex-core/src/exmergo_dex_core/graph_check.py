@@ -61,7 +61,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from pydantic import Field
 
 from . import model_versions as mv
-from .dbt_project import DbtProjectView, node_files, node_name
+from .dbt_project import DbtProjectView, jinja_regions, node_files, node_name
 from .errors import DexError, PrerequisiteError, RequestError
 from .node_ids import (
     SEMANTIC_KINDS,
@@ -76,7 +76,7 @@ if TYPE_CHECKING:
 
     from . import envelope as env
     from .engine import DexEngine
-    from .references import ReferenceIndex
+    from .references import Reference, ReferenceIndex
 
 #: The graph file's ``schema`` and the version :func:`loads` requires. The check
 #: is equality, not a floor: a reader meeting a version it does not know cannot
@@ -331,18 +331,42 @@ class GraphSide:
         self.edges.append((parent, child, kind))
 
 
-def _snapshot_name(content: str) -> str | None:
-    found = _SNAPSHOT_BLOCK.search(content)
-    return found.group(1) if found else None
+def _snapshot_blocks(
+    content: str,
+) -> tuple[list[str], dict[tuple[int, str | None], set[str]]]:
+    """The snapshots a SQL file builds, by block name in file order, and the
+    block that holds each ``ref()`` and ``source()``, by the line and the
+    case-folded name the index records for the call.
+
+    A call before the first block counts as the first one's.
+    """
+
+    regions, masked = jinja_regions(content)
+    blocks = [(m.start(), m.group(1)) for m in _SNAPSHOT_BLOCK.finditer(masked)]
+    names = [name for _start, name in blocks]
+    held: dict[tuple[int, str | None], set[str]] = {}
+    for region in regions:
+        for call in region.calls:
+            if not blocks or call.callee not in ("ref", "source"):
+                continue
+            parts = call.args[-1:] if call.callee == "ref" else call.args[-2:]
+            read = [part.lower() for part in parts if part]
+            complete = len(read) == (1 if call.callee == "ref" else 2)
+            opened = [name for start, name in blocks if start < region.start]
+            held.setdefault(
+                (call.line, ".".join(read) if complete else None), set()
+            ).add(opened[-1] if opened else names[0])
+    return names, held
 
 
 def from_index(index: ReferenceIndex, *, semantic: bool = True) -> GraphSide:
     """The graph the reference index states for this project's own nodes.
 
     Each model, seed and snapshot the project's files build is a node, a version
-    by its label and a SQL snapshot by its block's name. Each ``ref()`` and
-    ``source()`` those files make is an edge: a ``ref()`` to a versioned model
-    lands on the version the index resolved it to, never on the bare name.
+    by its label and a SQL snapshot by its block's name, one per block. Each
+    ``ref()`` and ``source()`` those files make is an edge, a snapshot file's of
+    the block that holds it: a ``ref()`` to a versioned model lands on the
+    version the index resolved it to, never on the bare name.
 
     With ``semantic``, each of the project's semantic models and metrics is a
     node and each edge into one is an edge (#1711); without it (against a graph
@@ -354,6 +378,7 @@ def from_index(index: ReferenceIndex, *, semantic: bool = True) -> GraphSide:
     kinds = index.project_node_kinds()
     versions = index.versions
     child_of_path: dict[str, str] = {}
+    blocks_of_path: dict[str, dict[tuple[int, str | None], set[str]]] = {}
     for path, source in sorted(node_files(view).items()):
         stem = node_name(path)
         kind = kinds.get(stem, "model")
@@ -366,13 +391,33 @@ def from_index(index: ReferenceIndex, *, semantic: bool = True) -> GraphSide:
                 continue
             node_id = label or stem
         elif kind == "snapshot":
-            node_id = _snapshot_name(source.content) or stem
+            names, blocks_of_path[path] = _snapshot_blocks(source.content)
+            for name in names[1:]:
+                side.add_node(name, kind)
+            node_id = names[0] if names else stem
         side.add_node(node_id, kind)
         child_of_path[path] = node_id
     for stem, path in sorted(index.python_models().items()):
         node_id = index.version_label_of_file(path) or stem
         side.add_node(node_id, "model")
         child_of_path[path] = node_id
+
+    def children_at(where: str, name: str | None) -> list[str]:
+        """The nodes that read ``name`` at a ``path:line``: the file's own, or
+        the snapshot blocks that hold the call. None for a test, an analysis, a
+        macro or a YAML file, which are no node of the graph."""
+
+        path, line = where.rsplit(":", 1)
+        child = child_of_path.get(path)
+        if child is None:
+            return []
+        call = (int(line), name.lower() if name else None)
+        return sorted(blocks_of_path.get(path, {}).get(call, {child}))
+
+    def children_of(reference: Reference) -> list[str]:
+        if reference.form == "yaml_snapshot_relation":
+            return [reference.owner] if reference.owner else []
+        return children_at(f"{reference.path}:{reference.line}", reference.name)
 
     def parent_scope(name: str) -> tuple[str, str] | None:
         kind = index.node_kind(name)
@@ -395,17 +440,12 @@ def from_index(index: ReferenceIndex, *, semantic: bool = True) -> GraphSide:
         where for sites in index.unread_version_pins().values() for where in sites
     }
 
-    for reference in index.node_reads():
+    reads = [
+        (read, child) for read in index.node_reads() for child in children_of(read)
+    ]
+    for reference, child in reads:
         if reference.form == "yaml_snapshot_relation":
-            child = reference.owner
-            if child is None:
-                continue
             side.add_node(child, "snapshot")
-        else:
-            child = child_of_path.get(reference.path)
-            if child is None:
-                # A test, an analysis, a macro or a YAML file: no node of the graph.
-                continue
         name = reference.name or ""
         if reference.kind == "source" or reference.form in (
             "source_call",
@@ -479,11 +519,7 @@ def from_index(index: ReferenceIndex, *, semantic: bool = True) -> GraphSide:
         side.add_edge(parent, child, edge_kind)
     for base, sites in sorted(index.unread_version_pins().items()):
         for where in sites:
-            path = where.rsplit(":", 1)[0]
-            child = child_of_path.get(path)
-            if child is None:
-                continue
-            side.unresolved.append(
+            side.unresolved.extend(
                 {
                     "side": "index",
                     "parent": base,
@@ -491,27 +527,24 @@ def from_index(index: ReferenceIndex, *, semantic: bool = True) -> GraphSide:
                     "reason_code": "unread_version_pin",
                     "where": where,
                 }
+                for child in children_at(where, base)
             )
     for kind in ("model", "source"):
         for reference in index.indeterminate_for(kind):
             if reference.package is not None:
                 continue
-            if reference.form == "yaml_snapshot_relation" and reference.owner:
-                child = reference.owner
-                side.add_node(child, "snapshot")
-            else:
-                child = child_of_path.get(reference.path)
-            if child is None:
-                continue
-            side.unresolved.append(
-                {
-                    "side": "index",
-                    "parent": None,
-                    "child": child,
-                    "reason_code": "indeterminate_ref",
-                    "where": f"{reference.path}:{reference.line}",
-                }
-            )
+            for child in children_of(reference):
+                if reference.form == "yaml_snapshot_relation":
+                    side.add_node(child, "snapshot")
+                side.unresolved.append(
+                    {
+                        "side": "index",
+                        "parent": None,
+                        "child": child,
+                        "reason_code": "indeterminate_ref",
+                        "where": f"{reference.path}:{reference.line}",
+                    }
+                )
     if semantic:
         for child, kind, name, site in index.undeclared_metric_inputs():
             if site.package is not None:
