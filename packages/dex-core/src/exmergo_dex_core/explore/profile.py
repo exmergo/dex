@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 from ..adapters.base import (
     VALUE_DOMAIN_CAP,
@@ -953,6 +953,16 @@ def _temporal_granularity(agg: ColumnAggregate) -> str:
     return "day"
 
 
+def _truncate_to_hour(value: date | datetime) -> datetime:
+    if isinstance(value, datetime):
+        return value.replace(minute=0, second=0, microsecond=0)
+    return datetime(value.year, value.month, value.day)
+
+
+def _to_date(value: date | datetime) -> date:
+    return value.date() if isinstance(value, datetime) else value
+
+
 def _temporal_continuity(
     agg: ColumnAggregate | None,
 ) -> tuple[str, int, int, int, int] | None:
@@ -979,11 +989,14 @@ def _temporal_continuity(
         distinct_periods = agg.month_distinct_periods
         largest_gap = agg.month_largest_gap
     elif granularity == "hour":
-        span = int((hi - lo).total_seconds() // 3600) + 1
+        lo_h, hi_h = _truncate_to_hour(lo), _truncate_to_hour(hi)
+        if lo_h.tzinfo is not None and hi_h.tzinfo is not None:
+            lo_h, hi_h = lo_h.astimezone(UTC), hi_h.astimezone(UTC)
+        span = (hi_h - lo_h) // timedelta(hours=1) + 1
         distinct_periods = agg.hour_distinct_periods
         largest_gap = agg.hour_largest_gap
     else:
-        span = (hi - lo).days + 1
+        span = (_to_date(hi) - _to_date(lo)).days + 1
         distinct_periods = agg.day_distinct_periods
         largest_gap = agg.day_largest_gap
     if distinct_periods is None:
