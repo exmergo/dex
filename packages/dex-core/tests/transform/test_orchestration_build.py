@@ -1078,6 +1078,9 @@ def _two_packages(root: Path, installed: tuple[str, ...]) -> Path:
         (project / "dbt_packages" / name / "dbt_project.yml").write_text(
             f"name: {name}\nversion: '1'\n", encoding="utf-8"
         )
+        models = project / "dbt_packages" / name / "models"
+        models.mkdir()
+        (models / "sample.sql").write_text("select 1 as id\n", encoding="utf-8")
     return project
 
 

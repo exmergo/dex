@@ -1553,7 +1553,9 @@ def declared_packages(
                 DeclaredPackage(
                     source="local",
                     name=local,
-                    install_name=Path(local).name or None,
+                    install_name=_project_name(project / local)
+                    or Path(local).name
+                    or None,
                 )
             )
         elif isinstance(entry.get("tarball"), str):
@@ -1563,6 +1565,17 @@ def declared_packages(
                 )
             )
     return packages
+
+
+def _project_name(folder: Path) -> str | None:
+    """The name a dbt project gives itself, which is where dbt installs it."""
+
+    try:
+        parsed = yaml.safe_load((folder / "dbt_project.yml").read_text("utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    name = parsed.get("name") if isinstance(parsed, dict) else None
+    return name if isinstance(name, str) else None
 
 
 def _version_text(value: Any) -> str | None:
@@ -1617,17 +1630,75 @@ def installed_packages(
     for child in root.iterdir():
         if not child.is_dir():
             continue
-        installed.add(child.name)
         manifest = child / "dbt_project.yml"
         if not manifest.is_file():
             continue
         try:
             parsed = yaml.safe_load(manifest.read_text(encoding="utf-8"))
-        except yaml.YAMLError:
+        except (UnicodeDecodeError, yaml.YAMLError):
             continue
-        if isinstance(parsed, dict) and isinstance(parsed.get("name"), str):
+        if not isinstance(parsed, dict):
+            continue
+        # Documentation and empty resource directories do not make a recorded
+        # package usable. Packages may consist only of seeds, tests or snapshots.
+        resource_paths = (
+            "model-paths",
+            "macro-paths",
+            "seed-paths",
+            "test-paths",
+            "snapshot-paths",
+            "analysis-paths",
+            "function-paths",
+            "docs-paths",
+            "data-paths",
+            "source-paths",
+        )
+        defaults = (
+            "models",
+            "macros",
+            "seeds",
+            "tests",
+            "snapshots",
+            "analyses",
+            "functions",
+            "docs",
+            "data",
+            "models",
+        )
+        paths = (
+            resolved
+            for key, default in zip(resource_paths, defaults, strict=True)
+            for path in (
+                parsed.get(key) if isinstance(parsed.get(key), list) else [default]
+            )
+            if isinstance(path, str)
+            if (resolved := _resource_path(path)) is not None
+        )
+        if not any(
+            file.is_file() for path in paths for file in (child / path).rglob("*")
+        ) and not any(
+            (child / name).is_file() for name in ("packages.yml", "dependencies.yml")
+        ):
+            continue
+        installed.add(child.name)
+        if isinstance(parsed.get("name"), str):
             installed.add(parsed["name"])
     return installed
+
+
+_RESOURCE_ENV_VAR = re.compile(
+    r"\{\{\s*env_var\(\s*['\"]([^'\"]+)['\"]\s*"
+    r"(?:,\s*['\"]([^'\"]*)['\"]\s*)?\)\s*\}\}"
+)
+
+
+def _resource_path(value: str) -> str | None:
+    """Resolve a simple dbt env_var path without evaluating package code."""
+
+    match = _RESOURCE_ENV_VAR.fullmatch(value.strip())
+    if match:
+        return os.environ.get(match.group(1), match.group(2))
+    return None if _is_templated(value) else value
 
 
 def missing_packages(
@@ -1874,23 +1945,31 @@ def has_package_shortfall(
     root = package_install_dir(project, overlay=overlay)
     if not root.is_dir():
         return False
-    installed = sum(1 for child in root.iterdir() if child.is_dir())
+    installed_names = installed_packages(project, overlay=overlay)
+    installed = sum(
+        child.is_dir() and child.name in installed_names for child in root.iterdir()
+    )
     return installed < len(declared)
 
 
 def needs_deps(
     project_dir: Path | str, *, overlay: PackageOverlay | None = None
 ) -> bool:
-    """True when declared packages are not installed yet (install path missing
-    or empty). Lockfile staleness is not tracked; `transform deps` is the
-    explicit refresh. Honours ``packages-install-path`` via
+    """True when declared packages are missing or their install is incomplete.
+
+    Lockfile staleness is not tracked; `transform deps` is the explicit refresh.
+    Honours ``packages-install-path`` via
     :func:`package_install_dir`."""
 
     project = Path(project_dir)
     if not has_package_spec(project, overlay=overlay):
         return False
     install_dir = package_install_dir(project, overlay=overlay)
-    return not install_dir.is_dir() or not any(install_dir.iterdir())
+    if not install_dir.is_dir() or not any(install_dir.iterdir()):
+        return True
+    return bool(missing_packages(project, overlay=overlay)) or has_package_shortfall(
+        project, overlay=overlay
+    )
 
 
 def deps(

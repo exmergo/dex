@@ -508,6 +508,12 @@ def demo(root: Path) -> Demo:
     assert code == 0, out.getvalue()
     edit_config(root, {"vendor": "dagster"})
     _strip_deadline(root / PROJECT_DIR)
+    # The demo records the release alone; a file beside it stands in for an
+    # installed package so this offline test does not fetch dependencies.
+    (root / PROJECT_DIR / "dbt_packages/elementary/macros").mkdir()
+    (root / PROJECT_DIR / "dbt_packages/elementary/macros/example.sql").write_text(
+        "{% macro example() %}{{ return(1) }}{% endmacro %}\n", encoding="utf-8"
+    )
     config = load_config(root)
     assert config is not None
     made = Demo(OrchestrationFixture(root=root, variant="demo", config=config))

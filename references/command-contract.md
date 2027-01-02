@@ -2430,7 +2430,8 @@ default, or a filter or operator after it is refused. A key naming a location
   (relative `profiles.yml` paths resolve there, never against the caller's
   shell). When
   `packages.yml` (or a `dependencies.yml` with packages) is declared and
-  `dbt_packages/` is missing, `dbt deps` runs automatically first; `transform deps`
+  `dbt_packages/` is missing, empty, or lacks a complete declared package,
+  `dbt deps` runs automatically first; `transform deps`
   is the explicit install/refresh. `--cold-deps` is the explicit proof that
   a repair survives a reinstall: packages install into an isolated copy, the build
   runs from it, and `data.cold_verification` lists what the installed tree held
