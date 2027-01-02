@@ -169,7 +169,15 @@ def _chain(*between):
     return nodes
 
 
-SNAPSHOT = ("snapshot.shop.history", {"name": "history", "resource_type": "snapshot"})
+def _snapshot(name, *parents):
+    return {
+        "name": name,
+        "resource_type": "snapshot",
+        "depends_on": {"nodes": list(parents)},
+    }
+
+
+SNAPSHOT = ("snapshot.shop.history", _snapshot("history"))
 EPHEMERAL = ("model.shop.shape", _model("shape", config={"materialized": "ephemeral"}))
 THROUGH = pytest.mark.parametrize(
     "between",
@@ -178,14 +186,64 @@ THROUGH = pytest.mark.parametrize(
 )
 
 
-@THROUGH
-def test_a_model_is_reached_through_a_node_the_schedule_cannot_name(between):
-    nodes = _chain(*between)
+def test_a_model_is_reached_through_an_ephemeral_one():
+    nodes = _chain(EPHEMERAL)
     groups = _groups(_schedule(_cron("mart") + _downstream("base")), nodes)
     assert _labels(groups, nodes) == {CLOCK: ["base", "mart"]}
     # The edge Cosmos cannot draw, since the node between has no task.
     assert groups[CLOCK]["model.shop.mart"] == {"model.shop.base"}
     assert groups[CLOCK]["model.shop.base"] == set()
+
+
+AGAIN = ("snapshot.shop.again", _snapshot("again"))
+
+
+@pytest.mark.parametrize(
+    ("between", "waits"),
+    [
+        ([SNAPSHOT], {"mart": "history", "history": "base"}),
+        ([EPHEMERAL, SNAPSHOT], {"mart": "history", "history": "base"}),
+        ([SNAPSHOT, EPHEMERAL], {"mart": "history", "history": "base"}),
+        (
+            [SNAPSHOT, AGAIN],
+            {"mart": "again", "again": "history", "history": "base"},
+        ),
+    ],
+    ids=["direct", "over-ephemeral", "under-ephemeral", "snapshot-of-a-snapshot"],
+)
+def test_a_snapshot_runs_between_the_models_above_and_below_it(between, waits):
+    nodes = _chain(*between)
+    groups = _groups(_schedule(_cron("mart") + _downstream("base")), nodes)
+    assert {
+        nodes[key]["name"]: {nodes[parent]["name"] for parent in parents}
+        for key, parents in groups[CLOCK].items()
+    } == {"base": set(), **{key: {parent} for key, parent in waits.items()}}
+
+
+def test_a_snapshot_runs_on_each_clock_that_reads_it_and_on_no_other():
+    history, unread = "snapshot.shop.history", "snapshot.shop.unread"
+    nodes = {
+        history: _snapshot("history", "source.shop.raw.orders"),
+        unread: _snapshot("unread", "source.shop.raw.orders"),
+        "model.shop.shared": _model("shared", history),
+        "model.shop.a": _model("a", "model.shop.shared"),
+        "model.shop.b": _model("b", history),
+        "model.shop.c": _model("c"),
+        # Read by a model, and that model by no schedule.
+        "model.shop.idle": _model("idle", unread),
+    }
+    schedule = _schedule(
+        _downstream("shared")
+        + _cron("a")
+        + _cron("b", "30 6 * * *")
+        + _cron("c", "0 9 * * *")
+        + "  - model: idle\n    trigger: none\n"
+    )
+    assert _labels(_groups(schedule, nodes), nodes) == {
+        CLOCK: ["a", "history", "shared"],
+        ("30 6 * * *", "UTC"): ["b", "history"],
+        ("0 9 * * *", "UTC"): ["c"],
+    }
 
 
 @THROUGH

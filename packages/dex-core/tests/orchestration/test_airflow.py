@@ -12,6 +12,7 @@ import pytest
 
 from .fixture import (
     SCHEDULE,
+    WAREHOUSE,
     _write,
     dbt_executable,
     render,
@@ -136,12 +137,13 @@ def test_a_named_manifest_outlives_a_newer_one_for_another_target(tmp_path: Path
 
 
 def _built(root: Path, dbt: str) -> dict[tuple[str, str, str], list[str]]:
-    """The models dbt builds for each task, by its DAG's clock and its id, from
-    the flags the task runs with."""
+    """The models and snapshots dbt builds for each task, by its DAG's clock and
+    its id, from the flags the task runs with."""
 
     project = root / "dbt"
     ls = [dbt, "--quiet", "ls", "--profiles-dir", str(project), "--target", "prod"]
-    ls += ["--resource-type", "model", "--output", "name", "--select"]
+    ls += ["--resource-type", "model", "--resource-type", "snapshot"]
+    ls += ["--output", "name", "--select"]
     selected = {}
     for dag in _load(root, dbt):
         for task in dag.tasks:
@@ -290,12 +292,13 @@ def test_versions_snapshots_and_ephemeral_models_keep_their_edges(
     )
     _parse(tmp_path, dbt)
 
-    base = {"models.base_run"}
+    base, history = {"models.base_run"}, {"models.history_snapshot"}
     assert _tasks(tmp_path, dbt) == {
         ("0 5 * * *", ROME): {
             "models.base_run": set(),
             "models.from_shape_run": base,
-            "models.from_history_run": base,
+            "models.history_snapshot": base,
+            "models.from_history_run": history,
             f"models.buyers_v{latest}_run": base,
         },
         ("30 6 * * *", ROME): {
@@ -307,8 +310,143 @@ def test_versions_snapshots_and_ephemeral_models_keep_their_edges(
     assert _built(tmp_path, dbt) == {
         ("0 5 * * *", ROME, "models.base_run"): ["base"],
         ("0 5 * * *", ROME, "models.from_shape_run"): ["from_shape"],
+        ("0 5 * * *", ROME, "models.history_snapshot"): ["history"],
         ("0 5 * * *", ROME, "models.from_history_run"): ["from_history"],
         ("0 5 * * *", ROME, f"models.buyers_v{latest}_run"): [f"buyers.v{latest}"],
         ("30 6 * * *", ROME, "models.base_run"): ["base"],
         ("30 6 * * *", ROME, f"models.buyers_v{other}_run"): [f"buyers.v{other}"],
+    }
+
+
+def _snapshot_sql(name: str, relation: str, schema: str = "snapshots") -> str:
+    return (
+        f"{{% snapshot {name} %}}\n"
+        f"{{{{ config(target_schema='{schema}', unique_key='id', "
+        "strategy='check', check_cols=['status']) }}\n"
+        f"select id, status from {relation}\n"
+        "{% endsnapshot %}\n"
+    )
+
+
+def test_a_dag_runs_each_snapshot_before_the_models_that_read_it(tmp_path: Path):
+    import duckdb
+
+    dbt = dbt_executable()
+    _repository(tmp_path, dbt)
+    current = "select id, status from {{ ref('%s') }} where dbt_valid_to is null\n"
+    _write(
+        tmp_path / "dbt",
+        {
+            "models/staged.sql": "select id, status from landed.orders\n",
+            "models/shape.sql": (
+                "{{ config(materialized='ephemeral') }}\n"
+                "select id, status from {{ ref('staged') }}\n"
+            ),
+            # Two blocks in one file, and a folder with a snapshot's name.
+            "snapshots/history.sql": _snapshot_sql("history", "{{ ref('shape') }}")
+            + _snapshot_sql("unread", "{{ ref('staged') }}"),
+            "snapshots/history/other.sql": _snapshot_sql("other", "landed.orders"),
+            # The YAML form, over another snapshot.
+            "snapshots/again.yml": (
+                "version: 2\nsnapshots:\n  - name: again\n"
+                "    relation: ref('history')\n"
+                "    config: {schema: snapshots, unique_key: dbt_scd_id, "
+                "strategy: check, check_cols: [status]}\n"
+            ),
+            "models/mart.sql": current % "history",
+            "models/late.sql": "select distinct id from {{ ref('again') }}\n",
+        },
+    )
+    _write(
+        tmp_path / "orchestration",
+        {
+            SCHEDULE: "version: 1\nentries:\n"
+            + _entry("staged")
+            + _entry("mart", "0 5 * * *")
+            + _entry("late", "30 6 * * *")
+        },
+    )
+    _parse(tmp_path, dbt)
+
+    shared = {
+        "models.staged_run": set(),
+        "models.history_snapshot": {"models.staged_run"},
+    }
+    assert _tasks(tmp_path, dbt) == {
+        ("0 5 * * *", ROME): {
+            **shared,
+            "models.mart_run": {"models.history_snapshot"},
+        },
+        ("30 6 * * *", ROME): {
+            **shared,
+            "models.again_snapshot": {"models.history_snapshot"},
+            "models.late_run": {"models.again_snapshot"},
+        },
+    }
+    built = _built(tmp_path, dbt)
+    assert built["0 5 * * *", ROME, "models.history_snapshot"] == ["history"]
+    assert built["30 6 * * *", ROME, "models.again_snapshot"] == ["again"]
+
+    # Each task's own dbt command, in the DAG's order, before and after the order
+    # changes at its source.
+    (dag,) = (
+        dag for dag in _load(tmp_path, dbt) if dag.timetable.expression == "0 5 * * *"
+    )
+    warehouse = str(tmp_path / WAREHOUSE)
+    for status in ("placed", "shipped"):
+        with duckdb.connect(warehouse) as connection:
+            connection.execute("create schema if not exists landed")
+            connection.execute(
+                "create or replace table landed.orders as select 1 as id, ? as status",
+                [status],
+            )
+        for task in dag.topological_sort():
+            # Reporting an asset needs a running Airflow.
+            task.emit_datasets = False
+            task.build_and_run_cmd({"run_id": "manual"})
+        with duckdb.connect(warehouse) as connection:
+            mart = connection.execute("select id, status from main.mart")
+            assert mart.fetchall() == [(1, status)]
+
+
+def test_two_packages_snapshots_of_one_name_are_two_tasks(tmp_path: Path):
+    dbt = dbt_executable()
+    _repository(tmp_path, dbt)
+    _write(
+        tmp_path,
+        {
+            "inbox/dbt_project.yml": "name: inbox\nversion: '1.0'\n",
+            "inbox/snapshots/history.sql": _snapshot_sql(
+                "history", "landed.inbox", schema="inbox"
+            ),
+            "dbt/packages.yml": "packages:\n  - local: ../inbox\n",
+            "dbt/snapshots/history.sql": _snapshot_sql("history", "landed.orders"),
+            "dbt/snapshots/other.sql": _snapshot_sql("other", "landed.orders"),
+            "dbt/models/mart.sql": (
+                "select id from {{ ref('inbox', 'history') }}\n"
+                "union all select id from {{ ref('analytics', 'history') }}\n"
+                "union all select id from {{ ref('other') }}\n"
+            ),
+        },
+    )
+    _write(
+        tmp_path / "orchestration",
+        {SCHEDULE: "version: 1\nentries:\n" + _entry("mart", "0 5 * * *")},
+    )
+    project = tmp_path / "dbt"
+    subprocess.run(  # noqa: S603  (fixture dbt executable, a local package)
+        [dbt, "deps", "--profiles-dir", str(project)], cwd=project, check=True
+    )
+    _parse(tmp_path, dbt)
+
+    snapshots = {
+        "models.analytics.history_snapshot",
+        "models.inbox.history_snapshot",
+        "models.other_snapshot",
+    }
+    assert _tasks(tmp_path, dbt) == {
+        ("0 5 * * *", ROME): {
+            **{snapshot: set() for snapshot in snapshots},
+            "models.mart_run": snapshots,
+        }
     }
