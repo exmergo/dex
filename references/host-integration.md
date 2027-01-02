@@ -626,6 +626,15 @@ Catch `ConfirmationRequiredError` first. It is a `CostGuardError`, so
 `reason_for` reads it as `guard`, but it asks for a confirmation rather than
 refusing, and the CLI's envelope for it carries no `reason`.
 
+The refusals the transform and semantic methods raise are importable from
+`exmergo_dex_core` by name, for a host that answers one of them differently:
+`EditValidationError`, `DbtParseError`, `DevTargetError`, `DbtProjectError`,
+`DbtRunError` and `BuildFailedError`. `BuildFailedError.result` is the failed
+build's `BuildResult`, with its spend and evidence, and `DbtParseError.warnings`
+holds dbt's other messages. `PlanNotFoundError` from a call that passed no plan
+id means nothing is pending; from a call that passed one, that no stored plan has
+that id.
+
 `Reason` is the envelope's bucket. `RefusalReason`, above, is the narrower answer
 `NotSelectOnlyError` carries about one statement, and a warehouse refusal's door
 is `WarehouseQueryError.stage`. The full table loads wherever the `sql` extra is

@@ -64,6 +64,7 @@ _EXPORTS = {
     "BudgetExhaustedError": "results",
     "GuardedBuildError": "guards.sql_guard",
     "BuildEvidenceError": "transform.evidence",
+    "BuildFailedError": "transform.commands",
     "CacheLock": "storage",
     "CacheRequiredError": "explore.commands",
     "CacheUnreadableError": "storage.base",
@@ -85,6 +86,9 @@ _EXPORTS = {
     "CredentialDiscoveryError": "connect",
     "DEMO_FILENAME": "demo",
     "DagsterDependencyError": "dagster_dependency",
+    "DbtParseError": "transform.commands",
+    "DbtProjectError": "dbt_project",
+    "DbtRunError": "transform.build",
     "DbtStoppedAtBudgetError": "transform.build",
     "DiagnoseCodesError": "maintain.diagnosis_codes",
     "Dataset": "cache",
@@ -93,12 +97,14 @@ _EXPORTS = {
     "DemoError": "demo",
     "DemoPathError": "demo",
     "DevBuildLoadError": "transform.orchestration_build",
+    "DevTargetError": "transform.dev_target",
     "DemoTargetExistsError": "demo",
     "DexCache": "cache",
     "DexConfig": "config",
     "DexEngine": "engine",
     "DexComponentError": "orchestration_templates",
     "DexError": "errors",
+    "EditValidationError": "transform.validate",
     "EjectError": "transform.orchestration_eject",
     "DialectDependencyError": "guards.dialect",
     "Document": "storage",
@@ -195,6 +201,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .cube.dependency import CubeDependencyError
     from .cube.transport import CubeTransportDependencyError
     from .dagster_dependency import DagsterDependencyError
+    from .dbt_project import DbtProjectError
     from .demo import (
         DEMO_FILENAME,
         DemoDependencyError,
@@ -290,10 +297,13 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     )
     from .transform.artifact_runtime import IncompatibleArtifactsError
     from .transform.build import (
+        DbtRunError,
         DbtStoppedAtBudgetError,
         MissingPackagesError,
         PlanDeclaresMissingPackagesError,
     )
+    from .transform.commands import BuildFailedError, DbtParseError
+    from .transform.dev_target import DevTargetError
     from .transform.evidence import BuildEvidenceError
     from .transform.expected_change import ExpectationError
     from .transform.model_versions import ModelVersionError
@@ -313,6 +323,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
         SourcesFileError,
     )
     from .transform.semantic_bridge import BridgeError
+    from .transform.validate import EditValidationError
     from .values_free import ResultMode, ValuesFreeCode, ValuesFreeError
 
 try:
@@ -330,6 +341,7 @@ __all__ = [
     "BridgeError",
     "BudgetExhaustedError",
     "BuildEvidenceError",
+    "BuildFailedError",
     "CacheLock",
     "CacheRequiredError",
     "CacheUnreadableError",
@@ -352,6 +364,9 @@ __all__ = [
     "CubeTransportDependencyError",
     "DagsterDependencyError",
     "Dataset",
+    "DbtParseError",
+    "DbtProjectError",
+    "DbtRunError",
     "DbtStoppedAtBudgetError",
     "DeclarationError",
     "DemoDependencyError",
@@ -359,6 +374,7 @@ __all__ = [
     "DemoPathError",
     "DemoTargetExistsError",
     "DevBuildLoadError",
+    "DevTargetError",
     "DexCache",
     "DexComponentError",
     "DexConfig",
@@ -367,6 +383,7 @@ __all__ = [
     "DiagnoseCodesError",
     "DialectDependencyError",
     "Document",
+    "EditValidationError",
     "EjectError",
     "ElementaryLayoutError",
     "ElementaryReadError",
