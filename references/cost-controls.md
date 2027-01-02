@@ -300,7 +300,9 @@ production deployment, with nobody present, bounds dex's own work by the
 per-command ceiling, which dex hands the warehouse with each statement it runs,
 and a schedule priced on the plan. A `dbt build` the orchestrator runs directly
 is not a dex statement and is capped only by whatever the project's profile sets,
-which `transform preflight` reports. See `references/storage.md`.
+which `transform preflight` reports (a templated cap whose value cannot be
+resolved appears without a `value` so it is visibly unknown rather than
+absent). See `references/storage.md`.
 
 Unlike `budget.ceiling`, a missing `budget.session_ceiling` only warns, because
 refusing would break every project that never set one. Config is read from
