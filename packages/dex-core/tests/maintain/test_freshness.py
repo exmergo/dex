@@ -224,6 +224,47 @@ def test_a_value_ahead_of_the_clock_is_fresh_and_noted(tmp_path: Path):
     )
     assert result.findings == []
     assert result.freshness[0]["ahead_of_clock"] is True
+    assert result.freshness[0]["ahead_of_clock_count"] == 1
+
+
+def test_a_same_second_future_value_is_counted(tmp_path: Path):
+    result = _run(
+        tmp_path,
+        {"loaded_at": _fresh("6h")},
+        "create view fct as select current_timestamp + interval 100 millisecond "
+        "as loaded_at",
+    )
+    [record] = result.freshness
+    assert record["status"] == "satisfied"
+    assert record["ahead_of_clock_count"] == 1
+
+
+def test_an_old_infinite_value_does_not_break_future_count(tmp_path: Path):
+    result = _run(
+        tmp_path,
+        {"loaded_at": _fresh("6h")},
+        _table(
+            "select '-infinity'::timestamp as loaded_at "
+            "union all select current_timestamp - interval 1 hour"
+        ),
+    )
+    [record] = result.freshness
+    assert record["status"] == "satisfied"
+    assert "ahead_of_clock_count" not in record
+
+
+def test_future_count_does_not_change_a_stale_verdict(tmp_path: Path):
+    result = _run(
+        tmp_path,
+        {"loaded_at": _fresh("6h")},
+        _table(
+            "select timestamp '2000-01-01' as loaded_at "
+            "union all select current_timestamp + interval 1 hour"
+        ),
+    )
+    [record] = result.freshness
+    assert record["status"] == "satisfied"
+    assert record["ahead_of_clock_count"] == 1
 
 
 def test_a_date_column_reads_as_its_utc_midnight(tmp_path: Path):
@@ -408,6 +449,19 @@ def test_a_personal_data_column_is_judged_without_computing_its_newest_value(
     assert (record["status"], record["lag_withheld"]) == ("satisfied", True)
 
 
+def test_a_future_personal_data_value_is_counted_without_showing_lag(tmp_path: Path):
+    result = _run(
+        tmp_path,
+        {"date_of_birth": _fresh("1d", "business")},
+        _table("select current_timestamp + interval 1 day as date_of_birth"),
+    )
+    [record] = result.freshness
+    assert record["status"] == "satisfied"
+    assert record["ahead_of_clock_count"] == 1
+    assert record["lag_withheld"] is True
+    assert "lag_seconds" not in record
+
+
 def test_a_person_clearing_the_column_shows_its_lag(tmp_path: Path):
     from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
 
@@ -545,6 +599,19 @@ def test_todays_value_after_the_deadline_is_satisfied(tmp_path: Path, monkeypatc
     assert record["status"] == "satisfied"
     assert (record["deadline"], record["timezone"]) == ("00:00", "UTC")
     assert "max_lag" not in record
+    assert "ahead_of_clock_count" not in record
+
+
+def test_tomorrows_value_meets_deadline_and_is_flagged(tmp_path: Path):
+    result = _run(
+        tmp_path,
+        {"loaded_at": _deadline()},
+        _table("select current_timestamp + interval 1 day as loaded_at"),
+    )
+    [record] = result.freshness
+    assert record["status"] == "satisfied"
+    assert record["ahead_of_clock"] is True
+    assert record["ahead_of_clock_count"] == 1
 
 
 def test_an_earlier_days_value_after_the_deadline_is_missed(
