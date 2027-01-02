@@ -231,6 +231,41 @@ def test_an_entry_of_the_wrong_shape_is_refused_by_file(
     assert said in envelope["errors"][0]
 
 
+@pytest.mark.parametrize(
+    ("content", "wrong", "said"),
+    [
+        (
+            "semantic_models: [{name: orders, model: ref('x'), measures: 3}]",
+            ", measures: 3",
+            "semantic model 'orders': measures must be a list, got int",
+        ),
+        (
+            "metrics: [{name: rate, type: derived, type_params: {metrics: 3}}]",
+            "metrics: 3",
+            "metric 'rate': type_params.metrics must be a list, got int",
+        ),
+    ],
+)
+def test_a_list_inside_an_entry_is_checked_without_metricflow(
+    content: str,
+    wrong: str,
+    said: str,
+    dbt_project_dir: Path,
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+):
+    _without_metricflow(monkeypatch)
+    rc, envelope = _plan_file(tmp_path, capsys, content)
+    assert rc == 1
+    assert envelope["reason"] == "request"
+    assert envelope["errors"] == [f"models/semantic/customers.yml: {said}"]
+
+    # Left out, the key is not one the structural check asks for.
+    rc, envelope = _plan_file(tmp_path, capsys, content.replace(wrong, ""))
+    assert rc == 0, envelope
+
+
 def test_an_empty_section_is_an_absent_one(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):

@@ -993,6 +993,12 @@ def _structural_check(
             raise EditValidationError(
                 f"{path}: each semantic model needs at least name and model"
             )
+        measures = entry.get("measures")
+        if measures is not None and not isinstance(measures, list):
+            raise EditValidationError(
+                f"{path}: semantic model '{entry['name']}': measures must be a "
+                f"list, got {type(measures).__name__}"
+            )
     for entry in metrics:
         if (
             not isinstance(entry, dict)
@@ -1002,6 +1008,13 @@ def _structural_check(
         ):
             raise EditValidationError(
                 f"{path}: each metric needs at least name, type, and type_params"
+            )
+        params = entry["type_params"]
+        inputs = params.get("metrics") if isinstance(params, dict) else None
+        if inputs is not None and not isinstance(inputs, list):
+            raise EditValidationError(
+                f"{path}: metric '{entry['name']}': type_params.metrics must be a "
+                f"list, got {type(inputs).__name__}"
             )
 
 
