@@ -1453,15 +1453,18 @@ builds:
   a var or an `env_var()` a project's profile or `generate_schema_name` reads
   resolves as the build's does, and it runs at info log level whatever
   `DBT_LOG_LEVEL` or `DBT_QUIET` the deployment sets. It reads no row, and its one answer line, `DEX_RELATIONS_EXIST
-  <JSON object>`, holds a boolean for each model asked about and nothing else;
-  the read collects dbt's JSON log from the process directly without echoing
-  dbt's events or unparsed lines to the step's stdout (#1913). Any other answer
-  fails the run, and neither the failure message nor the step's stdout repeats
-  the macro's text. A
-  missing relation without the flag fails the run before dbt builds, naming
-  the flag and the whole range; with the flag over the whole range the run
-  goes on; a present relation runs as before. It costs one more dbt invocation
-  per partitioned run.
+  <JSON object>`, holds for each model asked about (and nothing else) its
+  relation type (`table`, `view`, ...) as a plain lowercase identifier
+  matching `[a-z_]+`, or `null` where no relation exists; a project still on
+  the v1 macro that answers booleans continues to run and logs a warning naming
+  `dex transform macro dex_relations_exist`. The read collects dbt's JSON log
+  from the process directly without echoing dbt's events or unparsed lines to
+  the step's stdout (#1913). Any other answer fails the run, and neither the
+  failure message nor the step's stdout repeats the macro's text. A missing or
+  non-table relation (such as a view) without the flag fails the run before dbt
+  builds, naming the flag and the whole range; with the flag over the whole
+  range the run goes on; an existing table runs as before. It costs one more
+  dbt invocation per partitioned run.
 - **dbt failing inside the read** (an adapter's approximate match on a relation
   written in another case, say) fails the run before dbt builds, naming the
   `dbt run-operation` command that shows dbt's error. dbt's own words are

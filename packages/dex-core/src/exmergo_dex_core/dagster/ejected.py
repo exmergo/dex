@@ -1271,11 +1271,13 @@ def relations_macro_defined(manifest: Mapping[str, Any]) -> bool:
     )
 
 
-def read_relations(messages: Any, asked: list[str]) -> dict[str, bool]:
+def read_relations(messages: Any, asked: list[str]) -> dict[str, bool | str | None]:
     """The macro's answer among dbt's log `messages`: exactly one line
-    :data:`RELATIONS_MARKER` starts, holding a boolean for each unique id in
-    `asked` and nothing else. Any other answer refuses the run, and no line is
-    repeated, since it is the macro's text rather than Dex's."""
+    :data:`RELATIONS_MARKER` starts, holding for each unique id in `asked`
+    (and nothing else) either a v2 relation type (a lowercase plain type name
+    matching ``[a-z_]+``, or None) or a v1 boolean. Any other answer or mixed
+    shape refuses the run, and no line is repeated, since it is the macro's text
+    rather than Dex's."""
 
     found: list[str] = []
     for message in messages:
@@ -1294,14 +1296,18 @@ def read_relations(messages: Any, asked: list[str]) -> dict[str, bool]:
             answer = json.loads(found[0])
         except ValueError:
             problem = "logged an answer that is not JSON"
-    if problem is None and not (
-        isinstance(answer, dict)
-        and set(answer) == set(asked)
-        and all(isinstance(value, bool) for value in answer.values())
-    ):
+    valid_keys = isinstance(answer, dict) and set(answer) == set(asked)
+    values = list(answer.values()) if valid_keys else []
+    is_v1 = bool(values) and all(isinstance(value, bool) for value in values)
+    is_v2 = bool(values) and all(
+        value is None
+        or (isinstance(value, str) and re.fullmatch(r"[a-z_]+", value) is not None)
+        for value in values
+    )
+    if problem is None and not (valid_keys and (not values or is_v1 or is_v2)):
         problem = (
-            f"did not answer true or false for each of the {len(asked)} model(s) "
-            "it was asked about, and nothing else"
+            f"did not answer a relation type, null, or true/false for each of "
+            f"the {len(asked)} model(s) it was asked about, and nothing else"
         )
     if problem is not None:
         raise PartitionedRunRefusedError(
@@ -1512,10 +1518,10 @@ def check_first_build(
       `generate_schema_name` reads resolves as the build's does, at info log
       level whatever the environment sets, without echoing dbt's output to
       stdout (#1913); a failure inside it refuses the run;
-    - a model whose relation does not exist refuses a run without
-      `full_refresh`, naming the flag and the whole range: dbt's first run of
-      an incremental model loads its whole history, while Dagster would record
-      only the partitions selected;
+    - a model whose relation does not exist or is not a table refuses a run
+      without `full_refresh`, naming the flag and the whole range: dbt's first
+      run of an incremental model loads its whole history, while Dagster would
+      record only the partitions selected;
     - with `full_refresh`, any selected already-built model whose manifest
       config sets `full_refresh: false` is logged as a warning, since dbt
       ignores `--full-refresh` for it and runs it incrementally instead (#1913).
@@ -1572,18 +1578,40 @@ def check_first_build(
             f"`dbt run-operation {RELATIONS_MACRO} --args "
             f"'{json.dumps({'unique_ids': models})}'` on this target to read it"
         )
-    exists = read_relations(messages, models)
-    missing = sorted(m for m in models if not exists[m])
+    relations = read_relations(messages, models)
+    is_v1 = all(isinstance(relations[m], bool) for m in models)
+    if is_v1:
+        context.log.warning(
+            f"the macro {RELATIONS_MACRO} answered booleans (v1), so each "
+            "model's relation type was not read; run "
+            f"`dex transform macro {RELATIONS_MACRO}` to update it"
+        )
+        missing = sorted(m for m in models if not relations[m])
+    else:
+        missing = sorted(m for m in models if relations[m] != "table")
     if missing and not full_refresh:
-        names = ", ".join(model_label(manifest, m) for m in missing)
         was = "was" if len(missing) == 1 else "were"
         wanted = range_text(whole) if whole is not None else "the whole range"
+        if is_v1 or all(relations[m] is None for m in missing):
+            names = ", ".join(model_label(manifest, m) for m in missing)
+            reason = f"{names} {was} never built (no relation on this target)"
+        else:
+            parts = [
+                f"{model_label(manifest, m)} "
+                + (
+                    "(no relation on this target)"
+                    if relations[m] is None
+                    else f"(is a {relations[m]})"
+                )
+                for m in missing
+            ]
+            reason = f"{', '.join(parts)} {was} never built as a table"
         raise PartitionedRunRefusedError(
-            f"{names} {was} never built (no relation on this target): dbt's first "
-            "run of an incremental model loads its whole history, while Dagster "
-            "would record only the partitions this run selects. Launch it once "
-            f"with the run config `full_refresh: true` over the partition range "
-            f"{wanted}, the definition's first through latest partition"
+            f"{reason}: dbt's first run of an incremental model loads its whole "
+            "history, while Dagster would record only the partitions this run "
+            "selects. Launch it once with the run config `full_refresh: true` "
+            f"over the partition range {wanted}, the definition's first through "
+            "latest partition"
         )
     if missing:
         context.log.info(
@@ -1594,7 +1622,7 @@ def check_first_build(
         not_refreshed = sorted(
             model_label(manifest, m)
             for m in models
-            if exists[m] and full_refresh_disabled(manifest, m)
+            if m not in missing and full_refresh_disabled(manifest, m)
         )
         if not_refreshed:
             names = ", ".join(not_refreshed)

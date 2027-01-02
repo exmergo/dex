@@ -87,6 +87,29 @@ def test_a_never_built_model_without_the_flag_fails_before_dbt(
     assert f"{first}...{last}" in message
 
 
+def test_a_view_in_the_models_place_without_the_flag_fails_before_dbt(
+    never_built, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import duckdb
+
+    fixture, definitions = never_built
+    name = f"{SCHEMA}.{INCREMENTAL_MODEL}"
+    with duckdb.connect(str(fixture.warehouse)) as connection:
+        connection.execute(f"create view {name} as select 1 as id")
+    try:
+        started = record_invocations(monkeypatch)
+        with frozen_clock():
+            result = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+
+        assert not result.success
+        assert len(relation_reads(started)) == 1
+        assert builds(started) == []
+        assert f"{INCREMENTAL_MODEL} (is a view)" in failure(result)
+    finally:
+        with duckdb.connect(str(fixture.warehouse)) as connection:
+            connection.execute(f"drop view if exists {name}")
+
+
 @pytest.mark.parametrize(
     "where", ["one_at_the_start", "one_at_the_end", "all_but_the_latest"]
 )

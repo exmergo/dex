@@ -85,9 +85,24 @@ def test_a_text_log_lines_timestamp_is_read_past() -> None:
         (["nothing here"], "logged no answer"),
         ([_answer({MODEL: True}), _answer({MODEL: True})], "logged 2 answers"),
         ([f"{RELATIONS_MARKER} {{not json}}"], "not JSON"),
-        ([_answer({})], "true or false for each"),
-        ([_answer({MODEL: "yes"})], "true or false for each"),
-        ([_answer({MODEL: True, OTHER: True})], "true or false for each"),
+        ([_answer({})], "a relation type, null, or true/false for each"),
+        ([_answer({MODEL: 1})], "a relation type, null, or true/false for each"),
+        (
+            [_answer({MODEL: "yes it is"})],
+            "a relation type, null, or true/false for each",
+        ),
+        (
+            [_answer({MODEL: ""})],
+            "a relation type, null, or true/false for each",
+        ),
+        (
+            [_answer({MODEL: True, OTHER: "table"})],
+            "a relation type, null, or true/false for each",
+        ),
+        (
+            [_answer({MODEL: True, OTHER: True})],
+            "a relation type, null, or true/false for each",
+        ),
         ([f"{RELATIONS_MARKER} [true]"], "logged no answer"),
     ],
 )
@@ -96,7 +111,7 @@ def test_any_other_answer_refuses_the_run(messages: list, fragment: str) -> None
         read_relations(messages, [MODEL])
     # The macro's own text is never repeated.
     assert "not json" not in str(refused.value)
-    assert "yes" not in str(refused.value)
+    assert "yes it is" not in str(refused.value)
 
 
 def test_every_refusal_is_a_dex_error() -> None:
@@ -706,7 +721,7 @@ def test_a_built_model_with_full_refresh_false_warns_on_full_refresh() -> None:
             MODEL: {"name": "fct_events", "config": {"full_refresh": False}},
         },
     }
-    dbt = _Dbt([_answer({MODEL: True})])
+    dbt = _Dbt([_answer({MODEL: "table"})])
     with frozen_clock():
         context = _context(full_range(DAILY))
         _check(context, dbt, full_refresh=True, manifest=manifest)
@@ -730,7 +745,7 @@ def test_a_never_built_model_with_full_refresh_false_does_not_warn() -> None:
             MODEL: {"name": "fct_events", "config": {"full_refresh": False}},
         },
     }
-    dbt = _Dbt([_answer({MODEL: False})])
+    dbt = _Dbt([_answer({MODEL: None})])
     with frozen_clock():
         context = _context(full_range(DAILY))
         _check(context, dbt, full_refresh=True, manifest=manifest)
@@ -745,7 +760,7 @@ def test_a_built_model_with_full_refresh_false_is_silent_without_flag() -> None:
             MODEL: {"name": "fct_events", "config": {"full_refresh": False}},
         },
     }
-    dbt = _Dbt([_answer({MODEL: True})])
+    dbt = _Dbt([_answer({MODEL: "table"})])
     context = _context(("2026-03-05", "2026-03-05"))
     _check(context, dbt, full_refresh=False, manifest=manifest)
 
@@ -785,7 +800,7 @@ def test_only_built_models_with_full_refresh_false_are_named_by_label() -> None:
         _Spec(key=k, metadata={DAGSTER_DBT_UNIQUE_ID_METADATA_KEY: uid})
         for k, uid in keys.items()
     ]
-    dbt = _Dbt([_answer({versioned: True, normal: True, unbuilt: False})])
+    dbt = _Dbt([_answer({versioned: "table", normal: "table", unbuilt: None})])
     with frozen_clock():
         context = _Context(
             assets_def=_AssetsDef(partitions_def=DAILY, specs=specs),
@@ -808,11 +823,83 @@ def test_a_built_model_that_leaves_full_refresh_unset_does_not_warn() -> None:
         **MANIFEST,
         "nodes": {MODEL: {"name": "fct_events", "config": {"full_refresh": None}}},
     }
-    dbt = _Dbt([_answer({MODEL: True})])
+    dbt = _Dbt([_answer({MODEL: "table"})])
     with frozen_clock():
         context = _context(full_range(DAILY))
         _check(context, dbt, full_refresh=True, manifest=manifest)
     assert context.log.warnings == []
+
+
+def test_a_view_with_full_refresh_false_does_not_warn() -> None:
+    """dbt replaces a view with a table even when ``full_refresh: false``."""
+
+    from .partition_runs import frozen_clock
+
+    manifest = {
+        **MANIFEST,
+        "nodes": {MODEL: {"name": "fct_events", "config": {"full_refresh": False}}},
+    }
+    dbt = _Dbt([_answer({MODEL: "view"})])
+    with frozen_clock():
+        context = _context(full_range(DAILY))
+        _check(context, dbt, full_refresh=True, manifest=manifest)
+    assert context.log.warnings == []
+
+
+# --- v2 relation types (#1925) -----------------------------------------------------
+
+
+def test_read_relations_accepts_v2_relation_types_and_null() -> None:
+    third = "model.shop.fct_orders"
+    payload = {MODEL: "table", OTHER: "view", third: None}
+    assert read_relations([_answer(payload)], list(payload)) == payload
+
+
+def test_a_view_without_the_flag_is_refused_naming_it() -> None:
+    dbt = _Dbt([_answer({MODEL: "view"})])
+    with pytest.raises(PartitionedRunRefusedError, match=r"fct_events \(is a view\)"):
+        _check(_context(("2026-03-05", "2026-03-05")), dbt)
+
+
+def test_a_table_without_the_flag_proceeds_silently() -> None:
+    dbt = _Dbt([_answer({MODEL: "table"})])
+    context = _context(("2026-03-05", "2026-03-05"))
+    _check(context, dbt)
+    assert context.log.warnings == []
+
+
+def test_a_view_with_the_flag_over_the_whole_range_proceeds_and_logs() -> None:
+    from .partition_runs import frozen_clock
+
+    dbt = _Dbt([_answer({MODEL: "view"})])
+    with frozen_clock():
+        context = _context(full_range(DAILY))
+        _check(context, dbt, full_refresh=True)
+    assert any("never built" in line for line in context.log.lines)
+
+
+def test_a_missing_v2_relation_keeps_no_relation_message() -> None:
+    dbt = _Dbt([_answer({MODEL: None})])
+    with pytest.raises(PartitionedRunRefusedError, match="no relation on this target"):
+        _check(_context(("2026-03-05", "2026-03-05")), dbt)
+
+
+def test_a_v1_boolean_answer_keeps_behavior_and_warns() -> None:
+    dbt_ok = _Dbt([_answer({MODEL: True})])
+    context_ok = _context(("2026-03-05", "2026-03-05"))
+    _check(context_ok, dbt_ok)
+    assert any(
+        "dex transform macro dex_relations_exist" in w for w in context_ok.log.warnings
+    )
+
+    dbt_missing = _Dbt([_answer({MODEL: False})])
+    context_missing = _context(("2026-03-05", "2026-03-05"))
+    with pytest.raises(PartitionedRunRefusedError, match="no relation on this target"):
+        _check(context_missing, dbt_missing)
+    assert any(
+        "dex transform macro dex_relations_exist" in w
+        for w in context_missing.log.warnings
+    )
 
 
 # --- keeping dbt run-operation output off stdout (#1913) ---------------------------
