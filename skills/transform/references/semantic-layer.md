@@ -30,8 +30,56 @@ its kind lives in one file or, when none of that kind exists yet, the project's
 only semantic file: it is added to that file, and the plan's `warnings` say so.
 With no such file, or more than one, give it a `path`. Everything else in the
 file, comments included, is preserved byte for byte. Use `--edits-file` to
-create a file, move a definition between files, or empty one, and when the
-engine refuses a layout it will not splice into.
+move a definition between files or models, or empty a file, and when the engine
+refuses a layout it will not splice into. On a file in dbt's latest spec, use
+`semantic plan --edits-file`: `define` refuses the names the file already holds. To
+remove a definition that way, send the file to `transform plan --edits-file` as
+`schema_yml`, since a semantic edit refuses a file left with no semantics.
+
+### In dbt's latest YAML spec
+
+dbt 1.12 nests a semantic model in its model's own entry in `models:`, puts
+entities and dimensions on the columns, and drops `type_params`. Write the content
+in that spec and name the model beside it. It is placed as sent, never translated
+from the older spelling:
+
+```json
+{"definitions": [
+  {"kind": "semantic_model", "model": "customers",
+   "content": "semantic_model: {enabled: true}\nagg_time_dimension: signed_up_at\ncolumns:\n  - {name: customer_id, entity: primary}\n  - {name: signed_up_at, granularity: day, dimension: {type: time}}\n"},
+  {"kind": "metric", "model": "customers",
+   "content": "name: customer_total\ntype: simple\nagg: count\nexpr: customer_id\n"}
+]}
+```
+
+- **A simple metric needs `model`.** Any other type can leave it out, and then goes
+  in the top-level `metrics:`, which suits one that reads metrics of several
+  models. An update or a removal finds a metric by name and needs no `model`; for
+  one in the top-level `metrics:`, leave it out, since naming a model there is
+  refused as a move.
+- **A `semantic_model` holds only its own keys:** `semantic_model`,
+  `agg_time_dimension`, `primary_entity`, `derived_semantics`, and on a column
+  `entity`, `dimension` and `granularity`. An update replaces that whole set, so a
+  column you leave out is no longer an entity or a dimension. Descriptions and
+  tests are never touched. Its name is the model's, or `semantic_model.name`;
+  changing that name is a whole-file edit.
+- **Removing a semantic model** leaves the model's entry. Remove its metrics in the
+  same payload: dbt ignores metrics under a model with no `semantic_model`, and
+  says nothing.
+- **Write a time dimension as `dimension: {type: time}`.** Beside
+  `dimension: time`, dbt drops the `granularity`; the plan warns.
+- With `model`, `path` can be left out: the definition goes where that model's
+  entry is. A model with no entry needs a `path`, and gets one there. A versioned
+  model is refused, and so is one that no `.sql` or `.py` file builds in the project
+  or an installed package, since dbt ignores semantics written on either.
+
+Each key that changes is written in the lines you sent, with the comments on and
+above it; one that does not change keeps the file's own.
+
+Neither spelling is started in a file written wholly in the other, with one
+exception: a definition under a model goes where that model's entry is, whatever
+else the file holds. With no `path`, only files in a definition's own spelling are
+candidates.
 
 ### Removing a definition
 
@@ -47,15 +95,17 @@ under `removed`.
 If a metric still reads what you remove (its input is that metric, or a measure
 of the semantic model you remove), the plan is refused naming the reader; add the
 reader's own delete or update to the same payload, in any order. A removal that
-would leave a file with no semantic model or metric is refused too: deleting or
-emptying a file is a whole-file edit, done with `transform plan --edits-file` and
+empties a file's top-level blocks, with no other semantics in it, is refused too:
+deleting or emptying a file is a whole-file edit, done with `transform plan --edits-file` and
 `"op": "delete"`.
 
 ### Validation
 
 Layered so a plan that validates will build:
 
-1. MetricFlow's schemas check the shape.
+1. MetricFlow's schemas check the shape. They describe the older spelling only,
+   so what a file writes in dbt's latest spec gets a structural check and a
+   warning, and layer 3 is what validates it.
 2. The engine resolves every metric input. Ratio and derived metrics reference
    **metrics**, not measures; a measure becomes a metric only through
    `create_metric: true`, and the error names that fix.
@@ -72,9 +122,14 @@ passes the same three layers before it is offered or added to a plan. Its parse
 is never skipped: not by `--no-parse`, and not for a missing time spine, which
 the throwaway copy alone borrows so dbt can parse it.
 
-A `cumulative` metric that omits `cumulative_type_params.period_agg` plans with a
-warning. MetricFlow defaults it to `first`, so at week or month grain the metric
-reports each period's first day. Set `period_agg: last` for a running total.
+A `cumulative` metric that omits `cumulative_type_params.period_agg` (in dbt's
+latest spec, `period_agg` on the metric) plans with a warning. MetricFlow
+defaults it to `first`, so at week or month grain the metric reports each
+period's first day. Set `period_agg: last` for a running total.
+
+A metric can carry a declared limit under `config.meta.dex.limit`, which
+`maintain verify` holds its live value to. How to write one in every layer:
+[declarations.md](declarations.md#a-limit-on-a-metric).
 
 ## Native Apache Ossie: `semantic ossie define|update|plan`
 
@@ -165,6 +220,52 @@ after their column from declared aggregations, population and units in
 `declarations`, which annotate a cube the payload or the layer defines, rewriting
 only that cube's entry. See [declarations.md](declarations.md#cube-semanticvendor-cube).
 
+## Snowflake Semantic Views: `semantic snowflake define|update|plan`
+
+Under `semantic.vendor: snowflake`, the configured Semantic View YAML files are
+the semantic layer. Author them with
+`semantic snowflake define|update|plan <intent> --edits-file <path|->`. The
+wrapper installs the `[semantic-views]` extra (the dialect engine) for it. Dex
+never deploys a view: checking it with
+`SYSTEM$CREATE_SEMANTIC_VIEW_FROM_YAML('<database>.<schema>', $$ <file> $$, TRUE)`
+and creating it are the author's steps, outside Dex, and no authoring command
+opens a Snowflake connection.
+
+- Each edit is one **whole Semantic View YAML document** (what the procedure
+  takes), keyed exactly as `semantic.snowflake.files` lists it and written
+  byte-for-byte, keeping the file's mode. A view is named by its own `name`.
+- Only the listed files are writable. A path off the list, a `.sql` file (the
+  `CREATE SEMANTIC VIEW` DDL) and another suffix are refused by name, and so is a
+  delete. To add a view, propose `dex config set semantic.snowflake.files '[...,
+  <path>]'` first (the user confirms the diff).
+- The whole set is validated by Dex's port of Snowflake's rules, and every error
+  anywhere refuses the plan. Writing is stricter than reading: an unknown key,
+  `access_modifier` on a dimension (Snowflake keeps it private, hiding it from
+  every query) and `unresolved_member` refuse it. `unresolved_member` is a read
+  qualified with its own table that names no member (`SUM(orders.total_price)`
+  where `total_price` is not declared): declare the fact, or write the base
+  column unqualified. Every refusal names `file: element: [rule]`; fix that
+  element and re-plan.
+- The envelope classifies each logical table (`view.table`) and derived metric
+  (`view.metric`) as `defined`, `updated` or `unchanged` (reformatting is
+  `unchanged`); a change only to relationships or the view's own keys lists the
+  view itself as `updated`. `define` refuses an existing view and a removal,
+  `update` a new view. A file changed after planning makes `transform apply`
+  refuse the plan; remake it with `semantic snowflake plan`.
+
+**A declared mart derives its logical table.** Under `vendor: snowflake`,
+`transform plan` on a declared mart builds a logical table (the mart as
+`base_table`, the grain as `primary_key`, dimensions, time dimensions, facts and
+metrics from the roles and aggregations, a relationship per foreign key to a
+parent table keyed on that column) and splices it into the configured file that
+holds the tables its foreign keys reference, as a second plan beside the mart's.
+Where none does, it is a view of its own, `<dir>/<mart>.yaml`, proposed with the
+`dex config set` that adopts it. `base_table` needs the database and schema, so
+build or compile the project (or give a sibling model a logical table) before
+planning a mart. `semantic snowflake define|update|plan` also take
+`declarations`, which annotate the table they name, splicing only what changes.
+See [declarations.md](declarations.md#snowflake-semantic-views-semanticvendor-snowflake).
+
 ## Databricks Metric Views: `semantic databricks define|update|plan`
 
 Under `semantic.vendor: databricks`, the configured Metric View YAML files are the
@@ -208,6 +309,43 @@ grain are named under `not_carried` rather than written. `semantic databricks
 define|update|plan` also take `declarations`, which annotate the view they name,
 splicing only what changes. See
 [declarations.md](declarations.md#databricks-metric-views-semanticvendor-databricks).
+
+**The Ossie bridge: one layer from the other.**
+`semantic databricks define|update|plan --from-ossie <file>` proposes a whole view
+from an Apache Ossie document. Under `semantic.vendor: ossie`,
+`semantic ossie define|update|plan --from-metric-view <file>` proposes a whole
+Ossie document from a Metric View file. The source file is only read and needs no configuration. Both go through
+Dex's port of the apache/ossie-converters `databricks` spoke.
+
+- **Read the notices before applying.** Every entry of `data.bridge.conversions`
+  (one per file) has its own `notices`, listing everything dropped or rewritten
+  for that file; read and relay them for every entry, not only the first. Each notice is `origin: converter` (the
+  converter's own words: `datatype`, `is_time`, object `ai_context` members,
+  synonyms past ten, diamond and one-to-many drops) or `origin: dex` (a
+  `key_only` field added for a join column, a field resolved to its column,
+  `expression.sql` read, a dataset metric exported or dropped). Relay the dropped
+  ones; they are not carried into the target.
+- **`--fact <dataset>`** names the dataset a view is on when the Ossie graph has
+  several roots (the refusal says so). **`--name <model>`** names the imported
+  model and its fact dataset (default: the source table's name).
+  **`--dataset-metrics`** writes each measure that reads only the fact source as
+  a dataset-scoped metric. **`--into <path>`** places the output.
+- **Several files at once.** Each flag takes several files. Use this when several
+  new paths are configured: the layer validates every configured file together,
+  so they can only be authored together.
+- **Each entry's `status` says where it went.** `included`: its output is a
+  configured file and is in the stored plan (`data.plan_id`), for
+  `transform apply`. `proposed`: its output is not configured, no plan writes it,
+  and the document is in that entry's own `content`. A batch can hold both: then
+  `data.plan_id` is set for the included ones, and `data.bridge.next` names the
+  `dex config set` that adopts the proposed paths (the user confirms it) and the
+  command to run again. With none included, `data.plan_id` is `null`.
+- **A refusal** names the converter's kind and reason (a cross or non-equi join,
+  a cyclic graph, mixed cardinalities in one branch). Fix the source, or author
+  the target by hand with `--edits-file`.
+
+Every adaptation and difference from the converter is in
+<https://github.com/exmergo/dex/blob/main/references/databricks-metric-views-compatibility.md#the-ossie-bridge>.
 
 ## SLayer models: `semantic slayer define|update|plan`
 

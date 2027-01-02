@@ -58,6 +58,7 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import ConnectorError
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import NotSelectOnlyError, RefusalReason, assert_select_only
+from . import json_shape_dialects
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -71,12 +72,13 @@ from .base import (
     is_blob_type,
     is_integer_type,
     is_string_type,
+    json_column_kind,
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
     name_list,
+    shape_aggregate_kwargs,
     shape_stat_expressions,
-    shape_stat_value,
     temporal_alignment_expressions,
     temporal_continuity_aggregate_kwargs,
     temporal_continuity_sql,
@@ -86,6 +88,7 @@ from .base import (
     warehouse_refusal,
     with_dev_target,
 )
+from .json_shape import JsonShapeStatement, walk_seconds
 
 PARADIGM = "db_load"
 DIALECT = "trino"
@@ -329,6 +332,8 @@ class TrinoAdapter:
         connection_warnings: list[str] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self.target = target or TrinoTarget()
         if self.target.deployment != "self_hosted":
             raise TrinoConnectionError(
@@ -438,6 +443,12 @@ class TrinoAdapter:
         if self._inventory_loaded:
             return
         for catalog, schema in self._scopes():
+            if schema is None:
+                # ``listing_covered`` answers from the schema list this same
+                # read saw (#1661): bound beside the listing it bounds, so a
+                # schema that only becomes visible afterward is never marked
+                # enumerated by this listing.
+                self._schemas(catalog)
             where = "table_schema <> 'information_schema'"
             if schema:
                 where += f" AND table_schema = '{_escape_literal(schema)}'"
@@ -528,6 +539,29 @@ class TrinoAdapter:
             if c.lower() != catalog:
                 continue
             if s is None or s.lower() == schema:
+                return True
+        return False
+
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the resolved scopes this command's listing read covered
+        ``namespace`` — ``in_scope``'s pairing under warehouse spelling, not
+        its fold (#1661).
+
+        A catalog-wide scope lists the schemas the identity can see, so a
+        schema it cannot see was never enumerated: coverage follows the
+        listing, not the catalog the schema sits in (#1661).
+        """
+
+        token = namespace.strip()
+        catalog, _, schema = token.partition(".")
+        for c, s in self._scopes():
+            if c != catalog:
+                continue
+            if s is not None:
+                if s == schema:
+                    return True
+            elif schema.lower() in self._schemas(c):
+                # The catalog-wide listing enumerated this schema.
                 return True
         return False
 
@@ -635,6 +669,8 @@ class TrinoAdapter:
         self._columns: dict[str, list[ColumnMeta]] = {}
         self._exact_rows: dict[str, int] = {}
         self._scan_bytes: dict[str, float | None] = {}
+        #: Rows the free plan expects of a table, where its catalog keeps a count.
+        self._planned_rows: dict[str, int] = {}
         self._inventory_loaded = False
         self._resolved_scopes: list[tuple[str, str | None]] | None = None
         self._schemas_by_catalog: dict[str, set[str]] = {}
@@ -736,6 +772,19 @@ class TrinoAdapter:
             )
         return sum(per_table.values()), per_table
 
+    def size_estimate(self, byte_sizes: Sequence[int]) -> float:
+        """The estimate for one statement that scans tables of these byte sizes
+        once each, in this connector's unit (#1462): their summed bytes over the
+        scan rate. What a generated test costs per production run, priced from
+        the production tables' catalog sizes; nothing this command bills (a
+        startup, wake or uptime charge) is added, since the run it prices is not
+        dex's."""
+
+        return max(
+            sum(int(b) for b in byte_sizes) / _SCAN_BYTES_PER_SECOND,
+            _MIN_STATEMENT_SECONDS,
+        )
+
     def query_estimate(self, sql: str) -> float:
         """The estimate for one firewall-approved query, from the free
         non-executing EXPLAIN (TYPE IO), which prices the statement after
@@ -762,6 +811,8 @@ class TrinoAdapter:
         return max(scan / _SCAN_BYTES_PER_SECOND, _MIN_STATEMENT_SECONDS)
 
     def _statement_seconds(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         inputs = self._explain_io(sql)
         if inputs is None:
             # Almost always a build statement over a relation the build has not
@@ -818,12 +869,11 @@ class TrinoAdapter:
                     schema_table.get("table"),
                 )
             )
-            inputs.append(
-                (
-                    identifier,
-                    _finite((info.get("estimate") or {}).get("outputSizeInBytes")),
-                )
-            )
+            estimate = info.get("estimate") or {}
+            rows = _finite(estimate.get("outputRowCount"))
+            if rows is not None:
+                self._planned_rows[identifier] = int(rows)
+            inputs.append((identifier, _finite(estimate.get("outputSizeInBytes"))))
         return inputs
 
     def describe_estimate(
@@ -1085,13 +1135,7 @@ class TrinoAdapter:
                         if wants_min_max and not sampled
                         else None
                     ),
-                    upper_vocab_fraction=shape_stat_value(
-                        values, f"su_{i}", wants_shape
-                    ),
-                    person_shape_fraction=shape_stat_value(
-                        values, f"sp_{i}", wants_shape
-                    ),
-                    avg_token_count=shape_stat_value(values, f"st_{i}", wants_shape),
+                    **shape_aggregate_kwargs(values, i, wants_shape),
                     **type_contradiction_aggregate_kwargs(values, i, wants_type),
                     **key_shape_aggregate_kwargs(values, i, wants_key_shape),
                     **temporal_continuity_aggregate_kwargs(values, i, wants_temporal),
@@ -1229,6 +1273,46 @@ class TrinoAdapter:
 
     # --- execution (the single billed door) --------------------------------------
 
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``: the whole column, or
+        the row sample ``max_full_profile_bytes`` asks of a profile."""
+
+        self._table_seconds(identifier, [column.name])
+        sample = self._sample_clause(identifier)
+        percent = None
+        source = self._quote(identifier)
+        if sample is not None:
+            source += f" {sample}"
+            percent = float(sample.split("(", 1)[1].rstrip(")"))
+        statement = JsonShapeStatement(
+            json_shape_dialects.trino_statement(
+                source,
+                _quote_ident(column.name),
+                native=json_column_kind(column.data_type) == "native",
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+            percent,
+        )
+        self._walk_seconds[statement.sql] = walk_seconds(
+            self.name,
+            self._planned_rows.get(identifier),
+            self._scan_bytes.get(identifier),
+            percent,
+        )
+        return statement
+
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, from a ``LIMIT 0`` that reads no rows."""
 
@@ -1275,6 +1359,25 @@ class TrinoAdapter:
     def _run(self, sql: str) -> tuple[list, list[str]]:
         rows, labels, _types = self._run_rows(sql)
         return rows, labels
+
+    def pin_utc_session(self) -> None:
+        """Run this adapter's later statements in a UTC session.
+
+        For SQL rendered by a layer that assumes one: a statement Cube renders
+        reads a timestamp with no zone through the session time zone, and the
+        Trino client sends this machine's own zone unless told otherwise, so
+        run under it the statement buckets rows differently. Only UTC, so
+        nothing caller-supplied is interpolated.
+        """
+
+        cursor = self._conn.cursor()
+        try:
+            # dex-built session statement, a constant. The client keeps the
+            # zone for every later statement on the connection.
+            cursor.execute("SET TIME ZONE 'UTC'")
+            cursor.fetchall()
+        except Exception as exc:
+            raise self._translate(exc) from exc
 
     def _run_rows(
         self,

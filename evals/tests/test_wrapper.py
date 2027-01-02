@@ -121,6 +121,7 @@ def test_missing_uv_refuses_with_one_error_envelope(skill, monkeypatch, capsys):
         "ceiling": None,
         "estimate_quality": None,
         "unit": None,
+        "unpriced": None,
     }
     assert envelope["data"] == {}
 
@@ -354,7 +355,9 @@ def test_warm_materializes_the_environment_and_runs_no_command(monkeypatch, caps
 
     assert code == 0
     assert cmd[:3] == ["uv", "run", "--no-project"]
-    assert cmd[-3:] == ["python", "-c", "import exmergo_dex_core"]
+    # -P: the warm-up, like every command, starts Python without the working
+    # directory on its import path.
+    assert cmd[-4:] == ["python", "-P", "-c", "import exmergo_dex_core"]
     assert "-m" not in cmd, "warm-up must not reach the engine's command surface"
     assert capsys.readouterr().out.count("\n") == 1
 
@@ -426,6 +429,7 @@ def test_warm_reports_what_it_installed_in_one_ok_envelope(monkeypatch, capsys):
         "ceiling": None,
         "estimate_quality": None,
         "unit": None,
+        "unpriced": None,
     }
     assert envelope["data"]["connector"] == "duckdb"
     assert envelope["data"]["extras"] == ["duckdb", "cluster"]

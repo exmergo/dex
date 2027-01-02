@@ -32,6 +32,8 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 
 from ..dbt_project import DbtProjectView, jinja_calls
 from ..errors import PrerequisiteError
+from ..manifest_paths import posix
+from ..node_ids import model_name
 from ..semantic_declarations import Assumption, _Strict
 from .plans import EditKind, EditOp, PlanEdit
 
@@ -727,7 +729,7 @@ def _compile_tree(
     catalog = Catalog(branch, seen, dialect, cache or (lambda: None))
     out: dict[str, _Compiled] = {}
     for label, model in branch.models.items():
-        base = label.rsplit(".v", 1)[0]
+        base = model_name(label)
         if label not in models and base not in models:
             continue
         catalog.resolve(label)
@@ -741,7 +743,7 @@ def _compile_tree(
             ),
         )
     for label, reason in branch.failed.items():
-        base = label.rsplit(".v", 1)[0]
+        base = model_name(label)
         if (label in models or base in models) and base not in out:
             out[base] = _Compiled(
                 None, f"dbt could not compile it: {reason}", set(), "", failed=True
@@ -756,8 +758,8 @@ def _disabled_everywhere(model: str, trees: Mapping[str, Any]) -> bool:
     if not branches:
         return False
     for branch in branches:
-        names = {label.rsplit(".v", 1)[0] for label in branch.disabled}
-        compiled = {label.rsplit(".v", 1)[0] for label in branch.models}
+        names = {model_name(label) for label in branch.disabled}
+        compiled = {model_name(label) for label in branch.models}
         if model not in names or model in compiled:
             return False
     return True
@@ -1025,7 +1027,7 @@ def _column_reads(
             if uid.startswith("model.") and len(uid.split(".")) > 2
         }
         for declared, column in sorted(removed):
-            if label.rsplit(".v", 1)[0] == declared or declared not in parents:
+            if model_name(label) == declared or declared not in parents:
                 continue
             if column not in names:
                 continue
@@ -1090,8 +1092,7 @@ def _failed_callers(branch: Any, project: str, macro_path: str) -> list[str]:
         )
         return any(
             (macros.get(uid) or {}).get("package_name") == project
-            and str((macros.get(uid) or {}).get("original_file_path") or "")
-            == macro_path
+            and posix((macros.get(uid) or {}).get("original_file_path")) == macro_path
             for uid in reached
         )
 
@@ -1104,7 +1105,7 @@ def _failed_callers(branch: Any, project: str, macro_path: str) -> list[str]:
                 for uid, n in nodes.items()
                 if uid.startswith("model.")
                 and n.get("package_name") == project
-                and str(n.get("original_file_path") or "") == path
+                and posix(n.get("original_file_path")) == path
             ),
             None,
         )
@@ -1116,7 +1117,7 @@ def _failed_callers(branch: Any, project: str, macro_path: str) -> list[str]:
         if not uid.startswith(f"model.{project}."):
             continue
         for node in entries if isinstance(entries, list) else [entries]:
-            path = str(node.get("original_file_path") or "")
+            path = posix(node.get("original_file_path"))
             if path and path not in out and calls(node):
                 out.append(path)
     return out

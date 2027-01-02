@@ -27,6 +27,7 @@ from exmergo_dex_core import (
     RequestError,
     StoreRequiredError,
 )
+from exmergo_dex_core.dagster_dependency import DagsterDependencyError
 from exmergo_dex_core.errors import ConfigurationError as _ConfigurationError
 
 
@@ -40,16 +41,32 @@ def _every_refusal_class() -> list[type]:
 
     import importlib
     import pkgutil
+    import sys
+
+    # A module behind an extra that is not installed: an ImportError, or the
+    # Dagster package's refusal by name (#1718), which stands for one. One tuple
+    # for both places below, so the walk and the import cannot skip different
+    # things.
+    behind_an_extra = (ImportError, DagsterDependencyError)
+
+    def _behind_an_extra(_name: str) -> None:
+        # walk_packages imports each package to look inside it, and once given an
+        # onerror it hands that every failure, an ImportError included, instead of
+        # skipping the ImportError on its own. Anything else still fails the walk.
+        if not isinstance(sys.exc_info()[1], behind_an_extra):
+            raise
 
     found: list[type] = []
     package = importlib.import_module("exmergo_dex_core")
-    for info in pkgutil.walk_packages(package.__path__, f"{package.__name__}."):
+    for info in pkgutil.walk_packages(
+        package.__path__, f"{package.__name__}.", onerror=_behind_an_extra
+    ):
         if info.name.endswith(".conformance"):
             continue  # ships pytest-dependent test code, not engine code
         try:
             module = importlib.import_module(info.name)
-        except ImportError:
-            continue  # a module behind an extra that is not installed
+        except behind_an_extra:
+            continue
         for _, obj in inspect.getmembers(module, inspect.isclass):
             if (
                 issubclass(obj, BaseException)
@@ -75,6 +92,28 @@ def test_every_refusal_the_engine_defines_roots_on_dex_error():
 # CacheRequiredError and NoBaselineError stayed unreachable long enough for
 # someone embedding the engine to have to match on prose instead.
 INTERNAL_REFUSALS = {
+    # Caught before a caller sees it: `explore lineage --columns` lists a column it
+    # cannot trace under `indeterminate`, with the code as its `reason_code` (#1768).
+    "UntracedError",
+    # Caught before a caller sees them: `maintain verify` reports a metric limit it
+    # cannot evaluate as `unchecked`, with `period_unsupported` or `time_required`
+    # as its `reason_code` (#2055).
+    "PeriodUnsupportedError",
+    "TimeRequiredError",
+    # Caught before a caller sees it: a window with more cron ticks than one
+    # read lists becomes an `unchecked` reading, `too_many_ticks` (#1733).
+    "TooManyTicksError",
+    # Wrapped before a caller sees it: the Dex component turns it into
+    # DexComponentError (`source_key_refused`), the ejected module into
+    # ScheduleRefusedError (#1747).
+    "SourceKeyError",
+    # Caught before a caller sees it: `dex init` reports the Elementary install
+    # as `not_offered` with the refusal's words as its `reason` (#1464).
+    "InstallRefusedError",
+    # Caught before a caller sees it: a population filter dex cannot write as a
+    # monitor's where_expression becomes the `not_rendered` reason of the
+    # model's monitors in `data.monitors` (#1483).
+    "FilterUnwritableError",
     # Caught before a caller sees it: a retirement tree that does not compile
     # becomes `compile_unavailable` records (#1170).
     "CompileUnavailableError",
@@ -92,12 +131,30 @@ INTERNAL_REFUSALS = {
     "CubeRefusalError",
     "CubeTransportError",
     "StaleRendererError",
+    # Wrapped before a caller sees it: the Snowflake Semantic View layer turns
+    # each into SemanticBackendError, or SemanticQueryRefusedError for a guard
+    # (#1290).
+    "LocateRefused",
+    "QueryRefused",
     # Never leaves the Metric View validator: it stops reading one element, and
-    # the finding it carries is what a caller sees (#1257).
+    # the finding it carries is what a caller sees (#1257). Nor the schedule
+    # derivation's, of the same name: it becomes `Derivation.refused`, which
+    # refuses the plan naming the model (#1723).
     "_RefusedError",
     # Never leaves Metric View annotation: it becomes the declaration's `failed`
     # reason, which the native route refuses the plan with (#1258).
     "_UnwritableError",
+    # Never leaves Semantic View derivation or annotation: it becomes the
+    # declaration's `failed` reason, which the native route refuses with (#1292).
+    "UnwritableError",
+    # Caught before a caller sees it: `maintain incidents` reports a read it
+    # could not price as the `unpriced` refusal of `sources.elementary` (#1472).
+    "_UnpricedError",
+    # Caught before a caller sees it: the Dagster run-history reader turns each
+    # into the read's `reason_code` (`unreachable`, or the code it carries), with
+    # every count unchecked (#1731).
+    "TransportUnreachable",
+    "_Unread",
     # Connector-specific connection failures. A host catches the ConnectorError
     # family instead of importing eight names, one per warehouse it does not use.
     "BigQueryConnectionError",
@@ -117,6 +174,13 @@ INTERNAL_REFUSALS = {
     # An envelope-layer invariant, raised at the CLI boundary rather than
     # returned from the engine.
     "SanitizationError",
+    # Raised in the team's own Dagster process by the module `transform
+    # orchestration eject` writes, when it loads, never by the engine (#1751).
+    "ScheduleRefusedError",
+    # Raised in the Dagster process by a partitioned run, before dbt builds
+    # (#1740): Dagster records it as the step's failure, and the engine never
+    # raises it.
+    "PartitionedRunRefusedError",
     # `dex config set` or `unset` refusing a change that would break the file.
     # The config verbs run before any engine exists and have no DexEngine method,
     # so a host never reaches it; it is a RequestError, which a host does import.
@@ -130,30 +194,29 @@ INTERNAL_REFUSALS = {
     "_NotCheckedError",
     # The same, one level up: `transform compare` reports it as a reason_code.
     "_NotComparableError",
-    # The transform surface. Every one of these needs a repo_root, so they sit
-    # outside "reachable from the public API without a repo_root". Worth
-    # revisiting as a family if a host ever drives transform programmatically.
-    # The scaffold refusals have already left, on their own (#514): a host
-    # driving `transform plan --scaffold` has to tell "run `explore map`" from
-    # "qualify the name" from "edit the sources file", and ScaffoldError goes
-    # with its two subclasses so `except ScaffoldError` works from the root too.
+    # The rest of the transform surface. A host that drives transform in process
+    # can hit InitError, MutationError, PlacementRefusedError,
+    # ProdTargetRefusedError and PropagationRefusedError, and catches them as
+    # DexError, or RequestError where they are one. Each leaves this list when a
+    # host has to tell it apart, as the scaffold refusals did (#514) and then the
+    # ones the authoring and build methods raise (#583).
     # Transform/artifact isolation control flow (hosts catch DexError or
     # use isolate_on_collision=True). ForeignInvocationError is the same
     # family: the artifacts belong to another invocation.
     "ArtifactCollisionError",
     "ForeignInvocationError",
-    "BuildFailedError",
-    "DbtParseError",
-    "DbtProjectError",
-    "DbtRunError",
-    "DevTargetError",
-    "EditValidationError",
     "InitError",
     "MutationError",
     "PlacementRefusedError",
     "ProdTargetRefusedError",
     "PropagationRefusedError",
     "RewriteError",
+    # A RewriteError that needs a decision about the model: reconcile reads it to
+    # code the advisory `column_read_by_logic`, and elsewhere it is a RewriteError.
+    "DecisionNeededError",
+    # Caught before a caller sees it: a confirmed rename the project never names
+    # becomes an advisory coded `already_reflected` (#2054).
+    "NothingToRenameError",
     "TestScaffoldError",
     # Never leaves select_list: it becomes SelectList.reason.
     "_UnresolvedError",
@@ -270,11 +333,27 @@ def test_the_hosted_semantic_refusals_are_importable_from_the_package_root():
     assert issubclass(public.SemanticBackendError, DexError)
 
 
+def test_what_the_authoring_and_build_methods_refuse_with_is_importable():
+    # #583: each was raised by a public method and importable only from the module
+    # that defines it.
+    for name in (
+        "BuildFailedError",
+        "DbtParseError",
+        "DbtProjectError",
+        "DbtRunError",
+        "DevTargetError",
+        "EditValidationError",
+    ):
+        assert name in public.__all__
+        assert issubclass(getattr(public, name), DexError), name
+
+
 def test_the_configuration_family_still_catches_as_value_error():
     # These raised bare ValueError before they were typed. A consumer written
     # against that API keeps working; that is the point of adding the type rather
     # than trading one breaking change for another.
     for cls in (
+        public.PlanNotFoundError,
         ConfigurationError,
         RequestError,
         NoConnectorSelectedError,

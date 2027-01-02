@@ -29,6 +29,7 @@ from exmergo_dex_core.transform.artifact_runtime import (
     artifact_paths,
     readable_artifact_dir,
 )
+from exmergo_dex_core.transform.expected_change import ACCEPTED_SHAPE
 from exmergo_dex_core.transform.native_semantic import plan_hint
 from exmergo_dex_core.transform.plans import EditKind, PlanEdit
 
@@ -161,6 +162,19 @@ def test_the_offer_says_static_attribution_could_not_establish_the_refactor(
     assert keys.index("refactor_comparison_offer") < keys.index("declarations")
 
 
+def test_the_intended_change_hint_spells_the_key_value_and_whole_shape(accounts):
+    """The hint names `"key": "unchanged"`, not "the key holds", and shows the
+    shape --expect accepts, so following it does not cost a refusal (#1421)."""
+
+    offer = _extraction(_engine(accounts), _INNER_INT).data()[
+        "refactor_comparison_offer"
+    ]
+    hint = offer["intended_change"]
+    assert '"key": "unchanged"' in hint
+    assert "key holds" not in hint
+    assert hint.endswith(ACCEPTED_SHAPE)
+
+
 def test_the_next_step_names_the_comparison_before_apply(accounts):
     planned = _extraction(_engine(accounts), _INNER_INT)
     hint = plan_hint(planned)["next"]
@@ -190,6 +204,7 @@ def test_the_inner_join_extraction_is_different_and_recorded(accounts):
         {
             "model": "account_summary",
             "static_attribution": "unattributed",
+            "baseline_ready": True,
             "status": "different",
             "reason_code": "rows_differ",
             "compared_at": result.compared_at,
@@ -282,6 +297,7 @@ def test_a_for_plan_build_carries_the_recorded_verdict(accounts):
             "inputs_built_by": engine.store.load_plan(planned.plan_id).comparisons[
                 "account_summary"
             ]["inputs_built_by"],
+            "baseline_ready": True,
         }
     ]
 

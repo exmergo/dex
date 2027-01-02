@@ -15,10 +15,12 @@ what an agent does (#489). Four properties are held here:
   so where a policy matters the body states its consequence instead.
 - Each frontmatter fits the Agent Skills specification's caps, which the strictest
   directories and agents enforce.
+- No skill file cites an issue number (#1742).
 """
 
 from __future__ import annotations
 
+import importlib.util
 import re
 from pathlib import Path
 
@@ -39,6 +41,14 @@ SKILL_DIR_PATH = re.compile(r"\$\{CLAUDE_SKILL_DIR\}/([\w./-]+)")
 # A bare `references/x.md`, not preceded by `${CLAUDE_SKILL_DIR}/` or by a URL
 # path segment. Inside a skill that names the repository's root directory.
 ROOT_REFERENCE = re.compile(r"(?<![/\w])references/[\w-]+\.md")
+# `#1739` (not inside a word, an HTML entity or a URL path, and not a heading
+# anchor such as `#2-setup`), the qualified `exmergo/dex#1739`, and an issue
+# or pull request URL.
+ISSUE_NUMBER = re.compile(
+    r"(?<![\w&/])#\d+(?![\w-])"
+    r"|(?<![\w./:-])[\w-]+/[\w.-]+#\d+\b"
+    r"|github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+"
+)
 
 
 def body(skill: str) -> str:
@@ -147,6 +157,49 @@ def test_every_procedure_copy_is_the_engines_text():
     )
 
 
+def test_sync_procedure_writes_the_copies_with_lf_line_endings(tmp_path, monkeypatch):
+    """`scripts/sync_procedure.py` refreshes a copy with `Path.write_text`, which
+    on Windows translates every `\\n` to `\\r\\n` unless `newline="\\n"` is passed,
+    rewriting all of `AGENTS.md` as CRLF rather than the eight lines that changed
+    (#1599). `--check` and the test above read the copies back with `read_text`,
+    which folds CRLF to `\\n`, so neither sees it. The translation is emulated
+    here so the test holds on Linux too: a `write_text` with no `newline` writes
+    CRLF, as Windows would."""
+
+    spec = importlib.util.spec_from_file_location(
+        "sync_procedure", ROOT / "scripts" / "sync_procedure.py"
+    )
+    sync = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sync)
+
+    relpath = "AGENTS.md"
+    current = (ROOT / relpath).read_text(encoding="utf-8")
+    start, end = current.index(BEGIN) + len(BEGIN), current.index(END)
+    stale = current[:start] + "\nstale\n" + current[end:]
+    copy = tmp_path / relpath
+    copy.write_bytes(stale.encode("utf-8"))
+    monkeypatch.setattr(sync, "ROOT", tmp_path)
+    monkeypatch.setattr(sync, "COPIES", (relpath,))
+
+    posix_write_text = Path.write_text
+
+    def windows_write_text(self, data, encoding=None, errors=None, newline=None):
+        # Text mode with newline=None writes os.linesep, "\r\n" on Windows.
+        if newline is None:
+            data, newline = data.replace("\n", "\r\n"), "\n"
+        return posix_write_text(self, data, encoding, errors, newline)
+
+    monkeypatch.setattr(Path, "write_text", windows_write_text)
+
+    assert sync.main([]) == 0
+    written = copy.read_bytes()
+    assert b"\r" not in written, "the refreshed copy keeps LF line endings"
+    refreshed = current[:start] + "\n" + sync.text() + current[end:]
+    assert written.decode("utf-8") == refreshed, (
+        "a refresh changes only the lines between the procedure markers"
+    )
+
+
 @pytest.mark.parametrize("skill", SKILLS)
 def test_every_cited_skill_path_exists(skill: str):
     directory = ROOT / "skills" / skill
@@ -172,6 +225,44 @@ def test_every_shipped_reference_is_cited_by_the_body(skill: str):
         if f"${{CLAUDE_SKILL_DIR}}/references/{path.name}" not in text
     ]
     assert not uncited, f"skills/{skill}/SKILL.md never cites: {uncited}"
+
+
+@pytest.mark.parametrize(
+    ("text", "cites"),
+    [
+        ("(#1739)", True),
+        ("see #1739.", True),
+        ("exmergo/dex#1739", True),
+        ("https://github.com/exmergo/dex/issues/1739", True),
+        ("https://github.com/exmergo/dex/pull/1739", True),
+        ("[setup](#2-setup)", False),
+        ("[a](#dex_freshness-a-time-columns-freshness)", False),
+        ("&#39;", False),
+        ("https://example.com/docs#1739", False),
+        ("https://github.com/exmergo/dex#1739", False),
+    ],
+)
+def test_the_issue_number_pattern(text: str, cites: bool):
+    assert bool(ISSUE_NUMBER.search(text)) is cites
+
+
+@pytest.mark.parametrize("skill", SKILLS)
+def test_no_skill_cites_an_issue_number(skill: str):
+    """A skill tells an agent what to do, not when it shipped. An issue number
+    gives an installed agent nothing to open and dates the text, so the history
+    stays in commits and pull requests. A heading anchor holds no `#` followed
+    by digits, so this catches only an issue reference."""
+
+    offenders = [
+        f"{path.relative_to(ROOT)}:{line_no}: {line.strip()}"
+        for path, text in skill_markdown(skill).items()
+        for line_no, line in enumerate(text.splitlines(), start=1)
+        if ISSUE_NUMBER.search(line)
+    ]
+    assert not offenders, (
+        "a skill cites an issue number. Say what the behaviour is and leave the "
+        "issue to the commit and the pull request.\n  " + "\n  ".join(offenders)
+    )
 
 
 @pytest.mark.parametrize("skill", SKILLS)

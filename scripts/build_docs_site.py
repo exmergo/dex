@@ -216,6 +216,17 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
         ),
     ),
     ReferencePage(
+        "motherduck.md",
+        "connectors/motherduck",
+        PageMeta(
+            "MotherDuck connector",
+            "Connect dex to MotherDuck with one token: free catalog reads, "
+            "priced reads and dbt dev builds in compute-seconds, and an "
+            "optional free local mirror.",
+            "MotherDuck",
+        ),
+    ),
+    ReferencePage(
         "trino.md",
         "connectors/trino",
         PageMeta(
@@ -224,6 +235,16 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
             "EMR: three-part names, cluster-seconds priced from EXPLAIN, and "
             "server-side caps.",
             "Trino",
+        ),
+    ),
+    ReferencePage(
+        "dex-semantics.md",
+        "semantic-layers/dex-semantics",
+        PageMeta(
+            "Dex Semantics",
+            "What Dex Semantics is: declarations that keep a model's meaning as "
+            "code, checks of the built data against them, and the semantic "
+            "layers they derive.",
         ),
     ),
     ReferencePage(
@@ -264,10 +285,21 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
         "semantic-layers/databricks-metric-views",
         PageMeta(
             "Databricks Metric View compatibility",
-            "How dex reads and validates Databricks Metric View YAML with no "
-            "workspace connection: the ported 1.1 rules, the catalog mapping and "
-            "what it declines to claim.",
+            "How dex reads Metric View YAML from the repository or Unity Catalog "
+            "alone, queries the deployed view with MEASURE(), and what it "
+            "declines to claim.",
             "Databricks Metric Views",
+        ),
+    ),
+    ReferencePage(
+        "snowflake-semantic-views-compatibility.md",
+        "semantic-layers/snowflake-semantic-views",
+        PageMeta(
+            "Snowflake Semantic View compatibility",
+            "How dex reads Semantic View YAML from the repository or the "
+            "account alone, queries the deployed view through SEMANTIC_VIEW(), "
+            "and what it declines.",
+            "Snowflake Semantic Views",
         ),
     ),
     ReferencePage(
@@ -358,6 +390,17 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
         ),
     ),
     ReferencePage(
+        "command-reference.md",
+        "reference/command-reference",
+        PageMeta(
+            "The command reference",
+            "Every dex subcommand in full, one row each: what it returns, refuses, "
+            "costs and guards, with the edits and declarations payloads and the "
+            "envelope.",
+            "Command reference",
+        ),
+    ),
+    ReferencePage(
         "project.md",
         "reference/project-formats",
         PageMeta(
@@ -389,6 +432,37 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
         ),
     ),
     ReferencePage(
+        "orchestration.md",
+        "reference/orchestration",
+        PageMeta(
+            "Orchestration",
+            "Where a project's orchestration lives in .dex/config.yml: the "
+            "orchestrator, its folder, the default schedule, the deadline lead, "
+            "and what each setting refuses.",
+        ),
+    ),
+    ReferencePage(
+        "dex-telemetry.md",
+        "reference/dex-telemetry",
+        PageMeta(
+            "Dex Telemetry",
+            "What Dex Telemetry is: every dbt run recorded, declared rules "
+            "checked as tests and monitors, failures folded into incidents, and "
+            "each incident taken to a cause.",
+        ),
+    ),
+    ReferencePage(
+        "incidents.md",
+        "reference/incidents",
+        PageMeta(
+            "Test failures as incidents",
+            "How dex folds test outcomes from every source into incidents by one "
+            "rule, on a coverage timeline that never reads an unobserved interval "
+            "as good.",
+            "Incidents",
+        ),
+    ),
+    ReferencePage(
         "evaluation.md",
         "reference/evaluation",
         PageMeta(
@@ -403,6 +477,13 @@ REFERENCE_PAGES: tuple[ReferencePage, ...] = (
 # One row per generated page. A CLI group with no row fails the build, so adding
 # a group to COMMAND_SURFACE forces it a title, a description and a nav entry.
 GENERATED_PAGES: dict[str, PageMeta] = {
+    "cli/init": PageMeta(
+        "dex init",
+        "Set up a Dex project, try a local demo, adopt existing dbt, or explore "
+        "without dbt. Managed docs, connection checks and readiness for agents "
+        "and terminals.",
+        "init",
+    ),
     "cli/overview": PageMeta(
         "dex CLI overview",
         "Every dex CLI command at a glance: global options, connection flags "
@@ -454,16 +535,30 @@ GENERATED_PAGES: dict[str, PageMeta] = {
     ),
     "cli/demo": PageMeta(
         "dex demo",
-        "Reference for dex demo: create a seeded local DuckDB warehouse with "
-        "realistic data quality problems, no credentials or network, to try every "
-        "dex command on.",
+        "Reference for dex demo: a seeded local DuckDB warehouse with real data "
+        "quality problems, a dbt project, and a Dagster project dg dev runs, all "
+        "offline.",
         "demo",
+    ),
+    "cli/mirror": PageMeta(
+        "dex mirror",
+        "Reference for dex mirror: copy a MotherDuck database into a local "
+        "DuckDB file dex owns, an optional free offline copy to explore and "
+        "maintain.",
+        "mirror",
     ),
     "cli/procedure": PageMeta(
         "dex procedure",
         "Reference for dex procedure: print the agent procedure every dex skill "
         "carries, the block to paste into CLAUDE.md or AGENTS.md, and a stale check.",
         "procedure",
+    ),
+    "cli/feedback": PageMeta(
+        "dex feedback",
+        "Reference for dex feedback: report a bug or suggest an improvement, with "
+        "the environment to paste and issue links prefilled from it. Nothing is "
+        "sent.",
+        "feedback",
     ),
     "changelog": PageMeta(
         "Changelog",

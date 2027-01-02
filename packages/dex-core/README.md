@@ -22,19 +22,28 @@ Python API. The agent skills call this same engine; the rules live in code.
 
 ## Try it in three commands
 
-Requires Python 3.11 or later; Python 3.11–3.14 are supported. Use pip 26.2.2+
-or uv 0.13.4+ to install.
+Supports Python 3.11 to 3.14. Python 3.15 is not supported yet, because several
+compiled dependencies ship no wheels for it; where your newest Python is 3.15,
+install into a 3.14 or older one (for example `uv tool install --python 3.14`).
+Use pip 26.2.2+ or uv 0.13.4+ to install.
 
 ```bash
 pip install "exmergo-dex-core[duckdb]"
-dex demo
+dex init analytics --mode demo
 dex explore map
 ```
 
 After installation, this runs locally with no credentials, cloud account, or
-network. Run it in a scratch directory: `dex demo` creates `dex_demo.duckdb`
-(7 e-commerce tables, 29,512 rows) and `.dex/config.yml`. It refuses to overwrite
-an existing warehouse and leaves an existing project config untouched.
+network. Run it in a scratch directory: initialization creates `dex_demo.duckdb`
+(7 e-commerce tables, 29,512 rows), `.dex/config.yml`, a dbt skeleton under
+`analytics/`, and managed README and agent instructions. It verifies the connection
+without exploring or building. Reruns preserve authored content.
+
+Run `dex init` for guided setup. Creating a Dex project is recommended; the demo
+is the second option. Existing dbt projects can adopt Dex without replacing their
+project or profiles, and exploration does not require dbt. All machine output
+remains one JSON envelope; terminal questions and completion go to stderr.
+`dex transform init` retains its legacy additive-scaffolder behavior.
 
 The demo has defects on purpose. The map reports 5 inferred joins, 6 PII-flagged
 columns, and 6 data-quality findings. For example, a double-loaded batch makes
@@ -110,8 +119,10 @@ Additional capabilities have their own extras:
 | `ossie` | Reading, validating, authoring, and maintaining native Apache Ossie documents |
 | `slayer` | SLayer model files, validated against one pinned SLayer release |
 | `cube` | Reading and authoring plain-YAML Cube model files, with no Node and no Cube server |
-| `metric-views` | Reading and authoring Databricks Unity Catalog Metric View YAML files, with no workspace connection |
+| `metric-views` | Reading and authoring Databricks Unity Catalog Metric View YAML files, with no workspace connection; a governed query, `list --deployed`, or reading Unity Catalog alone (`databricks_workspace`), adds `[databricks]` |
+| `semantic-views` | Reading and authoring Snowflake Semantic View YAML files, with no Snowflake connection; a governed query, or reading the account (`snowflake_account`), adds `[snowflake]` |
 | `cluster` | Bounded k-means exploration with `explore cluster` |
+| `dagster` | Running the dbt project under Dagster; combine with your connector, e.g. `exmergo-dex-core[duckdb,dagster]` |
 | `all` | Every connector and optional capability above; a substantially larger install |
 
 Combine extras as needed, for example `exmergo-dex-core[duckdb,semantic]`.
@@ -224,6 +235,23 @@ are counted. `diagram` reads that cache without connecting and returns Mermaid
 ER text under `data.mermaid`. Declared joins are solid, inferred joins dotted,
 and cardinality appears only where measured.
 
+`explore lineage` (`engine.lineage()`) reads the dbt manifest instead: sources,
+models, seeds, snapshots, semantic models and metrics with typed edges, dbt
+selection (`--select metric:revenue --upstream`), and, with `--for-plan`, which
+nodes a plan edited and reached and whether each was compared or built.
+`--columns` adds the columns each edge carries, read from dbt's compiled SQL, and
+`--column fct_orders.total` follows one column to its sources (or `--downstream`
+to what reads it). On a JSON column, `--json-paths` lists each path that is read and by
+what. What cannot be traced is listed with a reason. It is
+free and connectionless, and its payload validates against the JSON schema
+`exmergo_dex_core.explore.lineage.schema()` returns.
+
+`explore shape` (`engine.shape(relation, column=...)`) reads a text or JSON column
+that holds JSON documents and returns its structure: every path, its types and how
+many rows hold it, with no value. An object used as a map is reported without its
+keys. It runs on every connector, and its payload validates against the JSON schema
+`exmergo_dex_core.explore.json_shape.schema()` returns.
+
 Use `explore query` for ad-hoc SELECTs. Results are capped and returned as
 `columns`, `types`, and `cells`, with `shape: "columnar"`. An unprofiled table is
 profiled on demand before its columns can pass the firewall; on a metered
@@ -265,6 +293,8 @@ Other useful entry points:
   dev profile when none exists.
 - `transform references <name>` finds uses across SQL, YAML, macros, and packages,
   reporting any limits to its analysis.
+- `transform graph-check` compares the project graph read from the files with the
+  graph dbt runs (the manifest, or an orchestrator's graph file), edge for edge.
 - `transform rename`, `remove`, and `place` turn refactors into stored plans.
 - `semantic define|update|plan` authors dbt semantic YAML; `semantic ossie`,
   `semantic slayer` and `semantic cube` author native documents. Apply all of them with
@@ -307,7 +337,10 @@ Choose the layer in `.dex/config.yml` using `semantic.vendor` and
 | Apache Ossie | `vendor: ossie`, `deployment: local` | Reads native repository documents; catalog, authoring, and drift checks, with no query runtime |
 | SLayer | `vendor: slayer`, `deployment: local` | Reads configured model files; SLayer renders SQL and Dex executes it through its connector and cost guard |
 | Cube | `vendor: cube`, `deployment: local` | Reads and authors configured plain-YAML model files statically; catalog, authoring, and drift checks, with no query runtime yet |
-| Databricks Metric Views | `vendor: databricks`, `deployment: local` | Reads and authors configured Metric View YAML files statically (`semantic databricks`, derivation from declared marts); catalog and drift checks, never deploying, with no query runtime yet |
+| Databricks Metric Views | `vendor: databricks`, `deployment: local` | Reads and authors configured Metric View YAML files statically (`semantic databricks`, derivation from declared marts); catalog and drift checks, never deploying; governed queries run with `MEASURE()` on the Databricks connector, against the deployed view held to its file |
+| Databricks Metric Views, workspace | `vendor: databricks`, `deployment: databricks_workspace` | Reads the catalog from the Metric Views deployed in Unity Catalog, with no file needed; Dex still renders and runs the query under the cost guard, and every result says its definition was read from Unity Catalog and not checked against a reviewed file |
+| Snowflake Semantic Views | `vendor: snowflake`, `deployment: local` | Reads and authors configured Semantic View YAML files statically (`semantic snowflake`, derivation from declared marts); catalog, keys, relationships and drift checks, never deploying; Dex renders `SEMANTIC_VIEW()` queries and runs them through the Snowflake connector and cost guard, after holding the deployed view to the file |
+| Snowflake Semantic Views, account | `vendor: snowflake`, `deployment: snowflake_account` | Reads the catalog from the semantic views deployed on the account, with no file needed; Dex still renders and runs the query under the cost guard, and every result says its definition was read from the account and not checked against a reviewed file |
 
 Discover the catalog before choosing a metric or filter. On a dbt layer, for
 example, with a declared `revenue` metric:
@@ -465,7 +498,7 @@ uv run --no-project --script skills/explore/scripts/run.py --warm
 Add `--connector snowflake` to warm a named connector before config exists.
 Agents without skills can follow
 [AGENTS.md](https://github.com/exmergo/dex/blob/main/AGENTS.md) and call `dex` or
-`python -m exmergo_dex_core` directly.
+`python -P -m exmergo_dex_core` directly.
 
 Every command emits one sanitized JSON object to stdout; diagnostics go to
 stderr. Read these fields before deciding the next step:

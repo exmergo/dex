@@ -34,6 +34,7 @@ from exmergo_dex_core.transform.evidence import (
     BuildCoverage,
     BuildEvidence,
     BuildNode,
+    BuildOutcome,
     BuildSelection,
     PlanDrift,
     recompute_outcome,
@@ -68,7 +69,10 @@ def _evidence(
             undetermined=undetermined,
         )
     draft = BuildEvidence.model_construct(
-        invocation={"invocation_id": "inv-1"},
+        invocation={
+            "invocation_id": "inv-1",
+            "artifact_producer": {"project": "dex_test"},
+        },
         nodes=nodes,
         selection=BuildSelection(matched=[n.name for n in nodes], empty=not nodes),
         coverage=coverage,
@@ -77,7 +81,10 @@ def _evidence(
     )
     return BuildEvidence(
         outcome=recompute_outcome(draft),
-        invocation={"invocation_id": "inv-1"},
+        invocation={
+            "invocation_id": "inv-1",
+            "artifact_producer": {"project": "dex_test"},
+        },
         nodes=nodes,
         selection=draft.selection,
         coverage=coverage,
@@ -183,6 +190,73 @@ def test_no_plan_says_coverage_is_unknown_rather_than_empty():
     # Without a plan, assurance is over what built.
     assert completion.assurance.basis == "built_models"
     assert completion.assurance.build_only.count == 3
+
+
+def test_elementary_models_do_not_crowd_project_models_out_of_assurance_names():
+    """With Elementary enabled, a plain build's capped assurance lists name
+    the project's own models first (#1500); the counts still cover every
+    built model, Elementary's included."""
+
+    elementary_only = [
+        "data_monitoring_metrics",
+        "dbt_columns",
+        "dbt_models",
+        "dbt_run_results",
+        "dbt_sources",
+        "dbt_tests",
+    ]
+    nodes = [
+        BuildNode(unique_id=f"model.elementary.{name}", name=name, status="success")
+        for name in elementary_only
+    ] + [
+        BuildNode(
+            unique_id="model.elementary.alerts_anomaly_detection",
+            name="alerts_anomaly_detection",
+            status="success",
+        ),
+        BuildNode(unique_id=_uid("rpt_team_activity"), name=REPORT, status="success"),
+        BuildNode(unique_id=_uid("stg_orders"), name="stg_orders", status="success"),
+        BuildNode(
+            unique_id=_uid("checked_orders"),
+            name="checked_orders",
+            status="success",
+        ),
+        BuildNode(
+            unique_id="test.elementary.not_null_alerts.1",
+            name="not_null_alerts",
+            resource_type="test",
+            status="pass",
+        ),
+        BuildNode(
+            unique_id="test.dex_test.not_null_checked_orders.2",
+            name="not_null_checked_orders",
+            resource_type="test",
+            status="pass",
+        ),
+    ]
+    graph = {
+        "test.elementary.not_null_alerts.1": [
+            "model.elementary.alerts_anomaly_detection"
+        ],
+        "test.dex_test.not_null_checked_orders.2": [_uid("checked_orders")],
+    }
+    completion = summarize_completion(
+        _evidence(nodes), {"ran": False, "reason": "x"}, graph=graph
+    )
+    assurance = completion.assurance
+    assert assurance.basis == "built_models"
+    assert assurance.build_only.count == len(elementary_only) + 2
+    assert assurance.build_only.names == [
+        REPORT,
+        "stg_orders",
+        *elementary_only[:3],
+    ]
+    assert assurance.build_only.elided == 3
+    assert assurance.asserted.count == 2
+    assert assurance.asserted.names == [
+        "checked_orders",
+        "alerts_anomaly_detection",
+    ]
 
 
 def test_an_empty_selection_is_named_and_validates_nothing():
@@ -291,6 +365,44 @@ def test_findings_are_counted_including_the_ones_the_cap_dropped():
     assert completion.verification.findings_dropped == 12
     assert completion.verification.by_severity == {"high": 8}
     assert len(completion.verification.top) == 5
+
+
+def test_package_models_do_not_crowd_the_project_s_own_build_only_names():
+    package = [
+        BuildNode(unique_id=f"model.date_spine.{n}", name=n, status="success")
+        for n in (
+            "data_monitoring_metrics",
+            "dbt_columns",
+            "dbt_models",
+            "dbt_run_results",
+            "elementary_test_results",
+        )
+    ]
+    own = [
+        BuildNode(unique_id=_uid(n), name=n, status="success")
+        for n in ("only_volume", "fct")
+    ]
+    evidence = _evidence(package + own)
+    evidence.invocation = {
+        "invocation_id": "inv-1",
+        "artifact_producer": {"project": "dex_test"},
+    }
+    completion = summarize_completion(evidence, None)
+    # Count is honest, and the first two names shown are the project's own.
+    assert completion.assurance.build_only.count == 7
+    assert completion.assurance.build_only.names[:2] == ["only_volume", "fct"]
+    assert completion.assurance.build_only.elided == 2
+
+
+def test_unknown_project_preserves_evidence_order():
+    nodes = [
+        BuildNode(unique_id=_uid("only_volume"), name="only_volume", status="success"),
+        BuildNode(unique_id="model.custom_a.aaa", name="aaa", status="success"),
+    ]
+    evidence = _evidence(nodes)
+    evidence.invocation = {"invocation_id": "inv-1"}
+    completion = summarize_completion(evidence, None)
+    assert completion.assurance.build_only.names == ["only_volume", "aaa"]
 
 
 def test_long_lists_are_capped_and_every_cut_is_counted():
@@ -794,3 +906,397 @@ def test_an_unrecognized_deliverable_survives_the_4_kib_cut():
     completion = summarize_completion(evidence, None)
     assert completion.size() <= COMPLETION_BUDGET_BYTES
     assert completion.deliverables.unrecognized.names == [REPORT]
+
+
+def test_a_plan_that_only_adds_tests_establishes_coverage_when_tests_pass():
+    nodes = [
+        BuildNode(
+            unique_id="test.dex_test.assert_orders_have_ids",
+            name="assert_orders_have_ids",
+            resource_type="test",
+            status="pass",
+        )
+    ]
+    evidence = _evidence(nodes, required=["assert_orders_have_ids"])
+    completion = summarize_completion(evidence, None)
+    assert completion.outcome == "validated"
+    assert completion.deliverables.coverage == "known"
+    assert completion.deliverables.required == 1
+    assert completion.deliverables.built.names == ["assert_orders_have_ids"]
+    assert completion.deliverables.failed.count == 0
+    assert completion.deliverables.missing.count == 0
+    # Model execution and assertion evidence remain separate
+    assert completion.assurance.asserted.count == 0
+    assert completion.assurance.build_only.count == 0
+
+
+def test_an_unrelated_model_build_does_not_satisfy_a_test_only_plan():
+    nodes = [
+        BuildNode(
+            unique_id=_uid(REPORT),
+            name=REPORT,
+            resource_type="model",
+            status="success",
+        )
+    ]
+    evidence = _evidence(nodes, required=["assert_orders_have_ids"])
+    completion = summarize_completion(evidence, None)
+    assert completion.outcome == "unrelated"
+    assert completion.deliverables.coverage == "known"
+    assert completion.deliverables.required == 1
+    assert completion.deliverables.built.count == 0
+    assert completion.deliverables.missing.names == ["assert_orders_have_ids"]
+
+
+def test_a_failed_test_in_a_test_only_plan_is_reported_explicitly():
+    nodes = [
+        BuildNode(
+            unique_id="test.dex_test.assert_orders_have_ids",
+            name="assert_orders_have_ids",
+            resource_type="test",
+            status="fail",
+        )
+    ]
+    evidence = _evidence(nodes, required=["assert_orders_have_ids"])
+    completion = summarize_completion(evidence, None)
+    assert completion.outcome == "failed"
+    assert completion.deliverables.failed.names == ["assert_orders_have_ids"]
+    assert [(b.deliverable, b.status) for b in completion.deliverables.blocked] == [
+        ("assert_orders_have_ids", "fail")
+    ]
+    assert completion.blockers[0].node == "assert_orders_have_ids"
+    assert completion.blockers[0].status == "fail"
+
+
+def test_a_skipped_test_in_a_test_only_plan_names_the_failed_ancestor():
+    nodes = [
+        BuildNode(
+            unique_id=_uid(REPORT),
+            name=REPORT,
+            resource_type="model",
+            status="error",
+        ),
+        BuildNode(
+            unique_id="test.dex_test.assert_orders_have_ids",
+            name="assert_orders_have_ids",
+            resource_type="test",
+            status="skipped",
+        ),
+    ]
+    evidence = _evidence(nodes, required=["assert_orders_have_ids"])
+    graph = {"test.dex_test.assert_orders_have_ids": [_uid(REPORT)]}
+    completion = summarize_completion(evidence, None, graph=graph)
+    assert completion.outcome == "failed"
+    assert completion.deliverables.skipped.names == ["assert_orders_have_ids"]
+    assert [
+        (b.deliverable, b.status, b.cause) for b in completion.deliverables.blocked
+    ] == [("assert_orders_have_ids", "skipped", REPORT)]
+
+
+def test_native_unit_test_deliverable_passes_without_rebuilding_model():
+    nodes = [
+        BuildNode(
+            unique_id="unit_test.dex_test.stg_orders.test_orders_atomic",
+            name="test_orders_atomic",
+            resource_type="unit_test",
+            status="pass",
+        )
+    ]
+    evidence = _evidence(nodes, required=["test_orders_atomic"])
+    completion = summarize_completion(evidence, None)
+    assert completion.outcome == "validated"
+    assert completion.deliverables.built.names == ["test_orders_atomic"]
+    assert "stg_orders" not in completion.deliverables.built.names
+    assert "stg_orders" not in completion.assurance.build_only.names
+
+
+def test_same_named_model_cannot_satisfy_required_test_deliverable():
+    """Model node execution cannot satisfy a required test deliverable (#1316)."""
+    coverage = BuildCoverage(
+        required=["orders"],
+        covered=[],
+        missing=["orders"],
+        built=[],
+        not_built=["orders"],
+        kinds={"orders": "test"},
+    )
+    nodes = [
+        BuildNode(
+            unique_id="model.dex_test.orders",
+            name="orders",
+            resource_type="model",
+            status="success",
+        )
+    ]
+    evidence = BuildEvidence(
+        outcome=BuildOutcome.UNRELATED,
+        nodes=nodes,
+        coverage=coverage,
+    )
+    completion = summarize_completion(evidence, None)
+    assert completion.deliverables.missing.names == ["orders"]
+    assert "orders" not in completion.deliverables.built.names
+    assert completion.outcome == "unrelated"
+
+
+def test_model_scoped_unit_test_completion_requires_all_scoped_tests():
+    """Running only one model-scoped unit test leaves the other missing (#1316)."""
+    coverage = BuildCoverage(
+        required=["customers.atomic", "orders.atomic"],
+        covered=["orders.atomic"],
+        missing=["customers.atomic"],
+        built=["orders.atomic"],
+        not_built=["customers.atomic"],
+        kinds={"orders.atomic": "unit_test", "customers.atomic": "unit_test"},
+    )
+    nodes = [
+        BuildNode(
+            unique_id="unit_test.dex_test.orders.atomic",
+            name="atomic",
+            resource_type="unit_test",
+            status="pass",
+        )
+    ]
+    evidence = BuildEvidence(
+        outcome=BuildOutcome.PARTIAL,
+        nodes=nodes,
+        coverage=coverage,
+    )
+    completion = summarize_completion(evidence, None)
+    assert "orders.atomic" in completion.deliverables.built.names
+    assert "customers.atomic" in completion.deliverables.missing.names
+    assert completion.outcome == "partial"
+
+
+# --- a pass that checked nothing (#1308) -----------------------------------------
+
+
+def _elementary_nodes() -> tuple[list[BuildNode], dict[str, list[str]]]:
+    """``only_anomaly`` has one Elementary test; ``with_builtin`` has the same
+    test beside a dbt ``not_null``; ``failing_anomaly`` has one that failed."""
+
+    tests = {
+        "test.dex_test.volume_only.1": ("volume_only", "pass", "only_anomaly"),
+        "test.dex_test.volume_with.2": ("volume_with", "pass", "with_builtin"),
+        "test.dex_test.not_null_with.3": ("not_null_with", "pass", "with_builtin"),
+        "test.dex_test.volume_failing.4": ("volume_failing", "fail", "failing_anomaly"),
+    }
+    nodes = [
+        BuildNode(unique_id=_uid(name), name=name, status="success")
+        for name in ("only_anomaly", "with_builtin", "failing_anomaly")
+    ] + [
+        BuildNode(unique_id=uid, name=name, resource_type="test", status=status)
+        for uid, (name, status, _) in tests.items()
+    ]
+    graph = {uid: [_uid(model)] for uid, (_, _, model) in tests.items()}
+    return nodes, graph
+
+
+def test_a_model_whose_only_test_checked_nothing_is_build_only():
+    nodes, graph = _elementary_nodes()
+    unchecked = {
+        "test.dex_test.volume_only.1": "package_disabled",
+        "test.dex_test.volume_with.2": "package_disabled",
+        "test.dex_test.volume_failing.4": "history_unmeasured",
+    }
+    completion = summarize_completion(
+        _evidence(nodes, required=["only_anomaly", "with_builtin", "failing_anomaly"]),
+        None,
+        graph=graph,
+        unchecked_tests=unchecked,
+    )
+    assurance = completion.assurance
+    assert assurance.build_only.names == ["only_anomaly"]
+    # The dbt test still checks its model, and is not listed.
+    assert assurance.asserted.names == ["with_builtin"]
+    # A failure read something, so it stands as one.
+    assert assurance.failed_checks.names == ["failing_anomaly"]
+    assert [t.model_dump() for t in assurance.unchecked_tests] == [
+        {
+            "test": "volume_only",
+            "models": ["only_anomaly"],
+            "reason_code": "package_disabled",
+        },
+        {
+            "test": "volume_with",
+            "models": ["with_builtin"],
+            "reason_code": "package_disabled",
+        },
+    ]
+
+
+def test_without_unchecked_tests_the_key_is_absent():
+    nodes, graph = _elementary_nodes()
+    completion = summarize_completion(
+        _evidence(nodes, required=["only_anomaly"]), None, graph=graph
+    )
+    assert "unchecked_tests" not in completion.data()["assurance"]
+    assert "only_anomaly" in completion.assurance.asserted.names
+
+
+def test_unchecked_tests_beyond_the_cap_are_counted():
+    nodes = [BuildNode(unique_id=_uid("m"), name="m", status="success")]
+    graph: dict[str, list[str]] = {}
+    unchecked: dict[str, str] = {}
+    for i in range(9):
+        uid = f"test.dex_test.anomaly_{i}.{i}"
+        nodes.append(
+            BuildNode(
+                unique_id=uid, name=f"anomaly_{i}", resource_type="test", status="pass"
+            )
+        )
+        graph[uid] = [_uid("m")]
+        unchecked[uid] = "history_unmeasured"
+    completion = summarize_completion(
+        _evidence(nodes, required=["m"]), None, graph=graph, unchecked_tests=unchecked
+    )
+    assert len(completion.assurance.unchecked_tests) == 5
+    assert completion.elided["assurance.unchecked_tests"] == 4
+    assert completion.assurance.build_only.names == ["m"]
+
+
+def test_with_a_plan_only_tests_on_a_deliverable_are_listed():
+    nodes, graph = _elementary_nodes()
+    unchecked = {
+        "test.dex_test.volume_only.1": "history_unmeasured",
+        "test.dex_test.volume_with.2": "history_unmeasured",
+    }
+    completion = summarize_completion(
+        _evidence(nodes, required=["only_anomaly"]),
+        None,
+        graph=graph,
+        unchecked_tests=unchecked,
+    )
+    assert [t.test for t in completion.assurance.unchecked_tests] == ["volume_only"]
+    assert completion.assurance.build_only.names == ["only_anomaly"]
+
+
+def test_a_versioned_deliverable_named_by_its_file_stem_keeps_its_tests_listed():
+    """A plan requires ``dim_customers_v2`` (the file stem), the node's label
+    is ``dim_customers.v2``, and the test names its model by the label."""
+
+    uid = "model.dex_test.dim_customers.v2"
+    test = "test.dex_test.volume_dim.1"
+    nodes = [
+        BuildNode(unique_id=uid, name="dim_customers.v2", status="success"),
+        BuildNode(
+            unique_id=test, name="volume_dim", resource_type="test", status="pass"
+        ),
+    ]
+    completion = summarize_completion(
+        _evidence(nodes, required=["dim_customers_v2"]),
+        None,
+        graph={test: [uid]},
+        unchecked_tests={test: "history_unmeasured"},
+    )
+    assert [t.test for t in completion.assurance.unchecked_tests] == ["volume_dim"]
+
+
+def test_the_warning_counts_the_unchecked_tests_the_cap_cut(monkeypatch):
+    from exmergo_dex_core.transform import commands
+
+    nodes = [BuildNode(unique_id=_uid("m"), name="m", status="success")]
+    graph: dict[str, list[str]] = {}
+    unchecked: dict[str, str] = {}
+    for i in range(9):
+        uid = f"test.dex_test.anomaly_{i}.{i}"
+        nodes.append(
+            BuildNode(
+                unique_id=uid, name=f"anomaly_{i}", resource_type="test", status="pass"
+            )
+        )
+        graph[uid] = [_uid("m")]
+        unchecked[uid] = "history_unmeasured"
+    monkeypatch.setattr(commands, "_unchecked_tests", lambda inputs: unchecked)
+    result = BuildResult(
+        success=True, summary={"success": True}, evidence=_evidence(nodes)
+    )
+    commands._attach_completion(result, None, {"graph": graph})
+    assert len(result.completion.assurance.unchecked_tests) == 5
+    assert any(line.startswith("9 passing Elementary") for line in result.warnings)
+
+
+# --- a versioned deliverable named by its file stem (#1499) ---------------------
+
+
+def _versioned(test_status: str) -> tuple[list[BuildNode], dict[str, list[str]]]:
+    """``dim_customers.v2`` built, with one data test on it in ``test_status``."""
+
+    uid = "model.dex_test.dim_customers.v2"
+    test = "test.dex_test.not_null_dim_customers_v2_id.1"
+    nodes = [
+        BuildNode(unique_id=uid, name="dim_customers.v2", status="success"),
+        BuildNode(
+            unique_id=test,
+            name="not_null_dim_customers_v2_id",
+            resource_type="test",
+            status=test_status,
+        ),
+    ]
+    return nodes, {test: [uid]}
+
+
+@pytest.mark.parametrize("required", ["dim_customers_v2", "dim_customers.v2"])
+def test_a_versioned_deliverable_a_passing_test_checked_is_asserted(required):
+    nodes, graph = _versioned("pass")
+    completion = summarize_completion(
+        _evidence(nodes, required=[required]), None, graph=graph
+    )
+    assert completion.assurance.asserted.names == [required]
+    assert completion.assurance.build_only.names == []
+
+
+@pytest.mark.parametrize("required", ["dim_customers_v2", "dim_customers.v2"])
+def test_a_versioned_deliverable_a_failing_test_checked_is_failed(required):
+    nodes, graph = _versioned("fail")
+    completion = summarize_completion(
+        _evidence(nodes, required=[required]), None, graph=graph
+    )
+    failed = completion.assurance.failed_checks
+    assert failed.names == [required]
+    assert [(c.model, c.name) for c in failed.checks] == [
+        ("dim_customers.v2", "not_null_dim_customers_v2_id")
+    ]
+    assert completion.assurance.build_only.names == []
+
+
+def test_a_versioned_deliverable_nothing_checked_is_build_only():
+    nodes, _ = _versioned("pass")
+    completion = summarize_completion(
+        _evidence(nodes[:1], required=["dim_customers_v2"]), None, graph={}
+    )
+    assert completion.assurance.build_only.names == ["dim_customers_v2"]
+    assert completion.assurance.asserted.names == []
+
+
+def test_an_unversioned_deliverable_keeps_its_assurance():
+    nodes = [
+        BuildNode(unique_id=_uid("checked"), name="checked", status="success"),
+        BuildNode(unique_id=_uid("failing"), name="failing", status="success"),
+        BuildNode(unique_id=_uid("unchecked"), name="unchecked", status="success"),
+        BuildNode(
+            unique_id="test.dex_test.ok.1",
+            name="ok",
+            resource_type="test",
+            status="pass",
+        ),
+        BuildNode(
+            unique_id="test.dex_test.bad.2",
+            name="bad",
+            resource_type="test",
+            status="fail",
+        ),
+    ]
+    graph = {
+        "test.dex_test.ok.1": [_uid("checked")],
+        "test.dex_test.bad.2": [_uid("failing")],
+    }
+    completion = summarize_completion(
+        _evidence(nodes, required=["checked", "failing", "unchecked"]),
+        None,
+        graph=graph,
+    )
+    assurance = completion.assurance
+    assert assurance.asserted.names == ["checked"]
+    assert assurance.failed_checks.names == ["failing"]
+    assert assurance.build_only.names == ["unchecked"]

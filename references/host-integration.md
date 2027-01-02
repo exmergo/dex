@@ -64,6 +64,22 @@ The document carries every edit's operation, kind, preimage hash, content hash,
 content, project-relative path, and classification, plus a digest over the whole
 plan. `transform export` is the same thing on the command line.
 
+Where the authoring side must not run repository-controlled code (Jinja, macros,
+project hooks), store the plan with `no_parse=True` (`transform plan --no-parse`,
+#1517). No dbt process starts: the parse gate, the parse of a declared mart's
+derivation and compilation are skipped, while every structural check still runs
+(admission, placement, deletions, the PII and secret guards, hash pinning, the
+diffs). A model with Jinja control flow is refused, since only a compile can
+check it, so plan that one where dbt may run. Parsing the post-change project
+is then the sandbox's job, for example with
+`transform build --target dev --for-plan-file plan.json` after the apply.
+
+```python
+with DexEngine.from_repo(repo) as engine:
+    result = engine.plan("stage orders", edits=edits, no_parse=True)
+    exported = engine.export_plan(result.plan_id)
+```
+
 Applying it needs a repo root and nothing else: no plan store, no connector, no
 cache, no dbt, no network.
 
@@ -88,6 +104,10 @@ the digest across the boundary through a channel it trusts and passing it as
 `expect_digest`. That is the one place authenticity can live, because only the
 host knows which channel that is. A digest presented as tamper-proof is worse
 than no digest, since it invites skipping the pinning that does the work.
+
+The project directory a document names has to resolve inside the repository it is
+applied in, pinned or not. An absolute path, a `..` that walks out and a symlink
+that points out raise `PlanDocumentError`, and nothing is written.
 
 Three refusals, and they are different:
 
@@ -258,6 +278,60 @@ result.evidence["outcome"]
 ```bash
 dex transform build --target dev --for-plan-file plan.json --confirm --budget N
 ```
+
+To inspect the graph in the build checkout, keep the same document and the
+build artifacts, including Dex's `dex_node_runs.json` and verification history.
+
+```bash
+dex transform export <plan-id> | jq '.data.plan' > plan.json
+# Transfer plan.json to the build checkout and pin its digest independently.
+dex transform apply --plan-file plan.json --expect-digest "$DIGEST"
+dex transform build --target dev --verify --for-plan-file plan.json
+# On a billed connector, inspect the envelope. If it asks for confirmation,
+# obtain spending approval and rerun with --confirm --budget "$LIMIT".
+# Read lineage only after the actual build attempt.
+dex explore lineage --for-plan-file plan.json
+```
+
+The Python equivalent is `engine.lineage(for_plan_document=document)`.
+No authoring store is required. Before building, Dex checks the edited files
+against the document and records the time of that observation. It links
+the digest to each attempted node only when dbt's log and results identify
+the same invocation. Dex rechecks the edits when dbt returns. A mismatch at either boundary
+withholds the binding, including when a cold checkout rewrites a package path.
+Use an exclusive checkout and trusted artifacts. These checks cannot detect a
+concurrent edit reverted during execution.
+
+Before publishing, check the lineage warnings for the requested selection.
+Shared CLI notices can precede the corresponding sentences in `warnings`.
+Read the records directly so a new code or a wording change needs no update.
+
+```python
+# data is the successful lineage payload, or engine.lineage(...).data()
+records = data.get("warning_codes")
+if records is None:
+    raise ValueError("This producer predates structured warning reporting")
+if any(record["leaves_out"] for record in records):
+    raise ValueError("Lineage may be incomplete")
+if any(value for key, value in data.items() if key.startswith("elided_")):
+    raise ValueError("Request full lineage to lift the caps")
+```
+
+These checks cover warnings and caps. Check `selection.unmatched` separately
+when every requested selector must resolve.
+
+For each edited or reached node, lineage reads the latest attempt
+still visible in the artifacts. A direct dbt invocation can overwrite another
+direct run's results, leaving only an older Dex record. This is a snapshot of
+the surviving evidence, without a complete history of external runs. A later
+unrelated attempt on that node, missing binding or older record without a
+digest gives `unchecked` with `build_not_bound`. No attempt gives `never_built`.
+Success requires an execution completion strictly after the edit check.
+A bound skip or failure can still report `skipped` or `build_failed` when dbt
+omits execution timing. Only a matching sweep covering the model establishes
+`verified_for_plan`. Comparisons remain `evidence_not_in_document` and
+`plan.applied` remains false because the document has no recorded apply time.
+These facts describe the build, without attesting to later file changes.
 
 `BuildResult.success` is unchanged and still means dbt's process outcome, which
 is the right meaning for a command line and the wrong one for a host: a build
@@ -436,6 +510,77 @@ macros. dbt compilation and the subsequent build still execute repository code
 and must run in the host's intended sandbox. The check does not freeze the
 repository or guarantee that nondeterministic templates render identically twice.
 
+### Opting into guarded statements
+
+A host building an unfamiliar project can require the version 1
+`guarded-subset` contract. Supply trusted configuration to the engine. A
+repository under review must never choose its own policy or approvals.
+
+```yaml
+guards:
+  guarded_subset: true
+  approved_functions: [analytics.score]
+```
+
+With this switch on, an empty list approves no additional functions. Dex
+accepts dialect builtins recognized by the parser. Other calls need an exact,
+case-insensitive name, including any qualification. Approving `score` alone
+does not authorize `analytics.score`. A builtin the parser cannot recognize
+may need explicit approval. The switch defaults to false and leaves existing
+allowlist-only builds unchanged. Neither setting affects `explore query`.
+
+```python
+from exmergo_dex_core import host
+from exmergo_dex_core.adapters import adapter_declarations
+
+report = host.guarded_execution_preflight(
+    adapter_declarations("duckdb"), config=engine.config
+)
+policy = report.data()["statement_classification"]
+if not (policy["covered"] and policy["enforced"]):
+    raise RuntimeError("unattended builds disabled")
+verdict = host.guarded_statement_verdict(
+    "select sum(amount) from orders",
+    node="model.shop.orders",
+    dialect="duckdb",
+    guarded_subset=True,
+    approved_functions=set(engine.config.guards.approved_functions),
+)
+```
+
+`transform preflight` reports the same contract and version. `requested`
+reflects configuration, `covered` identifies connector support, and `enforced`
+requires both. Without configuration the helper reports coverage only.
+`forms` groups recognized constructs by reason. `limitations` lists what
+the host must still account for. These fields are independent of spend controls.
+
+| Connector | Examples refused even with approval |
+| --- | --- |
+| DuckDB | File and URL relations, external scans, `query` and `query_table` |
+| BigQuery | `EXTERNAL_QUERY`, `ML.*` and `AI.*` |
+| Snowflake | Stages, Cortex calls, `IDENTIFIER` and `TO_QUERY` |
+
+Before estimating statements and before executing the build, Dex checks the
+selected compiled SQL and pre/post hooks, including seed hooks. Each guard
+compile uses a private target directory. Dex also checks SQL fixtures for unit
+tests associated with selected models. It checks
+run-start and run-end hooks across the project and packages regardless of
+selection. Hooks must be static single queries. Dynamic rendering is refused.
+External reads return `external_access`. The structural reasons above still
+apply, including `dynamic_sql` and `stored_procedure_or_call`.
+
+Catch `exmergo_dex_core.GuardedBuildError` on a guarded build. The CLI reports
+`reason: guard` with `data.reason_code`, `data.node` and `data.hook` where
+available. Build-level failures include `unsupported_connector`,
+`compilation_failed`, `missing_compiled_sql` and `unreadable_hook`.
+A refusal never falls back to unchecked execution.
+
+Sandbox compilation as well as execution. Macros may issue statements during
+compilation or materialization, templates can change between invocations,
+and static SQL cannot reveal builtin shadowing, remote behavior inside
+approved functions or the backing storage of views. Restrict credentials,
+filesystem access and network access accordingly.
+
 ### Which door a warehouse refusal came through
 
 A statement the warehouse itself refused reads `reason: execution_failure` on
@@ -481,6 +626,16 @@ Catch `ConfirmationRequiredError` first. It is a `CostGuardError`, so
 `reason_for` reads it as `guard`, but it asks for a confirmation rather than
 refusing, and the CLI's envelope for it carries no `reason`.
 
+Six refusals of the transform and semantic methods are importable from
+`exmergo_dex_core` for a host that answers one of them differently:
+`EditValidationError`, `DbtParseError`, `DevTargetError`, `DbtProjectError`,
+`DbtRunError` and `BuildFailedError`. Catch any other refusal as `DexError`.
+`BuildFailedError.result` is the failed build's `BuildResult`, with its spend and
+evidence, and `DbtParseError.warnings` holds dbt's other messages.
+`EditValidationError` needs the `sql` extra to import, as the methods that raise
+it do to run. `PlanNotFoundError` from a call that passed no plan id means
+nothing is pending; from a call that passed one, that no stored plan has that id.
+
 `Reason` is the envelope's bucket. `RefusalReason`, above, is the narrower answer
 `NotSelectOnlyError` carries about one statement, and a warehouse refusal's door
 is `WarehouseQueryError.stage`. The full table loads wherever the `sql` extra is
@@ -494,13 +649,21 @@ listed only in the table's second tier reads its nearest listed ancestor, so
 
 | value | meaning |
 |---|---|
-| `exact` | BigQuery: a dry run is what the job will bill |
-| `approximate` | a model of the run (Snowflake, Databricks, Redshift, Postgres, ClickHouse, Trino) |
-| `unknown` | pricing was attempted and produced no number |
+| `exact` | BigQuery: a dry run is what the job will bill, and the command priced all of its work |
+| `approximate` | a model of the run (Snowflake, Databricks, Redshift, Postgres, ClickHouse, Trino), or a floor: a total that leaves out work `cost.unpriced` names |
+| `unknown` | pricing was attempted and produced no number, or only a floor of zero |
 | absent | nothing was priced |
 
 The last two are different states and a host that collapses them admits an
 unpriced build believing it was priced.
+
+The verdict answers for the whole command, not for each statement in it. A
+cold dev target leaves some nodes without a dry run, and a `--verify` phase can
+fail to price before the build writes what it reads. `cost.unpriced` then names
+`build_nodes` or `verification` beside any Elementary code, and the quality
+follows it on the ask, the refusal and the finished build alike, so `exact`
+implies an empty `cost.unpriced`. Branch on the codes, never on the warning text
+that also names them.
 
 `spend` carries `settled` and `unknown_settlement` on success and on failure. dbt
 runs a build's statements, and some adapters report no billing figure at all, so
@@ -514,7 +677,7 @@ then, because there is no figure to append.
 from exmergo_dex_core.host import conformance_vectors
 
 for vector in conformance_vectors():
-    vector["contract"]  # portable-plan | classification | grounding | build-evidence
+    vector["contract"]  # for example, guarded-subset
     vector["payload"]  # what a host will be handed
     vector["expect"]  # the verdict it should reach
 ```
@@ -592,3 +755,162 @@ The engine does not implement admission policy. It reports what a plan contains,
 what it depends on, what the provider will enforce, and what a build established.
 Deciding what to do with that is the host's job, and run identity, freshness
 windows, and who is allowed to approve what are the host's to supply.
+
+## Read two checkouts under one configuration
+
+To compare two revisions of one project, such as the base and the head of a
+proposed change, read both under one configuration: the same warehouse, source
+allowlist and budget. Otherwise the comparison measures the configuration and not
+the project.
+
+```python
+from exmergo_dex_core.config import load_config
+from exmergo_dex_core.engine import DexEngine
+
+config = load_config("/checkouts/base")
+for checkout in ("/checkouts/base", "/checkouts/head"):
+    with DexEngine.from_repo(
+        checkout, config=config, config_root="/checkouts/base"
+    ) as engine:
+        print(
+            checkout,
+            engine.query("select count(*) as n from main.orders").data()["cells"],
+        )
+```
+
+With `config=` given, `from_repo` reads nothing of the configuration from the
+checkout: not its `.dex/config.yml`, so a head whose file does not parse still
+opens. A relative path in the configuration (`duckdb.path`) resolves against
+`config_root=`, so both checkouts above open the base's file. Without
+`config_root=` it resolves against each checkout's own root. Everything else
+the engine reads from a checkout is the checkout's: its dbt project, its `.dex/`
+cache and its baselines. The CLI does the same with
+`--repo-root /checkouts/head --config-root /checkouts/base`.
+
+## Keep a baseline outside the repository
+
+A host that stores baselines itself does not need to store a commit or a configuration
+digest beside them: the baseline records both. Before treating a drift finding as
+drift, read `data.baseline.configuration.status` on the result that carries it.
+`different` means the allowlist, the target or the project settings changed, and
+`differs` names the part. Treat `not_recorded` and `unchecked` as unknown, never as a
+match. `data.baseline.revision.commit` names the project revision to compare against.
+See [baseline provenance](command-contract.md#baseline-provenance).
+
+## Check production from a host application
+
+Keep the artifact directory from one completed production dbt invocation immutable.
+Pass the directory containing its `manifest.json` as `artifacts` on every call.
+A shared `target/` can be overwritten by a development run. Claim IDs stay the
+same across deployments and the manifest can omit `target_name`. Compare each
+returned relation against the deployment you expect, independently of the manifest.
+
+Use a read-only warehouse identity. Include the production namespace and required
+inputs in the connector's source allowlist. Setting `prod` alone does not grant
+access. For example, a BigQuery host could bill one project and read another:
+
+```yaml
+connector: bigquery
+bigquery:
+  project: billing-project
+  datasets: [analytics-project.production]
+  location: US
+```
+
+For paid checks on billed connectors, have the operator commit a
+`budget.ceiling` and settle the daily session limit before unattended execution.
+BigQuery uses bytes. The example assumes confirmation is authorized within those
+limits. Use a configured project checkout as the working directory.
+
+```python
+import json
+from pathlib import Path
+
+from exmergo_dex_core.engine import DexEngine
+from exmergo_dex_core.verify_claims import Cadence, verify_claims
+
+artifacts = Path("/runs/production/123/target")
+expected = "analytics-project.production.stg_shipments"
+claims = [
+    c
+    for c in verify_claims(json.loads((artifacts / "manifest.json").read_text()))
+    if c.model == "stg_shipments"
+]
+if not claims:
+    raise RuntimeError("Missing production claims")
+
+for cadence in Cadence:
+    engine = DexEngine.from_repo(".", result_mode="values_free", confirmed=True)
+    for entry in engine.verify_codes(claims, cadence=cadence, artifacts=artifacts):
+        if entry.status == "not_applicable":
+            print(entry.claim, "nothing to judge", entry.reason)
+        elif entry.status == "unchecked" or entry.relation != expected:
+            raise RuntimeError((entry.claim, entry.reason, entry.relation))
+        elif entry.status == "failed":
+            raise RuntimeError((entry.claim, entry.findings))
+```
+
+`verify_codes` runs no dbt and closes its connection on return. Materialization
+checks use metadata and free counts. Scheduled checks include paid aggregates.
+An `unchecked` claim establishes no verdict. Inspect its reason, such as
+`no_committed_budget` or `outside_allowlist`. A missing relation can itself
+fail a claim. A null relation cannot establish production coverage. Check the
+expected claim set separately if your deployment requires specific declarations.
+
+For a full report, `maintain verify` uses the project's artifacts and reports
+`data.model_relations`. It can run dbt and remains unavailable in values-free
+mode. The CLI's `--target` remains development only.
+
+Each finding in that report, and in a drift report, carries a
+[`finding_id`](command-contract.md#finding-identity). Key a stored record on it to
+recognise the finding on the next run, beside the project, connector and target
+the run read.
+
+A finding missing from `data.findings` is not always gone: look for its id in
+`data.acknowledged` first. A person
+[accepted it](command-contract.md#acknowledged-findings) in the committed
+configuration, and it returns under the same id once its share moves. A scheduled
+check whose only findings are acknowledged is `passed` with the reason
+`acknowledged`, so a host can show it apart from a clean pass.
+
+To publish one reviewable change per drift finding, call
+`DexEngine.reconcile(findings=[finding_id])` for each. `answers` lists what each
+plan answers, so do not publish the same edit again for a finding another plan
+already names in it. For the findings `selection.shared_files` names, call it again
+once the earlier plan is applied: a plan made for them before that conflicts
+([Reconciling selected findings](command-contract.md#reconciling-selected-findings)).
+
+### Check raw log freshness on every run
+
+A source declared a raw log with a `freshness.max_lag` is stale when its latest complete
+load started longer ago than that. The check reads the relation that records loads and
+never the log, so it is cheap enough to run each time. `raw_log_claims` lists the claims,
+apart from `verify_claims`, whose claims are on models:
+
+```python
+from exmergo_dex_core.verify_claims import Cadence, ClaimKind, raw_log_claims
+
+manifest = json.loads((artifacts / "manifest.json").read_text())
+claims = [c for c in raw_log_claims(manifest) if c.kind is ClaimKind.LOAD_FRESHNESS]
+engine = DexEngine.from_repo(".", result_mode="values_free", confirmed=True)
+entries = engine.verify_codes(claims, cadence=Cadence.SCHEDULED, artifacts=artifacts)
+billed = engine.settled_spend()
+```
+
+`entry.model` is the log as `source.table`. A stale one is `failed` with
+`raw_log_load_stale` and a `reason` of `older_than_limit`, `no_complete_load`, or
+`load_ahead_of_clock`, where every complete load is recorded as starting after the
+warehouse's clock. Its `counts` carry `complete_loads_ahead`, how many are,
+`max_lag_seconds`, the declared limit, and, where a complete load started at or before
+the clock, `lag_seconds`, the age of the latest such one. An
+`unchecked` one was not measured and is not fresh. `settled_spend()` is what the last
+`verify_codes` call billed, or `None` where it billed nothing. The other kind, `raw_log`,
+holds the declaration to its columns and its key, and can scan the log.
+
+### Range verification
+
+A declared column range gives one scheduled `range` claim per column.
+`DexEngine.verify_codes` reports `range_out_of_bounds` with counts only.
+Changing a bound changes the claim ID. Consumers of the
+[verification schema](orchestration.md#verify-schema-compatibility) should
+tolerate new claim kinds and fields within version 2.

@@ -30,14 +30,23 @@ from collections.abc import Iterable, Mapping
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
+from .date_formats import parse_format
 from .errors import DexError
 from .project_definitions import (
     DeclaredColumnMeaning,
     ModelDeclaration,
     read_population,
 )
+from .ranges import Bounds
 
 # --- the declaration model (#491) ----------------------------------------------------
 
@@ -210,7 +219,451 @@ class History(_Strict):
         return {k.strip(): v.strip() for k, v in value.items()}
 
 
+#: The units a freshness ``max_lag`` may be written in, with their seconds,
+#: largest first so a normalized lag names the largest unit that divides it.
+LAG_UNITS: tuple[tuple[str, int], ...] = (
+    ("w", 604800),
+    ("d", 86400),
+    ("h", 3600),
+    ("m", 60),
+    ("s", 1),
+)
+_LAG = re.compile(r"^\s*([0-9]+)\s*([a-zA-Z]+)\s*$")
+
+
+def lag_seconds(value: str) -> int:
+    """The seconds a ``max_lag`` such as ``6h`` states. Refuses anything but a
+    positive whole number followed by one of :data:`LAG_UNITS`."""
+
+    match = _LAG.match(value) if isinstance(value, str) else None
+    units = dict(LAG_UNITS)
+    if match is None or match.group(2).lower() not in units:
+        raise ValueError(
+            f"max_lag '{value}' is not a lag; write a whole number and a unit, "
+            "s, m, h, d or w (for example 30m, 6h or 2d)"
+        )
+    amount = int(match.group(1))
+    if amount <= 0:
+        raise ValueError(f"max_lag '{value}' must be longer than zero")
+    return amount * units[match.group(2).lower()]
+
+
+def normalized_lag(seconds: int) -> str:
+    """``seconds`` in the largest unit that divides it: ``21600`` is ``6h``."""
+
+    for unit, size in LAG_UNITS:
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"  # pragma: no cover - a second divides every whole number
+
+
+#: The days a freshness ``deadline`` may be limited to, Monday first, by the
+#: three-letter spelling a declaration stores, with the full English name
+#: Elementary's ``day_of_week`` takes (#1486).
+WEEKDAYS: tuple[tuple[str, str], ...] = (
+    ("mon", "Monday"),
+    ("tue", "Tuesday"),
+    ("wed", "Wednesday"),
+    ("thu", "Thursday"),
+    ("fri", "Friday"),
+    ("sat", "Saturday"),
+    ("sun", "Sunday"),
+)
+_DEADLINE = re.compile(r"^\s*([0-9]{1,2}):([0-9]{2})\s*$")
+
+
+def deadline_parts(value: str) -> tuple[int, int]:
+    """The hour and minute a ``deadline`` such as ``07:00`` states. Refuses
+    anything but a 24-hour ``H:MM`` or ``HH:MM`` time of day."""
+
+    match = _DEADLINE.match(value) if isinstance(value, str) else None
+    if match is None or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+        raise ValueError(
+            f"deadline '{value}' is not a time of day; write it as 24-hour HH:MM "
+            "(for example '07:00' or '14:30')"
+        )
+    return int(match.group(1)), int(match.group(2))
+
+
+def valid_timezone(value: str) -> str:
+    """``value`` where it names an IANA time zone, else a refusal. A key under
+    ``posix/`` or ``right/`` is a system file, not a zone name."""
+
+    from zoneinfo import ZoneInfo
+
+    name = value.strip() if isinstance(value, str) else ""
+    if (
+        not name
+        or name.startswith(("posix/", "right/"))
+        or not re.fullmatch(r"[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)*", name)
+    ):
+        raise ValueError(
+            f"timezone '{value}' is not an IANA time zone name (for example "
+            "'America/Chicago' or 'Europe/London')"
+        )
+    try:
+        ZoneInfo(name)
+    except Exception as exc:  # ZoneInfoNotFoundError, or a path the OS refuses
+        raise ValueError(
+            f"timezone '{value}' is not an IANA time zone name (for example "
+            "'America/Chicago' or 'Europe/London')"
+        ) from exc
+    return name
+
+
+class Freshness(_Strict):
+    """How old the newest value of a declared time column may be (#1460), and
+    by when each day it must be current (#1486).
+
+    ``max_lag`` is the longest the newest row may trail the warehouse's clock,
+    ``basis`` whether the column is the event's own time (``business``, which a
+    backfill can leave legitimately old) or when the row was loaded
+    (``capture``, which nothing excuses). The lag is normalized to the largest
+    unit that divides it, so ``360m`` and ``6h`` are one declaration.
+
+    ``deadline`` is a time of day (``07:00``) in ``timezone`` by which the
+    column must hold a value from that day, on every day or only on ``days``.
+    A lag is not a deadline: "no more than six hours behind" is not "updated
+    by 07:00", so neither is read as the other. A block states a lag, a
+    deadline, or both; ``timezone`` comes with a deadline and never without.
+
+    ``lead`` (#1734) is how long before the deadline the model's run is
+    triggered, where it is not ``orchestration.deadline_lead``: one model whose
+    runs take longer than the project's lead is given its own, under a day. It
+    comes with a deadline and never without."""
+
+    max_lag: str | None = None
+    basis: TimeProvenance
+    deadline: str | None = None
+    timezone: str | None = None
+    days: list[str] | None = None
+    lead: str | None = None
+
+    @field_validator("max_lag", mode="before")
+    @classmethod
+    def _lag(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(
+                "max_lag is a whole number and a unit, s, m, h, d or w, written as "
+                "text (for example '6h')"
+            )
+        return normalized_lag(lag_seconds(value))
+
+    @field_validator("lead", mode="before")
+    @classmethod
+    def _lead(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(
+                "lead is a whole number and a unit, s, m, h or d, written as text "
+                "(for example '3h')"
+            )
+        seconds = lag_seconds(value)
+        if seconds < 60 or seconds >= 86400:
+            raise ValueError(
+                f"lead {value.strip()} is not a minute or more and under a day: a "
+                "trigger is a time of day before the deadline"
+            )
+        return normalized_lag(seconds)
+
+    @field_validator("deadline", mode="before")
+    @classmethod
+    def _deadline(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            # YAML 1.1 reads an unquoted 07:00 as the number 420.
+            raise ValueError(
+                "deadline is a 24-hour time of day written as quoted text "
+                "(for example '07:00'); unquoted, YAML reads 07:00 as a number"
+            )
+        hour, minute = deadline_parts(value)
+        return f"{hour:02d}:{minute:02d}"
+
+    @field_validator("timezone", mode="before")
+    @classmethod
+    def _timezone(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(
+                "timezone is an IANA time zone name written as text (for example "
+                "'America/Chicago')"
+            )
+        return valid_timezone(value)
+
+    @field_validator("days", mode="before")
+    @classmethod
+    def _days(cls, value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, str) or not isinstance(value, list) or not value:
+            raise ValueError(
+                "days is a list of weekdays, such as [mon, tue, wed, thu, fri]"
+            )
+        spelled = {short: short for short, _ in WEEKDAYS}
+        spelled.update({full.lower(): short for short, full in WEEKDAYS})
+        given: set[str] = set()
+        for day in value:
+            key = day.strip().lower() if isinstance(day, str) else None
+            if key not in spelled:
+                raise ValueError(
+                    f"days holds '{day}', which is not a weekday; write mon, tue, "
+                    "wed, thu, fri, sat or sun (or the full name)"
+                )
+            given.add(spelled[key])
+        return [short for short, _ in WEEKDAYS if short in given]
+
+    @model_validator(mode="after")
+    def _a_lag_or_a_deadline(self) -> Freshness:
+        if self.max_lag is None and self.deadline is None:
+            raise ValueError(
+                "freshness states a max_lag, a deadline, or both (for example "
+                "{max_lag: '6h', basis: capture} or {deadline: '07:00', timezone: "
+                "'America/Chicago', basis: capture})"
+            )
+        if self.deadline is not None and self.timezone is None:
+            raise ValueError(
+                "freshness.timezone is required with freshness.deadline: a time of "
+                "day means nothing without the zone it is read in (for example "
+                "timezone: 'America/Chicago')"
+            )
+        if self.deadline is None and self.timezone is not None:
+            raise ValueError(
+                "freshness.timezone is only read with freshness.deadline; declare "
+                "the deadline, or drop the timezone"
+            )
+        if self.deadline is None and self.days is not None:
+            raise ValueError(
+                "freshness.days is only read with freshness.deadline; declare the "
+                "deadline, or drop the days"
+            )
+        if self.deadline is None and self.lead is not None:
+            raise ValueError(
+                "freshness.lead is only read with freshness.deadline; declare the "
+                "deadline, or drop the lead"
+            )
+        return self
+
+    @property
+    def lead_seconds(self) -> int | None:
+        return lag_seconds(self.lead) if self.lead is not None else None
+
+    @property
+    def max_lag_seconds(self) -> int | None:
+        return lag_seconds(self.max_lag) if self.max_lag is not None else None
+
+    @property
+    def day_names(self) -> list[str] | None:
+        """``days`` as the full English names Elementary's ``day_of_week``
+        takes, or ``None`` where every day is checked."""
+
+        if self.days is None:
+            return None
+        full = dict(WEEKDAYS)
+        return [full[day] for day in self.days]
+
+
+class NotFuture(_Strict):
+    """That no value of a declared time column is later than the warehouse's
+    clock (#2053).
+
+    ``timezone`` is the zone the column's values are written in: a date is held
+    to that zone's date and needs one, and a timestamp carrying no zone to its
+    wall clock, UTC where none is named. ``tolerance`` is how far ahead of the
+    clock a value may be, for clocks that disagree; none by default. Written
+    ``true`` where neither is stated."""
+
+    timezone: str | None = None
+    tolerance: str | None = None
+
+    @field_validator("timezone", mode="before")
+    @classmethod
+    def _timezone(cls, value: Any) -> str | None:
+        return None if value is None else valid_timezone(value)
+
+    @field_validator("tolerance", mode="before")
+    @classmethod
+    def _tolerance(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalized_lag(lag_seconds(value))
+        except ValueError as exc:
+            raise ValueError(
+                f"tolerance '{value}' is not a whole number above zero and a "
+                "unit, s, m, h, d or w, written as text (for example '5m'); "
+                "leave it out for none"
+            ) from exc
+
+    @property
+    def tolerance_seconds(self) -> int:
+        return lag_seconds(self.tolerance) if self.tolerance is not None else 0
+
+    @model_serializer
+    def _stated(self) -> bool | dict[str, str]:
+        stated = {
+            key: value
+            for key, value in (
+                ("timezone", self.timezone),
+                ("tolerance", self.tolerance),
+            )
+            if value is not None
+        }
+        return stated or True
+
+
+def _not_future(value: Any) -> NotFuture:
+    """``value`` as a :class:`NotFuture`: ``true``, or a mapping stating at
+    least one option. ``false`` and an empty mapping state nothing, so neither
+    is guessed into a rule."""
+
+    if isinstance(value, NotFuture):
+        return value
+    if value is True:
+        return NotFuture()
+    if not isinstance(value, Mapping) or not any(
+        option is not None for option in value.values()
+    ):
+        raise ValueError(
+            "not_future is true, or a mapping with a timezone, a tolerance or "
+            "both (for example {timezone: 'Europe/Rome', tolerance: '5m'}); to "
+            "drop the rule, remove it from the model's YAML"
+        )
+    return NotFuture.model_validate(value)
+
+
+def read_not_future(value: Any) -> NotFuture | None:
+    """The rule a column's committed ``dex.not_future`` states, or ``None``
+    where it states none or one the schema refuses: an unreadable rule is never
+    guessed into a check."""
+
+    try:
+        return _not_future(value)
+    except (ValidationError, ValueError, TypeError):
+        return None
+
+
+class ContinuityGrain(str, Enum):
+    """The bucket a declared continuity searches for gaps in (#1461)."""
+
+    SECOND = "second"
+    MINUTE = "minute"
+    HOUR = "hour"
+    DAY = "day"
+    WEEK = "week"
+    MONTH = "month"
+    QUARTER = "quarter"
+    YEAR = "year"
+
+
+#: The grains finer than a day, which a date column cannot be bucketed at.
+SUB_DAY_GRAINS: frozenset[str] = frozenset({"second", "minute", "hour"})
+
+
+class Continuity(_Strict):
+    """That a declared time column has no gap (#1461): no bucket at ``grain``
+    missing between two buckets holding rows, for the whole model or, with
+    ``by``, for each value of those columns. A gap at the edge of the data is
+    no gap, so the answer never depends on today's date (that is freshness's
+    question). ``week`` is the ISO week, starting Monday; every bucket is read
+    in UTC."""
+
+    grain: ContinuityGrain = ContinuityGrain.DAY
+    #: The key columns gaps are searched per value of, in the order written.
+    by: list[str] = []
+
+    @field_validator("by", mode="before")
+    @classmethod
+    def _keys(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+            raise ValueError("by is a list of column names, for example [region]")
+        keys = [v.strip() for v in value]
+        if any(not key for key in keys):
+            raise ValueError("by names a column with an empty name")
+        seen: set[str] = set()
+        for key in keys:
+            if key.lower() in seen:
+                raise ValueError(f"by names '{key}' twice")
+            seen.add(key.lower())
+        return keys
+
+
+class PartitionGrain(str, Enum):
+    """How a partitioned incremental model is cut in time (#1738): one
+    partition per UTC day or per UTC hour."""
+
+    DAY = "day"
+    HOUR = "hour"
+
+
+class Partitions(_Strict):
+    """That an incremental model is built in time partitions (#1738).
+
+    ``grain`` is the size of one partition, ``start`` the first day (a partition
+    begins at that day's UTC midnight), and ``column`` the ``role: time``
+    column the window is read on, where the model declares more than one. An
+    orchestrator materializes a window of partitions in one run and passes it
+    to dbt as the vars ``min_date`` (inclusive) and ``max_date`` (exclusive),
+    in UTC: ``YYYY-MM-DD`` at a day grain, ``YYYY-MM-DD HH:MM:SS`` at an hour
+    grain."""
+
+    grain: PartitionGrain
+    start: str
+    column: str | None = None
+
+    @field_validator("start", mode="before")
+    @classmethod
+    def _start(cls, value: Any) -> str:
+        from datetime import date, datetime
+
+        if isinstance(value, datetime):
+            # YAML reads an unquoted `2026-01-01 05:00` as a timestamp.
+            raise ValueError(
+                "start is a day, written YYYY-MM-DD (for example '2026-01-01'); a "
+                "partition begins at that day's UTC midnight"
+            )
+        if isinstance(value, date):
+            # YAML reads an unquoted 2026-01-01 as a date.
+            return value.isoformat()
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value.strip()
+        ):
+            raise ValueError(
+                "start is a day, written YYYY-MM-DD (for example '2026-01-01')"
+            )
+        try:
+            return date.fromisoformat(value.strip()).isoformat()
+        except ValueError:
+            raise ValueError(
+                f"start '{value.strip()}' is not a calendar day; write YYYY-MM-DD"
+            ) from None
+
+    @field_validator("column", mode="before")
+    @classmethod
+    def _column(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                "column names the model's `role: time` column the partitions are "
+                "cut on; leave it out where the model has one time column"
+            )
+        if re.search(r"[\x00-\x1f\x7f]", value):
+            # The schedule file carries it on one line, and refuses the same.
+            raise ValueError("column is a column's name, on one line")
+        return value.strip()
+
+
 class ColumnDeclaration(_Strict):
+    range: Bounds | None = None
     role: Role | None = None
     description: str | None = None
     references: str | None = None
@@ -220,6 +673,26 @@ class ColumnDeclaration(_Strict):
     additivity: Additivity | None = None
     # `currency:<ISO code>`, `fraction`, `percent`, `count`, or a plain unit.
     unit: str | None = None
+    # The one format a text column's dates are written in, `YYYY-MM-DD` (#2052).
+    date_format: str | None = None
+    # How old the newest value may be, on a `time` column only (#1460).
+    freshness: Freshness | None = None
+    # That the column has no gap at a grain, per key (#1461), on `time` only.
+    continuity: Continuity | None = None
+    # That no value is later than the warehouse's clock (#2053), on `time` only.
+    not_future: NotFuture | None = None
+
+    @field_validator("not_future", mode="before")
+    @classmethod
+    def _read_not_future(cls, value: Any) -> NotFuture | None:
+        return None if value is None else _not_future(value)
+
+    @field_validator("date_format")
+    @classmethod
+    def _date_format_supported(cls, value: str | None) -> str | None:
+        """Refuse a format Dex cannot check the same way on every warehouse."""
+
+        return None if value is None else parse_format(value)
 
 
 class Assumption(_Strict):
@@ -256,6 +729,8 @@ class Declaration(_Strict):
     columns: dict[str, ColumnDeclaration] = {}
     assumptions: list[Assumption] = []
     history: History | None = None
+    # That an incremental model is built in time partitions (#1738).
+    partitions: Partitions | None = None
 
 
 # --- reading the payload ------------------------------------------------------
@@ -324,6 +799,10 @@ def declared_shape(declaration: Declaration) -> dict[str, Any]:
         out["history"] = declaration.history.model_dump(
             mode="json", exclude_none=True, exclude_defaults=True
         )
+    if declaration.partitions is not None:
+        out["partitions"] = declaration.partitions.model_dump(
+            mode="json", exclude_none=True
+        )
     columns = {
         name: column.model_dump(mode="json", exclude_none=True)
         for name, column in declaration.columns.items()
@@ -341,7 +820,14 @@ def declared_shape(declaration: Declaration) -> dict[str, Any]:
 DEX_META_KEY = "dex"
 
 #: Model-level fields a declaration may state.
-MODEL_FIELDS = ("description", "grain", "population", "assumptions", "history")
+MODEL_FIELDS = (
+    "description",
+    "grain",
+    "population",
+    "assumptions",
+    "history",
+    "partitions",
+)
 
 #: Column-level fields a declaration may state.
 COLUMN_FIELDS = (
@@ -352,6 +838,11 @@ COLUMN_FIELDS = (
     "aggregation",
     "additivity",
     "unit",
+    "date_format",
+    "freshness",
+    "continuity",
+    "range",
+    "not_future",
 )
 
 

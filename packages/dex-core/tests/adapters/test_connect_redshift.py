@@ -174,6 +174,36 @@ def test_schema_allowlist_scopes_inventory(fake_redshift_connection):
     assert {o.schema for o in adapter.list_objects()} == {"shop"}
 
 
+def test_redshift_in_scope_respects_schemas_and_database(
+    fake_redshift_connection,
+):
+    """#984/#2229: a redshift namespace is in scope if its database matches
+    and its schema lies in the configured scope; a database name holding a
+    dot (``shop.v2``) is matched whole, not just up to the first dot."""
+
+    adapter = make_adapter(fake_redshift_connection)
+    assert adapter.in_scope("dexdb.shop") is True
+    assert adapter.in_scope("dexdb.legacy") is True
+    assert adapter.in_scope("other_db.shop") is False
+
+    scoped = make_adapter(
+        fake_redshift_connection, target=RedshiftTarget(schemas=["shop"])
+    )
+    assert scoped.in_scope("dexdb.shop") is True
+    assert scoped.in_scope("dexdb.legacy") is False
+
+    dotted = FakeRedshiftConnection(database="shop.v2", empty_schemas=["raw", "shop"])
+    adapter = make_adapter(dotted)
+    assert adapter.in_scope("shop.v2.raw") is True
+    assert adapter.in_scope("shop.raw") is False
+    assert adapter.in_scope("shop.v3.raw") is False
+    assert adapter.in_scope("shop.v22.raw") is False
+
+    scoped = make_adapter(dotted, target=RedshiftTarget(schemas=["shop"]))
+    assert scoped.in_scope("shop.v2.raw") is False
+    assert scoped.in_scope("shop.v2.shop") is True
+
+
 def test_the_resolved_scope_is_pushed_into_the_census_sql(fake_redshift_connection):
     """A one-schema scope in a wide warehouse filters server-side: the three
     censuses must not transfer every other schema's catalog rows just to drop
@@ -775,6 +805,7 @@ def test_shape_stats_ride_the_aggregate_batch(fake_redshift_connection):
                 "su_1": 0.8,
                 "sp_1": 0.1,
                 "st_1": 2.5,
+                "so_1": 0.25,
             }
         ],
         seconds=0.5,
@@ -786,13 +817,14 @@ def test_shape_stats_ride_the_aggregate_batch(fake_redshift_connection):
     )
     sql = fake_redshift_connection.data_statements[0].sql
     assert '"email" ~ \'' in sql
-    for alias in ("su_1", "sp_1", "st_1"):
+    for alias in ("su_1", "sp_1", "st_1", "so_1"):
         assert f" AS {alias}" in sql
     assert assert_select_only(sql, dialect="redshift") == sql
     by_name = {a.name: a for a in aggregates}
     assert by_name["email"].upper_vocab_fraction == pytest.approx(0.8)
     assert by_name["email"].person_shape_fraction == pytest.approx(0.1)
     assert by_name["email"].avg_token_count == pytest.approx(2.5)
+    assert by_name["email"].org_suffix_fraction == pytest.approx(0.25)
     # id was not requested: its shape fields stay None.
     assert by_name["id"].upper_vocab_fraction is None
     assert by_name["id"].person_shape_fraction is None
@@ -1706,3 +1738,66 @@ def test_a_utc_session_is_pinned_only_when_asked(fake_redshift_connection):
     adapter.pin_utc_session()
     adapter.run_query("SELECT 1 AS n", max_rows=10, timeout_seconds=30.0)
     assert fake_redshift_connection.session_parameters["timezone"] == "UTC"
+
+
+def test_a_boolean_column_gets_no_min_or_max(fake_redshift_connection):
+    """Redshift's MIN and MAX take no boolean either (#1470)."""
+
+    from exmergo_dex_core.adapters.base import ColumnMeta
+
+    fake_redshift_connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n_total": 2, "nn_0": 2, "nd_0": 2, "nn_1": 2, "nd_1": 2}],
+        seconds=0.1,
+    )
+    adapter = make_adapter(fake_redshift_connection)
+    columns = [
+        ColumnMeta("full_refresh", "boolean", True, 0),
+        ColumnMeta("threads", "integer", True, 1),
+    ]
+    adapter.column_aggregates(
+        "dexdb.shop.customers", columns, safe_min_max={"full_refresh", "threads"}
+    )
+    sql = fake_redshift_connection.data_statements[0].sql
+    assert 'MIN("full_refresh")' not in sql
+    assert 'MIN("threads")' in sql
+
+
+def test_redshift_listing_covered_is_the_read_scope_exactly(
+    fake_redshift_connection,
+):
+    """#1661: coverage names what the listing enumerated, in warehouse
+    spelling — a case-only difference is not coverage, and neither is a
+    schema outside the committed scope."""
+
+    fake_redshift_connection.empty_schemas.add("legacy")
+
+    adapter = make_adapter(fake_redshift_connection)
+    assert adapter.listing_covered("dexdb.shop") is True
+    assert adapter.listing_covered("dexdb.legacy") is True
+    assert adapter.listing_covered("other_db.shop") is False
+
+    scoped = make_adapter(
+        fake_redshift_connection, target=RedshiftTarget(schemas=["shop"])
+    )
+    assert scoped.listing_covered("dexdb.shop") is True
+    assert scoped.listing_covered("dexdb.legacy") is False
+    assert scoped.listing_covered("dexdb.Shop") is False
+
+
+def test_redshift_listing_covered_with_a_dot_in_the_database_name():
+    """#2229: a quoted database name can hold a dot (``shop.v2``), so the whole
+    current database name is the prefix and the schema is what follows it.
+    Splitting at the first dot instead read ``shop.v2.public`` as the database
+    ``shop`` and the schema ``v2.public``, so no schema counted as covered
+    and a dropped table stayed pinned."""
+
+    dotted = FakeRedshiftConnection(database="shop.v2", empty_schemas=["raw", "shop"])
+    adapter = make_adapter(dotted)
+    assert adapter.listing_covered("shop.v2.shop") is True
+    assert adapter.listing_covered("shop.v2.raw") is True
+    assert adapter.listing_covered("shop.shop") is False
+    assert adapter.listing_covered("shop.v3.shop") is False
+
+    scoped = make_adapter(dotted, target=RedshiftTarget(schemas=["shop"]))
+    assert scoped.listing_covered("shop.v2.shop") is True
+    assert scoped.listing_covered("shop.v2.raw") is False

@@ -1,5 +1,11 @@
 """The local Cube layer: the Cube model files in this repository, queried.
 
+This is ``execution: dex`` on either Cube deployment: the default on a Cube Core
+(``deployment: local``), and ``--local`` on Cube Cloud (``deployment:
+cube_cloud``, #914), where Cube Cloud renders and every check below still holds
+the deployment to the repository's files. Cube executing (``--api``, and Cube
+Cloud's default) is :mod:`.cube_vendor`.
+
 The reading is the semantic source's job and reaches this layer through the
 engine's semantic-source seam. What this layer adds is provenance, the declared
 gaps, and the governed metric query.
@@ -14,8 +20,8 @@ ships only inside a Cube server, which renders a query over ``/v1/sql`` without
 executing it. ``query`` asks a Cube server for that SQL and runs it through the
 governed spine, in this order, because the safety contract is the order:
 
-1. the connector check: DuckDB, Postgres, BigQuery, Snowflake and Redshift,
-   each held to a golden of what Cube renders for it;
+1. the connector check: DuckDB, Postgres, BigQuery, Snowflake, Redshift,
+   ClickHouse and Trino, each held to a golden of what Cube renders for it;
 2. the PII request-gate on the grouped members, on the time dimension a grain
    buckets, and on every member a ``--where`` filter names, read from Cube's
    JSON filter (:mod:`...cube_dialect`) and looked up in the ``.dex/`` cache
@@ -51,6 +57,7 @@ dimension's own cube or, with ``--metric``, carrying that measure, which
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
@@ -64,8 +71,9 @@ from .backend import (
     SemanticQueryRefusedError,
 )
 from .catalog import SemanticCatalog
-from .governed import GovernedSql
+from .governed import GovernedSql, PreparedSql
 from .model import SemanticQuery
+from .period import PeriodRequest, cube_period_query
 from .policy import (
     name_only_note,
     requested_dimension_refs,
@@ -120,16 +128,35 @@ class LocalCubeLayer:
         catalog_gaps=CUBE_CATALOG_GAPS,
     )
 
-    def __init__(self, source: Any, engine: Any = None) -> None:
+    def __init__(
+        self,
+        source: Any,
+        engine: Any = None,
+        *,
+        deployment: str = "local",
+        token: Any = None,
+        allowed_hosts: tuple[str, ...] = (),
+    ) -> None:
         self._source = source
         # The dex engine, which the governed spine opens the connection through.
         # Optional: reading the catalog needs no engine.
         self._dex = engine
         self._view: Any = None
         self._governed: GovernedSql | None = None
+        # `--local` on `deployment: cube_cloud` (#914): Cube Cloud renders, dex
+        # executes, and the catalog and every check stay the repository's files.
+        # Only where the render comes from, and the token it takes, change.
+        self._token = token
+        self._allowed_hosts = tuple(allowed_hosts)
+        if deployment != self.deployment:
+            self.name = deployment
+            self.deployment = deployment
+            self.descriptor = replace(
+                self.descriptor, name=deployment, deployment=deployment
+            )
 
     @classmethod
-    def from_engine(cls, engine: Any) -> LocalCubeLayer:
+    def from_engine(cls, engine: Any, deployment: str = "local") -> LocalCubeLayer:
         """Build through the engine's semantic-source seam, never a project."""
 
         if engine.repo_root is None:
@@ -138,7 +165,14 @@ class LocalCubeLayer:
                 "are git-reviewable files, so build the engine with "
                 "DexEngine.from_repo(repo_root)"
             )
-        return cls(engine.semantic_catalog_source(), engine)
+        source = getattr(engine, "semantic_source", None)
+        return cls(
+            engine.semantic_catalog_source(),
+            engine,
+            deployment=deployment,
+            token=getattr(source, "token", None),
+            allowed_hosts=tuple(getattr(source, "allowed_hosts", ()) or ()),
+        )
 
     # ---- discovery ---------------------------------------------------------
 
@@ -204,6 +238,17 @@ class LocalCubeLayer:
             return None
 
     def query(self, q: SemanticQuery) -> SemanticQueryResult:
+        return self._query(q, self._governed_sql().run)
+
+    def prepare(self, q: SemanticQuery, adapter: Any) -> PreparedSql:
+        """:meth:`query` up to its price, on ``adapter`` and its cost gate: the same
+        gates in the same order, with the handshake left to the caller."""
+
+        governed = self._governed_sql()
+        governed.borrow(adapter)
+        return self._query(q, governed.prepare)
+
+    def _query(self, q: SemanticQuery, finish: Callable[..., Any]) -> Any:
         from ...cube.query import CubeQueryError, split_time, to_cube_query
         from ...cube_dialect import CubeFilterError, parse_where
 
@@ -258,7 +303,7 @@ class LocalCubeLayer:
             raise SemanticBackendError(str(exc)) from exc
         sql, names = self._render(request, connector, "the metric query")
 
-        return governed.run(
+        return finish(
             sql,
             cache,
             backend=self,
@@ -272,7 +317,14 @@ class LocalCubeLayer:
             ],
             column_names=names,
             utc_session=True,
+            timestamps=[request.names[key] for key in request.buckets],
         )
+
+    def period_query(self, metric: Any, request: PeriodRequest) -> SemanticQuery:
+        """Cube has no default time token, so the axis is the cube's only time
+        dimension or the one the limit names."""
+
+        return cube_period_query(metric, request)
 
     def values(self, dimension: str, metrics: list[str]) -> SemanticValuesResult:
         """One dimension's value domain, rendered by Cube and executed here."""
@@ -325,6 +377,7 @@ class LocalCubeLayer:
             extra_notes=notes,
             column_names=names,
             utc_session=True,
+            timestamps=[cube_request.names[key] for key in cube_request.buckets],
             dimension=request.token,
             scoped_to=request.metrics,
         )
@@ -475,7 +528,12 @@ class LocalCubeLayer:
         from ...cube.transport import CubeTransport, CubeTransportError
 
         try:
-            return CubeTransport(getattr(self._source, "url", None))
+            return CubeTransport(
+                getattr(self._source, "url", None),
+                deployment=self.deployment,
+                token=self._token,
+                allowed_hosts=self._allowed_hosts,
+            )
         except CubeTransportError as exc:
             raise SemanticQueryRefusedError(str(exc)) from exc
 

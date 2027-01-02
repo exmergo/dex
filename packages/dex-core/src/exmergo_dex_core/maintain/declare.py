@@ -19,13 +19,20 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import yaml  # type: ignore[import-untyped]
 
 from ..adapters.project import PlacingProject
 from ..cache import ColumnProfile
-from ..dbt_project import DbtProjectView
+from ..dbt_project import (
+    DbtProjectView,
+    model_file,
+    node_name,
+    path_family,
+    yaml_documents,
+)
+from ..errors import RequestError
 from ..guards.pii_meta import CONTAINS_PII, entry_meta, says_pii, stamp_lines
 from ..transform.plans import EditKind, PlanEdit
 from ..transform.rewrite import (
@@ -35,10 +42,11 @@ from ..transform.rewrite import (
     column_tests,
     column_tests_span,
     prevailing_test_key,
+    removal_start,
     splice,
     yaml_blocks,
 )
-from ..yaml_spans import uses_anchors_or_aliases, with_leading_comments
+from ..yaml_spans import uses_anchors_or_aliases
 
 #: Structures a span splice cannot be trusted through. Tabs make indentation
 #: ambiguous, and a second document makes "which one" unanswerable. An anchor or
@@ -63,6 +71,8 @@ class Placed:
 
     path: str
     model: str
+    #: The finding is about this model's own relation, not a source it stages.
+    built: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,6 +110,49 @@ class _Staged:
     tests: dict[tuple[str, str], list[str]] = field(default_factory=dict)
 
 
+def _joined(spans: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    """``spans`` with removals that overlap made one.
+
+    Two neighbours dropped from a one-line list can both claim the comma between
+    them. Two that start at one place are the same entry twice, left for
+    ``splice`` to refuse.
+    """
+
+    out: list[tuple[int, int, str]] = []
+    for start, end, text in sorted(spans, key=lambda span: span[:2]):
+        if out and not text and out[-1][0] < start < out[-1][1]:
+            out[-1] = (out[-1][0], max(end, out[-1][1]), "")
+        else:
+            out.append((start, end, text))
+    return out
+
+
+#: A ``config(alias=...)`` call in a model's SQL. It is a text match, so an
+#: ``alias =`` elsewhere in the SQL counts too, which only makes the lookup
+#: decline; a compiled manifest would settle it exactly.
+_SQL_ALIAS = re.compile(r"""\balias\s*=\s*["']([^"']+)["']""")
+
+
+def _declared_aliases(view: DbtProjectView) -> list[tuple[str, str]]:
+    """``(model, alias)`` for every alias a model's SQL or YAML ``config`` sets.
+
+    An alias set in ``dbt_project.yml`` or by a ``generate_alias_name`` macro is
+    not read here.
+    """
+
+    aliases = [
+        (node_name(path), match.group(1))
+        for path, source in view.files.items()
+        if path.endswith(".sql") and (match := _SQL_ALIAS.search(source.content))
+    ]
+    for parsed, _path in yaml_documents(view):
+        for entry in parsed.get("models") or []:
+            config = entry.get("config") if isinstance(entry, dict) else None
+            if isinstance(config, dict) and isinstance(config.get("alias"), str):
+                aliases.append((str(entry.get("name")), config["alias"]))
+    return aliases
+
+
 class DeclarationEdits:
     """Accumulates every change reconcile wants to make, one edit per path.
 
@@ -116,43 +169,52 @@ class DeclarationEdits:
         self._placement = placement
         self._staged: dict[str, _Staged] = {}
         self.warnings: list[str] = []
+        #: Files whose staged change could not be written, as `edits` last found.
+        self.refused: set[str] = set()
 
     # --- resolution ----------------------------------------------------------
 
     def resolve(self, table: str) -> Placed | Declined:
         """The declaration for ``table``, or the one reason there is not one.
 
-        The model is named after the file the format chose rather than after
-        dbt's `stg_` convention: the format already answered "where does this
-        table's declaration live", and this reads that answer instead of
-        asserting a spelling over it. A file packing several models finds no
+        A relation the project builds is that model, declared wherever its YAML
+        is. Otherwise the model is named after the file the format chose rather
+        than after dbt's `stg_` convention: the format already answered "where
+        does this table's declaration live", and this reads that answer instead
+        of asserting a spelling over it. A file packing several models finds no
         entry and is declined, which is a refusal to guess rather than a wrong
         write.
         """
 
-        path = self._placed(EditKind.SCHEMA_YML, table)
-        if path is None:
-            return Declined(
-                None,
-                "this project format has nowhere for a declaration of "
-                f"'{table}' to land",
-            )
-        # The model's own file names it. The YAML's name only does when the format
-        # keeps one file per model, and a shared `_staging.yml` would otherwise
-        # name every model in it after the file.
-        model = PurePosixPath(self._placed(EditKind.MODEL_SQL, table) or path).stem
+        # A relation the project builds is that model wherever it lives: a mart is
+        # not `stg_<mart>` (#1274). Its declaration is whichever file declares it.
+        model = self._built_model(table)
+        built = model is not None
+        path: str | None = None
+        if model is None:
+            path = self._placed(EditKind.SCHEMA_YML, table)
+            if path is None:
+                return Declined(
+                    None,
+                    "this project format has nowhere for a declaration of "
+                    f"'{table}' to land",
+                )
+            # The model's own file names it. The YAML's name only does when the
+            # format keeps one file per model, and a shared `_staging.yml` would
+            # otherwise name every model in it after the file.
+            model = PurePosixPath(self._placed(EditKind.MODEL_SQL, table) or path).stem
         # Checked before the placed file is trusted: a format that places by
         # content answers with the first file declaring the model, so a second
         # declaration would otherwise go unseen and one of the two be edited.
-        elsewhere = self._declaring(model)
+        elsewhere = self.declared_in(model)
         if len(elsewhere) > 1:
             return Declined(
                 path,
                 f"'{model}' is declared in more than one file "
                 f"({', '.join(elsewhere)}), which dbt refuses at parse",
             )
-        content = self.content_for(path)
-        if content is None:
+        content = self.content_for(path) if path is not None else None
+        if path is None or content is None:
             # The placed file is the convention, not a fact about this project: a
             # model documented in a shared `models/schema.yml` has no
             # `stg_<table>.yml`, and writing one beside it is a second patch for
@@ -161,7 +223,9 @@ class DeclarationEdits:
                 return Declined(
                     path,
                     f"{path} is not among the files this project format's view "
-                    f"returned, and no other file declares '{model}'",
+                    f"returned, and no other file declares '{model}'"
+                    if path is not None
+                    else f"no YAML file declares the model '{model}'",
                 )
             path = elsewhere[0]
             content = self.content_for(path) or ""
@@ -187,9 +251,70 @@ class DeclarationEdits:
         ]
         if len(named) != 1:
             return Declined(path, f"{path} declares no model named '{model}'")
-        return Placed(path, model)
+        return Placed(path, model, built)
 
-    def _declaring(self, model: str) -> list[str]:
+    def built_path(self, table: str) -> str | None:
+        """The file of the model the project builds as ``table``, or ``None``."""
+
+        model = self._built_model(table)
+        if model is None or self._view is None:
+            return None
+        try:
+            return model_file(self._view, model)
+        except RequestError:
+            return None
+
+    def _built_model(self, table: str) -> str | None:
+        """The model the project builds as ``table``, or ``None``.
+
+        dbt names a model's relation after its ``.sql`` file, so this reads the
+        project's own answer instead of asserting dbt's `stg_` spelling over it.
+        ``None`` when no model file has that name (or the view is not a dbt
+        project's), and when a declared source table is that relation too (its
+        ``identifier``, else its ``name``): a bare name cannot say which of the
+        two the finding is about, and the staging convention is what a source's
+        drift resolves to. ``None`` too when an ``alias`` is in play (the match
+        sets one, or another model's alias is this name): which model an alias
+        builds as is the compiled manifest's to say, and guessing would put the
+        test on the wrong model.
+        """
+
+        if not isinstance(self._view, DbtProjectView):
+            return None
+        wanted = table.casefold()
+        root = Path(self._view.root)
+        # model_file's lookup, matched the way the warehouse spells the relation
+        found = {
+            node_name(path)
+            for path in self._view.files
+            if path.endswith(".sql")
+            and node_name(path).casefold() == wanted
+            and path_family(root, path, self._view) == "model"
+        }
+        if len(found) != 1:
+            return None
+        for parsed, _path in yaml_documents(self._view):
+            for source in parsed.get("sources") or []:
+                if not isinstance(source, dict):
+                    continue
+                for entry in source.get("tables") or []:
+                    if (
+                        isinstance(entry, dict)
+                        and (
+                            str(entry.get("identifier") or entry.get("name") or "")
+                        ).casefold()
+                        == wanted
+                    ):
+                        return None
+        model = found.pop()
+        if any(
+            owner == model or alias.casefold() == wanted
+            for owner, alias in _declared_aliases(self._view)
+        ):
+            return None
+        return model
+
+    def declared_in(self, model: str) -> list[str]:
         """Every YAML file in the view with a ``models:`` entry named ``model``."""
 
         if self._view is None:
@@ -294,7 +419,16 @@ class DeclarationEdits:
             ]
             self._warn_model_meta(placed, profile.name, content)
         entry = self._staged.setdefault(placed.path, _Staged())
-        entry.spans.append((at, at, "".join(lines)))
+        chunk = "".join(lines)
+        # Multiple added columns land at the exact same anchor offset; coalesce
+        # them in insertion order because `splice()` applies equal-offset spans
+        # LIFO, which would otherwise reverse the YAML list relative to SQL.
+        for idx, (start, end, text) in enumerate(entry.spans):
+            if start == at and end == at:
+                entry.spans[idx] = (at, at, text + chunk)
+                break
+        else:
+            entry.spans.append((at, at, chunk))
         entry.columns.setdefault(placed.model, self._declared(content, placed.model))
         entry.columns[placed.model].append(profile.name)
         return None
@@ -332,7 +466,7 @@ class DeclarationEdits:
         entry = self._staged.setdefault(placed.path, _Staged())
         entry.spans.append(
             (
-                with_leading_comments(content, block.span[0]),
+                removal_start(content, block),
                 before_trailing_blanks(content, block.span[1]),
                 "",
             )
@@ -350,13 +484,15 @@ class DeclarationEdits:
         *,
         add: tuple[str, ...] = (),
         remove: tuple[str, ...] = (),
-    ) -> str | None:
+    ) -> str | Covered | None:
         """Accumulate what ``column``'s test list should end up saying.
 
         Every contributor mutates one wanted list rather than computing its own
         span, which is what makes a nullability edit and a `unique` test on the
         same column unable to overlap: one span is computed for the list, once,
         when the edits are folded.
+
+        :class:`Covered` when the list already says it and nothing is staged on it.
         """
 
         content = self.content_for(placed.path)
@@ -373,6 +509,13 @@ class DeclarationEdits:
                 f"{placed.path} declares no column '{column}' under a model named "
                 f"'{placed.model}'"
             )
+        staged = self._staged.get(placed.path)
+        if (
+            (staged is None or (placed.model, column) not in staged.tests)
+            and all(name in current.values for name in add)
+            and not any(name in current.values for name in remove)
+        ):
+            return Covered(f"{placed.path} already declares this for '{column}'")
         entry = self._staged.setdefault(placed.path, _Staged())
         wanted = entry.tests.setdefault((placed.model, column), list(current.values))
         for name in add:
@@ -395,13 +538,14 @@ class DeclarationEdits:
         """
 
         built: list[PlanEdit] = []
+        self.refused.clear()
         for path, staged in sorted(self._staged.items()):
             base = staged.whole
             if base is None:
                 base = self.content_for(path)
             if base is None:
                 continue
-            spans = list(staged.spans)
+            spans = _joined(staged.spans)
             try:
                 spans.extend(self._test_spans(base, staged))
                 content = splice(base, spans) if spans else base
@@ -411,6 +555,7 @@ class DeclarationEdits:
                     "was proposed for that file; make the change by hand or with "
                     "`transform plan`"
                 )
+                self.refused.add(path)
                 continue
             # Only a splice needs proving. A whole-file replacement is content dex
             # generated for a file dex owns, and it is not YAML in the first place
@@ -422,6 +567,7 @@ class DeclarationEdits:
                     f"intended ({detail}), so nothing was proposed for that file; "
                     "make the change by hand or with `transform plan`"
                 )
+                self.refused.add(path)
                 continue
             original = (
                 self._view.files[path].content

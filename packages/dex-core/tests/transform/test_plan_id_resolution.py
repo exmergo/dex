@@ -19,6 +19,7 @@ from exmergo_dex_core.config import DexConfig
 from exmergo_dex_core.engine import DexEngine
 from exmergo_dex_core.errors import RequestError
 from exmergo_dex_core.storage import FilesystemStore
+from exmergo_dex_core.transform.plans import PlanNotFoundError
 
 #: The verbs sharing the "default: latest unapplied" resolution that run without
 #: dbt or a connection. `compare` is covered below and in
@@ -97,6 +98,27 @@ def test_an_empty_plan_id_is_refused(
     assert _unapplied(tmp_path, older) and _unapplied(tmp_path, newer)
     assert not (dbt_project_dir / "models/marts/fct_older.sql").exists()
     assert not (dbt_project_dir / "models/marts/fct_newer.sql").exists()
+
+
+@pytest.mark.parametrize("verb", [*VERBS, "compare"])
+def test_nothing_pending_is_a_typed_refusal(
+    verb: str, dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """#583: a host catching ``DexError`` catches it, and one written when it was
+    a bare ``ValueError`` still does. The CLI's reason is what it was."""
+
+    method = {"export": "export_plan"}.get(verb, verb)
+    with (
+        DexEngine.from_repo(tmp_path, connector="duckdb") as engine,
+        pytest.raises(PlanNotFoundError, match="no unapplied plan") as caught,
+    ):
+        getattr(engine, method)()
+    assert isinstance(caught.value, ValueError)
+
+    rc, envelope = _run(["--repo-root", str(tmp_path), "transform", verb], capsys)
+    assert rc == 1
+    assert envelope["reason"] == "request"
+    assert "no unapplied plan" in envelope["errors"][0]
 
 
 @pytest.mark.parametrize("verb", VERBS)

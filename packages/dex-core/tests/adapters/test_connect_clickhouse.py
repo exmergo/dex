@@ -363,6 +363,21 @@ def test_read_only_settings_ride_every_statement_free_or_billed(
         assert query.settings["join_use_nulls"] == 1
 
 
+def test_a_utc_session_is_pinned_only_when_asked(fake_clickhouse_connection):
+    """Cube parses a rolling window's date series from strings with no zone,
+    which ClickHouse reads in the session time zone, so the governed Cube path
+    asks for UTC."""
+
+    adapter = make_adapter(fake_clickhouse_connection)
+    sql = "SELECT count(*) FROM shop.customers"
+    adapter.run_query(sql, max_rows=10, timeout_seconds=30.0)
+    assert "session_timezone" not in fake_clickhouse_connection.queries[-1].settings
+
+    adapter.pin_utc_session()
+    adapter.run_query(sql, max_rows=10, timeout_seconds=30.0)
+    assert fake_clickhouse_connection.queries[-1].settings["session_timezone"] == "UTC"
+
+
 def test_a_sub_second_remainder_is_refused_rather_than_sent_as_zero(
     fake_clickhouse_connection,
 ):
@@ -1310,3 +1325,22 @@ def test_a_committed_entry_that_names_nothing_is_still_refused(
     adapter.read_dev_target("dbt_dev")
     with pytest.raises(ClickHouseConnectionError, match="names no database"):
         adapter.list_objects()
+
+
+def test_clickhouse_listing_covered_is_the_read_database_set(
+    fake_clickhouse_connection,
+):
+    """#1661: coverage names what the listing enumerated, in warehouse
+    spelling — a case-only difference is not coverage, and neither is a
+    database outside the committed scope."""
+
+    adapter = make_adapter(fake_clickhouse_connection)
+    assert adapter.listing_covered("shop.customers") is True
+    assert adapter.listing_covered("other.customers") is False
+    assert adapter.listing_covered("Shop.customers") is False
+
+    scoped = make_adapter(
+        fake_clickhouse_connection, target=ClickHouseTarget(databases=["shop"])
+    )
+    assert scoped.listing_covered("shop.customers") is True
+    assert scoped.listing_covered("other.customers") is False

@@ -21,7 +21,7 @@ Ossie rendering therefore agree on what each construct means.
 |---|---|
 | Specification | Metric View YAML `1.1` |
 | Mapping ported from | apache/ossie-converters, `databricks/java/README.md` at `82006ba2` |
-| Converter fixtures held to | `ossie_fixtureA`, `ossie_fixtureB`, `ossie_tpcds` (Metric View side) |
+| Converter fixtures held to | `ossie_fixtureA`, `ossie_fixtureB`, `ossie_tpcds`, both sides (the catalog reads the Metric View side; the [Ossie bridge](#the-ossie-bridge) converts either side into the other) |
 | License of the ported fixtures | Apache License 2.0 |
 
 The fingerprint records `format_version: 1.1` and the converter commit
@@ -35,10 +35,12 @@ than as every view changing.
 |---|---|---|
 | `config validate` and `config get` on a `semantic.databricks` block | none | always available |
 | reading the layer: `explore semantic list`, `--use-project`, `maintain` | `[metric-views]`, the dialect engine (every connector extra already carries it) | refused by name, `reason: prerequisite` |
+| `explore semantic` under `semantic.deployment: databricks_workspace`, and `explore relationships\|map --use-hosted-semantic-layer` there | `[metric-views]` and `[databricks]` | refused by name, `reason: prerequisite` |
 
 Reading the layer installs no Databricks package and opens no workspace
 connection. The `[databricks]` extra is the warehouse connector. Only a governed
-query (#964) needs it.
+query (#1362), `list --deployed` (#1363), and every `explore semantic` command
+under `semantic.deployment: databricks_workspace` (#1364) need it.
 
 ## The YAML body is read; the DDL is not
 
@@ -250,16 +252,142 @@ A Metric View has no time grains: a time bucket is a field's own SQL
 A Metric View has no metadata block a Dex declaration (`meta.dex`) could live in,
 so `declaration` is never carried from this layer.
 
-## `query` and `values` are not available yet
+## `query` and `values` run on the Databricks connector
 
-A governed Metric View query is SQL over the view with `MEASURE()`, executed by
-Dex through the Databricks connector under the cost guard. That is #964. Until
-then:
+A governed Metric View query is SQL over the deployed view with `MEASURE()`,
+rendered by Dex and executed through its own Databricks connector under the cost
+guard (#1362):
 
-- `explore semantic query` refuses by name.
-- `explore semantic values` resolves the token and runs the values PII gate
-  first, so a personal field is refused as PII before it is refused for want of a
-  runtime.
+```sql
+SELECT `order_status` AS `orders.order_status`, MEASURE(`revenue`) AS `orders.revenue`
+FROM `main`.`sales`.`orders`
+WHERE (`priority` = '1-URGENT')
+GROUP BY ALL
+LIMIT 51
+```
+
+- Tokens are `view.field` and `view.measure`, one view per query, with at least
+  one measure. A `ratio` or `derived` measure is selected through `MEASURE()`, so
+  Databricks composes it, and the view's `filter` is Databricks' to apply.
+- A grain suffix (`orders.order_date__month`) renders `DATE_TRUNC('MONTH', ...)`
+  over a field whose `format` is `date` or `date_time`. A grain on any other
+  field, and a bare `--grain`, are refused.
+- `--where` is a Databricks predicate over the view's fields. A measure, a
+  `MEASURE()` call, a name that is not a field, a subquery, an aggregate, a window
+  or a placeholder is refused rather than screened by half.
+- Refused by name before anything is sent: a window or `partition` measure (or a
+  measure reading one), a view declaring `parameters` or a `materialization`, and
+  two views in one query.
+- The PII gate screens every grouped and filtered field, and every column a
+  value-returning measure (`MIN`, `MAX`, `ANY_VALUE`, `COLLECT_LIST`, ...) reads,
+  through `MEASURE()` at any depth, a field a measure reads included.
+  `values` screens its field before the connector is checked, so a personal
+  field is refused as PII anywhere. The lineage it screens is the repository
+  file's: a column only the deployed definition reads is not screened until the
+  deployment is compared with the file (#1363).
+- The deployed view is found by its file's stem among the Metric Views the
+  source allowlist holds, with a warehouse-free Unity Catalog listing: one defined
+  only in the repository is refused, and one in two allowlisted schemas is
+  refused until `--scope` narrows it.
+- The deployed view is then read back and held to the file (#1363), before
+  anything is priced or run. See "The deployed views" below.
+- Databricks keeps no size for a Metric View, so the statement is priced from the
+  base tables the request reaches (the view's `source`, every table a query
+  source reads, and each join a member reads through), with the startup floor
+  when the warehouse is stopped. A base table outside the scoped inventory is
+  refused, since it could not be priced. The base tables are read from the
+  repository file, so one only the deployed definition reads is neither priced
+  nor refused until #1363.
+- Any other connector is refused by name.
+
+## The deployed views
+
+Dex never deploys a Metric View, and it reads one back only when a command needs
+it: a governed `query` or `values`, or `explore semantic list --deployed`. A plain
+`list`, and every authoring and `maintain` command, reads the repository's files
+and never contacts Databricks.
+
+**Reading back.** The views are listed with the Unity Catalog REST API
+(`tables.list`, `table_type = METRIC_VIEW`) over the source allowlist, which
+`--scope` can narrow and never widen, and each one is read back with
+`tables.get`, whose `view_definition` holds the YAML body. Neither call touches
+a SQL warehouse. A body handed back inside its `CREATE VIEW ... AS $$ ... $$`
+statement is read between the delimiters. The text is validated by the reader a
+file goes through, so a view re-saved in a spec version other than `1.1` is
+refused, named.
+
+**`list --deployed`** answers with the views deployed from the configured files
+instead of the files. The catalog says `source: deployed`, and `coverage` names,
+per view, where it is deployed and how it was read:
+
+| Coverage | When |
+|---|---|
+| `full` | the read-back validated whole |
+| `limited` | the read-back validated with some elements refused by the reader; they are named in `reasons` and missing from the catalog |
+| `refused` | not deployed, deployed in two allowlisted schemas, or not readable: the identity was refused, it can browse the view and is not shown its `view_definition`, or the read-back does not validate (another spec version, for one) |
+
+A read-back is named after the file it was deployed from, so its tokens line up
+with the repository's. A refused view is not in the catalog, and a note says
+coverage is not full, so a partial read is never presented as the layer.
+
+**The stale-definition check.** Before a governed query is rendered, dex holds
+what it relies on, as deployed, to the repository's file:
+
+- the view's `source` (a query source's SQL included) and `filter`, and whether
+  it declares a `materialization` or `parameters`;
+- each field and measure the query names, and every field or measure it reads,
+  followed transitively (a bare field name, `MEASURE()`), compared by
+  expression, kind, `window` and `partition`;
+- a field's `format.type`, where a grain buckets it;
+- every join those expressions reach, with its ancestors: `source`, `on` or
+  `using`, `cardinality` and `rely.at_most_one_match`.
+
+Expressions are compared as parsed Databricks SQL with identifiers folded, and
+the YAML as parsed values, so reserialization, key order, whitespace and case are
+not differences; neither are a `comment`, a `display_name`, `synonyms` or a
+`format` no grain reads. The first differences refuse the query, naming the
+member and the field (`orders.revenue has a different expr there`). A
+deployment that cannot be read back refuses it too, with the coverage reason. A
+query that reads nothing that changed still runs, and its result says the
+definition was read back and matches the file.
+
+## Unity Catalog alone: `semantic.deployment: databricks_workspace` (#1364)
+
+With `databricks_workspace`, the catalog is read from Unity Catalog, and no
+repository file is needed. It is the Databricks counterpart of Snowflake's
+`snowflake_account`, read by `explore` only.
+
+1. `tables.list` per allowlisted scope lists every Metric View (REST, no
+   warehouse).
+2. `tables.get` reads each one back (REST, no warehouse). `query` and `values`
+   read back only the view their tokens name.
+3. Each read-back is validated by the reader that reads a file, with every rule
+   above. A read-back that does not validate is `refused` in `coverage`, with the
+   reader's diagnostics as its reasons.
+
+What is the same as under `local`: the render, the refusals before a SQL session
+opens, the PII gate through the catalog's lineage, pricing from the base tables,
+the allowlist as a cost boundary, and execution through Dex's own Databricks
+connector (`execution: dex`).
+
+What is different:
+
+| | `local` | `databricks_workspace` |
+|---|---|---|
+| Where the catalog comes from | the configured files | every Metric View in the source allowlist's scopes |
+| The deployed view, before a query | held to the file; any difference refuses | held to nothing: Unity Catalog is the source of truth |
+| Said on every result | nothing extra | a warning that the definitions were read from Unity Catalog and not checked against a reviewed file; `source: account` on the catalog, `definition_source: account` on a query or values result |
+| A configured file for the same view | is the definition | named on the view (`repository_file` in `coverage`, a note on each query or values result), never compared; `--local` holds the deployment to it |
+| Names | the file's stem | the Unity Catalog name (stored lower-cased); a file describes a view whose name matches its stem ignoring case; tokens match ignoring case |
+| A name in two allowlisted scopes | refused when queried | `refused` in `coverage` for each copy, naming both and `--scope`, and not read back |
+| The PII gate | before anything is sent | after the free read-back, before any SQL session: a token resolves only against the deployed definitions |
+| `maintain`, `transform`, `--use-project` | the files | the files, where configured; with none, each says so instead of reporting a clean layer |
+| `explore relationships` and `explore map` with `--use-hosted-semantic-layer` | refused (no hosted read) | folds the deployed views' joins and `rely` keys in, on the tables they join |
+
+`--deployed` changes nothing here, and `--api` is refused: Dex executes, so there
+is no vendor execution to switch to. Out of scope in this release: `maintain`
+over views read from Unity Catalog alone, adopting a deployed view into the
+repository as a file, Genie, and deploying anything.
 
 ## What `maintain` makes of the layer
 
@@ -320,7 +448,138 @@ relation Dex reads: Databricks refuses a plain `SELECT` of its measure columns,
 so the Databricks connector leaves Unity Catalog objects of type `METRIC_VIEW`
 out of its inventory. The view's YAML in the repository is what Dex reads.
 
-The Ossie bridge is #1260.
+**The repository against the deployment is not drift.** `maintain` compares the
+repository's files with the baseline it accepted, never with the workspace. A
+deployed view that differs from its file is reported where it is used: the
+governed query refuses, naming the member and the field, and `list --deployed`
+is how to look at the deployed copy. Neither writes a baseline nor raises a
+drift finding, so accepting a change into the baseline and redeploying it stay
+two separate, reviewable steps.
+
+## The Ossie bridge
+
+`semantic databricks define|update|plan --from-ossie <file>` proposes a Metric
+View from an Apache Ossie document, and
+`semantic ossie define|update|plan --from-metric-view <file>` proposes an Ossie
+document from a Metric View file (#1260). Each flag takes several files. Those
+whose output is a configured file are stored as one plan, since the target layer
+validates every configured file together; the rest are proposed, not stored. The layer written is always the configured `semantic.vendor`. The
+other format is only read, from files inside the repository, and is never
+configured. The proposal is a plan that `transform apply` writes. Nothing is
+deployed, and no command opens a workspace connection.
+
+```bash
+dex semantic databricks plan "views from the sales model" \
+    --from-ossie semantic/sales.ossie.yaml --fact orders --into views/sales.yaml
+
+dex semantic ossie plan "an Ossie document from the orders view" \
+    --from-metric-view views/orders.yaml --name sales --dataset-metrics
+```
+
+`--fact`, `--name`, `--into` and `--dataset-metrics` are optional; each is
+described below.
+
+### Two layers: the port, and what dex adds
+
+The conversion is Dex's Python port of the converter, at the commit the catalog
+mapping is pinned to. The port reproduces the converter's output for every
+input it accepts and refuses every input it refuses, with the same reason (a
+YAML syntax error aside, whose text is the YAML library's). It reproduces the byte-pinned JSON of the `custom_extensions[DATABRICKS]` stash
+too. The converter's six fixture directions, its example suite, its
+expression-dialect suite and its 300-seed round-trip property suite (with
+`java.util.Random` ported, so seed *n* is the converter's seed *n*) run against
+the port.
+
+Dex then changes only what it has to for each proposal to pass Dex's own
+validator for the target layer. Each change is named in a notice whose origin
+is `dex`:
+
+| Adaptation | Direction | Why |
+|---|---|---|
+| **Key fields.** A relationship or key column that no field exposes gets a field named after it, carrying `{"_v": 1, "key_only": true}` in its DATABRICKS stash. A field that already exposes the column is named instead. | Metric View to Ossie | Dex follows upstream's Name Resolution: a key or a relationship names fields. The converter writes columns, which Dex's reader refuses (`undeclared_relationship_field`, `undeclared_key_field`). |
+| **Key-only fields are left out** of the exported view. | Ossie to Metric View | Without this, a round trip through Dex would add a dimension per join column. |
+| **Fields resolve to columns.** A key or relationship name, or a model metric's `dataset.field`, that is a field with a bare-column expression becomes that column. A metric field that is not a bare column is named. | Ossie to Metric View | The converter reads these names as columns, which they are not when a field renames one (`customer_id` defined as `o_custkey`). Databricks accepts a measure naming a dimension, but Dex's reader traces lineage through columns, and a dropped field's name would dangle. |
+| **Metrics name fields.** A column a field exposes, in a model metric, becomes that `dataset.field`. A metric reading another measure is left as written. | Metric View to Ossie | An Ossie model metric names fields. Without this, Dex's Ossie catalog traces no imported metric to its dataset. |
+| **`expression.sql` is read** in the `OSSIE_SQL_2026` slot. | Ossie to Metric View | The converter reads only `expression.dialects`, and the schema makes `sql` authoritative. Without this the converter would drop every field of a Dex-derived document. |
+| **Dataset-scoped metrics** (#957). A metric of the fact dataset becomes a measure. One on a joined dataset, or one reading a field that is not a bare column, is dropped by name. | Ossie to Metric View | The converter ignores `datasets[].metrics` silently. |
+| **`--dataset-metrics`** moves each measure that reads only the fact source into `datasets[<fact>].metrics`. | Metric View to Ossie | Opt-in, so by default the output matches the converter's model-scoped metrics. |
+| **Duplicate relationship names** get a `_2` suffix. | Metric View to Ossie | The converter can name two joins alike (`a_to` + `b` and `a` + `to_b`), and an Ossie model's relationship names are unique. |
+
+The Java converter, reading a document Dex wrote, sees a key-only field as one
+more field and exports it as a dimension.
+
+### What is named rather than dropped
+
+`data.bridge.conversions[].notices` lists every notice, each with its `origin`.
+The converter's notices keep its exact `[scope] message` text, including:
+
+- on export, `datatype`, `dimension.is_time`, the members of an object
+  `ai_context` other than `synonyms`, a dataset's `description` and `ai_context`,
+  the model's `ai_context`, and foreign-vendor `custom_extensions`;
+- `primary_key` and `unique_keys`, which set `rely.at_most_one_match` where they
+  cover a join's columns and are otherwise not carried;
+- a metric naming a dataset reached by two join paths (a diamond), which is
+  dropped;
+- a complex field on a fanned-out join, which is dropped;
+- a field on a `one_to_many` branch, which cannot be a dimension and is dropped;
+- synonyms beyond ten, truncated;
+- a column that reads one already dropped, which is dropped too;
+- on import, a wildcard field or measure, and a view writing both `dimensions`
+  and `fields`.
+
+What the converter refuses (a cross or non-equi join, a cyclic or several-rooted
+graph, mixed cardinalities in one branch, a source that is neither a 3-part name
+nor a query, more than 200 datasets) is refused with its kind and reason, and no
+plan is stored. A model with several root datasets takes `--fact`. That is the
+converter's `--source`, renamed because `source` means a dataset's relation
+everywhere else in Dex.
+
+### Stored or proposed
+
+The output goes to `--into`, or else beside the configured files, named after
+the model: `<dir>/<model>.yaml` for a view and `<dir>/<model>.ossie.yaml` for a
+document.
+
+Several files convert together. The configured outputs are stored as one plan
+and the rest are proposed in the same answer. `--into` and `--name` name one
+output, so they take one file.
+
+- **A path in the configured files** is validated by the target layer as a
+  hand-written `--edits-file` would be, with the Metric View write rules for a
+  view, and stored as a plan. `define` refuses an existing view or model;
+  `update` classifies it.
+- **Any other path** stores no plan. The document is validated the same way and
+  returned under the `content` of its own `data.bridge.conversions` entry. With
+  no configured output in the batch, `plan_id` is `null`. `next` names the
+  `dex config set` that adopts the path and the command to run again (`update`
+  where every output of the rerun already exists, `define` where none does,
+  `plan` for a mix). `update` refuses such a path.
+
+### The stash
+
+A Metric-View-only construct with no Ossie field rides in the object's
+`custom_extensions` entry for `DATABRICKS`, as JSON in the converter's pinned
+bytes: `{"_v": 1, ...}`, `": "` and `", "` separators, non-ASCII as lowercase
+`\uXXXX`. That covers a view's `filter`, `parameters` and `materialization`,
+the fact a `one_to_many` import was on, a join's `rely`, `cardinality` and
+non-canonical `on`, a member's `format`, a measure's `window`, `partition` and
+`display_name`, and Dex's `key_only`. A stash is read strictly: the first
+DATABRICKS entry wins with a notice, and data that is not one JSON object, or
+that repeats a key, is refused.
+
+### Known differences from the converter
+
+- **The YAML reader.** Both directions read YAML 1.2, as the converter does, so
+  `on`, `off`, `yes` and `no` stay text. Dex's own Ossie reader reads YAML 1.1. A
+  hand-written Ossie document with a bare `on` value therefore reads as text in
+  the bridge and as `true` in the layer.
+- **YAML timestamps.** An unquoted timestamp stays a timestamp on the way
+  through. The converter would write it as epoch milliseconds.
+- **Recursive aliases.** A recursive YAML alias is refused. The converter would
+  recurse into it without end.
+- **What is not ported.** The converter's serialization failures (a Java bean
+  Jackson cannot write) have no Python counterpart, since a parsed document is
+  always plain data.
 
 ## Authoring
 

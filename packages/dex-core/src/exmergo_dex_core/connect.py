@@ -77,6 +77,9 @@ _PARADIGMS = {
     "postgres": Paradigm.DB_LOAD,
     "clickhouse": Paradigm.DB_LOAD,
     "trino": Paradigm.DB_LOAD,
+    # Never left to the free default below: MotherDuck bills compute, and a
+    # missing entry would read it as a free local file (#822).
+    "motherduck": Paradigm.COMPUTE_TIME,
 }
 
 # Deployments that bill differently from their connector's default. A managed
@@ -427,6 +430,7 @@ _SCOPE_FIELDS = {
     "redshift": "schemas",
     "clickhouse": "databases",
     "trino": "catalogs",
+    "motherduck": "schemas",
 }
 _SCOPE_GRAMMAR = {
     "bigquery": "--scope <dataset> (or <project>.<dataset>)",
@@ -436,7 +440,23 @@ _SCOPE_GRAMMAR = {
     "redshift": "--scope <schema>",
     "clickhouse": "--scope <database>",
     "trino": "--scope <catalog> (or <catalog>.<schema>)",
+    "motherduck": "--scope <schema> (or <database>.<schema>)",
 }
+
+#: Path prefixes that name MotherDuck rather than a local file. Under the duckdb
+#: connector they would open MotherDuck through the free adapter, with no cost
+#: guard, so they are refused and pointed at the motherduck connector (#822).
+_MOTHERDUCK_PREFIXES = ("md:", "motherduck:")
+
+
+def _refuse_motherduck_path(value: str | None, where: str) -> None:
+    if value and value.strip().lower().startswith(_MOTHERDUCK_PREFIXES):
+        raise ConfigurationError(
+            f"{where} names MotherDuck, which bills compute: the duckdb connector "
+            "reads local files only and has no cost guard. Use connector: "
+            "motherduck with motherduck.database: <name> (the token comes from "
+            "MOTHERDUCK_TOKEN), or `dex mirror` for a free local copy"
+        )
 
 
 def open_adapter(
@@ -453,6 +473,7 @@ def open_adapter(
     confirmed: bool = False,
     command: str | None = None,
     connection: ConnectionSource | None = None,
+    config_root: str | Path | None = None,
 ):
     """Resolve the connection target and return an open, read-only adapter.
 
@@ -473,6 +494,8 @@ def open_adapter(
     not be able to inherit a stray config from its filesystem. ``repo_root``
     still locates the things that are files by nature (a DuckDB path, the
     credential files a connector discovers), which no config choice moves.
+    ``config_root`` is what a relative ``duckdb.path`` in the configuration
+    resolves against, ``repo_root`` when it is not given (#2143).
 
     Passing ``connection`` supplies the credential outright and **no discovery
     runs**: the ambient chain for that connector is skipped entirely. It is the
@@ -499,7 +522,17 @@ def open_adapter(
     assert_connection_source(connector, connection)
     assert_deployment_supported(connector, config)
 
+    if connector == "motherduck" and path:
+        raise ConfigurationError(
+            "--path does not apply to the motherduck connector: the target is "
+            "motherduck.database in .dex/config.yml, and the token comes from "
+            "MOTHERDUCK_TOKEN"
+        )
     if connector == "duckdb":
+        _refuse_motherduck_path(path, "--path")
+        _refuse_motherduck_path(
+            config.duckdb.path if config.duckdb else None, "duckdb.path"
+        )
         if path:
             # A live --path is typed in the user's shell, so it stays relative to
             # the process cwd.
@@ -509,7 +542,8 @@ def open_adapter(
             # the cwd, so the same target resolves from any subdirectory (config
             # is now found by walking up). An absolute path is left untouched.
             target = Path(config.duckdb.path)
-            resolved = str(target if target.is_absolute() else Path(repo_root) / target)
+            base = repo_root if config_root is None else config_root
+            resolved = str(target if target.is_absolute() else Path(base) / target)
         else:
             resolved = None
         if not resolved:
@@ -606,7 +640,205 @@ def open_adapter(
             connection=connection,
         )
 
+    if connector == "motherduck":
+        return _open_motherduck(
+            config,
+            repo_root,
+            store=_require_store(store, connector),
+            budget=budget,
+            confirmed=confirmed,
+            command=command,
+            scope_override=scopes,
+        )
+
     return get_adapter(connector)
+
+
+class MotherDuckTokenMissingError(PrerequisiteError):
+    """No MotherDuck token found. Raised before anything opens, because the
+    extension would otherwise start an interactive browser login."""
+
+
+def require_motherduck_token(
+    environ=None,
+    repo_root: str | Path | None = None,
+    *,
+    project_dir: str | Path | None = None,
+):
+    """The token Dex reads with, or a refusal before anything opens ``md:``.
+
+    The environment first, then, given ``repo_root``, a dbt profile output on
+    ``md:`` that carries one (#1818). Without ``repo_root`` only the
+    environment counts, for a caller that can hand the extension nothing else.
+    """
+
+    from .motherduck_pricing import TOKEN_VARIABLES
+    from .motherduck_token import discover
+
+    token = discover(environ, repo_root, project_dir=project_dir)
+    if token is None:
+        where = (
+            ", or a dbt profile output on md: that carries motherduck_token"
+            if repo_root is not None
+            else ""
+        )
+        raise MotherDuckTokenMissingError(
+            f"no MotherDuck token found: set {' or '.join(TOKEN_VARIABLES)}"
+            f"{where}. One read/write token serves Dex's reads and dbt's dev "
+            "builds; a read-scaling one serves reads only. Dex never opens "
+            "MotherDuck without one, because the extension would start an "
+            "interactive browser login instead; it never reads the MotherDuck "
+            "CLI's saved login"
+        )
+    return token
+
+
+def motherduck_scopes(target, scopes: list[str] | None) -> list[str] | None:
+    """``--scope`` entries as schema names: ``<schema>`` or
+    ``<database>.<schema>``, where the database must be the configured one."""
+
+    if not scopes:
+        return scopes
+    narrowed: list[str] = []
+    for entry in scopes:
+        parts = [part.strip() for part in entry.split(".")]
+        if len(parts) == 2 and parts[0].lower() == target.database.lower():
+            narrowed.append(parts[1])
+        elif len(parts) == 1 and parts[0]:
+            narrowed.append(parts[0])
+        else:
+            raise ScopeError(
+                f"scope '{entry}' is outside motherduck.database "
+                f"({target.database}); a command reads one database, scoped with "
+                f"{_SCOPE_GRAMMAR['motherduck']}"
+            )
+    return narrowed
+
+
+def mirror_path(config: DexConfig, repo_root: str | Path) -> Path | None:
+    """Where ``dex mirror`` keeps its copy of the configured MotherDuck
+    database, resolved against the repository root, or None with no target."""
+
+    if config.motherduck is None:
+        return None
+    return Path(repo_root) / config.motherduck.mirror_relative
+
+
+def served_from_mirror(
+    config: DexConfig,
+    group: str | None,
+    subcommand: str | None,
+    *,
+    target_dev: bool = False,
+) -> bool:
+    """Whether a command under ``connector: motherduck`` reads the local
+    mirror instead of MotherDuck.
+
+    Only ``explore`` and ``maintain`` ever do, and only where
+    ``motherduck.read_from`` is ``mirror``. dbt builds on MotherDuck (#1816),
+    so every ``transform`` and ``semantic`` command runs there, and so does a
+    read of the dev target (``target_dev``), which the mirror does not hold.
+    ``connect test`` and ``mirror`` always speak to MotherDuck itself.
+    """
+
+    if config.connector != "motherduck" or config.motherduck is None:
+        return False
+    if group in {"explore", "maintain"}:
+        return not target_dev and config.motherduck.read_from == "mirror"
+    return False
+
+
+def mirror_required(group: str | None, subcommand: str | None) -> bool:
+    """Whether a mirror-served command cannot run before `dex mirror` has
+    written the file: all of them, since each reads rows from it."""
+
+    return group in {"explore", "maintain"}
+
+
+def mirror_view(config: DexConfig, repo_root: str | Path | None = None) -> DexConfig:
+    """The config as a mirror-served command sees it: the DuckDB connector on
+    the mirror file. The ``motherduck`` block stays, since `dex mirror` and the
+    dev-target preflight read it. Nothing is written to ``.dex/config.yml``."""
+
+    from .config import DuckDBTarget
+
+    if config.motherduck is None:
+        raise ConfigurationError(
+            "there is no motherduck block in .dex/config.yml to mirror"
+        )
+    return config.model_copy(
+        update={
+            "connector": "duckdb",
+            # Absolute when the root is known, so a supplied configuration's
+            # config_root never moves the project's own mirror (#2143), and a
+            # relative root is not joined onto the path a second time when the
+            # adapter resolves it.
+            "duckdb": DuckDBTarget(
+                path=config.motherduck.mirror_relative
+                if repo_root is None
+                else str(Path(repo_root).resolve() / config.motherduck.mirror_relative)
+            ),
+        }
+    )
+
+
+def mirror_refreshed_at(config: DexConfig, repo_root: str | Path) -> str | None:
+    """When the installed mirror was last refreshed, from its sidecar, or None.
+    The sidecar is rewritten only after a refresh is installed, so it describes
+    the file in place; with no file in place there is nothing to report."""
+
+    path = mirror_path(config, repo_root)
+    if path is None or not path.is_file():
+        return None
+    sidecar = path.with_name(path.name.removesuffix(".duckdb") + ".mirror.json")
+    try:
+        import json
+
+        value = json.loads(sidecar.read_text(encoding="utf-8")).get("refreshed_at")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return str(value) if value else None
+
+
+def _open_motherduck(
+    config: DexConfig,
+    repo_root: str | Path,
+    *,
+    store: ExploreStore,
+    budget: float | None,
+    confirmed: bool,
+    command: str | None,
+    scope_override: list[str] | None,
+):
+    target = config.motherduck
+    if target is None:
+        raise ConfigurationError(
+            "connector: motherduck needs a motherduck block in .dex/config.yml "
+            "naming the database: motherduck: {database: <name>, schemas: [main]}"
+        )
+    token = require_motherduck_token(
+        repo_root=repo_root, project_dir=config.dbt_project_dir
+    )
+    target = narrow_target(
+        target, "motherduck", motherduck_scopes(target, scope_override)
+    )
+    gate = new_cost_gate(
+        "motherduck",
+        config,
+        store,
+        budget=budget,
+        confirmed=confirmed,
+        command=command,
+    )
+    return get_adapter(
+        "motherduck",
+        target=target,
+        cost_gate=gate,
+        mirror_path=mirror_path(config, repo_root),
+        mirror_refreshed_at=mirror_refreshed_at(config, repo_root),
+        scope_origin=scope_origin("motherduck", "--scope" if scope_override else None),
+        token=token,
+    )
 
 
 def _require_store(store: ExploreStore | None, connector: str) -> ExploreStore:
@@ -715,7 +947,7 @@ def scope_origin(connector: str, flag: str | None) -> str:
 
 
 def dev_namespace_outside_allowlist(
-    connector: str, target, scopes: list[str] | None = None
+    connector: str, target, scopes: list[str] | None = None, project: str | None = None
 ) -> str | None:
     """The dev namespace when the source scope does not reach it, else None.
 
@@ -726,12 +958,34 @@ def dev_namespace_outside_allowlist(
     DuckDB has no namespace to be outside of. ``scopes`` is a ``--scope`` that
     narrowed the committed allowlist for this command, and replaces it when
     given, since a narrowed read can miss a namespace the allowlist reaches.
+    ``project`` is the effective BigQuery project (a ``--project`` override
+    wins over the configured one, as the adapter reads it); callers that hold
+    an engine pass it, and the configured project is the fallback.
     """
 
     dev = dev_target_scope(connector, target)
     if dev is None or connector not in _SCOPE_FIELDS:
         return None
+    project = project or getattr(target, "project", None)
+    if connector == "bigquery" and "." not in dev and project:
+        # A bare dev dataset lives in the effective project, as the adapter
+        # reads it, so it is the qualified namespace the allowlist must be
+        # compared against: `scope_within("dbt_dev", ["shop.dbt_dev"])` finds
+        # no match and would call a reached dev namespace outside the scope.
+        dev = f"{project}.{dev}"
     committed = source_scope(connector, target, scopes)
+    if connector == "bigquery" and project:
+        # A bare allowlist entry names a dataset in the effective project,
+        # as the adapter reads it, so compare it qualified: without this a
+        # bare entry never reaches the qualified dev namespace and the exact
+        # dev dataset is refused as outside the scope. Entries that already
+        # contain a dot, including foreign-project entries, stay unchanged.
+        # Entries are stripped first, as the adapter strips them before
+        # qualification, so a padded entry still reaches the dev namespace.
+        committed = [
+            entry if "." in entry else f"{project}.{entry}"
+            for entry in (str(e).strip() for e in committed)
+        ]
     if not committed or scope_within(dev, committed):
         return None
     return dev
@@ -762,6 +1016,8 @@ def dev_target_scope(connector: str, target) -> str | None:
 
     if target is None:
         return None
+    if connector != "duckdb" and getattr(target, "dev", None):
+        return target.dev
     if connector == "bigquery":
         return target.dev_dataset or None
     if connector == "snowflake":
@@ -781,6 +1037,24 @@ def dev_target_scope(connector: str, target) -> str | None:
             return f"{target.dev_catalog}.{target.dev_schema}"
         return None
     return None
+
+
+def prod_target_scope(connector: str, target) -> str | None:
+    """Where the project's models build in production (``<connector>.prod``,
+    #1462), spelled as a scope entry of ``connector``, or ``None`` when the
+    config names none.
+
+    The production counterpart of :func:`dev_target_scope`, and unlike it never
+    a source scope or a place dex writes: dex reads only the catalog metadata of
+    relations in it (names, row counts, bytes), for the plan's estimate of what
+    its generated tests cost per production run. It never narrows or widens the
+    source allowlist, and ``--scope`` neither reaches nor drops it. DuckDB's is
+    a schema of the file dex already reads.
+    """
+
+    if target is None:
+        return None
+    return getattr(target, "prod", None) or None
 
 
 def derived_dev_scopes(

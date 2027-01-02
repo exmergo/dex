@@ -127,6 +127,77 @@ def test_database_allowlist_scopes_inventory(fake_sf_connection):
     assert all(o.identifier.startswith("SHOP.") for o in adapter.list_objects())
 
 
+def test_a_schema_the_listing_cannot_see_is_not_covered(
+    fake_sf_connection, monkeypatch
+):
+    """#1661: a database-wide scope lists the schemas the role can see, so a
+    schema it cannot see was never enumerated. The drop verdict needs the
+    enumeration, not the database the schema sits in."""
+
+    adapter = make_adapter(fake_sf_connection)
+    # "PUBLIC" is the schema the listing read; "HIDDEN" is one the role cannot
+    # see, so the schema list the listing holds does not name it.
+    monkeypatch.setattr(adapter, "_schemas", lambda database: {"PUBLIC"})
+
+    assert adapter.listing_covered("SHOP.PUBLIC") is True
+    assert adapter.listing_covered("SHOP.HIDDEN") is False
+
+
+def test_a_visible_uppercase_schema_does_not_cover_a_hidden_lowercase_one(
+    fake_sf_connection, monkeypatch
+):
+    """#1661: Snowflake keeps a quoted identifier's case, so ``"public"`` and
+    ``PUBLIC`` are two schemas. A role that can see only the uppercase one
+    never enumerated the lowercase one, so the coverage verdict must not fold
+    the two together: a cached relation in the hidden schema keeps its entry
+    (the warehouse still holds it), while the visible schema stays covered
+    and a relation gone from it is still eligible for removal."""
+
+    adapter = make_adapter(fake_sf_connection)
+    # The role sees "PUBLIC"; the quoted lowercase "public" is hidden.
+    monkeypatch.setattr(adapter, "_schemas", lambda database: {"PUBLIC"})
+
+    assert adapter.listing_covered("SHOP.PUBLIC") is True
+    assert adapter.listing_covered("SHOP.public") is False
+
+
+def test_coverage_is_the_schema_list_the_listing_itself_read(fake_sf_connection):
+    """#1661: a database-wide listing's coverage is the schema list that read
+    saw, not a later enumeration. A schema granted after the listing ran was
+    never enumerated by it, so a cached relation there keeps its entry even
+    though a fresh SHOW SCHEMAS would now name the schema."""
+
+    adapter = make_adapter(fake_sf_connection)
+    adapter.list_objects()
+    # The schema becomes visible only after the listing read SHOP's schemas.
+    fake_sf_connection.empty_schemas.add("SHOP.LATEGRANT")
+
+    assert adapter.listing_covered("SHOP.LATEGRANT") is False
+    assert adapter.listing_covered("SHOP.PUBLIC") is True
+
+
+def test_schemas_answer_with_the_warehouses_own_spelling(fake_sf_connection):
+    """#1661: ``_schemas`` answers with the names SHOW SCHEMAS returned, case
+    intact — a quoted ``"public"`` and an unquoted PUBLIC are two schemas, and
+    folding them together is how a hidden one used to borrow the visible one's
+    coverage."""
+    from fakes.snowflake import FakeSnowflakeTable
+
+    fake_sf_connection.tables.append(
+        FakeSnowflakeTable(
+            database="SHOP",
+            schema="public",
+            name="QUOTED",
+            columns=[("ID", "FIXED", True)],
+        )
+    )
+    adapter = make_adapter(fake_sf_connection)
+
+    assert adapter._schemas("SHOP") == {"PUBLIC", "public"}
+    assert adapter.listing_covered("SHOP.public") is True
+    assert adapter.listing_covered("SHOP.Public") is False
+
+
 def test_a_database_scope_never_inventories_information_schema(fake_sf_connection):
     # SHOW ... IN DATABASE lists the database's INFORMATION_SCHEMA views beside
     # its own objects; profiling them would scan Snowflake's catalog as data.
@@ -1026,6 +1097,60 @@ def test_the_estimate_names_the_fix_when_the_tail_dominates(tail_600):
     assert "GRANT OPERATE" not in advice
 
 
+def test_an_over_ceiling_refusal_names_the_tail_and_its_remedies(tail_600):
+    """#1672: a refusal whose estimate the idle tail sets says so, with the
+    remedies the cost ask and `connect test` give, and leaves the estimate and
+    the ceiling as they were."""
+
+    from exmergo_dex_core.command_args import billed_handshake
+
+    adapter = make_adapter(tail_600, ceiling=100.0)
+    work = adapter.query_estimate(
+        'SELECT COUNT(*) AS n FROM "SHOP"."PUBLIC"."CUSTOMERS"'
+    )
+    quoted = adapter.warehouse_uptime.quote()
+    with pytest.raises(OverCeilingError) as exc_info:
+        billed_handshake("maintain incidents", adapter, work)
+    message = str(exc_info.value)
+    assert message.startswith(
+        f"estimated cost {work + quoted} exceeds the ceiling 100.0"
+    )
+    assert "600-second AUTO_SUSPEND" in message
+    assert "AUTO_SUSPEND = 60" in message
+    assert "`dex config set snowflake.suspend_after_command true`" in message
+    # Unlike the cost ask, the refusal names the grant up front, as `connect
+    # test` does, and says the setting lowers no estimate until a run that
+    # paid the tail has suspended the warehouse.
+    assert "`GRANT OPERATE ON WAREHOUSE DEX_WH TO ROLE <dex role>`" in message
+    assert "lowers the estimate only after a command whose budget" in message
+    assert exc_info.value.cost.estimate == work + quoted
+    assert exc_info.value.cost.ceiling == 100.0
+
+
+def test_an_over_ceiling_refusal_with_a_breakdown_names_the_tail(tail_600):
+    from exmergo_dex_core.command_args import billed_handshake
+
+    adapter = make_adapter(tail_600, ceiling=100.0)
+    with pytest.raises(OverCeilingError) as exc_info:
+        billed_handshake("maintain incidents", adapter, 2.0, per_table={"probe": 2.0})
+    message = str(exc_info.value)
+    assert "own work is about 2 warehouse-seconds" in message
+    assert "GRANT OPERATE ON WAREHOUSE DEX_WH" in message
+
+
+def test_an_over_ceiling_refusal_the_work_sets_carries_no_tail_note(tail_600):
+    from exmergo_dex_core.command_args import billed_handshake
+
+    adapter = make_adapter(tail_600, ceiling=100.0)
+    with pytest.raises(OverCeilingError) as exc_info:
+        billed_handshake(
+            "maintain incidents", adapter, 5000.0, per_table={"probe": 5000.0}
+        )
+    message = str(exc_info.value)
+    assert "AUTO_SUSPEND" not in message
+    assert "GRANT OPERATE" not in message
+
+
 def _estimate_notes(adapter) -> list[str]:
     work = adapter.query_estimate(
         'SELECT COUNT(*) AS n FROM "SHOP"."PUBLIC"."CUSTOMERS"'
@@ -1156,6 +1281,7 @@ def test_shape_stats_ride_the_aggregate_batch(fake_sf_connection):
             "su_1": 0.8,
             "sp_1": 0.1,
             "st_1": 2.5,
+            "so_1": 0.25,
         }
     ]
     adapter = make_adapter(fake_sf_connection, ceiling=100_000.0)
@@ -1168,12 +1294,13 @@ def test_shape_stats_ride_the_aggregate_batch(fake_sf_connection):
     }
     sql = data_statements(fake_sf_connection)[0].sql
     assert 'RLIKE("EMAIL", \'' in sql
-    for alias in ("su_1", "sp_1", "st_1"):
+    for alias in ("su_1", "sp_1", "st_1", "so_1"):
         assert f" AS {alias}" in sql
     assert assert_select_only(sql, dialect="snowflake") == sql
     assert aggs["EMAIL"].upper_vocab_fraction == pytest.approx(0.8)
     assert aggs["EMAIL"].person_shape_fraction == pytest.approx(0.1)
     assert aggs["EMAIL"].avg_token_count == pytest.approx(2.5)
+    assert aggs["EMAIL"].org_suffix_fraction == pytest.approx(0.25)
     # ID was not requested: its shape fields stay None.
     assert aggs["ID"].upper_vocab_fraction is None
     assert aggs["ID"].person_shape_fraction is None
@@ -1822,6 +1949,50 @@ def test_list_namespace_objects_lists_tables_and_views(multi_db_connection):
     listed = adapter.list_namespace_objects("raw", "staging_dev")
     assert listed == ["V_LEFTOVER"]
     assert data_statements(multi_db_connection) == []
+
+
+def test_list_namespace_objects_counts_a_semantic_view_as_content(
+    multi_db_connection,
+):
+    """`SHOW VIEWS` leaves a semantic view out (checked live), and a schema
+    holding one is still not empty: the existence check lists it."""
+    from fakes.snowflake import FakeSnowflakeTable
+
+    multi_db_connection.tables.append(
+        FakeSnowflakeTable(
+            database="RAW",
+            schema="STAGING_DEV",
+            name="SALES_SV",
+            columns=[("REGION", "TEXT", True)],
+            kind="semantic_view",
+        )
+    )
+    adapter = make_adapter(multi_db_connection)
+
+    assert adapter.list_namespace_objects("raw", "staging_dev") == ["SALES_SV"]
+    assert data_statements(multi_db_connection) == []
+
+
+def test_a_deployed_semantic_view_is_never_inventoried(fake_sf_connection):
+    """Nor are its members, which `SHOW COLUMNS` lists with their own kind:
+    a plain SELECT on a semantic view fails, so it is never profiled or
+    probed (#1291)."""
+    from fakes.snowflake import FakeSnowflakeTable
+
+    fake_sf_connection.tables.append(
+        FakeSnowflakeTable(
+            database="SHOP",
+            schema="PUBLIC",
+            name="SALES_SV",
+            columns=[("REGION", "TEXT", True)],
+            kind="semantic_view",
+        )
+    )
+    adapter = make_adapter(fake_sf_connection)
+
+    identifiers = {o.identifier for o in adapter.list_objects()}
+    assert identifiers and "SHOP.PUBLIC.SALES_SV" not in identifiers
+    assert "SHOP.PUBLIC.SALES_SV" not in adapter._columns
 
 
 def test_list_namespace_objects_reads_an_absent_schema_as_empty(multi_db_connection):

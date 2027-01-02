@@ -22,6 +22,7 @@ from exmergo_dex_core.transform.rewrite import (
     output_columns,
     prevailing_test_key,
     project_column_in_sql,
+    removal_start,
     rename_column_in_sql,
     splice,
     unproject_column_in_sql,
@@ -200,6 +201,292 @@ class TestYaml:
         assert "- name: order_id" not in removed
         assert "name: stg_customers" in removed
 
+    def test_nested_semantic_exprs_are_read_under_their_model(self):
+        """The latest spec's metrics and derived semantics (#2101).
+
+        A bare ``expr`` is the column it names. A computed one and a simple
+        metric with no ``expr`` are recorded under their own forms, so a rename
+        can refuse them by line. A derived metric's ``expr`` names metrics, so
+        it is not read as a column at all.
+        """
+
+        content = (
+            "version: 2\n"
+            "models:\n"
+            "  - name: orders\n"
+            "    columns:\n      - name: amount\n"
+            "    derived_semantics:\n"
+            "      dimensions:\n"
+            "        - name: band\n          type: categorical\n"
+            "          expr: amount * 2\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+            "      - name: quantity\n        type: simple\n        agg: sum\n"
+            "      - name: doubled\n        type: derived\n"
+            "        expr: revenue * 2\n        input_metrics: [revenue]\n"
+        )
+
+        nested = [
+            (name.name, name.form, name.owner, content[name.span[0] : name.span[1]])
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_expr")
+        ]
+
+        assert nested == [
+            ("amount * 2", "semantic_expr_computed", "orders", "amount * 2"),
+            ("amount", "semantic_expr", "orders", "amount"),
+            ("quantity", "semantic_expr_implicit", "orders", "quantity"),
+        ]
+
+    def test_a_column_entity_or_dimension_is_read_with_its_column(self):
+        """A member with no ``name:`` of its own takes the column's (#2101).
+
+        Its occurrence carries the splice that states that name explicitly, so
+        a rename keeps the member's name. An explicit ``expr`` is read beside
+        it, bare or computed.
+        """
+
+        content = (
+            "version: 2\n"
+            "models:\n"
+            "  - name: orders\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    columns:\n"
+            "      - name: order_id\n        entity: primary\n"
+            "      - name: ordered_at\n        dimension: {type: time}\n"
+            "      - name: amount\n"
+            "        dimension: {type: categorical, expr: amount * 2}\n"
+            "      - name: customer_id\n"
+            "        entity: {type: foreign, name: customer, expr: customer_id}\n"
+            "      - name: shipped_at\n"
+            "        dimension: {name: ~, type: time}\n"
+        )
+
+        semantic = [
+            (name.name, name.form, name.owner, name.keep)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_expr")
+        ]
+
+        assert [(name, form, owner) for name, form, owner, _keep in semantic] == [
+            ("order_id", "semantic_expr", "orders"),
+            ("ordered_at", "semantic_expr", "orders"),
+            ("amount", "semantic_expr", "orders"),
+            ("amount * 2", "semantic_expr_computed", "orders"),
+            ("customer_id", "semantic_expr", "orders"),
+            ("shipped_at", "semantic_expr", "orders"),
+        ]
+        keeps = [keep for _name, _form, _owner, keep in semantic if keep]
+        assert [keep[2] for keep in keeps] == [
+            "{type: primary, name: order_id}",
+            "name: ordered_at, ",
+            "name: amount, ",
+            "shipped_at",
+        ]
+
+    def test_a_versioned_models_nested_expr_applies_to_its_versions(self):
+        content = (
+            "version: 2\n"
+            "models:\n"
+            "  - name: orders\n"
+            "    latest_version: 2\n"
+            "    versions:\n      - v: 1\n      - v: 2\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: amount\n"
+        )
+
+        expr = next(n for n in yaml_names(content) if n.form == "semantic_expr")
+
+        assert expr.owner == "orders"
+        assert expr.versions == ["orders.v1", "orders.v2"]
+
+    def test_a_null_column_member_is_refused_not_given_a_type(self):
+        for value in ("", " ~", " null"):
+            content = (
+                "version: 2\nmodels:\n  - name: orders\n"
+                "    columns:\n      - name: ordered_at\n"
+                f"        dimension:{value}\n"
+            )
+
+            member = next(
+                n for n in yaml_names(content) if n.form.startswith("semantic_")
+            )
+
+            assert member.form == "semantic_member_shared"
+            assert member.keep is None
+
+    def test_a_versioned_columns_shared_member_is_refused(self):
+        """The alias sits under a version's own ``columns:``, where the
+        shared-node set must still reach the walk."""
+        content = (
+            "version: 2\nmodels:\n  - name: orders\n"
+            "    columns:\n      - name: ordered_at\n"
+            "        dimension: &dim\n          type: time\n"
+            "    versions:\n      - v: 2\n        columns:\n"
+            "          - name: ordered_at\n            dimension: *dim\n"
+        )
+
+        members = [n for n in yaml_names(content) if n.form.startswith("semantic_")]
+
+        assert [n.form for n in members] == [
+            "semantic_member_shared",
+            "semantic_member_shared",
+        ]
+        assert members[1].version == "orders.v2"
+        assert members[1].keep is None
+
+    def test_a_shared_nested_expr_is_refused_not_rewritten(self):
+        """An anchored ``expr`` aliased into another model is written once
+        and read in both places, so neither occurrence is rewritable on
+        its own: editing the anchor would rename the other model's
+        metric too."""
+
+        content = (
+            "version: 2\nmodels:\n"
+            "  - name: orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n        agg: sum\n"
+            "        expr: &column |-\n          amount\n"
+            "    derived_semantics:\n"
+            "      dimensions:\n"
+            "        - name: band\n          type: categorical\n"
+            "          expr: &band amount\n"
+            "  - name: customers\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: spend\n        type: simple\n        agg: sum\n"
+            "        expr: *column\n"
+            "    derived_semantics:\n"
+            "      dimensions:\n"
+            "        - name: band\n          type: categorical\n"
+            "          expr: *band\n"
+        )
+
+        exprs = [
+            (name.name, name.form, name.owner)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert exprs == [
+            ("amount", "semantic_member_shared", "orders"),
+            ("amount", "semantic_member_shared", "orders"),
+            ("amount", "semantic_member_shared", "customers"),
+            ("amount", "semantic_member_shared", "customers"),
+        ]
+
+    def test_a_null_nested_expr_reads_the_column_its_name_spells(self):
+        """``expr:``, ``expr: ~`` and ``expr: null`` state no expression, so
+        a simple metric reads the column its name spells, as it does with
+        no ``expr`` at all. Classifying the token instead would rewrite an
+        unrelated ``expr: null`` when a column named ``null`` is renamed.
+        """
+        for value in ("", " ~", " null"):
+            content = (
+                "version: 2\nmodels:\n  - name: orders\n"
+                "    columns:\n      - name: amount\n"
+                "    metrics:\n      - name: amount\n        type: simple\n"
+                f"        agg: sum\n        expr:{value}\n"
+            )
+
+            exprs = [
+                (name.name, name.form, name.owner)
+                for name in yaml_names(content)
+                if name.form.startswith("semantic_")
+            ]
+
+            assert exprs == [("amount", "semantic_expr_implicit", "orders")]
+
+        content = (
+            "version: 2\nmodels:\n  - name: orders\n"
+            "    columns:\n      - name: 'null'\n"
+            "    metrics:\n      - name: revenue\n        type: simple\n"
+            "        agg: sum\n        expr: null\n"
+        )
+
+        exprs = [
+            (name.name, name.form)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert exprs == [("revenue", "semantic_expr_implicit")]
+
+    def test_a_merged_nested_expr_is_refused_not_rewritten(self):
+        """An ``expr`` merged in from anchored defaults is written once, in
+        the defaults, and read by every metric that merges them, so neither
+        occurrence is rewritable on its own."""
+        content = (
+            "version: 2\nmodels:\n"
+            "  - name: orders\n"
+            "    columns:\n      - name: amount\n"
+            "    meta:\n      defaults: &d {expr: amount}\n"
+            "    metrics:\n      - name: revenue\n        type: simple\n"
+            "        agg: sum\n        <<: *d\n"
+            "  - name: customers\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n      - name: spend\n        type: simple\n"
+            "        agg: sum\n        <<: *d\n"
+        )
+
+        exprs = [
+            (name.name, name.form, name.owner)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert exprs == [
+            ("amount", "semantic_member_shared", "orders"),
+            ("amount", "semantic_member_shared", "customers"),
+        ]
+
+    def test_a_merged_dimension_defaults_keep_is_refused(self):
+        """A dimension whose mapping is merged in from anchored defaults has
+        no locally written first key, so stating its inherited name above
+        that key would state it in the defaults, for every reader."""
+        content = (
+            "version: 2\nmodels:\n"
+            "  - name: orders\n"
+            "    agg_time_dimension: ordered_at\n"
+            "    meta:\n      defaults: &d\n        type: time\n"
+            "    columns:\n      - name: ordered_at\n"
+            "        dimension:\n          <<: *d\n"
+            "  - name: customers\n"
+            "    agg_time_dimension: signed_up_at\n"
+            "    columns:\n      - name: signed_up_at\n"
+            "        dimension:\n          <<: *d\n"
+        )
+
+        members = [
+            (name.name, name.form, name.owner, name.keep)
+            for name in yaml_names(content)
+            if name.form.startswith("semantic_")
+        ]
+
+        assert members == [
+            ("ordered_at", "semantic_member_shared", "orders", None),
+            ("signed_up_at", "semantic_member_shared", "customers", None),
+        ]
+
+    def test_a_block_scalar_nested_expr_spans_only_the_column(self):
+        content = (
+            "version: 2\n"
+            "models:\n"
+            "  - name: orders\n"
+            "    columns:\n      - name: amount\n"
+            "    metrics:\n"
+            "      - name: revenue\n        type: simple\n"
+            "        expr: |\n          amount\n        agg: sum\n"
+        )
+
+        expr = next(n for n in yaml_names(content) if n.form == "semantic_expr")
+
+        assert content[expr.span[0] : expr.span[1]] == "amount"
+
     def test_a_model_entry_ends_before_the_next_model(self):
         block = next(
             b
@@ -258,7 +545,10 @@ class TestColumnDeclarations:
     def test_a_flow_list_gains_a_name_without_reflowing_its_line(self):
         out = self._spliced(self.FLOW, "order_id", ["not_null", "unique"])
 
-        assert "        tests: [not_null, unique]\n" in out
+        assert (
+            "        tests: [not_null, "
+            "{unique: {config: {meta: {disable_test_samples: true}}}}]\n"
+        ) in out
         assert "      # the natural key\n" in out
         assert "        description: who ordered\n" in out
 
@@ -272,7 +562,11 @@ class TestColumnDeclarations:
     def test_a_column_with_no_test_list_gains_one_at_the_field_indent(self):
         out = self._spliced(self.FLOW, "status", ["not_null"])
 
-        assert out.endswith("      - name: status\n        tests: [not_null]\n\n")
+        assert out.endswith(
+            "      - name: status\n"
+            "        tests: "
+            "[{not_null: {config: {meta: {disable_test_samples: true}}}}]\n\n"
+        )
 
     def test_two_columns_carrying_the_same_test_are_edited_independently(self):
         content = (
@@ -294,7 +588,28 @@ class TestColumnDeclarations:
         )
 
         assert "          - accepted_values:\n              values: [1, 2]\n" in out
-        assert "          - unique\n" in out
+        assert (
+            "          - unique:\n              config:\n                meta:\n"
+            "                  disable_test_samples: true\n"
+        ) in out
+
+    def test_a_rendered_unsampled_test_is_removable_and_a_configured_one_is_not(self):
+        # The flag dex renders marks the item as dex's own; any other body is
+        # someone's configuration and stays (#1306).
+        rendered = (
+            "version: 2\nmodels:\n  - name: orders\n    columns:\n"
+            "      - name: order_id\n        tests:\n          - unique\n"
+            "          - not_null:\n              config:\n                meta:\n"
+            "                  disable_test_samples: true\n"
+        )
+        configured = rendered.replace(
+            "true\n", "true\n                severity: warn\n"
+        )
+
+        assert self._spliced(rendered, "order_id", ["unique"]).endswith(
+            "        tests:\n          - unique\n"
+        )
+        assert self._spliced(configured, "order_id", ["unique"]) == configured
 
     def test_a_block_list_loses_only_the_item_named(self):
         out = self._spliced(self.BLOCK, "order_id", ["accepted_values"])
@@ -391,6 +706,155 @@ class TestColumnDeclarations:
             )
 
 
+def _without(content: str, name: str) -> str:
+    """``content`` once the entry called ``name`` is removed from it."""
+
+    [block] = [b for b in yaml_blocks(content, versions=True) if b.name == name]
+    return splice(content, [(removal_start(content, block), block.span[1], "")])
+
+
+class TestFlowStyleEntries:
+    """Entries that share a line: a removal takes one and one comma (#2170)."""
+
+    @pytest.mark.parametrize(
+        ("content", "name", "expected"),
+        [
+            ("models: [{name: a}, {name: b}]\n", "b", "models: [{name: a}]\n"),
+            ("seeds: [{name: b}, {name: a}]\n", "b", "seeds: [{name: a}]\n"),
+            ("snapshots: [{name: b}]\n", "b", "snapshots: []\n"),
+            ("metrics: [{name: a}, {name: b}]\n", "b", "metrics: [{name: a}]\n"),
+            (
+                "sources:\n  - name: raw\n    tables: [{name: a}, {name: b}]\n",
+                "raw.b",
+                "sources:\n  - name: raw\n    tables: [{name: a}]\n",
+            ),
+            (
+                "models:\n  - {name: m, columns: [{name: a}, {name: b}]}\n",
+                "b",
+                "models:\n  - {name: m, columns: [{name: a}]}\n",
+            ),
+            (
+                "models:\n  - name: m\n    versions:\n      - v: 1\n"
+                "        columns: [{name: a}, {name: b}]\n",
+                "b",
+                "models:\n  - name: m\n    versions:\n      - v: 1\n"
+                "        columns: [{name: a}]\n",
+            ),
+            ("vars: {a: 1, b: 2}\n", "b", "vars: {a: 1}\n"),
+            ("vars: {b: 2}\n", "b", "vars: {}\n"),
+            (
+                'vars: {"a": 1, "b": [2, {x: \'y, ]\'}], c: 3}\n',
+                "b",
+                'vars: {"a": 1, c: 3}\n',
+            ),
+        ],
+        ids=[
+            "model",
+            "seed",
+            "snapshot",
+            "metric",
+            "source-table",
+            "column",
+            "version-column",
+            "var",
+            "only-var",
+            "nested-value",
+        ],
+    )
+    def test_every_kind_leaves_its_siblings(
+        self, content: str, name: str, expected: str
+    ):
+        assert _without(content, name) == expected
+
+    @pytest.mark.parametrize(
+        ("listed", "expected"),
+        [
+            ("[{name: a}, {name: b}, {name: c}]", "[{name: a}, {name: c}]"),
+            ("[{name: a}, {name: b},]", "[{name: a},]"),
+            (
+                "[\n  {name: a}, {name: b},\n  {name: c}\n]",
+                "[\n  {name: a},\n  {name: c}\n]",
+            ),
+            (
+                "[\n  # both\n  {name: b}, {name: c}\n]",
+                "[\n  # both\n  {name: c}\n]",
+            ),
+            (
+                "[\n# both\n{name: b}, {name: c}\n]",
+                "[\n# both\n{name: c}\n]",
+            ),
+            (
+                "[\n  {name: a}, # on a\n  # on b\n  {name: b}, # b, too\n\n"
+                "  # on c\n  {name: c}\n]",
+                "[\n  {name: a}, # on a\n  # on c\n  {name: c}\n]",
+            ),
+            (
+                "[\n  {name: a}, # on a\n  {name: b}\n]",
+                "[\n  {name: a}, # on a\n]",
+            ),
+            ("[\n  {name: a},\n  {name: b}\n]", "[\n  {name: a},\n]"),
+            ("[\n  {name: a}, {name: b}\n]", "[\n  {name: a}\n]"),
+            (
+                "[{name: a}, # on a\n  {name: b}]",
+                "[{name: a}, # on a\n  ]",
+            ),
+            ("[{name: a},\n  {name: b}]", "[{name: a}]"),
+            (
+                "[\n    {name: a}\n  , {name: b} # on b\n  # on c\n  , {name: c}\n]",
+                "[\n    {name: a}\n  # on c\n  , {name: c}\n]",
+            ),
+            (
+                "[\n  {name: a}\n  , {name: b},\n  {name: c}\n]",
+                "[\n  {name: a}\n  ,\n  {name: c}\n]",
+            ),
+            (
+                "[\n  {name: b} # x, y\n  , {name: c}\n]",
+                "[\n  {name: c}\n]",
+            ),
+        ],
+        ids=[
+            "middle",
+            "trailing-comma",
+            "two-a-line",
+            "comment-on-a-shared-line",
+            "comment-on-a-shared-line-not-indented",
+            "one-a-line",
+            "one-a-line-last-commented",
+            "one-a-line-last",
+            "two-a-line-last",
+            "a-comment-before-the-last",
+            "closed-on-its-line",
+            "comma-first",
+            "a-comma-on-both-sides",
+            "comma-on-the-next-line",
+        ],
+    )
+    def test_the_layout_of_the_list_survives(self, listed: str, expected: str):
+        assert _without(f"models: {listed}\n", "b") == f"models: {expected}\n"
+
+    def test_an_alias_is_removed_where_it_is_written(self):
+        """Its node carries the position of the entry it repeats."""
+
+        content = (
+            "metrics:\n  - &shared {name: b}\nmodels: [*shared, &other {name: a}]\n"
+        )
+        model = next(b for b in yaml_blocks(content) if b.kind == "model")
+
+        out = splice(content, [(*model.span, "")])
+
+        assert out == "metrics:\n  - &shared {name: b}\nmodels: [&other {name: a}]\n"
+
+    def test_a_one_line_entry_of_a_block_list_goes_as_a_line(self):
+        content = "models:\n  - {name: a}\n  # on b\n  - {name: b}\n  - {name: c}\n"
+
+        assert _without(content, "b") == "models:\n  - {name: a}\n  - {name: c}\n"
+
+    def test_the_last_line_of_a_file_takes_its_comment_without_a_line_break(self):
+        content = "models:\n  - name: a\n  # on b\n  - name: b"
+
+        assert _without(content, "b") == "models:\n  - name: a\n"
+
+
 class TestJinja:
     SOURCE = (
         "{% macro shout(column_name) %}{{ column_name }}{% endmacro %}\n"
@@ -460,6 +924,12 @@ class TestSplice:
 
     def test_edits_apply_right_to_left_so_offsets_stay_valid(self):
         assert splice("abcdef", [(0, 1, "AAA"), (4, 5, "EEE")]) == "AAAbcdEEEf"
+
+    @pytest.mark.parametrize("order", [1, -1])
+    def test_an_insertion_lands_before_a_range_that_starts_where_it_does(self, order):
+        edits = [(2, 2, "+"), (2, 4, "")][::order]
+
+        assert splice("abcdef", edits) == "ab+ef"
 
 
 class TestOutputColumns:

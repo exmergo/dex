@@ -464,7 +464,10 @@ def test_the_unique_test_edit_is_a_one_line_splice_not_a_reprinted_file(maintain
     maintain_repo.dex("transform", "apply", payload["data"]["plan_id"])
     written = (maintain_repo.root / "models" / "staging" / "stg_orders.yml").read_text()
     assert "# built from the orders source" in written
-    assert "tests: [not_null, unique]" in written
+    # The added `unique` carries the unsampled flag a declaration renders (#1306).
+    assert (
+        "tests: [not_null, {unique: {config: {meta: {disable_test_samples: true}}}}]"
+    ) in written
 
 
 def test_schema_and_grain_drift_produce_one_edit_for_the_shared_yaml(maintain_repo):
@@ -478,10 +481,24 @@ def test_schema_and_grain_drift_produce_one_edit_for_the_shared_yaml(maintain_re
 
     _scaffolded(maintain_repo)
     yml = maintain_repo.root / "models" / "staging" / "stg_orders.yml"
-    # A key carrying no unique test, which is what makes the grain axis propose one.
-    yml.write_text(
-        yml.read_text().replace("[unique, not_null]", "[not_null]"), encoding="utf-8"
+    import yaml
+
+    parsed_before = yaml.safe_load(yml.read_text(encoding="utf-8"))
+    order_col = next(
+        c for c in parsed_before["models"][0]["columns"] if c["name"] == "order_id"
     )
+    # A key carrying no unique test, which is what makes the grain axis propose one.
+    order_col["data_tests"] = [
+        t
+        for t in order_col.get("data_tests", [])
+        if (t if isinstance(t, str) else next(iter(t))) != "unique"
+    ]
+    yml.write_text(yaml.safe_dump(parsed_before, sort_keys=False), encoding="utf-8")
+    before_parsed = yaml.safe_load(yml.read_text(encoding="utf-8"))
+    before_tests = before_parsed["models"][0]["columns"][0]["data_tests"]
+    assert [t if isinstance(t, str) else next(iter(t)) for t in before_tests] == [
+        "not_null"
+    ]
     maintain_repo.dex("explore", "map")
     maintain_repo.snapshot()
 
@@ -501,7 +518,20 @@ def test_schema_and_grain_drift_produce_one_edit_for_the_shared_yaml(maintain_re
     assert applied["status"] == "ok", applied.get("errors")
     written = yml.read_text(encoding="utf-8")
     assert "- name: discount" in written, written
-    assert "unique" in written, written
+    after_order = next(
+        c
+        for c in yaml.safe_load(written)["models"][0]["columns"]
+        if c["name"] == "order_id"
+    )
+    assert any(
+        isinstance(t, dict)
+        and "unique" in t
+        and (
+            t["unique"].get("config", {}).get("meta", {}).get("disable_test_samples")
+            is True
+        )
+        for t in after_order["data_tests"]
+    )
 
 
 def test_grain_drift_is_advisory_with_a_visibility_test(maintain_repo):
@@ -558,6 +588,12 @@ def test_staging_grain_drift_uses_existing_unique_test(maintain_repo):
     assert payload["diffs"] == []
     assert not any("stg_stg_orders" in warning for warning in payload["warnings"])
     assert not any("add a `unique` test" in warning for warning in payload["warnings"])
+    proposal = next(
+        p
+        for p in payload["data"]["proposals"]
+        if p["finding_code"] == "key_lost_uniqueness"
+    )
+    assert "fails on these duplicates" in proposal["action"]
 
 
 def test_grain_drift_adds_no_test_when_one_already_alerts(maintain_repo):
@@ -571,6 +607,177 @@ def test_grain_drift_adds_no_test_when_one_already_alerts(maintain_repo):
     assert rc == 0 and payload["status"] == "ok"
     assert payload["data"]["mechanical_count"] == 0
     assert payload["diffs"] == []
+    # The drift is on the source, so the staging model's own test may still pass:
+    # the proposal says the test exists, not that it is failing.
+    proposal = next(
+        p
+        for p in payload["data"]["proposals"]
+        if p["finding_code"] == "key_lost_uniqueness"
+    )
+    assert "already declares a unique test on order_id" in proposal["action"]
+    assert "fails on these duplicates" not in proposal["action"]
+
+
+def test_a_source_table_that_is_the_relation_keeps_the_staging_convention():
+    """A source whose identifier names the relation is ambiguous with a same-named
+    model, so the finding keeps resolving to the source's staging model (#1274)."""
+
+    from exmergo_dex_core.dbt_project import DbtProjectView, SourceFile
+    from exmergo_dex_core.maintain.declare import DeclarationEdits, Placed
+
+    files = {
+        "models/marts/dim_customers.sql": "select 1 as id\n",
+        "models/marts/dim_customers.yml": (
+            "version: 2\nmodels:\n  - name: dim_customers\n    columns:\n"
+            "      - name: id\n"
+        ),
+        "models/staging/stg_dim_customers.sql": "select 1 as id\n",
+        "models/staging/_sources.yml": (
+            "version: 2\nsources:\n  - name: raw\n    tables:\n"
+            "      - name: customer_input\n        identifier: dim_customers\n"
+        ),
+        "models/staging/stg_dim_customers.yml": (
+            "version: 2\nmodels:\n  - name: stg_dim_customers\n    columns:\n"
+            "      - name: id\n"
+        ),
+    }
+    view = DbtProjectView(
+        root=".",
+        project_name="p",
+        profile_name="p",
+        files={
+            path: SourceFile(path=path, content=content, sha256="x")
+            for path, content in files.items()
+        },
+    )
+    placed = DeclarationEdits(view, None).resolve("dim_customers")
+    assert isinstance(placed, Placed), placed
+    assert placed.model == "stg_dim_customers" and not placed.built
+
+
+def test_an_alias_keeps_the_staging_convention():
+    """Without a compiled manifest a filename does not say which model an alias
+    builds as, so an alias on either side keeps the convention (#1274)."""
+
+    from exmergo_dex_core.dbt_project import DbtProjectView, SourceFile
+    from exmergo_dex_core.maintain.declare import DeclarationEdits, Placed
+
+    def resolve(files: dict[str, str], table: str):
+        view = DbtProjectView(
+            root=".",
+            project_name="p",
+            profile_name="p",
+            files={
+                path: SourceFile(path=path, content=content, sha256="x")
+                for path, content in files.items()
+            },
+        )
+        return DeclarationEdits(view, None).resolve(table)
+
+    yml = "version: 2\nmodels:\n  - name: {0}\n    columns:\n      - name: id\n"
+    # orders.sql builds archived_orders; current_orders.sql builds orders
+    swapped = {
+        "models/marts/orders.sql": (
+            "{{ config(alias='archived_orders') }}\nselect 1 as id\n"
+        ),
+        "models/marts/orders.yml": yml.format("orders"),
+        "models/marts/current_orders.sql": (
+            "{{ config(alias='orders') }}\nselect 1 as id\n"
+        ),
+    }
+    # the alias is in the YAML instead
+    renamed = {
+        "models/marts/dim_x.sql": "select 1 as id\n",
+        "models/marts/dim_x.yml": (
+            yml.format("dim_x") + "    config:\n      alias: dim_x_live\n"
+        ),
+    }
+    for files, table in ((swapped, "orders"), (renamed, "dim_x")):
+        placed = resolve(files, table)
+        assert not (isinstance(placed, Placed) and placed.built), placed
+
+
+def _lost_key_on_a_mart(maintain_repo, id_tests: str) -> dict:
+    """A mart outside models/staging/ whose key repeats after the snapshot (#1274)."""
+
+    maintain_repo.edit(
+        "models/marts/dim_customers.sql",
+        "select * from {{ source('main', 'customers') }}\n",
+    )
+    maintain_repo.edit(
+        "models/marts/dim_customers.yml",
+        "version: 2\n"
+        "\n"
+        "models:\n"
+        "  - name: dim_customers\n"
+        "    columns:\n"
+        "      - name: id\n"
+        f"        tests: [{id_tests}]\n",
+    )
+    maintain_repo.sql("CREATE TABLE dim_customers AS SELECT * FROM customers")
+    maintain_repo.dex("explore", "map", "--verify")
+    maintain_repo.snapshot()
+    # Only the key repeats: the other columns stay unique, so `id` is the one
+    # lost key reconcile has to place.
+    maintain_repo.sql(
+        "INSERT INTO dim_customers SELECT id, name || '_again', "
+        "'again' || email, created_at + 1000 FROM dim_customers WHERE id <= 5"
+    )
+    rc, grain = maintain_repo.dex("maintain", "grain")
+    assert rc == 0 and any(
+        finding["code"] == "key_lost_uniqueness"
+        and finding["identifier"].endswith(".dim_customers")
+        for finding in grain["data"]["findings"]
+    ), grain
+    rc, payload = maintain_repo.dex("maintain", "reconcile", "grain")
+    assert rc == 0 and payload["status"] == "ok", payload
+    assert not any("stg_dim_customers" in w for w in payload["warnings"]), payload[
+        "warnings"
+    ]
+    return payload
+
+
+def test_a_lost_key_on_a_mart_gets_the_unique_test_in_the_marts_yaml(maintain_repo):
+    payload = _lost_key_on_a_mart(maintain_repo, "not_null")
+    diff = next(
+        d for d in payload["diffs"] if d["path"] == "models/marts/dim_customers.yml"
+    )
+    assert "unique" in diff["unified"]
+
+
+def test_a_lost_key_on_a_mart_keeps_its_existing_unique_test(maintain_repo):
+    payload = _lost_key_on_a_mart(maintain_repo, "unique, not_null")
+    assert payload["diffs"] == []
+    proposal = next(
+        p
+        for p in payload["data"]["proposals"]
+        if p["finding_code"] == "key_lost_uniqueness"
+    )
+    action = proposal["action"]
+    assert "on id in models/marts/dim_customers.yml fails on these" in action
+    assert not any("add a `unique` test" in w for w in payload["warnings"]), payload[
+        "warnings"
+    ]
+
+
+def test_a_filtered_unique_test_on_a_mart_is_named_not_called_failing(maintain_repo):
+    """A `where` filter can leave the duplicates out of the test, so the proposal
+    says the test exists rather than that it fails (#1274)."""
+
+    payload = _lost_key_on_a_mart(
+        maintain_repo, "{unique: {config: {where: 'id > 100'}}}, not_null"
+    )
+    assert payload["diffs"] == []
+    proposal = next(
+        p
+        for p in payload["data"]["proposals"]
+        if p["finding_code"] == "key_lost_uniqueness"
+    )
+    action = proposal["action"]
+    assert "models/marts/dim_customers.yml already declares a unique test on id" in (
+        action
+    )
+    assert "fails on these duplicates" not in action
 
 
 # --- a declared composite grain outranks a column-level unique -----------------
@@ -1328,3 +1535,238 @@ def test_semantic_update_command_helper():
     assert _semantic_update_command(None) == "semantic update"
     # Databricks Metric Views are authored natively since #1258.
     assert _semantic_update_command("databricks") == "semantic databricks update"
+
+
+def test_dangling_reference_under_snowflake_names_its_route():
+    """Snowflake Semantic Views are authored through `semantic snowflake` (#1292),
+    so a finding on that layer names the route."""
+    from exmergo_dex_core.config import SEMANTIC_DOCUMENT_AUTHORING
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _advisory
+
+    assert "snowflake" in SEMANTIC_DOCUMENT_AUTHORING
+    finding = DriftFinding(
+        axis="semantic",
+        code="dangling_reference",
+        identifier="sales.orders.revenue",
+        detail="metric references a measure that is gone",
+    )
+    action = _advisory(finding, semantic_vendor="snowflake").action
+    assert "`semantic snowflake update`" in action
+
+
+def test_a_vendor_with_no_authoring_route_names_its_file(monkeypatch):
+    """A layer dex reads but does not author names the file to edit, never a
+    route that would refuse."""
+    from exmergo_dex_core import config
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _advisory
+
+    monkeypatch.setattr(
+        config,
+        "SEMANTIC_DOCUMENT_AUTHORING",
+        tuple(v for v in config.SEMANTIC_DOCUMENT_AUTHORING if v != "snowflake"),
+    )
+    dangling = DriftFinding(
+        axis="semantic",
+        code="dangling_reference",
+        identifier="sales.orders.revenue",
+        detail="metric references a measure that is gone",
+    )
+    action = _advisory(dangling, semantic_vendor="snowflake").action
+    assert "`semantic" not in action
+    assert "edit the semantic definition in its file" in action
+    grain = DriftFinding(
+        axis="grain",
+        code="declared_grain_not_unique",
+        identifier="demo.main.orders",
+        detail="not unique",
+        data={"claim": "primary", "declared_by": "snowflake"},
+    )
+    assert "change the primary key in its file" in (
+        _advisory(grain, semantic_vendor="snowflake").action
+    )
+
+
+def test_a_contradicted_primary_key_names_the_vendor_route():
+    """Snowflake's and Cube's primary keys are changed through their own routes."""
+    from exmergo_dex_core.maintain.drift import DriftFinding
+    from exmergo_dex_core.maintain.reconcile import _advisory
+
+    def action(vendor: str) -> str:
+        finding = DriftFinding(
+            axis="grain",
+            code="declared_grain_not_unique",
+            identifier="demo.main.orders",
+            detail="not unique",
+            data={"claim": "primary", "declared_by": vendor},
+        )
+        return _advisory(finding, semantic_vendor=vendor).action
+
+    assert "`semantic snowflake update`" in action("snowflake")
+    assert "`semantic cube update`" in action("cube")
+
+
+def test_two_added_columns_on_one_table_keep_order_and_emit_yaml_edit():
+    """Coalescing equal-offset insertions keeps YAML column order aligned (#2147)."""
+    import yaml
+
+    from exmergo_dex_core.cache import ColumnProfile
+    from exmergo_dex_core.dbt_project import DbtProjectView, SourceFile
+    from exmergo_dex_core.maintain.declare import DeclarationEdits, Placed
+
+    path = "models/staging/stg_sessions.yml"
+    content = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: stg_sessions\n"
+        "    columns:\n"
+        "      - name: session_id\n"
+        "      - name: user_id\n"
+    )
+    view = DbtProjectView(
+        root=".",
+        project_name="web",
+        profile_name="web",
+        files={path: SourceFile(path=path, content=content, sha256="x")},
+    )
+    edits = DeclarationEdits(view, None)
+    placed = edits.resolve("sessions")
+    assert isinstance(placed, Placed), placed
+
+    assert (
+        edits.add_column(placed, ColumnProfile(name="country", data_type="VARCHAR"))
+        is None
+    )
+    assert (
+        edits.add_column(placed, ColumnProfile(name="device", data_type="VARCHAR"))
+        is None
+    )
+
+    built = edits.edits()
+    assert edits.refused == set()
+    assert edits.warnings == []
+    assert [e.path for e in built] == [path]
+    parsed = yaml.safe_load(built[0].new_content)
+    cols = [c["name"] for c in parsed["models"][0]["columns"]]
+    assert cols == ["session_id", "user_id", "country", "device"]
+
+
+def test_disagreement_still_refuses_dropped_or_renamed_column():
+    from exmergo_dex_core.cache import ColumnProfile
+    from exmergo_dex_core.dbt_project import DbtProjectView, SourceFile
+    from exmergo_dex_core.maintain.declare import DeclarationEdits, Placed
+
+    path = "models/staging/stg_sessions.yml"
+    content = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: stg_sessions\n"
+        "    columns:\n"
+        "      - name: session_id\n"
+        "      - name: user_id\n"
+    )
+    view = DbtProjectView(
+        root=".",
+        project_name="web",
+        profile_name="web",
+        files={path: SourceFile(path=path, content=content, sha256="x")},
+    )
+    edits = DeclarationEdits(view, None)
+    placed = edits.resolve("sessions")
+    assert isinstance(placed, Placed), placed
+    assert (
+        edits.add_column(placed, ColumnProfile(name="country", data_type="VARCHAR"))
+        is None
+    )
+
+    staged = edits._staged[path]
+    dropped = content.replace("      - name: user_id\n", "") + "      - name: country\n"
+    assert edits._disagreement(content, dropped, staged) is not None
+    renamed = content + "      - name: nation\n"
+    assert edits._disagreement(content, renamed, staged) is not None
+
+
+def test_partial_refusal_reports_finding_is_not_answered_in_full():
+    from exmergo_dex_core.maintain.reconcile import Proposal, _drop_empty_proposals
+
+    sql_path = "models/staging/stg_sessions.sql"
+    yml_path = "models/staging/stg_sessions.yml"
+    proposal = Proposal(
+        axis="schema",
+        finding_code="column_added",
+        identifier="sessions",
+        kind="mechanical",
+        action="add column 'country'",
+        paths=[sql_path, yml_path],
+    )
+    proposals = [proposal]
+    _drop_empty_proposals(proposals, written={sql_path}, refused={yml_path})
+    assert proposals[0].kind == "mechanical"
+    assert "does not answer the finding in full" in proposals[0].action
+    assert yml_path in proposals[0].action
+
+
+def test_two_added_columns_reconcile_emits_both_files_in_matching_order(maintain_repo):
+    """Two `column_added` findings on one table edit SQL & YAML in order (#2147)."""
+    import re
+
+    import yaml
+
+    maintain_repo.dex("explore", "map")
+    maintain_repo.snapshot()
+    maintain_repo.sql(
+        "ALTER TABLE orders ADD COLUMN device VARCHAR",
+        "ALTER TABLE orders ADD COLUMN country VARCHAR",
+    )
+    _rc, check_payload = maintain_repo.dex("maintain", "check")
+    added = [
+        f for f in check_payload["data"]["findings"] if f["code"] == "column_added"
+    ]
+    assert len(added) == 2
+
+    def _check_plan(argv: list[str]) -> None:
+        rc, payload = maintain_repo.dex(*argv)
+        assert rc == 0 and payload["status"] == "ok"
+        diffs = {d["path"]: d for d in payload["diffs"]}
+        assert sorted(diffs) == [
+            "models/staging/stg_orders.sql",
+            "models/staging/stg_orders.yml",
+        ]
+        assert not any("did not say" in w for w in payload["warnings"])
+        # Extract the appended column order from both unified diffs and compare.
+        sql_added = [
+            re.search(r"\b(device|country)\b", line).group(1)
+            for line in diffs["models/staging/stg_orders.sql"]["unified"].splitlines()
+            if line.startswith("+")
+            and not line.startswith("+++")
+            and re.search(r"\b(device|country)\b", line)
+        ]
+        yml_added = [
+            re.search(r"-\s*name:\s*(device|country)\b", line).group(1)
+            for line in diffs["models/staging/stg_orders.yml"]["unified"].splitlines()
+            if line.startswith("+")
+            and re.search(r"-\s*name:\s*(device|country)\b", line)
+        ]
+        assert sql_added == yml_added
+        assert set(yml_added) == {"device", "country"}
+
+    _check_plan(["maintain", "reconcile"])
+    _check_plan(
+        [
+            "maintain",
+            "reconcile",
+            *[arg for f in added for arg in ("--finding", f["finding_id"])],
+        ]
+    )
+    # Apply the default plan and confirm YAML parses cleanly with both columns.
+    _rc, final = maintain_repo.dex("maintain", "reconcile")
+    maintain_repo.dex("transform", "apply", final["data"]["plan_id"])
+    parsed = yaml.safe_load(
+        (maintain_repo.root / "models" / "staging" / "stg_orders.yml").read_text()
+    )
+    cols = [c["name"] for c in parsed["models"][0]["columns"]]
+    assert (
+        cols[-2:] == [c for c in cols if c in {"device", "country"}]
+        and len({c for c in cols if c in {"device", "country"}}) == 2
+    )

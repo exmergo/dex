@@ -154,7 +154,8 @@ def test_a_skipped_node_with_no_identifiable_cause_is_still_reported(tmp_path: P
     findings, _notes = build_status_findings(tmp_path)
     assert len(findings) == 1
     assert findings[0].severity == "low"
-    assert findings[0].data == {}
+    assert "caused_by" not in findings[0].data
+    assert findings[0].data["run"]["invoked_by"] == "outside_dex"
 
 
 def test_a_successful_node_reports_nothing(tmp_path: Path):
@@ -165,6 +166,112 @@ def test_a_successful_node_reports_nothing(tmp_path: Path):
     )
     findings, notes = build_status_findings(tmp_path)
     assert findings == [] and notes == []
+
+
+@pytest.mark.parametrize("status", ["runtime error", "failed"])
+def test_runtime_error_and_failed_statuses_produce_node_failed(
+    tmp_path: Path, status: str
+):
+    _write_artifacts(
+        tmp_path,
+        nodes={"model.p.a": {"name": "a", "resource_type": "model"}},
+        results=[
+            {"unique_id": "model.p.a", "status": status, "message": "fail detail"}
+        ],
+    )
+    findings, notes = build_status_findings(tmp_path)
+    assert notes == []
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.code == "node_failed"
+    assert finding.identifier == "a"
+    assert finding.severity == "high"
+    assert finding.data["status"] == status
+    assert "fail detail" in finding.detail
+
+
+def test_skipped_child_traces_back_to_runtime_error_parent(tmp_path: Path):
+    _write_artifacts(
+        tmp_path,
+        nodes={
+            "model.p.parent": {
+                "name": "parent",
+                "resource_type": "model",
+                "depends_on": {"nodes": []},
+            },
+            "model.p.child": {
+                "name": "child",
+                "resource_type": "model",
+                "depends_on": {"nodes": ["model.p.parent"]},
+            },
+        },
+        results=[
+            {
+                "unique_id": "model.p.parent",
+                "status": "runtime error",
+                "message": "failed at runtime",
+            },
+            {"unique_id": "model.p.child", "status": "skipped"},
+        ],
+    )
+    findings, _notes = build_status_findings(tmp_path)
+    assert len(findings) == 2
+    by_identifier = {f.identifier: f for f in findings}
+    assert by_identifier["parent"].code == "node_failed"
+    skipped = by_identifier["child"]
+    assert skipped.code == "node_skipped"
+    assert skipped.severity == "medium"
+    assert skipped.data["caused_by"] == "parent"
+    assert "'parent' failed to build" in skipped.detail
+
+
+@pytest.mark.parametrize("status", ["partial success", "no-op", "unknown"])
+def test_partial_success_and_unrecognized_statuses_are_reported_in_notes(
+    tmp_path: Path, status: str
+):
+    _write_artifacts(
+        tmp_path,
+        nodes={"model.p.a": {"name": "a", "resource_type": "model"}},
+        results=[{"unique_id": "model.p.a", "status": status}],
+    )
+    findings, notes = build_status_findings(tmp_path)
+    assert findings == []
+    assert len(notes) == 1
+    assert "build status unchecked for a" in notes[0]
+    assert "reported a status dex does not recognize" in notes[0]
+
+
+def test_passed_grain_tests_excludes_unrecognized_and_runtime_error_statuses(
+    tmp_path: Path,
+):
+    from exmergo_dex_core.maintain.verify import passed_grain_tests
+
+    _write_artifacts(
+        tmp_path,
+        nodes={
+            "model.p.m1": {"name": "m1", "resource_type": "model"},
+            "model.p.m2": {"name": "m2", "resource_type": "model"},
+            "test.p.unique_m1": {
+                "name": "unique_m1",
+                "resource_type": "test",
+                "attached_node": "model.p.m1",
+                "test_metadata": {"name": "unique", "kwargs": {"column_name": "id"}},
+            },
+            "test.p.unique_m2": {
+                "name": "unique_m2",
+                "resource_type": "test",
+                "attached_node": "model.p.m2",
+                "test_metadata": {"name": "unique", "kwargs": {"column_name": "id"}},
+            },
+        },
+        results=[
+            {"unique_id": "test.p.unique_m1", "status": "runtime error"},
+            {"unique_id": "test.p.unique_m2", "status": "partial success"},
+        ],
+    )
+    proven = passed_grain_tests(tmp_path)
+    assert "m1" not in proven
+    assert "m2" not in proven
 
 
 # --- missing_relation_findings: pure ---------------------------------------------
@@ -1577,9 +1684,19 @@ def test_verify_reports_a_compile_failure_first_and_suppresses_the_rest(
         "join_contract",
         "unit",
         "additivity",
+        "date_format",
+        "range",
+        "metric_limit",
         "population",
         "parent_population",
         "temporal",
+        "freshness",
+        "not_future",
+        "raw_log",
+        "load_freshness",
+        # Whether it runs as scheduled is judged on the project's graph too (#1737).
+        "orchestration",
+        "orchestration_load",
     }
 
 
@@ -3907,8 +4024,8 @@ def test_the_combined_handshake_prices_both_axes_in_one_ask(monkeypatch):
         join_cost_calls.append(1)
         return 5.0, 2
 
-    row_ask, join_ask, _facts_ask = _combined_scan_handshake(
-        adapter=object(), join_cost=join_cost
+    row_ask, join_ask, _facts_ask, _fk_ask, _limits_ask, _logs = (
+        _combined_scan_handshake(adapter=object(), join_cost=join_cost)
     )
 
     # row_ask runs first, the way `verify()` itself calls row population
@@ -3955,8 +4072,8 @@ def test_join_ask_alone_does_not_double_count_its_own_estimate(monkeypatch):
         join_cost_calls.append(1)
         return 5.0, 2
 
-    _row_ask, join_ask, _facts_ask = _combined_scan_handshake(
-        adapter=object(), join_cost=join_cost
+    _row_ask, join_ask, _facts_ask, _fk_ask, _limits_ask, _logs = (
+        _combined_scan_handshake(adapter=object(), join_cost=join_cost)
     )
     offer = join_ask(5.0, 2)  # row_ask never called: row had nothing to count
 
@@ -3986,8 +4103,8 @@ def test_the_combined_handshake_names_only_the_axis_that_needs_one(monkeypatch):
         ),
     )
 
-    row_ask, _join_ask, _facts_ask = _combined_scan_handshake(
-        adapter=object(), join_cost=lambda: (5.0, 2)
+    row_ask, _join_ask, _facts_ask, _fk_ask, _limits_ask, _logs = (
+        _combined_scan_handshake(adapter=object(), join_cost=lambda: (5.0, 2))
     )
     offer = row_ask(0.0, 0)  # row population: nothing to count
 
@@ -4008,8 +4125,8 @@ def test_the_combined_handshake_returns_none_when_neither_axis_has_work(monkeypa
         lambda *a, **k: pytest.fail("should not be asked with nothing to price"),
     )
 
-    row_ask, join_ask, _facts_ask = _combined_scan_handshake(
-        adapter=object(), join_cost=lambda: (0.0, 0)
+    row_ask, join_ask, _facts_ask, _fk_ask, _limits_ask, _logs = (
+        _combined_scan_handshake(adapter=object(), join_cost=lambda: (0.0, 0))
     )
     assert row_ask(0.0, 0) is None
     assert join_ask(0.0, 0) is None
@@ -4745,6 +4862,8 @@ def test_maintain_verify_target_dev_reads_dev_namespace(tmp_path: Path):
     assert data_dev["target"] == "dev"
     assert data_dev["manifest_target"] == "dev"
     assert data_dev["judged_namespace"] == "dbt_dev"
+    assert data_dev["model_relations"] == {"stg_orders": "dexdb.dbt_dev.stg_orders"}
+    assert data_no_target["model_relations"] == {"stg_orders": None}
 
 
 def test_maintain_verify_target_dev_reads_a_package_seed_parents_namespace(

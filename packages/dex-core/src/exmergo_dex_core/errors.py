@@ -33,6 +33,7 @@ redundant.
 from __future__ import annotations
 
 from enum import Enum
+from typing import Any
 
 
 class DexError(Exception):
@@ -43,6 +44,10 @@ class DexError(Exception):
     Anything dex did not intend surfaces as its own type and should not be
     caught here.
     """
+
+    #: What the message says in values-free mode, set by a refusal whose own
+    #: message quotes words dex did not write (a storage backend's parse error).
+    values_free_message: str | None = None
 
 
 class ConfigurationError(DexError, ValueError):
@@ -64,6 +69,38 @@ class RequestError(DexError, ValueError):
     numeric. A host seeing this can usually surface the message to whoever made
     the request, because the message names what to pass instead.
     """
+
+
+class ShapeRefusedError(RequestError):
+    """`explore shape` cannot read the column it was asked for.
+
+    ``reason_code`` says why: ``unsupported_on_connector``, ``column_not_found``,
+    ``column_not_text_or_json``, ``partition_filter_required``,
+    ``engine_version_unsupported`` or ``depth_unsupported``. A CLI envelope carries it
+    as ``data.reason_code``.
+    """
+
+    def __init__(self, message: str, *, reason_code: str) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
+class UndeclaredPopulationChangeError(RequestError):
+    """`transform apply` refused a plan whose population changes no assumption
+    records (#1230).
+
+    ``changes`` lists each one (``model``, ``kind``, ``columns``, ``reason``),
+    so a host can name what to record or undo; ``plan_id`` is the plan refused.
+    Settled by an assumption naming the column, or by applying with
+    ``accept_population_change``, which is recorded on the plan.
+    """
+
+    def __init__(
+        self, message: str, changes: list[dict[str, Any]], plan_id: str
+    ) -> None:
+        super().__init__(message)
+        self.changes = changes
+        self.plan_id = plan_id
 
 
 class PrerequisiteError(DexError):

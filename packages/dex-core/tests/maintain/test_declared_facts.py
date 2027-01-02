@@ -283,6 +283,65 @@ def test_a_composite_grain_is_checked_with_no_dbt_utils_test(
     assert "population filters" in suppressed["population"]
 
 
+# --- date format (#2052) --------------------------------------------------------------
+
+#: The planted text no output may carry.
+_LEAK = "2026-02-30-LEAKED"
+_WRITTEN = (
+    "CREATE TABLE written AS SELECT * FROM (VALUES "
+    "(1, '2026-02-28', 7, NULL::VARCHAR), (2, '2026-02-30', 8, NULL), "
+    "(3, '2026-02-30-LEAKED', 9, NULL), (4, '', 9, NULL), (5, NULL, 9, NULL)) "
+    "t(id, day, num, nothing)"
+)
+
+
+def _written(tmp_path: Path, column: str, fmt: str = "YYYY-MM-DD"):
+    model = _model("written", columns={column: {"date_format": fmt}})
+    return _run(tmp_path, {"model.p.written": model}, _WRITTEN)
+
+
+def test_text_outside_the_declared_date_format_is_counted_and_never_shown(
+    tmp_path: Path,
+):
+    result = _written(tmp_path, "day")
+    assert _codes(result) == ["date_format_mismatch"]
+    [finding] = result.findings
+    assert finding.severity == "medium"
+    # A February 30th, another shape and an empty string; the NULL is neither.
+    assert finding.data == {
+        "model": "written",
+        "column": "day",
+        "declared_format": "YYYY-MM-DD",
+        "non_null_count": 4,
+        "mismatched_rows": 3,
+    }
+    assert "date_format" not in result.suppressed
+    assert _LEAK not in repr(result) and "2026-02-30" not in repr(result)
+
+
+@pytest.mark.parametrize(
+    ("column", "why"),
+    [
+        ("num", "not text"),
+        ("nothing", "holds no non-NULL value"),
+        ("absent", "names column(s) the built relation does not have"),
+    ],
+)
+def test_a_date_format_nothing_measured_is_never_clean(tmp_path: Path, column, why):
+    result = _written(tmp_path, column)
+    assert result.findings == []
+    assert result.measured == set()
+    assert "date_format" in result.suppressed
+    assert any(why in note and "date_format" in note for note in result.notes)
+
+
+def test_a_format_edited_into_the_yaml_that_dex_cannot_read_is_said(tmp_path: Path):
+    result = _written(tmp_path, "day", "DD-MON-YYYY")
+    assert result.findings == []
+    assert "date_format" in result.suppressed
+    assert any("not a format dex supports" in note for note in result.notes)
+
+
 # --- unit ---------------------------------------------------------------------------
 
 
@@ -310,6 +369,60 @@ def test_a_fraction_above_one_is_out_of_range_and_states_the_range(tmp_path: Pat
     assert finding.data["max"] == 100.0
     assert "from 10 to 100" in finding.detail
     assert "unit" not in result.suppressed
+    # Every row sits above one: the count dex_unit_range fails with (#1455).
+    assert finding.data["out_of_range_rows"] == 10
+    assert "(10 rows outside it)" in finding.detail
+
+
+def test_a_fraction_counts_only_the_rows_outside_the_range(tmp_path: Path):
+    result = _run(
+        tmp_path,
+        {"model.p.t": _model("t", columns={"share": {"unit": "fraction"}})},
+        "CREATE TABLE t AS SELECT * FROM (VALUES (0.5), (1.5), (-0.2), (NULL), "
+        "(1.0), (0.0)) v(share)",
+    )
+    [finding] = result.findings
+    assert finding.data["out_of_range_rows"] == 2
+    assert finding.data["non_null_count"] == 5
+
+
+def test_a_fraction_just_past_one_is_out_of_range_though_its_max_rounds_to_one(
+    tmp_path: Path,
+):
+    # MAX reads back as the float 1.0; the exact count still says one row.
+    result = _run(
+        tmp_path,
+        {"model.p.t": _model("t", columns={"share": {"unit": "fraction"}})},
+        "CREATE TABLE t AS SELECT * FROM (VALUES "
+        "(CAST('1.000000000000000001' AS DECIMAL(19,18))), "
+        "(CAST('1' AS DECIMAL(19,18))), (CAST('0.5' AS DECIMAL(19,18)))) v(share)",
+    )
+    [finding] = result.findings
+    assert finding.data["out_of_range_rows"] == 1
+
+
+def test_a_fraction_of_exactly_one_passes(tmp_path: Path):
+    result = _run(
+        tmp_path,
+        {"model.p.t": _model("t", columns={"share": {"unit": "fraction"}})},
+        "CREATE TABLE t AS SELECT * FROM (VALUES (CAST('1' AS DECIMAL(19,18))), "
+        "(CAST('0' AS DECIMAL(19,18)))) v(share)",
+    )
+    assert result.findings == []
+
+
+def test_a_percent_states_no_out_of_range_count(tmp_path: Path):
+    result = _run(
+        tmp_path,
+        {
+            "model.p.shares": _model(
+                "shares", columns={"small_percent": {"unit": "percent"}}
+            )
+        },
+        _SHARES,
+    )
+    [finding] = result.findings
+    assert "out_of_range_rows" not in finding.data
 
 
 def test_a_fraction_within_range_is_checked_and_clean(tmp_path: Path):
@@ -440,6 +553,33 @@ def test_an_includes_list_counts_every_other_value_and_null(tmp_path: Path):
     assert finding.data["contradicting_rows"] == 50
     assert finding.data["null_rows"] == 25
     assert "25 of them NULL" in finding.detail
+
+
+def test_a_filter_with_both_lists_judges_each_list_on_its_own(tmp_path: Path):
+    """#1453: a filter stating both ``includes`` and ``excludes`` is two rules.
+    It once probed ``IN (includes)`` as the excluded set, so every included
+    value read as a contradiction."""
+
+    result = _run(
+        tmp_path,
+        {
+            "model.p.orders": _model(
+                "orders",
+                dex=_population(
+                    includes=["paid", "shipped", "cancelled"], excludes=["cancelled"]
+                ),
+            )
+        },
+        _ORDERS,
+    )
+    by_list = {
+        "excludes" if "excludes" in f.data else "includes": f.data
+        for f in result.findings
+    }
+    assert _codes(result) == ["population_contradicted"] * 2
+    assert by_list["excludes"]["contradicting_rows"] == 25
+    assert by_list["includes"]["contradicting_rows"] == 25
+    assert by_list["includes"]["null_rows"] == 25
 
 
 def test_a_population_the_sql_implements_is_checked_and_clean(tmp_path: Path):
@@ -867,8 +1007,8 @@ def test_the_combined_handshake_prices_all_three_axes_in_one_ask(monkeypatch):
             calls.append((estimate, kwargs)) or "offer"
         ),
     )
-    row_ask, join_ask, facts_ask = _combined_scan_handshake(
-        object(), lambda: (5.0, 2), lambda: (7.0, 3)
+    row_ask, join_ask, facts_ask, _fk_ask, _limits_ask, _logs = (
+        _combined_scan_handshake(object(), lambda: (5.0, 2), lambda: (7.0, 3))
     )
     assert row_ask(10.0, 1) == "offer"
     assert join_ask(5.0, 2) == "offer"
@@ -898,7 +1038,7 @@ def test_facts_alone_are_priced_once_when_nothing_else_asks(monkeypatch):
         ),
     )
     lazy = []
-    _row, _join, facts_ask = _combined_scan_handshake(
+    _row, _join, facts_ask, _fk, *_ = _combined_scan_handshake(
         object(), lambda: (5.0, 2), lambda: lazy.append(1) or (7.0, 3)
     )
     assert facts_ask(7.0, 3) == "offer"
@@ -1034,3 +1174,22 @@ def test_unchecked_parents_preserves_parent_unwritten_over_scan_offer():
     assert by_model["rpt_orders"]["reason"] == "orders was not built"
     assert by_model["rpt_users"]["reason_code"] == "scan_offered"
     assert by_model["rpt_users"]["reason"] == "a scan is required"
+
+
+def test_malformed_range_is_reported_beside_measured_sibling(tmp_path):
+    result = _run(
+        tmp_path,
+        {
+            "model.shop.bounds": _model(
+                "bounds",
+                columns={
+                    "x": {"range": {"min": 2, "max": 1}},
+                    "y": {"range": {"min": 0}},
+                },
+            )
+        },
+        "create table bounds as select 1 as x, 2 as y",
+    )
+    assert ("bounds", "range", "y") in result.measured
+    assert ("bounds", "range", "x") not in result.measured
+    assert any("bounds.x: invalid declared range" in note for note in result.notes)

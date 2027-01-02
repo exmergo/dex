@@ -46,6 +46,11 @@ class RefusalReason(str, Enum):
     STORED_PROCEDURE_OR_CALL = "stored_procedure_or_call"
     DYNAMIC_SQL = "dynamic_sql"
     UNAPPROVED_FUNCTION = "unapproved_function"
+    EXTERNAL_ACCESS = "external_access"
+    UNSUPPORTED_CONNECTOR = "unsupported_connector"
+    UNREADABLE_HOOK = "unreadable_hook"
+    MISSING_COMPILED_SQL = "missing_compiled_sql"
+    COMPILATION_FAILED = "compilation_failed"
     NOT_A_QUERY = "not_a_query"
 
 
@@ -60,6 +65,19 @@ class NotSelectOnlyError(DexError):
     def __init__(self, message: str, *, reason: RefusalReason | None = None):
         super().__init__(message)
         self.reason = reason
+
+
+class GuardedBuildError(NotSelectOnlyError):
+    """Stable build refusal with no SQL or literal values in diagnostics."""
+
+    def __init__(self, reason: str, *, node: str | None, hook: str | None = None):
+        self.node = node
+        self.hook = hook
+        self.reason_code = reason
+        super().__init__(
+            ": ".join(x for x in (node, hook, reason) if x),
+            reason=RefusalReason(reason),
+        )
 
 
 def _read_only_roots() -> tuple[type, ...]:

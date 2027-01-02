@@ -45,9 +45,10 @@ from typing import Any
 
 from ..config import RedshiftTarget
 from ..envelope import EstimateQuality, Paradigm
-from ..errors import ConnectorError
+from ..errors import ConnectorError, ShapeRefusedError
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape_dialects
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -61,12 +62,13 @@ from .base import (
     is_blob_type,
     is_integer_type,
     is_string_type,
+    json_column_kind,
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
     name_list,
+    shape_aggregate_kwargs,
     shape_stat_expressions,
-    shape_stat_value,
     temporal_alignment_expressions,
     temporal_continuity_aggregate_kwargs,
     temporal_units_for,
@@ -75,6 +77,7 @@ from .base import (
     warehouse_refusal,
     with_dev_target,
 )
+from .json_shape import JsonShapeStatement, walk_seconds
 
 PARADIGM = "compute_time"
 DIALECT = "redshift"
@@ -274,6 +277,8 @@ class RedshiftAdapter:
         clock: Callable[[], float] = time.monotonic,
         owns_connection: bool = True,
     ):
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self._conn = connection
         self._owns_connection = owns_connection
         self.cost_gate = cost_gate
@@ -590,14 +595,41 @@ class RedshiftAdapter:
         """Whether a dotted namespace lies inside this Redshift scope (#984)."""
         token = namespace.strip().lower()
         if "." in token:
-            db, _, schema = token.partition(".")
-            if db != self._current_database().lower():
+            # The database's own name can hold a dot.
+            database = f"{self._current_database().lower()}."
+            if not token.startswith(database):
                 return False
+            schema = token.removeprefix(database)
         else:
             schema = token
         if not self.target.schemas:
             return True
         return schema in {s.lower() for s in self._schema_scope()}
+
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the schema set this command's inventory read covered
+        ``namespace``, spelled the warehouse's way — the resolved scope the
+        listing filtered on. Quoted schema names keep case on Redshift, so
+        coverage matches the resolved entries exactly rather than under
+        ``in_scope``'s fold (#1661).
+
+        A database whose own name holds a dot is read the way ``in_scope``
+        reads it: the database's own name is the prefix, and the schema is
+        what follows it. Splitting at the first dot instead would read
+        ``shop.v2.public`` as the database ``shop`` and the schema
+        ``v2.public``, so no schema counted as covered and a dropped table
+        stayed pinned."""
+
+        token = namespace.strip()
+        database = self._current_database()
+        if "." in token:
+            prefix = f"{database}."
+            if not token.lower().startswith(prefix.lower()):
+                return False
+            schema = token[len(prefix) :]
+        else:
+            schema = token
+        return schema in set(self._schema_scope())
 
     def _resolve_schemas(self) -> list[str]:
         visible = self._schemas()
@@ -717,6 +749,24 @@ class RedshiftAdapter:
 
     # --- the RPU translation ------------------------------------------------------
 
+    def catalog_read_billed(self) -> bool:
+        """Whether a catalog read bills (#1462): on Serverless any statement,
+        a catalog query included, can wake the workgroup and bill its 60-second
+        minimum, so a plan does not read production sizes here unasked."""
+
+        return self._is_serverless()
+
+    @staticmethod
+    def metadata_probe_estimate(*, serverless: bool = False) -> float:
+        """A ``metadata`` probe's read of one relation's catalog entry (#1724),
+        in seconds, told without a connection: on Serverless a catalog query is
+        billed activity, at least the 60-second minimum each time, so a probe
+        every tick bills it every tick; on a provisioned cluster, whose
+        node-hours bill flat, nothing more, as :meth:`catalog_read_billed`
+        reads it."""
+
+        return _WAKE_MINIMUM_SECONDS if serverless else 0.0
+
     def _is_serverless(self) -> bool:
         return self.compute.get("kind") == "serverless"
 
@@ -812,6 +862,16 @@ class RedshiftAdapter:
             per_table[identifier] = batches * self._scan_seconds(meta.byte_size)
         return sum(per_table.values()) + self._estimate_floor(), per_table
 
+    def size_estimate(self, byte_sizes: Sequence[int]) -> float:
+        """The estimate for one statement that scans tables of these byte sizes
+        once each, in this connector's unit (#1462): their summed bytes over the
+        scan rate. What a generated test costs per production run, priced from
+        the production tables' catalog sizes; nothing this command bills (a
+        startup, wake or uptime charge) is added, since the run it prices is not
+        dex's."""
+
+        return self._scan_seconds(sum(int(b) for b in byte_sizes))
+
     def query_estimate(self, sql: str) -> float:
         """The heuristic estimate for one firewall-approved query: the summed
         bytes of every referenced table over the scan rate, plus the wake
@@ -821,6 +881,8 @@ class RedshiftAdapter:
         return self._statement_estimate(checked) + self._estimate_floor()
 
     def _statement_estimate(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         # Unknown or empty referenced tables contribute nothing; _scan_seconds
         # floors the zero-byte case to the per-statement minimum.
         total_bytes = 0
@@ -947,7 +1009,11 @@ class RedshiftAdapter:
                 # per statement (verified live) while HLL() carries no such
                 # limit, so a wide batch stays a single pass.
                 select_parts.append(f"HLL({qcol}) AS nd_{i}")
-            wants_min_max = (col.name in safe) and not degraded
+            # MIN and MAX take no boolean here, so asking for them refuses the
+            # whole statement (Elementary's dbt_invocations.full_refresh, #1470).
+            wants_min_max = (
+                (col.name in safe) and not degraded and not _is_boolean(col.data_type)
+            )
             if wants_min_max:
                 select_parts.append(f"MIN({qcol}) AS mn_{i}")
                 select_parts.append(f"MAX({qcol}) AS mx_{i}")
@@ -1053,13 +1119,7 @@ class RedshiftAdapter:
                     max_value=(
                         json_safe(values.get(f"mx_{i}")) if wants_min_max else None
                     ),
-                    upper_vocab_fraction=shape_stat_value(
-                        values, f"su_{i}", wants_shape
-                    ),
-                    person_shape_fraction=shape_stat_value(
-                        values, f"sp_{i}", wants_shape
-                    ),
-                    avg_token_count=shape_stat_value(values, f"st_{i}", wants_shape),
+                    **shape_aggregate_kwargs(values, i, wants_shape),
                     **type_contradiction_aggregate_kwargs(values, i, wants_type),
                     **key_shape_aggregate_kwargs(values, i, wants_key_shape),
                     **temporal_continuity_aggregate_kwargs(values, i, wants_temporal),
@@ -1214,6 +1274,50 @@ class RedshiftAdapter:
     #: A ``LIMIT 0`` still runs on the cluster, and on Serverless wakes it at its
     #: 60-second minimum, so a comparison prices before it reads a schema here.
     describe_query_free = False
+
+    def json_column_kind(self, data_type: str) -> str | None:
+        """How ``explore shape`` reads a column of this type."""
+
+        return json_column_kind(data_type, frozenset({"SUPER"}))
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``. Always every row:
+        Redshift has no ``TABLESAMPLE``, so the budget is the only bound."""
+
+        deepest = json_shape_dialects.REDSHIFT_MAX_DEPTH
+        if depth > deepest:
+            raise ShapeRefusedError(
+                f"Redshift cannot plan a walk deeper than {deepest} levels, and "
+                f"--depth asks for {depth}. At {deepest}, a path that holds something "
+                "deeper is marked `truncated`",
+                reason_code="depth_unsupported",
+            )
+        meta, _ = self.table_metadata(identifier)
+        source = self._quote(identifier)
+        statement = JsonShapeStatement(
+            json_shape_dialects.redshift_statement(
+                source,
+                _quote_ident(column.name),
+                native=self.json_column_kind(column.data_type) == "native",
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+        )
+        self._walk_seconds[statement.sql] = walk_seconds(
+            self.name, meta.row_count, meta.byte_size
+        )
+        return statement
 
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, from a ``LIMIT 0`` that reads no rows."""
@@ -1464,6 +1568,12 @@ def _schema_filter(column: str) -> str:
 
     names = ", ".join(f"'{name}'" for name in _SYSTEM_SCHEMAS)
     return f"{column} NOT IN ({names}) AND {column} NOT LIKE 'pg\\_%'"
+
+
+def _is_boolean(data_type: str) -> bool:
+    """A boolean column, which MIN and MAX do not take on this connector."""
+
+    return data_type.strip().lower() in {"boolean", "bool"}
 
 
 def _truthy(value: Any) -> bool:

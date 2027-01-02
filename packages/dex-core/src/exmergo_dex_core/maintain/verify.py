@@ -41,10 +41,10 @@ from __future__ import annotations
 
 import contextlib
 import json
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from ..cache import match_identifier, relation_verdict
 from ..dbt_project import manifest_node_label, strip_relation_quoting
@@ -52,12 +52,15 @@ from ..envelope import failure_text
 from ..errors import WarehouseQueryError
 from ..explore.profile import NEAR_UNIQUE_RATIO
 from ..explore.relationships import entity_of, is_id_shaped
+from ..manifest_paths import posix
 from ..transform.build import shadow_parse
+from ..transform.evidence import FAILED_STATUSES, status_kind
 from ..value_mask import mask_values
 from .drift import DriftFinding, _grain_severity
+from .drift_codes import DriftCode
 
 #: dbt's own run_results.json status strings that mean the node did not build.
-_FAILURE_STATUSES = frozenset({"error", "fail"})
+_FAILURE_STATUSES = FAILED_STATUSES
 
 # A test dbt ran at `severity: warn` passed the run and failed the assertion.
 # Neither a failure nor a skip, so it fell through both branches and was
@@ -108,15 +111,24 @@ def compile_check(project_dir: Path) -> tuple[DriftFinding | None, list[str]]:
     reachable.
     """
 
-    result = shadow_parse(project_dir, [])
+    return compile_failure(shadow_parse(project_dir, []))
+
+
+def compile_failure(result: dict) -> tuple[DriftFinding | None, list[str]]:
+    """:func:`compile_check`'s verdict on one ``shadow_parse`` result.
+
+    Apart so a caller that already ran the parse (``maintain coverage`` keeps
+    its manifest) reports a failure in the same words without parsing twice.
+    """
+
     if not result["available"]:
         return None, [f"compile check skipped ({result['reason']})"]
     if result["success"]:
         return None, []
     detail = result["messages"][0] if result["messages"] else "dbt parse failed"
-    finding = DriftFinding(
+    finding = DriftFinding.builtin(
         axis="build",
-        code="project_does_not_compile",
+        code=DriftCode.PROJECT_DOES_NOT_COMPILE,
         severity="high",
         detail=detail,
         data={"messages": result["messages"]},
@@ -138,27 +150,220 @@ def _artifact(project_dir: Path, name: str) -> Path:
     return readable_artifact_dir(project_dir) / name
 
 
-def _manifest_nodes(project_dir: Path) -> dict[str, dict] | None:
+def _manifest_document(project_dir: Path) -> dict | None:
     path = _artifact(project_dir, "manifest.json")
     if not path.is_file():
         return None
-    return json.loads(path.read_text(encoding="utf-8")).get("nodes", {})
-
-
-def _run_results(project_dir: Path) -> list[dict] | None:
-    from ..transform.artifact_runtime import pinned_invocation_id
-
-    path = _artifact(project_dir, "run_results.json")
-    if not path.is_file():
-        return None
     document = json.loads(path.read_text(encoding="utf-8"))
-    # A build's own sweep reads only its own invocation's results; another
-    # run's passing tests must not vouch for this build's rows.
-    expected = pinned_invocation_id()
-    written = (document.get("metadata") or {}).get("invocation_id")
-    if expected is not None and written is not None and str(written) != expected:
-        return None
-    return document.get("results", [])
+    return document if isinstance(document, dict) else None
+
+
+def _manifest_nodes(project_dir: Path) -> dict[str, dict] | None:
+    document = _manifest_document(project_dir)
+    return None if document is None else document.get("nodes", {})
+
+
+@dataclass
+class NodeResults:
+    """Each node's latest building attempt, and the run it was read from (#1524).
+
+    ``nodes`` maps a unique id to ``(result row, run)``, the run a
+    :class:`~..transform.artifact_runtime.BuildingRun`. ``runs`` are the runs
+    read, oldest first. ``logged`` holds, per run, whether a dbt log beside it
+    names its invocation (``None`` where there is nothing to check against).
+    ``pinned`` is set inside a build's own ``--verify`` sweep, which reads that
+    build's invocation and nothing else.
+
+    Who started a run is read from where its results sit: ``dex`` for Dex's own
+    artifact directory (or the build this sweep belongs to), ``outside_dex`` for
+    the project's target path while Dex writes its own directory, and
+    ``unknown`` for the project's target path when ``transform.artifacts`` is
+    ``shared``, where Dex's builds and anyone else's write the same file, unless
+    Dex's node record names the invocation.
+    """
+
+    nodes: dict[str, tuple[dict, Any]] = field(default_factory=dict)
+    runs: list[Any] = field(default_factory=list)
+    logged: dict[int, bool | None] = field(default_factory=dict)
+    pinned: bool = False
+    artifact_policy: str = "isolated"
+    notes: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def found(self) -> bool:
+        return bool(self.runs)
+
+    @property
+    def newest(self) -> Any | None:
+        return self.runs[-1] if self.runs else None
+
+    def statuses(self) -> dict[str, str]:
+        return {uid: str(row.get("status")) for uid, (row, _) in self.nodes.items()}
+
+    def invoked_by(self, run: Any) -> str:
+        # Under `transform.artifacts: shared` Dex writes the project's target
+        # path too; its node record says which invocations were its own.
+        if (
+            self.pinned
+            or run.artifact == "dex"
+            or run.source == "dex_record"
+            or run.recorded_by_dex
+        ):
+            return "dex"
+        return "unknown" if self.artifact_policy == "shared" else "outside_dex"
+
+    def describe(self, run: Any) -> dict[str, Any]:
+        """One run's identity and who started it, never a result row."""
+
+        return {
+            **run.describe(),
+            "invoked_by": self.invoked_by(run),
+            "logged": self.logged.get(id(run)),
+            "latest": run is self.newest,
+        }
+
+    def run_statuses(self, run: Any) -> dict[str, str]:
+        """Every status one run recorded, apart from any other run's."""
+
+        return {
+            str(row["unique_id"]): str(row.get("status", "unknown"))
+            for row in run.document.get("results") or []
+            if isinstance(row, dict) and row.get("unique_id")
+        }
+
+    def summary(self) -> dict[str, Any]:
+        """``data.build_status_runs``: every run read."""
+
+        attributed: dict[int, int] = {}
+        for _, run in self.nodes.values():
+            attributed[id(run)] = attributed.get(id(run), 0) + 1
+        return {
+            "runs": [
+                {**self.describe(run), "nodes": attributed.get(id(run), 0)}
+                for run in self.runs
+            ],
+        }
+
+
+def _run_label(run: Any) -> str:
+    return (
+        f"dbt {run.command} run {run.invocation_id or '(no recorded id)'} at "
+        f"{run.generated_at or 'an unrecorded time'}"
+    )
+
+
+def node_results(
+    project_dir: Path,
+    *,
+    manifest: dict | None = None,
+    artifact_policy: str | None = None,
+) -> NodeResults:
+    """Each node's status from the latest dated run that attempted it (#1524).
+
+    Standalone, every building run on disk is read (Dex's directory and the
+    project's target path, with their ``cold/``), ordered by dbt's own
+    ``generated_at`` and overlaid oldest first, so a node a later run attempted
+    is judged by that run. The run results beside the newest *manifest* are not
+    the answer: a ``dbt parse`` rewrites a manifest and runs nothing, which
+    paired a fresh manifest with an older run's failures. A run whose invocation
+    the dbt logs beside it do not name is still read, since a rotated or cleaned
+    log is no proof the results came from elsewhere and dropping them could hide
+    a failure; it is marked ``logged: false`` and a warning names it. A result
+    for a node the current manifest no longer has is not attributed.
+
+    Inside a build's own ``--verify`` sweep the build's directory and
+    invocation are pinned, and only that invocation's results are read: another
+    run's passing tests must not vouch for this build's rows.
+    """
+
+    from ..transform.artifact_runtime import (
+        BuildingRun,
+        building_runs,
+        pinned_directory,
+        pinned_invocation_id,
+        run_is_logged,
+    )
+
+    policy = artifact_policy or "isolated"
+    directory = pinned_directory()
+    if directory is not None:
+        result = NodeResults(pinned=True, artifact_policy=policy)
+        path = directory / "run_results.json"
+        if not path.is_file():
+            return result
+        document = json.loads(path.read_text(encoding="utf-8"))
+        meta = document.get("metadata") or {}
+        expected = pinned_invocation_id()
+        written = meta.get("invocation_id")
+        if expected is not None and written is not None and str(written) != expected:
+            return result
+        args = document.get("args") or {}
+        run = BuildingRun(
+            directory=directory,
+            artifact="dex",
+            cold=False,
+            command=str(
+                (args if isinstance(args, dict) else {}).get("which") or "build"
+            ),
+            invocation_id=str(written) if written else expected,
+            generated_at=str(meta.get("generated_at") or ""),
+            mtime=path.stat().st_mtime,
+            document=document,
+        )
+        result.runs.append(run)
+        for row in document.get("results", []):
+            if isinstance(row, dict) and row.get("unique_id"):
+                result.nodes[str(row["unique_id"])] = (row, run)
+        return result
+
+    result = NodeResults(artifact_policy=policy)
+    for run in building_runs(project_dir, include_records=True):
+        logged = run_is_logged(project_dir, run)
+        result.logged[id(run)] = logged
+        if logged is False:
+            result.warnings.append(
+                f"no dbt log beside the {_run_label(run)} names that invocation: its "
+                "results may have been copied from elsewhere, or the log rotated "
+                "or was cleaned; its statuses are still read, and each finding "
+                "from it carries data.run.logged: false"
+            )
+        result.runs.append(run)
+        for row in run.document.get("results") or []:
+            if isinstance(row, dict) and row.get("unique_id"):
+                result.nodes[str(row["unique_id"])] = (row, run)
+
+    document = manifest if manifest is not None else _manifest_document(project_dir)
+    # Whenever a manifest is on disk, an empty one included: a project whose
+    # last nodes were removed has nothing for an old failure to name.
+    if document is not None:
+        known = set(document.get("nodes") or {}) | set(document.get("unit_tests") or {})
+        gone = [uid for uid in result.nodes if uid not in known]
+        for uid in gone:
+            del result.nodes[uid]
+        if gone:
+            result.notes.append(
+                f"{len(gone)} build result(s) belong to nodes the manifest no "
+                "longer has, or has since disabled, and are not reported"
+            )
+
+    newest = result.newest
+    if (
+        newest is not None
+        and result.invoked_by(newest) != "dex"
+        and any(result.invoked_by(run) == "dex" for run in result.runs)
+    ):
+        who = (
+            "was not started by Dex"
+            if result.invoked_by(newest) == "outside_dex"
+            else "sits in the shared target path, so dex cannot tell who ran it"
+        )
+        result.notes.append(
+            f"the newest dbt run on disk, the {_run_label(newest)}, {who}; "
+            "each node's build status is read from the latest run that "
+            "attempted it, named on every build finding under data.run"
+        )
+    return result
 
 
 def read_manifest_target(project_dir: Path) -> str | None:
@@ -179,11 +384,41 @@ def read_manifest_target(project_dir: Path) -> str | None:
     return None
 
 
-def build_status_findings(project_dir: Path) -> tuple[list[DriftFinding], list[str]]:
-    """Nodes that failed, were skipped because a parent failed, or warned, from
-    the last run's ``run_results.json`` joined to the compiled manifest for
-    names and the dependency graph. Free: reads artifacts already on disk,
-    opens no connection.
+def failed_ancestor(
+    uid: str, nodes: dict, status_by_uid: dict[str, str], seen: set[str] | None = None
+) -> str | None:
+    # Read from the skipped node's own run: a parent another run failed
+    # did not cause this skip, so no cause is named rather than a wrong one.
+    if seen is None:
+        seen = set()
+    if uid in seen:
+        return None
+    seen.add(uid)
+    node = nodes.get(uid) or {}
+    for dep in (node.get("depends_on") or {}).get("nodes", []):
+        status = status_by_uid.get(dep)
+        if status and status_kind(status) == "failed":
+            return dep
+        if status and status_kind(status) == "skipped":
+            found = failed_ancestor(dep, nodes, status_by_uid, seen)
+            if found:
+                return found
+    return None
+
+
+def build_status_findings(
+    project_dir: Path, *, results: NodeResults | None = None
+) -> tuple[list[DriftFinding], list[str]]:
+    """Nodes that failed, were skipped because a parent failed, or warned, each
+    judged by the latest dated run that attempted it (:func:`node_results`)
+    and joined to the compiled manifest for names and the dependency graph.
+    Free: reads artifacts already on disk, opens no connection.
+
+    Every finding names the run it was read from under ``data.run``
+    (``invocation_id``, ``generated_at``, ``command``, ``artifact``, ``cold``,
+    ``invoked_by`` and ``latest``), and its ``detail`` says the same in words,
+    so a failure an earlier run recorded and no later run attempted reads as
+    that, never as the current state (#1524).
 
     A skip is walked back through however many transitively-skipped parents
     it takes to name the node that actually failed, since a two-layer partial
@@ -197,93 +432,118 @@ def build_status_findings(project_dir: Path) -> tuple[list[DriftFinding], list[s
     in the raw node list to find out which ones warned.
     """
 
-    nodes = _manifest_nodes(project_dir) or {}
-    results = _run_results(project_dir)
+    document = _manifest_document(project_dir)
+    manifest = document or {}
+    nodes = manifest.get("nodes") or {}
+    unit_tests = manifest.get("unit_tests") or {}
     if results is None:
+        # None, not {}, when no manifest is on disk: an empty manifest drops
+        # every result, a missing one has nothing to filter by.
+        results = node_results(project_dir, manifest=document)
+    if not results.found:
         return (
             [],
             [
+                *results.warnings,
                 "no dbt run results found; run `dbt run` or `dbt build` for "
-                "build-status findings"
+                "build-status findings",
             ],
         )
 
     def name_of(uid: str) -> str:
-        return manifest_node_label(uid, nodes.get(uid))
+        node = nodes.get(uid) or unit_tests.get(uid)
+        return manifest_node_label(uid, node if isinstance(node, dict) else None)
 
-    status_by_uid = {
-        r["unique_id"]: str(r.get("status", "unknown"))
-        for r in results
-        if r.get("unique_id")
-    }
+    newest = results.newest
 
-    def failed_ancestor(uid: str, seen: set[str]) -> str | None:
-        if uid in seen:
-            return None
-        seen.add(uid)
-        node = nodes.get(uid) or {}
-        for dep in (node.get("depends_on") or {}).get("nodes", []):
-            status = status_by_uid.get(dep)
-            if status in _FAILURE_STATUSES:
-                return name_of(dep)
-            if status == "skipped":
-                found = failed_ancestor(dep, seen)
-                if found:
-                    return found
-        return None
+    def provenance(run) -> tuple[dict, str]:
+        described = results.describe(run)
+        who = {
+            "dex": "started by Dex",
+            "outside_dex": "not started by Dex",
+            "unknown": "in the shared target path",
+        }[described["invoked_by"]]
+        said = f" (read from the {_run_label(run)}, {who}"
+        if run is not newest and newest is not None:
+            said += (
+                f"; an earlier run than the latest, the {_run_label(newest)}, "
+                "which did not attempt it"
+            )
+        return described, said + ")"
 
     findings: list[DriftFinding] = []
-    for result in results:
-        uid = result.get("unique_id")
+    notes: list[str] = [*results.warnings, *results.notes]
+    unrecognized: list[str] = []
+    for uid, (result, run) in results.nodes.items():
         status = str(result.get("status", "unknown"))
-        if not uid or status not in _FAILURE_STATUSES | _WARNING_STATUSES | {"skipped"}:
-            continue
+        kind = status_kind(status)
         name = name_of(uid)
-        if status in _WARNING_STATUSES:
+        if status.lower() in _WARNING_STATUSES:
             message = _dbt_message(result, status)
+            run_data, said = provenance(run)
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="node_warned",
+                    code=DriftCode.NODE_WARNED,
                     identifier=name,
                     severity="low",
-                    detail=f"'{name}' warned rather than failed: {message}",
-                    data={"status": status},
+                    detail=f"'{name}' warned rather than failed: {message}{said}",
+                    data={"unique_id": uid, "status": status, "run": run_data},
                 )
             )
             continue
-        if status in _FAILURE_STATUSES:
+        if kind == "failed":
             message = _dbt_message(result, status)
+            run_data, said = provenance(run)
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="node_failed",
+                    code=DriftCode.NODE_FAILED,
                     identifier=name,
                     severity="high",
-                    detail=f"'{name}' failed to build: {message}",
-                    data={"status": status},
+                    detail=f"'{name}' failed to build: {message}{said}",
+                    data={"unique_id": uid, "status": status, "run": run_data},
                 )
             )
             continue
-        cause = failed_ancestor(uid, set())
-        findings.append(
-            DriftFinding(
-                axis="build",
-                code="node_skipped",
-                identifier=name,
-                # A named cause is a definite causal chain; an unnamed one
-                # (a selector exclusion, an upstream error dbt did not
-                # attribute) is real but less actionable, so it ranks lower.
-                severity="medium" if cause else "low",
-                detail=(
-                    f"'{name}' was skipped because '{cause}' failed to build"
-                    if cause
-                    else f"'{name}' was skipped"
-                ),
-                data={"caused_by": cause} if cause else {},
+        if kind == "skipped":
+            ancestor = failed_ancestor(uid, nodes, results.run_statuses(run))
+            cause = name_of(ancestor) if ancestor else None
+            run_data, said = provenance(run)
+            findings.append(
+                DriftFinding.builtin(
+                    axis="build",
+                    code=DriftCode.NODE_SKIPPED,
+                    identifier=name,
+                    # A named cause is a definite causal chain; an unnamed one
+                    # (a selector exclusion, an upstream error dbt did not
+                    # attribute) is real but less actionable, so it ranks lower.
+                    severity="medium" if cause else "low",
+                    detail=(
+                        f"'{name}' was skipped because '{cause}' failed to build"
+                        if cause
+                        else f"'{name}' was skipped"
+                    )
+                    + said,
+                    data=(
+                        {"unique_id": uid, "caused_by": cause, "run": run_data}
+                        if cause
+                        else {"unique_id": uid, "run": run_data}
+                    ),
+                )
             )
+            continue
+        if kind == "unrecognized":
+            unrecognized.append(name)
+            continue
+
+    if unrecognized:
+        models_str = ", ".join(sorted(unrecognized))
+        notes.append(
+            f"build status unchecked for {models_str}: "
+            "reported a status dex does not recognize"
         )
-    return findings, []
+    return findings, notes
 
 
 def _dbt_message(result: dict, status: str) -> str:
@@ -366,9 +626,9 @@ def missing_relation_findings(
                 continue
 
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="build",
-                code="no_relation",
+                code=DriftCode.NO_RELATION,
                 identifier=name,
                 severity="high",
                 detail=(
@@ -500,7 +760,7 @@ def column_contract_plan(
         if isinstance(patch, str) and "://" in patch:
             pkg, path = patch.split("://", 1)
             if pkg and path and pkg != node.get("package_name"):
-                package_entries[name] = f"{install_dir.rstrip('/')}/{pkg}/{path}"
+                package_entries[name] = f"{install_dir.rstrip('/')}/{pkg}/{posix(path)}"
 
     with contextlib.suppress(Exception):
         from ..transform.package_overrides import documented_overrides
@@ -658,9 +918,9 @@ def column_contract_check(
 
         if missing:
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="column_missing",
+                    code=DriftCode.COLUMN_MISSING,
                     identifier=model,
                     severity="high",
                     detail=(
@@ -686,9 +946,9 @@ def column_contract_check(
             if package_entry:
                 extra_data["package_entry"] = package_entry
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="column_undeclared",
+                    code=DriftCode.COLUMN_UNDECLARED,
                     identifier=model,
                     severity="low",
                     detail=detail,
@@ -697,9 +957,9 @@ def column_contract_check(
             )
         if mismatched:
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="build",
-                    code="column_type_mismatch",
+                    code=DriftCode.COLUMN_TYPE_MISMATCH,
                     identifier=model,
                     severity="medium",
                     detail=(
@@ -989,9 +1249,9 @@ def _grain_broken_finding(
         if source == "declaration"
         else f"{_GRAIN_SOURCE_PHRASE[source]} {columns_text} {unique_word}"
     )
-    return DriftFinding(
+    return DriftFinding.builtin(
         axis="grain",
-        code="grain_broken",
+        code=DriftCode.GRAIN_BROKEN,
         identifier=model,
         column=columns[0] if len(columns) == 1 else None,
         severity=severity,
@@ -1971,6 +2231,7 @@ def row_population_plan(
     *,
     scope: set[str] | None = None,
     recomputed: Collection[str] = (),
+    skipped: dict[str, str] | None = None,
 ) -> tuple[list[RowPopulationCheck], list[str], list[str]]:
     """Line every buildable model up against the relation it is built from.
 
@@ -2003,12 +2264,18 @@ def row_population_plan(
     project's time spine (a `time_spine:` config, or the `metricflow_time_spine`
     name dbt required before it), or a model generated in SQL. A model that only
     joins one is unaffected.
+
+    ``skipped``, where given, is filled with each model the plan names but does
+    not compare, by label, with a reason code (#1728): ``incremental``,
+    ``microbatch``, ``not_compiled``, ``no_driving_parent``, ``generated_rows``
+    or ``anchored_parent``.
     """
 
     import sqlglot
 
     from .. import sql_shape
 
+    skip = skipped if skipped is not None else {}
     nodes = _manifest_nodes(project_dir)
     if nodes is None:
         return (
@@ -2104,20 +2371,24 @@ def row_population_plan(
                 isinstance(config, dict) and config.get("full_refresh") is False
             ):
                 incremental.append(name)
+                skip[name] = "incremental"
                 continue
             if isinstance(config, dict) and (
                 config.get("incremental_strategy") == "microbatch"
             ):
                 microbatch.append(name)
+                skip[name] = "microbatch"
                 continue
         if not (isinstance(code, str) and code.strip()):
             uncompiled.append(name)
+            skip[name] = "not_compiled"
             continue
 
         try:
             tree = sqlglot.parse_one(code, read=dialect)
         except Exception:
             unfollowable.append(f"{name} (dex could not parse its compiled SQL)")
+            skip[name] = "no_driving_parent"
             continue
         if tree is None:  # pragma: no cover - an empty parse needs empty SQL
             continue
@@ -2129,11 +2400,13 @@ def row_population_plan(
         if table is None:
             if reason == _GENERATED_SQL:
                 generated.append(name)
+                skip[name] = "generated_rows"
                 non_population.setdefault(
                     strip_relation_quoting(relation), _GENERATED_PARENT
                 )
             else:
                 unfollowable.append(f"{name} ({reason})")
+                skip[name] = "no_driving_parent"
             continue
 
         parent_relation, parent = name_of(_table_name(table))
@@ -2213,6 +2486,8 @@ def row_population_plan(
         checks = [
             check for check in checks if check.parent_relation not in non_population
         ]
+        for check in anchored:
+            skip[check.model] = "anchored_parent"
         anchored_note = "row population was not compared for " + ", ".join(
             f"{check.model} (its driving parent '{check.parent}' is "
             f"{non_population[check.parent_relation]}, which supplies anchors "
@@ -2303,9 +2578,9 @@ def row_population_findings(
                 else ""
             )
             findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="row_population",
-                    code="row_loss",
+                    code=DriftCode.ROW_LOSS,
                     identifier=check.model,
                     severity=(
                         "high" if -fraction >= _ROW_LOSS_HIGH_FRACTION else "medium"
@@ -2335,9 +2610,9 @@ def row_population_findings(
                 data["severity_cap_applied"] = "join_key_unread"
                 cap = _UNREAD_KEY_CAP
         findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="row_population",
-                code="row_fanout",
+                code=DriftCode.ROW_FANOUT,
                 identifier=check.model,
                 severity=severity,
                 detail=(
@@ -2364,6 +2639,41 @@ def row_population_findings(
             "counting it was not free)"
         )
     return findings, notes
+
+
+def row_population_status(
+    checks: list[RowPopulationCheck],
+    counts: dict[str, int],
+    absent: set[str] | None = None,
+    deferred: set[str] | None = None,
+) -> dict[str, tuple[str, str | None]]:
+    """Each check's model, by label, to whether its counts were compared (#1728).
+
+    ``measured`` where both counts were read and the parent holds rows (so
+    :func:`row_population_findings` judged it, a finding or not);
+    ``not_applicable`` with ``empty_input`` for an empty parent; otherwise
+    ``unchecked`` with ``no_relation``, ``parent_not_built``, ``scan_offered``
+    or ``no_catalog_count``. The same branches that function takes, so a model
+    it silently skipped is never read as one it compared.
+    """
+
+    out: dict[str, tuple[str, str | None]] = {}
+    absent, deferred = absent or set(), deferred or set()
+    for check in checks:
+        relation, parent_relation = check.relations
+        if relation in absent:
+            out[check.model] = ("unchecked", "no_relation")
+        elif {relation, parent_relation} & deferred:
+            out[check.model] = ("unchecked", "scan_offered")
+        elif parent_relation in absent:
+            out[check.model] = ("unchecked", "parent_not_built")
+        elif counts.get(relation) is None or counts.get(parent_relation) is None:
+            out[check.model] = ("unchecked", "no_catalog_count")
+        elif counts.get(parent_relation) == 0:
+            out[check.model] = ("not_applicable", "empty_input")
+        else:
+            out[check.model] = ("measured", None)
+    return out
 
 
 def damp_fanout(
@@ -2439,8 +2749,7 @@ def passed_grain_tests(project_dir: Path) -> dict[str, dict]:
     from ..dbt_project import manifest_node_label
 
     nodes = _manifest_nodes(project_dir) or {}
-    results = _run_results(project_dir) or []
-    status = {str(r.get("unique_id")): str(r.get("status")) for r in results}
+    status = node_results(project_dir).statuses()
     proven: dict[str, dict] = {}
     unproven: set[str] = set()
     for unique_id in sorted(status):
@@ -2471,9 +2780,13 @@ def passed_grain_tests(project_dir: Path) -> dict[str, dict]:
         model = manifest_node_label(
             attached, parent if isinstance(parent, dict) else None
         )
-        if status[unique_id] in _FAILURE_STATUSES | _WARNING_STATUSES:
+        st = status.get(unique_id, "")
+        if (
+            status_kind(st) in ("failed", "unrecognized")
+            or st.lower() in _WARNING_STATUSES
+        ):
             unproven.add(model)
-        elif status[unique_id] == "pass":
+        elif st.lower() == "pass":
             proven.setdefault(model, {"columns": columns, "source": source})
     return {model: grain for model, grain in proven.items() if model not in unproven}
 
@@ -2517,6 +2830,11 @@ class JoinCandidate:
     ones -- probing them separately would measure the overlap of each column
     alone, a different and generally wrong question from whether the
     combination matches.
+
+    A side may also be read through a scope grouped by exactly the key columns
+    (#1324): ``from_grouped``/``to_grouped`` say so, and the probe measures the
+    grouped input's groups rather than the relation's rows. A grouping by
+    anything else is not a candidate at all.
     """
 
     from_relation: str
@@ -2542,6 +2860,24 @@ class JoinCandidate:
     #: The filtering scopes behind each side, as the model writes them.
     from_scopes: tuple[str, ...] = field(default=(), compare=False)
     to_scopes: tuple[str, ...] = field(default=(), compare=False)
+    #: Whether each side is read through a scope grouped by exactly the join's
+    #: key columns (#1324). The probe then measures the grouped input's groups,
+    #: never the ungrouped relation underneath: a parent left-joined to one row
+    #: per child key is a different population from the child's own rows.
+    from_grouped: bool = False
+    to_grouped: bool = False
+    #: Aliases of the aggregate projections a grouped ``to`` side computes
+    #: (#1324). They are columns the join supplies that no single physical
+    #: column holds, kept so a declaration can still make the join required.
+    to_grouped_outputs: tuple[str, ...] = ()
+    #: The alias the model reads the grouped ``to`` side as (``o`` in
+    #: ``left join orders_by_customer o``), so its outputs can be traced to the
+    #: final output columns through :attr:`ModelJoinContext.projected`.
+    to_alias: str = field(default="", compare=False)
+    #: The query scope the join is written in, by ``id()`` of its SELECT node
+    #: in the parsed tree (#1324). An alias alone is not an identity: an inner
+    #: CTE and the final query can both call a relation ``g``.
+    scope_id: int = field(default=0, compare=False, repr=False)
 
     def scope_filters(self) -> tuple[str | None, str | None] | None:
         """Each side's filters joined into one predicate, or None where neither
@@ -2554,6 +2890,14 @@ class JoinCandidate:
             return " AND ".join(f"({f})" for f in filters) if filters else None
 
         return joined(self.from_filters), joined(self.to_filters)
+
+    def grouped_sides(self) -> tuple[bool, bool] | None:
+        """Whether each side is read through a grouped scope, or None where
+        neither side is grouped (#1324)."""
+
+        if not self.from_grouped and not self.to_grouped:
+            return None
+        return self.from_grouped, self.to_grouped
 
     def key_exprs(self) -> tuple[tuple[str | None, ...], tuple[str | None, ...]] | None:
         """The conversion templates applied to each side's keys, or None where the join
@@ -2590,7 +2934,10 @@ class _FilterWalk:
     predicate in DuckDB SQL over the physical column names, unqualified and
     quoted, the form the coverage probe is authored in before it is transpiled
     to the connector's dialect. ``scopes`` names each filtering scope as the
-    model writes it, for the record. ``code``/``reason`` is the first failure.
+    model writes it, for the record. ``group_columns`` holds the physical
+    columns a scope grouped by exactly the join's key columns reads, and
+    ``grouped`` says one was crossed (#1324). ``code``/``reason`` is the first
+    failure.
 
     ``keep_rows`` is set by the join contract, which measures the rows a model
     joins: a scope whose own join can drop rows of the relation a column reads
@@ -2605,6 +2952,14 @@ class _FilterWalk:
     scopes: list[str] = field(default_factory=list)
     code: str | None = None
     reason: str | None = None
+    #: The physical columns a carried GROUP BY groups by, one entry per key
+    #: column, whether this walk crossed such a scope, and the aliases of the
+    #: aggregate projections it computed there (#1324). The outputs are the
+    #: columns a grouped join supplies but cannot attribute to one physical
+    #: column, so the join's declaration can still make it required.
+    group_columns: list[tuple[str, str]] = field(default_factory=list)
+    grouped: bool = False
+    group_outputs: list[str] = field(default_factory=list)
 
     def fail(self, code: str, reason: str) -> None:
         if self.code is None:
@@ -2616,33 +2971,66 @@ class _FilterWalk:
 
         name = _scope_label(select)
         reducing = sql_shape.reducing_clauses(select)
-        if reducing != ["a WHERE filter"]:
-            others = [r for r in reducing if r != "a WHERE filter"]
+        if reducing not in (
+            ["a WHERE filter"],
+            ["a GROUP BY"],
+            ["a WHERE filter", "a GROUP BY"],
+        ):
+            supported = {"a WHERE filter", "a GROUP BY"}
+            others = [r for r in reducing if r not in supported]
             return self._refuse(name, ", ".join(others) or "its shape")
         if sql_shape.joins(select):
-            return self._refuse(name, "a join beside its filter")
+            return self._refuse(name, "a join beside its filter or grouping")
         source = sql_shape.from_relation(select)
         if source is None:
             return self._refuse(name, "no relation to filter")
-        for predicate in sql_shape.predicates(select, "where"):
-            why = sql_shape.simple_row_predicate(predicate, self.dialect)
-            if why is not None:
-                return self._refuse(name, why)
-            lowered = _lower_predicate(predicate, source, cte_scopes, sql_shape, seen)
-            if lowered is None:
-                return self._refuse(
-                    name,
-                    "the filter reads a column the CTE chain computes, aggregates "
-                    "or cannot trace to one relation",
+        if "a WHERE filter" in reducing:
+            for predicate in sql_shape.predicates(select, "where"):
+                why = sql_shape.simple_row_predicate(predicate, self.dialect)
+                if why is not None:
+                    return self._refuse(name, why)
+                lowered = _lower_predicate(
+                    predicate, source, cte_scopes, sql_shape, seen
                 )
-            table, condition = lowered
-            if sql_shape.simple_row_predicate(condition, self.dialect) is not None:
-                return self._refuse(
-                    name,
-                    "the filter reads a column the CTE chain computes with an "
-                    "expression dex does not carry",
+                if lowered is None:
+                    return self._refuse(
+                        name,
+                        "the filter reads a column the CTE chain computes, aggregates "
+                        "or cannot trace to one relation",
+                    )
+                table, condition = lowered
+                if sql_shape.simple_row_predicate(condition, self.dialect) is not None:
+                    return self._refuse(
+                        name,
+                        "the filter reads a column the CTE chain computes with an "
+                        "expression dex does not carry",
+                    )
+                self.filters.append(
+                    (_table_name(table), condition.sql(dialect="duckdb"))
                 )
-            self.filters.append((_table_name(table), condition.sql(dialect="duckdb")))
+        if "a GROUP BY" in reducing:
+            if self.grouped:
+                return self._refuse(name, "a grouping inside another grouping")
+            from sqlglot import expressions as exp
+
+            if next(select.find_all(exp.Window), None) is not None:
+                return self._refuse(name, "a window function beside its grouping")
+            keys = _group_key_columns(
+                select, source, cte_scopes, sql_shape, self.dialect
+            )
+            if isinstance(keys, str):
+                return self._refuse(name, keys)
+            self.grouped = True
+            self.group_columns.extend(keys)
+            self.group_outputs.extend(
+                projection.alias.lower()
+                for projection in select.expressions
+                if isinstance(projection, exp.Alias)
+                and projection.alias
+                and not isinstance(
+                    projection.this, (exp.Column, exp.Star, exp.Subquery, exp.Select)
+                )
+            )
         if name not in self.scopes:
             self.scopes.append(name)
         return True
@@ -2699,6 +3087,91 @@ def _scope_label(select) -> str:
     if isinstance(parent, exp.CTE):
         return f"CTE `{parent.alias_or_name}`"
     return "a subquery"
+
+
+def _group_key_columns(select, source, cte_scopes, sql_shape, dialect):
+    """The physical columns a supported GROUP BY groups by, or why the scope is
+    not the grouped-key shape (#1324).
+
+    The supported shape is the common mart rollup: one input relation, grouped
+    by exactly the bare key columns the join reads (a projection alias or a
+    ``GROUP BY`` ordinal naming one is accepted). Every grouping expression
+    (a function, a cast, a ``CASE``) and a grouping nested under another
+    grouping stay outside it, so the probe never measures a population the
+    model's own grouping did not produce.
+    """
+
+    from sqlglot import expressions as exp
+
+    group = select.args.get("group")
+    if group is None:
+        return "a grouping dex did not recognize"
+    modifiers = [
+        label
+        for name, label in (
+            ("rollup", "ROLLUP"),
+            ("cube", "CUBE"),
+            ("grouping_sets", "GROUPING SETS"),
+            ("totals", "TOTALS"),
+        )
+        if group.args.get(name)
+    ]
+    if group.args.get("all"):
+        modifiers.append("GROUP BY ALL")
+    if modifiers:
+        return "a grouping modifier (" + ", ".join(modifiers) + ")"
+    keys: list[tuple[str, str]] = []
+    for expression in group.expressions:
+        for node, label in (
+            (exp.Rollup, "ROLLUP"),
+            (exp.Cube, "CUBE"),
+            (exp.GroupingSets, "GROUPING SETS"),
+        ):
+            if isinstance(expression, node):
+                return f"a grouping modifier ({label})"
+        column = expression
+        ordinal = isinstance(expression, exp.Literal) and expression.is_int
+        if ordinal:
+            index = int(expression.this) - 1
+            if index < 0 or index >= len(select.expressions):
+                return "a GROUP BY ordinal outside the select list"
+            column = select.expressions[index]
+        if isinstance(column, exp.Alias):
+            column = column.this
+        if not isinstance(column, exp.Column):
+            return "a grouping expression (only a bare key column is carried)"
+        # ``group by cid`` where ``cid`` is a projection alias: group by the
+        # column the projection reads, not the output name. An ordinal has
+        # already resolved the projection, and a qualified column names its
+        # source directly; re-resolving either through an alias would let one
+        # projection's alias rewrite a different grouping key (#1352 review).
+        if not ordinal and not column.table:
+            aliased = next(
+                (
+                    projection.this
+                    for projection in select.expressions
+                    if isinstance(projection, exp.Alias)
+                    and projection.alias.lower() == column.name.lower()
+                ),
+                None,
+            )
+            if aliased is not None:
+                if not isinstance(aliased, exp.Column):
+                    return "a grouping over a computed projection"
+                column = aliased
+        walk = _FilterWalk(dialect=dialect, keep_rows=True)
+        resolved = _resolve_join_column(
+            source, column.name, cte_scopes, sql_shape, walk=walk
+        )
+        if resolved is None:
+            return walk.reason or (
+                "a grouping column that does not resolve to a physical column"
+            )
+        if walk.grouped:
+            return "a grouping over another grouping"
+        table, name = resolved
+        keys.append((_table_name(table), name))
+    return keys
 
 
 def _lower_predicate(predicate, relation, cte_scopes: dict, sql_shape, seen):
@@ -2823,12 +3296,15 @@ def _resolve_within_scope(
     have.
 
     With a ``walk`` (:class:`_FilterWalk`, the join contract's own resolution,
-    #1085), one reducing shape is resolved through instead: a scope reading one
-    relation whose only reducing clause is a WHERE of simple row predicates
-    (:func:`~..sql_shape.simple_row_predicate`). Each predicate is carried down
-    to the physical relation and collected on the walk, so the probe can
-    measure the rows the model actually joins rather than the whole table.
-    Every other shape is recorded on the walk as the reason it stays unchecked.
+    #1085), two reducing shapes are resolved through instead: a scope reading
+    one relation whose only reducing clause is a WHERE of simple row predicates
+    (:func:`~..sql_shape.simple_row_predicate`), and one grouped by exactly the
+    join's key columns, which may also carry that WHERE (#1324). Each predicate
+    is carried down to the physical relation and collected on the walk, and a
+    supported grouping records the physical key columns it groups by, so the
+    probe can measure the rows (or groups) the model actually joins rather than
+    the whole table. Every other shape is recorded on the walk as the reason it
+    stays unchecked.
     """
 
     from sqlglot import expressions as exp
@@ -3178,12 +3654,26 @@ def _model_joins(
             # between the same two relations is one composite key, not one
             # candidate per pair (see JoinCandidate's own docstring).
             grouped: dict[
-                tuple[str, str, tuple, tuple, tuple, tuple],
+                tuple[
+                    str,
+                    str,
+                    tuple[str, ...],
+                    tuple[str, ...],
+                    tuple[str, ...],
+                    tuple[str, ...],
+                    bool,
+                    bool,
+                    tuple[tuple[str, str], ...],
+                    tuple[tuple[str, str], ...],
+                    tuple[str, ...],
+                ],
                 list[tuple[str, str, str | None, str | None]],
             ] = {}
             unresolved = False
             unresolved_code = "unresolved_column"
             unresolved_reason: str | None = None
+            from_walks: list[_FilterWalk] = []
+            to_walks: list[_FilterWalk] = []
             for left, right, left_tpl, right_tpl in pairs:
                 left_relation = alias_map.get((left.table or "").lower())
                 right_relation = alias_map.get((right.table or "").lower())
@@ -3253,6 +3743,8 @@ def _model_joins(
                     break
                 from_walk, from_table, from_col, from_tpl = from_side
                 to_walk, to_table, to_col, to_tpl = to_side
+                from_walks.append(from_walk)
+                to_walks.append(to_walk)
                 from_name, to_name = _table_name(from_table), _table_name(to_table)
                 group_key = (
                     from_name,
@@ -3261,6 +3753,11 @@ def _model_joins(
                     _distinct(f for _n, f in to_walk.filters),
                     tuple(from_walk.scopes),
                     tuple(to_walk.scopes),
+                    from_walk.grouped,
+                    to_walk.grouped,
+                    _distinct(from_walk.group_columns),
+                    _distinct(to_walk.group_columns),
+                    _distinct(to_walk.group_outputs),
                 )
                 grouped.setdefault(group_key, []).append(
                     (from_col, to_col, from_tpl, to_tpl)
@@ -3284,9 +3781,58 @@ def _model_joins(
                     )
                 )
                 continue
+            from_grouped = bool(from_walks) and all(w.grouped for w in from_walks)
+            to_grouped = bool(to_walks) and all(w.grouped for w in to_walks)
+            # Each entry becomes one candidate, so its grouped side must group
+            # by exactly that candidate's key columns. A union across entries is
+            # not enough: a composite key split across relation pairs passes it
+            # and is then probed one column at a time, which can read a join that
+            # matches nothing as satisfied.
+            bad_grouping = (
+                any(w.grouped for w in from_walks) and not from_grouped
+            ) or (any(w.grouped for w in to_walks) and not to_grouped)
+            for group_key, column_pairs in grouped.items():
+                from_cols = tuple(c for c, _t, _f, _g in column_pairs)
+                to_cols = tuple(c for _c, c, _f, _g in column_pairs)
+                if from_grouped and (
+                    {table for table, _c in group_key[8]} != {group_key[0]}
+                    or {c.lower() for _t, c in group_key[8]}
+                    != {c.lower() for c in from_cols}
+                ):
+                    bad_grouping = True
+                    break
+                if to_grouped and (
+                    {table for table, _c in group_key[9]} != {group_key[1]}
+                    or {c.lower() for _t, c in group_key[9]}
+                    != {c.lower() for c in to_cols}
+                ):
+                    bad_grouping = True
+                    break
+            if bad_grouping:
+                scopes: list[str] = []
+                for walk in [*from_walks, *to_walks]:
+                    for scope in walk.scopes:
+                        if scope not in scopes:
+                            scopes.append(scope)
+                skipped.append(
+                    JoinSkip(
+                        join.label,
+                        "filtered_cte",
+                        f"a join column is read through "
+                        f"{', '.join(scopes) or 'a grouping'}, which groups by "
+                        "something other than exactly the join's key columns (an "
+                        "extra grouping column, a subset of a composite key, a "
+                        "composite key split across relation pairs, or a grouping "
+                        "on only one side of the join), so probing it would "
+                        "measure rows the model never joins",
+                    )
+                )
+                continue
             for group_key, column_pairs in grouped.items():
                 from_name, to_name, from_filters, to_filters = group_key[:4]
-                from_scopes, to_scopes = group_key[4:]
+                from_scopes, to_scopes = group_key[4:6]
+                from_grouped, to_grouped = group_key[6:8]
+                to_grouped_outputs = group_key[10]
                 from_cols = tuple(c for c, _t, _f, _g in column_pairs)
                 to_cols = tuple(c for _c, c, _f, _g in column_pairs)
                 from_keys = tuple(f for _c, _t, f, _g in column_pairs)
@@ -3297,6 +3843,7 @@ def _model_joins(
                     and from_cols == to_cols
                     and not converts
                     and from_filters == to_filters
+                    and from_grouped == to_grouped
                 ):
                     # The literal same key read twice off the same relation
                     # (t.col = t.col): every row matches itself, always --
@@ -3319,16 +3866,24 @@ def _model_joins(
                         to_filters=to_filters,
                         from_scopes=from_scopes,
                         to_scopes=to_scopes,
+                        from_grouped=from_grouped,
+                        to_grouped=to_grouped,
+                        to_grouped_outputs=to_grouped_outputs if to_grouped else (),
+                        to_alias=join_alias,
+                        scope_id=id(current),
                     )
                 )
 
     return candidates, skipped
 
 
-def _distinct(items) -> tuple[str, ...]:
+_T = TypeVar("_T")
+
+
+def _distinct(items: Iterable[_T]) -> tuple[_T, ...]:
     """``items`` in first-seen order with repeats dropped."""
 
-    out: list[str] = []
+    out: list[_T] = []
     for item in items:
         if item not in out:
             out.append(item)
@@ -3379,8 +3934,8 @@ class ModelJoinContext:
     column it reads, as far as the compiled SQL lets that be followed; a
     computed column has no entry. ``columns`` is each output column's declared
     ``config.meta.dex`` (lowered keys). ``parents`` maps every project node
-    name (lowered) to its relation, so a ``references`` can be lined up with
-    the relation a join reads. ``assumptions`` is the model's declared
+    name and version label (lowered) to its relation, so a ``references`` can
+    be lined up with the relation a join reads. ``assumptions`` is the model's declared
     ``assumptions`` entries and ``population_filters`` the columns its
     ``population.filters`` entries name (lowered), which say an INNER join's
     unmatched rows are the population the model means to drop (#1162).
@@ -3392,6 +3947,13 @@ class ModelJoinContext:
     parents: dict[str, str] = field(default_factory=dict)
     assumptions: list[dict] = field(default_factory=list)
     population_filters: tuple[str, ...] = ()
+    #: Per ``(query scope, join alias, grouped output column)``, the final
+    #: output names the model projects it as (#1324). An aggregate inside a
+    #: grouped CTE has no physical column, so this is how its provenance
+    #: reaches the model's own columns, where a declaration can name it. The
+    #: scope identity keeps an alias in an inner CTE apart from the same alias
+    #: reused by the final query.
+    projected: dict[tuple[int, str, str], tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass
@@ -3437,18 +3999,7 @@ def plan_join_contract(
 
     import sqlglot
 
-    parents: dict[str, str] = {}
-    for node in nodes.values():
-        if (
-            isinstance(node, dict)
-            and node.get("resource_type") in ("model", "seed", "snapshot")
-            and isinstance(node.get("name"), str)
-            and isinstance(node.get("relation_name"), str)
-            and node["relation_name"]
-        ):
-            parents.setdefault(
-                node["name"].lower(), strip_relation_quoting(node["relation_name"])
-            )
+    parents = _parent_relations(nodes)
 
     plan = JoinContractPlan()
     for uid, node in nodes.items():
@@ -3502,8 +4053,58 @@ def plan_join_contract(
                 parents=parents,
                 assumptions=assumptions,
                 population_filters=population_filters,
+                projected=_final_output_map(tree),
             )
     return plan
+
+
+def _parent_relations(nodes: dict) -> dict[str, str]:
+    """Every model, seed and snapshot name (lowered) a ``references`` can name,
+    mapped to its relation, as ``ref()`` resolves it.
+
+    A version of a versioned model is also keyed by its label
+    (``dim_teams.v2``), which is how a declaration names it, and the bare name
+    is the version an unversioned ``ref('dim_teams')`` resolves to, its
+    ``latest_version``, not whichever version the manifest lists first (#1459).
+    """
+
+    from .. import model_versions as mv
+
+    parents: dict[str, str] = {}
+    latest: dict[str, str] = {}
+    versions: dict[str, dict[str, str]] = {}
+    for node in nodes.values():
+        if not (
+            isinstance(node, dict)
+            and node.get("resource_type") in ("model", "seed", "snapshot")
+            and isinstance(node.get("name"), str)
+            and isinstance(node.get("relation_name"), str)
+            and node["relation_name"]
+        ):
+            continue
+        name = node["name"].lower()
+        relation = strip_relation_quoting(node["relation_name"])
+        version = node.get("version")
+        if version is None or version == "":
+            parents.setdefault(name, relation)
+            continue
+        label = mv.version_text(version)
+        parents.setdefault(f"{name}.v{label.lower()}", relation)
+        versions.setdefault(name, {}).setdefault(label, relation)
+        latest_version = node.get("latest_version")
+        if latest_version is not None and mv.version_text(latest_version) == label:
+            latest[name] = relation
+    for name, by_label in versions.items():
+        if name in latest:
+            # The default version wins the bare name over an earlier version.
+            parents[name] = latest[name]
+            continue
+        # No latest_version recorded: dbt's own default (numeric order when
+        # every label is numeric, alphabetical otherwise).
+        default = mv.default_version({"versions": [{"v": v} for v in by_label]})
+        if default is not None:
+            parents[name] = by_label[default]
+    return parents
 
 
 def _model_population_intent(dex) -> tuple[list[dict], tuple[str, ...]]:
@@ -3569,6 +4170,157 @@ def _output_lineage(tree, sql_shape, depth: int = 0) -> dict[str, tuple[str, str
         else {}
     )
     return _select_lineage(tree, cte_scopes, sql_shape, depth, root)
+
+
+def _final_scope_relations(scope, cte_scopes) -> dict[str, object]:
+    """The relations one final-projection scope reads, by alias or name."""
+
+    from sqlglot import expressions as exp
+
+    relations: dict[str, object] = {}
+    from_ = scope.args.get("from_") or scope.args.get("from")
+    if from_ is not None and isinstance(from_.this, (exp.Table, exp.Subquery)):
+        relations[from_.this.alias_or_name.lower()] = from_.this
+    for join in scope.args.get("joins") or []:
+        relation = join.this
+        if isinstance(relation, (exp.Table, exp.Subquery)):
+            relations[relation.alias_or_name.lower()] = relation
+    return relations
+
+
+def _final_relation_body(relation, cte_scopes):
+    """The SELECT a final projection's relation reads, when it is a CTE or a
+    subquery, else ``None``."""
+
+    from sqlglot import expressions as exp
+
+    if isinstance(relation, exp.Subquery) and isinstance(relation.this, exp.Select):
+        return relation.this
+    if isinstance(relation, exp.Table):
+        name = _cte_name(relation, cte_scopes)
+        body = cte_scopes.get(name) if name is not None else None
+        if isinstance(body, exp.Select):
+            return body
+    return None
+
+
+def _projection_scope_keys(
+    scope, column, cte_scopes, depth: int = 0
+) -> set[tuple[int, str, str]]:
+    """The ``(scope, relation, column)`` keys one bare projection reads.
+
+    The projection is keyed where it is written, and then followed through an
+    explicit bare-column hop (``select b.total from base b``) to the SELECT that
+    supplies it, so an aggregate a grouped CTE writes is still found when an
+    outer CTE renames it (#1324). A computed hop (``coalesce(...)``, an
+    aggregate itself) stops the walk: its output is not the grouped join's
+    column, exactly as :func:`_final_output_map` refuses to map a computed
+    projection.
+    """
+
+    from sqlglot import expressions as exp
+
+    table = (column.table or "").replace('"', "").replace("`", "").lower()
+    if not table:
+        return set()
+    key = (id(scope), table, column.name.lower())
+    if depth >= 8:
+        return {key}
+    relation = _final_scope_relations(scope, cte_scopes).get(table)
+    if relation is None:
+        return {key}
+    body = _final_relation_body(relation, cte_scopes)
+    if body is None:
+        return {key}
+    with_clause = body.args.get("with_") or body.args.get("with")
+    inner_scopes = dict(cte_scopes)
+    if with_clause is not None:
+        inner_scopes.update(
+            {cte.alias_or_name.lower(): cte.this for cte in with_clause.expressions}
+        )
+    target = column.name.lower()
+    inner = None
+    for projection in body.expressions:
+        if isinstance(projection, exp.Alias) and projection.alias:
+            if projection.alias.lower() == target:
+                inner = projection.this
+                break
+        elif isinstance(projection, exp.Column) and projection.name.lower() == target:
+            inner = projection
+            break
+    if not isinstance(inner, exp.Column):
+        return {key}
+    return {key} | _projection_scope_keys(body, inner, inner_scopes, depth + 1)
+
+
+def _final_output_map(
+    tree, depth: int = 0, inherited_ctes: dict | None = None
+) -> dict[tuple[int, str, str], tuple[str, ...]]:
+    """Each ``(query scope, join alias, column)`` the model's final SELECT
+    names, mapped to the output column(s) it is projected as (#1324).
+
+    A grouped CTE's aggregate output (``sum(amount) as total``) has no
+    physical column, so its provenance is known only here: the model may
+    project it as ``spend``, or not at all. The scope is the ``id()`` of the
+    SELECT that writes the projection, so an inner join's ``g`` cannot be
+    mistaken for another relation the final query also calls ``g``. Only a
+    bare column (optionally aliased) is mapped: a computed output such as
+    ``coalesce(o.total, 0) as spend`` is not NULL when the group is missing,
+    so it must not make the join required. A star over one CTE follows that
+    CTE's own projections; a star over a join, a set operation or a
+    projection mixing aliases contributes nothing.
+    """
+
+    from sqlglot import expressions as exp
+
+    if depth > 8 or not isinstance(tree, exp.Select):
+        return {}
+    with_clause = tree.args.get("with_") or tree.args.get("with")
+    cte_scopes: dict = dict(inherited_ctes or {})
+    if with_clause is not None:
+        cte_scopes.update(
+            {cte.alias_or_name.lower(): cte.this for cte in with_clause.expressions}
+        )
+    names: dict[tuple[int, str, str], list[str]] = {}
+    for projection in tree.expressions:
+        if isinstance(projection, exp.Star):
+            if tree.args.get("joins"):
+                continue
+            from_ = tree.args.get("from_") or tree.args.get("from")
+            relation = from_.this if from_ is not None else None
+            body = None
+            if isinstance(relation, exp.Subquery) and isinstance(
+                relation.this, exp.Select
+            ):
+                body = relation.this
+            elif isinstance(relation, exp.Table):
+                cte = _cte_name(relation, cte_scopes)
+                if cte is not None and isinstance(cte_scopes[cte], exp.Select):
+                    body = cte_scopes[cte]
+            if body is not None:
+                for key, body_outputs in _final_output_map(
+                    body, depth + 1, cte_scopes
+                ).items():
+                    names.setdefault(key, list(body_outputs))
+            continue
+        if isinstance(projection, exp.Alias) and projection.alias:
+            output = projection.alias.lower()
+            if not isinstance(projection.this, exp.Column):
+                continue
+            column = projection.this
+        elif isinstance(projection, exp.Column):
+            output = projection.name.lower()
+            column = projection
+        else:
+            continue
+        table = (column.table or "").replace('"', "").replace("`", "").lower()
+        if not table:
+            continue
+        for key in _projection_scope_keys(tree, column, cte_scopes):
+            mapped_outputs = names.setdefault(key, [])
+            if output not in mapped_outputs:
+                mapped_outputs.append(output)
+    return {key: tuple(outputs) for key, outputs in names.items()}
 
 
 def _select_lineage(select, cte_scopes, sql_shape, depth, root) -> dict:
@@ -3659,10 +4411,14 @@ def join_policy(candidate: JoinCandidate, ctx: ModelJoinContext | None) -> JoinP
 
     A join is required when the model declares a column it supplies
     ``null_rule: never`` on a LEFT join (an unmatched row would put a NULL
-    there), or declares the column carrying its driving key a ``foreign_key``
-    whose ``references`` names the joined relation (every key must exist in the
-    parent). NULL driving keys count against coverage only when the column
-    carrying them is declared ``null_rule: never``.
+    there), or declares on the column carrying its driving key a
+    ``references`` that names the joined relation, whatever the column's
+    ``role`` and on a LEFT join too: every non-null key must exist in the
+    parent, as the ``relationships`` test the reference renders holds it
+    (#1459). A version label (``dim_teams.v2``) names that version, and a bare
+    name the version ``ref()`` resolves to. NULL driving keys count against
+    coverage only when the column carrying them is declared ``null_rule:
+    never``: otherwise a NULL is a missing reference, which both checks accept.
 
     An INNER join that is not required drops its unmatched driving rows, which
     is a filter when the model means it: an ``assumptions`` entry whose
@@ -3673,13 +4429,21 @@ def join_policy(candidate: JoinCandidate, ctx: ModelJoinContext | None) -> JoinP
     if ctx is None:
         return JoinPolicy((), (), None, False, None)
     from_columns = {c.lower() for c in candidate.from_columns}
-    derived = tuple(
-        sorted(
-            col
-            for col, (relation, _c) in ctx.lineage.items()
-            if _same_relation(relation, candidate.to_relation)
-        )
-    )
+    supplied = {
+        col
+        for col, (relation, _c) in ctx.lineage.items()
+        if _same_relation(relation, candidate.to_relation)
+    }
+    if candidate.to_grouped:
+        # The grouped side's aggregate outputs have no single physical column,
+        # so lineage cannot attribute them; their provenance is the alias the
+        # model reads them through, projected to the model's own output names
+        # (#1324). An aggregate the model does not project contributes nothing.
+        for column in candidate.to_grouped_outputs:
+            supplied.update(
+                ctx.projected.get((candidate.scope_id, candidate.to_alias, column), ())
+            )
+    derived = tuple(sorted(supplied))
     driving = tuple(
         sorted(
             col
@@ -3701,11 +4465,18 @@ def join_policy(candidate: JoinCandidate, ctx: ModelJoinContext | None) -> JoinP
         for col in driving:
             meta = ctx.columns.get(col) or {}
             target = meta.get("references")
-            if meta.get("role") != "foreign_key" or not isinstance(target, str):
+            if not isinstance(target, str) or not target.strip():
                 continue
-            parent = ctx.parents.get(target.rpartition(".")[0].lower())
+            # A `references` is the claim whatever the column's role: it is
+            # what renders the `relationships` test, which holds every non-null
+            # value to the parent on a LEFT join too (#1459).
+            parent = ctx.parents.get(target.strip().rpartition(".")[0].lower())
             if parent is not None and _same_relation(parent, candidate.to_relation):
-                required_by = f"{col} is declared a foreign_key referencing {target}"
+                required_by = (
+                    f"{col} is declared a foreign_key referencing {target}"
+                    if meta.get("role") == "foreign_key"
+                    else f"{col} declares references {target}"
+                )
                 break
     declared_optional = bool(derived) and all(
         _null_allowed(ctx.columns.get(c)) for c in derived
@@ -3876,6 +4647,92 @@ def _null_checks(
     return checks, notes
 
 
+def _spell_key_columns(
+    adapter, pairs: list, filters: dict[int, tuple] | None = None
+) -> list[str]:
+    """Respell each relationship's key columns the way its relation stores them,
+    in place, so the probe's quoted names resolve (#1366). Only the probe reads
+    the respelling: what a finding or record names comes from the candidate, as
+    the SQL wrote it, so a finding's fingerprint does not move with it.
+
+    ``filters`` (:func:`_scope_filters`) are respelled the same way, in place:
+    a side read through a filtering CTE carries its filter as DuckDB SQL over
+    quoted column names (#1085), so on Snowflake ``"status"`` named a column
+    the relation stores as ``STATUS`` and the probe failed (#1456).
+
+    The columns come from the model's SQL, which is ordinarily lower case, and
+    the probe quotes what it is handed; Snowflake stores an unquoted name upper
+    case, so the quoted SQL spelling is an invalid identifier there (Postgres and
+    Redshift the other way round). A name already spelled the way the connector
+    folds it needs nothing and reads no metadata. Otherwise the relation's own
+    spelling wins: the name exactly (a column the SQL quoted keeps its case),
+    else the connector's fold of it. A column with neither, or a relation whose
+    columns cannot be read, keeps the SQL spelling and the probe reports what the
+    warehouse says, as before; an unreadable relation is a note, returned.
+    """
+
+    from ..adapters import fold_identifier
+    from ..guards.cost_guard import CostGuardError
+
+    dialect = getattr(adapter, "dialect", None)
+    live: dict[str, set[str]] = {}
+    unreadable: dict[str, str] = {}
+    notes: list[str] = []
+
+    def spell(model: str, identifier: str, column: str) -> str:
+        folded = fold_identifier(dialect, column)
+        if folded == column:
+            return column
+        if identifier not in live:
+            try:
+                _meta, columns = adapter.table_metadata(identifier)
+            except CostGuardError:
+                raise
+            except Exception as exc:  # an unreadable relation keeps the SQL spelling
+                unreadable[identifier] = type(exc).__name__
+                columns = []
+            live[identifier] = {c.name for c in columns}
+        if identifier in unreadable:
+            note = (
+                f"{model}: the join keys on {identifier} were probed as the SQL "
+                f"spells them: the relation's columns could not be read "
+                f"({unreadable[identifier]})"
+            )
+            if note not in notes:
+                notes.append(note)
+        names = live[identifier]
+        return folded if column not in names and folded in names else column
+
+    def respell(model: str, identifier: str, predicate: str | None) -> str | None:
+        if predicate is None:
+            return None
+        import sqlglot
+        from sqlglot import expressions as exp
+
+        try:
+            tree = sqlglot.parse_one(predicate, read="duckdb")
+        except Exception:  # an unreadable filter keeps the SQL spelling
+            return predicate
+        for column in tree.find_all(exp.Column):
+            name = column.name
+            spelled = spell(model, identifier, name)
+            if spelled != name:
+                column.set("this", exp.to_identifier(spelled, quoted=True))
+        return tree.sql(dialect="duckdb")
+
+    scoped_filters = filters if filters is not None else {}
+    for model, _candidate, rel in pairs:
+        rel.from_columns = [spell(model, rel.from_dataset, c) for c in rel.from_columns]
+        rel.to_columns = [spell(model, rel.to_dataset, c) for c in rel.to_columns]
+        scoped = scoped_filters.get(id(rel))
+        if scoped is not None:
+            scoped_filters[id(rel)] = (
+                respell(model, rel.from_dataset, scoped[0]),
+                respell(model, rel.to_dataset, scoped[1]),
+            )
+    return notes
+
+
 def _split_unsafe(pairs: list[tuple], dialect: str) -> tuple[list[tuple], list[tuple]]:
     """The pairs a probe can measure on ``dialect``, and those it cannot: a key
     conversion that needs a safe cast where the dialect has none and cannot
@@ -3931,11 +4788,23 @@ def _scope_filters(pairs) -> dict[int, tuple]:
     }
 
 
+def _grouped_sides(pairs) -> dict[int, tuple[bool, bool]]:
+    """The grouped sides of each probed relationship (#1324), by identity, the
+    twin of :func:`_scope_filters`."""
+
+    return {
+        id(rel): grouped
+        for _m, candidate, rel in pairs
+        if (grouped := candidate.grouped_sides()) is not None
+    }
+
+
 def join_probe_cost(
     adapter,
     relationships: list,
     key_exprs: dict | None = None,
     scope_filters: dict | None = None,
+    grouped_sides: dict | None = None,
 ) -> tuple[float, int]:
     """``(estimate, probe_count)`` for measuring every relationship's coverage,
     without running it. Pure pricing, split out so a caller combining this axis
@@ -3951,7 +4820,11 @@ def join_probe_cost(
     if estimator is None:
         return 0.0, len(to_probe)
     statements = rel_mod.coverage_statements(
-        relationships, adapter.dialect, key_exprs=key_exprs, scope_filters=scope_filters
+        relationships,
+        adapter.dialect,
+        key_exprs=key_exprs,
+        scope_filters=scope_filters,
+        grouped_sides=grouped_sides,
     )
     return sum(estimator(stmt) for stmt in statements), len(to_probe)
 
@@ -3989,12 +4862,15 @@ def join_contract_cost(
     relationships = [rel for _m, _c, rel in pairs]
     exprs = _key_exprs(pairs)
     filters = _scope_filters(pairs)
-    estimate, _joins = join_probe_cost(adapter, relationships, exprs, filters)
+    grouped = _grouped_sides(pairs)
+    estimate, _joins = join_probe_cost(adapter, relationships, exprs, filters, grouped)
     checks, _notes = (
         _null_checks(adapter, plan, live_identifiers) if pairs else ([], [])
     )
     estimate += _statements_cost(adapter, [c.sql for c in checks])
-    return estimate, _statement_count(adapter, relationships, checks, exprs, filters)
+    return estimate, _statement_count(
+        adapter, relationships, checks, exprs, filters, grouped
+    )
 
 
 def _statement_count(
@@ -4003,6 +4879,7 @@ def _statement_count(
     checks: list,
     key_exprs: dict | None = None,
     scope_filters: dict | None = None,
+    grouped_sides: dict | None = None,
 ) -> int:
     """How many statements the axis would issue: the batched coverage probes
     and one NULL count per model, which is what a handshake states it buys."""
@@ -4010,7 +4887,11 @@ def _statement_count(
     from ..explore import relationships as rel_mod
 
     probes = rel_mod.coverage_statements(
-        relationships, adapter.dialect, key_exprs=key_exprs, scope_filters=scope_filters
+        relationships,
+        adapter.dialect,
+        key_exprs=key_exprs,
+        scope_filters=scope_filters,
+        grouped_sides=grouped_sides,
     )
     return len(probes) + len(checks) if probes else 0
 
@@ -4090,39 +4971,64 @@ def _candidate_record(model: str, candidate: JoinCandidate, policy: JoinPolicy) 
         **(
             {"effective_input": _effective_input(candidate)}
             if candidate.scope_filters() is not None
+            or candidate.grouped_sides() is not None
             else {}
         ),
     }
 
 
 def _effective_input(candidate: JoinCandidate) -> dict:
-    """Per filtered side, the scopes the join reads it through and the filters
-    the probe applied to the physical relation, as the probe ran them (#1085).
-    The measured counts are over these rows, not the whole relation."""
+    """Per filtered or grouped side, the scopes the join reads it through, the
+    filters the probe applied to the physical relation, and the key columns a
+    grouped side is grouped by (#1085, #1324). The measured counts are over
+    these rows (or groups), not the whole relation."""
 
     out: dict[str, dict] = {}
-    for side, relation, scopes, filters in (
+    for side, relation, scopes, filters, columns, grouped in (
         (
             "from",
             candidate.from_relation,
             candidate.from_scopes,
             candidate.from_filters,
+            candidate.from_columns,
+            candidate.from_grouped,
         ),
-        ("to", candidate.to_relation, candidate.to_scopes, candidate.to_filters),
+        (
+            "to",
+            candidate.to_relation,
+            candidate.to_scopes,
+            candidate.to_filters,
+            candidate.to_columns,
+            candidate.to_grouped,
+        ),
     ):
-        if filters:
-            out[side] = {
-                "relation": relation,
-                "through": list(scopes),
-                "filters": list(filters),
-            }
+        if not filters and not grouped:
+            continue
+        entry: dict = {
+            "relation": relation,
+            "through": list(scopes),
+            "filters": list(filters),
+        }
+        if grouped:
+            entry["grouped_by"] = list(columns)
+        out[side] = entry
     return out
 
 
-def _side_label(dataset: str, filters: tuple[str, ...]) -> str:
-    """A relation as a finding names it: with the filter the probe read it
-    through, so a count is never mistaken for the whole table's (#1085)."""
+def _side_label(dataset: str, filters: tuple[str, ...], grouped_by=()) -> str:
+    """A relation as a finding names it: with the filter and grouping the probe
+    read it through, so a count is never mistaken for the whole table's or the
+    ungrouped relation's (#1085, #1324)."""
 
+    if grouped_by:
+        keys = ", ".join(grouped_by)
+        base = f"{dataset} (grouped by {keys})"
+        if not filters:
+            return base
+        joined = (
+            filters[0] if len(filters) == 1 else " AND ".join(f"({f})" for f in filters)
+        )
+        return f"{base} (rows where {joined})"
     if not filters:
         return dataset
     # Parenthesized when there are several, as the probe joins them: a filter
@@ -4176,9 +5082,11 @@ def join_coverage(
       declaration makes the join required, any unmatched row contradicts it
       (``threshold_source: contract``). Otherwise the default thresholds apply
       (``threshold_source: default``, stated in ``data``), and on a LEFT join
-      unmatched rows are the optional relationship a LEFT join writes: recorded
-      as evidence, with ``join_orphans`` withheld and ``join_zero_overlap``
-      ranked medium. On an INNER join whose unmatched rows the declaration
+      the declaration does not require (its driving key declares no
+      ``references`` to the joined relation) unmatched rows are the optional
+      relationship a LEFT join writes: recorded as evidence, with
+      ``join_orphans`` withheld and ``join_zero_overlap`` ranked medium
+      (#1459). On an INNER join whose unmatched rows the declaration
       accounts for (an ``assumptions`` entry or a ``population.filters`` entry
       naming the driving key column), the join is the model's filter: the
       record is ``satisfied``, keeps its counts and names that entry under
@@ -4237,11 +5145,18 @@ def join_coverage(
     relationships = [rel for _m, _c, rel in pairs]
     exprs = _key_exprs(pairs)
     filters = _scope_filters(pairs)
+    grouped = _grouped_sides(pairs)
     checks, check_notes = _null_checks(adapter, plan, live_identifiers)
     result.notes.extend(check_notes)
-    estimate, probe_count = join_probe_cost(adapter, relationships, exprs, filters)
+    # Before pricing, so an EXPLAIN reads the names the probe will quote.
+    result.notes.extend(_spell_key_columns(adapter, pairs, filters))
+    estimate, probe_count = join_probe_cost(
+        adapter, relationships, exprs, filters, grouped
+    )
     estimate += _statements_cost(adapter, [c.sql for c in checks])
-    statement_count = _statement_count(adapter, relationships, checks, exprs, filters)
+    statement_count = _statement_count(
+        adapter, relationships, checks, exprs, filters, grouped
+    )
     if statement_count == 0:
         return result
 
@@ -4268,12 +5183,18 @@ def join_coverage(
     # Only a join that converts a key passes the conversions, and only one
     # read through a filter passes the filters (#1085), so the call is the one
     # every other join has always made.
+    extra: dict[str, Any] = {}
+    if exprs:
+        extra["key_exprs"] = exprs
+    if filters:
+        extra["scope_filters"] = filters
+    if grouped:
+        extra["grouped_sides"] = grouped
     measured, refused = rel_mod.measure_coverage(
         adapter,
         relationships,
         timeout_seconds=timeout_seconds,
-        **({"key_exprs": exprs} if exprs else {}),
-        **({"scope_filters": filters} if filters else {}),
+        **extra,
     )
     counts_of = {id(rel): counts for rel, counts in measured}
     refused_of = {id(rel): text for rel, text in refused}
@@ -4372,25 +5293,61 @@ def _judge_coverage(
         # can tell a failed cast from a missing parent (#861).
         record["measured"]["conversion_failed_rows"] = counts.conversion_failed_rows
         record["measured"]["conversion_failed_keys"] = counts.conversion_failed_keys
+    if getattr(counts, "to_group_rows", None) is not None:
+        # The grouped input's own denominator (#1324): groups, not the child
+        # relation's rows, which is what the model actually joins.
+        record["measured"]["group_rows"] = counts.to_group_rows
+    if candidate.from_grouped:
+        # The driving side is the grouped one, so its row count *is* the number
+        # of groups. Named too, so a reader never compares it with a child
+        # relation's rows.
+        record["measured"].setdefault("group_rows", counts.rows)
     record["coverage"] = {"rows": coverage_rows, "keys": coverage_keys}
     record["threshold_source"] = threshold_source
     record["thresholds"] = (
         {"unmatched_rows": 0}
         if required
         else {
-            "join_zero_overlap": _JOIN_ZERO_OVERLAP_THRESHOLD,
-            "join_orphans": _JOIN_ORPHANS_THRESHOLD,
+            DriftCode.JOIN_ZERO_OVERLAP.value: _JOIN_ZERO_OVERLAP_THRESHOLD,
+            DriftCode.JOIN_ORPHANS.value: _JOIN_ORPHANS_THRESHOLD,
         }
     )
-    child = _side_label(rel.from_dataset, candidate.from_filters)
-    parent = _side_label(rel.to_dataset, candidate.to_filters)
+    child = _side_label(
+        rel.from_dataset,
+        candidate.from_filters,
+        candidate.from_columns if candidate.from_grouped else (),
+    )
+    parent = _side_label(
+        rel.to_dataset,
+        candidate.to_filters,
+        candidate.to_columns if candidate.to_grouped else (),
+    )
+    if candidate.to_grouped and counts.to_group_rows == 0:
+        # The grouped side holds no groups at all: nothing was eligible on that
+        # side, so the join has no coverage to judge. Kept apart from "some
+        # parents have no children" (a LEFT join's optional relationship) and
+        # from an empty driving input (#1324).
+        record.update(
+            status="not_applicable",
+            reason_code="empty_input",
+            reason=(
+                f"{parent} has no groups (its effective input is empty), so the "
+                "join has no coverage to judge (undefined, not complete)"
+            ),
+        )
+        return None
     if eligible_rows == 0:
         record.update(
             status="not_applicable",
             reason_code="empty_input" if counts.rows == 0 else "all_keys_null",
             reason=(
-                f"{child} has no rows, so the join has no coverage to "
-                "judge (undefined, not complete)"
+                (
+                    f"{child} has no groups, so the join has no coverage to "
+                    "judge (undefined, not complete)"
+                    if candidate.from_grouped
+                    else f"{child} has no rows, so the join has no coverage to "
+                    "judge (undefined, not complete)"
+                )
                 if counts.rows == 0
                 else f"every {child} row has a NULL key, and the "
                 "declaration does not count NULL keys, so nothing is eligible"
@@ -4399,8 +5356,10 @@ def _judge_coverage(
         return None
 
     orphan_fraction = round(unmatched_rows / eligible_rows, 4)
-    from_key = ", ".join(f"{rel.from_dataset}.{c}" for c in rel.from_columns)
-    to_key = ", ".join(f"{rel.to_dataset}.{c}" for c in rel.to_columns)
+    # The SQL's spelling, not the probe's (#1366): a finding's column is part of
+    # its fingerprint, and the record beside it names the candidate's.
+    from_key = ", ".join(f"{rel.from_dataset}.{c}" for c in candidate.from_columns)
+    to_key = ", ".join(f"{rel.to_dataset}.{c}" for c in candidate.to_columns)
     measured = (
         f"{unmatched_rows} of {eligible_rows} eligible {child} row(s) "
         f"({orphan_fraction:.0%}) and {eligible_keys - matched_keys} of "
@@ -4415,9 +5374,9 @@ def _judge_coverage(
         "join": candidate.label or None,
         "side": candidate.side,
         "from_relation": rel.from_dataset,
-        "from_columns": list(rel.from_columns),
+        "from_columns": list(candidate.from_columns),
         "to_relation": rel.to_dataset,
-        "to_columns": list(rel.to_columns),
+        "to_columns": list(candidate.to_columns),
         "orphan_fraction": orphan_fraction,
         **record["measured"],
         "coverage_rows": coverage_rows,
@@ -4433,12 +5392,13 @@ def _judge_coverage(
     scoped = (
         f" (counted over {child} against {parent})"
         if candidate.scope_filters() is not None
+        or candidate.grouped_sides() is not None
         else ""
     )
 
     accounted = policy.unmatched_accounted_for if unmatched_rows else None
     if matched_rows == 0:
-        code = "join_no_match"
+        code = DriftCode.JOIN_NO_MATCH.value
         severity = "low" if policy.declared_optional and not required else "high"
         detail = (
             f"'{model}' joins ({from_key}) to ({to_key}), and none of its "
@@ -4451,9 +5411,9 @@ def _judge_coverage(
             data["declared_optional"] = True
     elif required and unmatched_rows > 0:
         code = (
-            "join_zero_overlap"
+            DriftCode.JOIN_ZERO_OVERLAP.value
             if orphan_fraction >= _JOIN_ZERO_OVERLAP_THRESHOLD
-            else "join_orphans"
+            else DriftCode.JOIN_ORPHANS.value
         )
         severity = "high"
         detail = (
@@ -4462,7 +5422,7 @@ def _judge_coverage(
         )
         data["threshold"] = 0
     elif orphan_fraction >= _JOIN_ZERO_OVERLAP_THRESHOLD:
-        code = "join_zero_overlap"
+        code = DriftCode.JOIN_ZERO_OVERLAP.value
         severity = "medium" if left else "high"
         detail = (
             f"'{model}' joins ({from_key}) to ({to_key}), but {measured}, at or "
@@ -4476,7 +5436,7 @@ def _judge_coverage(
         )
         data["threshold"] = _JOIN_ZERO_OVERLAP_THRESHOLD
     elif orphan_fraction >= _JOIN_ORPHANS_THRESHOLD and not left:
-        code, severity = "join_orphans", "medium"
+        code, severity = DriftCode.JOIN_ORPHANS.value, "medium"
         detail = (
             f"'{model}' joins ({from_key}) to ({to_key}), but {measured}, at or "
             f"above the default {_JOIN_ORPHANS_THRESHOLD:.0%}"
@@ -4490,7 +5450,7 @@ def _judge_coverage(
             record["unmatched_accounted_for"] = dict(accounted)
         return None
 
-    if accounted is not None and code != "join_no_match":
+    if accounted is not None and code != DriftCode.JOIN_NO_MATCH.value:
         # An INNER join used as a filter, and the declaration says so: the
         # rows it drops are the population the model means (#1162). The counts
         # stay on the record, with the finding the default would have raised.
@@ -4500,15 +5460,19 @@ def _judge_coverage(
 
     record["status"] = "contradicted"
     record["finding"] = code
-    return DriftFinding(
+    finding = DriftFinding.builtin(
         axis="join_contract",
         code=code,
         identifier=model,
-        column=rel.from_columns[0] if len(rel.from_columns) == 1 else None,
+        column=(
+            candidate.from_columns[0] if len(candidate.from_columns) == 1 else None
+        ),
         severity=severity,
         detail=detail,
         data=data,
     )
+    record["finding_id"] = finding.finding_id
+    return finding
 
 
 def _judge_derived_nulls(
@@ -4564,9 +5528,9 @@ def _judge_derived_nulls(
         }
         if _never_null(meta):
             result.findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="join_contract",
-                    code="join_field_all_null",
+                    code=DriftCode.JOIN_FIELD_ALL_NULL,
                     identifier=model,
                     column=column,
                     severity="high",
@@ -4583,9 +5547,9 @@ def _judge_derived_nulls(
         before = (profile or {}).get(column)
         if before is not None and before < 1:
             result.findings.append(
-                DriftFinding(
+                DriftFinding.builtin(
                     axis="join_contract",
-                    code="join_field_newly_null",
+                    code=DriftCode.JOIN_FIELD_NEWLY_NULL,
                     identifier=model,
                     column=column,
                     severity="medium",

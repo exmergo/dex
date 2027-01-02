@@ -43,6 +43,7 @@ from ..cache import (
     Relationship,
     match_identifier,
 )
+from ..dbt_project import REF_PATTERN, strip_relation_quoting
 from ..guards.pii_meta import entry_meta
 from .declarations import DEX_META_KEY, model_sql_path, snapshot_defined
 
@@ -62,7 +63,12 @@ _COLUMN_FIELDS = (
     "aggregation",
     "additivity",
     "unit",
+    "date_format",
     "references",
+    "freshness",
+    "continuity",
+    "range",
+    "not_future",
 )
 
 _INTEGER_TYPES = ("int", "integer", "bigint", "smallint", "tinyint", "hugeint")
@@ -77,6 +83,7 @@ class _Origin:
     column: str
     #: The outer join that can make this column NULL where it found no match.
     outer_join: str | None = None
+    is_ref: bool = False
 
 
 @dataclass
@@ -97,6 +104,7 @@ class Usage:
     clause: str
     expression: str
     literals: list[str | Decimal] | None = None
+    is_ref: bool = False
 
 
 @dataclass
@@ -117,8 +125,8 @@ class _Reading:
     #: contradicts a declaration resting on it (#1079).
     proven_grains: list[list[str]] | None = None
     #: Columns the SQL filters or branches on, resolved to their upstream origin:
-    #: (relation, column) -> the clauses that use it.
-    used: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    #: (relation, column, is_ref) -> the clauses that use it.
+    used: dict[tuple[str, str, bool], set[str]] = field(default_factory=dict)
     #: Each filter conjunct, ``CASE`` condition and aggregation, one fragment
     #: at a time, for precedent and the literal check.
     usages: list[Usage] = field(default_factory=list)
@@ -128,6 +136,7 @@ class _Reading:
     #: Bare column names the SQL filters on, for the population hint.
     filtered: list[str] = field(default_factory=list)
     relations: list[str] = field(default_factory=list)
+    input_origins: list[tuple[str, bool]] = field(default_factory=list)
     #: The relations that decide which rows exist: the FROM relation followed
     #: through CTEs and subqueries, plus what a RIGHT, FULL or CROSS join keeps.
     driving: list[str] = field(default_factory=list)
@@ -146,6 +155,23 @@ class _Reading:
     #: Output columns carried from the outer side of a join, which read NULL
     #: where the join found no match (#1228).
     outer_joined: list[str] = field(default_factory=list)
+    #: Every column the statement reads, resolved to its upstream origin, with
+    #: the roles it is read in (``predicate``, ``join``, ``aggregation``,
+    #: ``grouping``, ``projection``). Filled only when :func:`read` is asked for
+    #: references (#1282).
+    referenced: dict[tuple[str, str, bool], set[str]] = field(default_factory=dict)
+    #: Column names read that could not be traced to a relation, when asked.
+    unreferenced: set[str] = field(default_factory=set)
+    #: Per output column, every upstream column its value is computed from and
+    #: how (#1100): ``pass_through`` (carried unchanged, an alias included),
+    #: ``preserved`` (through a function that keeps the value: a cast, case
+    #: folding, trimming, ``coalesce``, ``min``/``max``), ``measured`` (through
+    #: a measuring aggregate such as ``count`` or ``sum``) or ``unresolved``
+    #: (any other expression, a hash included). ``None`` where the lineage
+    #: could not be followed; an empty list for a constant.
+    value_paths: dict[str, list[tuple[_Origin, str]] | None] = field(
+        default_factory=dict
+    )
 
 
 def draft(
@@ -164,6 +190,8 @@ def draft(
     prior: Mapping[str, str] | None = None,
     package_documented: Mapping[str, Mapping[str, str]] | None = None,
     packaged: Callable[[str], str | None] | None = None,
+    manifest: Mapping[str, Any] | None = None,
+    manifest_stale: bool = False,
     package_target: Callable[[str], Any] | None = None,
     key_facts: Callable[[], KeyFacts | None] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
@@ -185,6 +213,8 @@ def draft(
     the package documents (``package`` and ``package_entry``): dbt gives such an
     override the package's YAML entry and allows it none of its own, so it owes
     no intent and its entry says where its documentation lives (#1161).
+    ``manifest`` is the compiled dbt manifest, used to resolve ambiguous
+    ``ref()`` inputs when not stale (#989).
     ``key_facts`` builds the keys and joins the project states (see
     :mod:`.population_inference`), called at most once; with it, a model that
     declares no ``population.parent`` gets a drafted one (#1228).
@@ -195,6 +225,11 @@ def draft(
     out: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     built: list[ReferenceIndex] = []
+    effective_manifest = (
+        None
+        if (manifest_stale or (manifest and manifest.get("stale") is True))
+        else manifest
+    )
 
     if package_target is None:
         package_target = getattr(packaged, "target", None)
@@ -229,6 +264,7 @@ def draft(
             vars=vars,
             files=files,
             model_paths=model_paths,
+            manifest=effective_manifest,
             known_keys=stated.known_keys() if stated is not None else None,
         )
         drafted = _drafted(
@@ -242,6 +278,7 @@ def draft(
             cache_note=cache_note,
             dev_namespace=dev_namespace,
             packaged=packaged,
+            manifest=effective_manifest,
             package_target=package_target,
             prior=prior,
         )
@@ -293,7 +330,9 @@ def draft(
             missing,
             grain_judged=any(c["check"] == "grain" for c in found or []),
         )
-        model_warnings.extend(_literal_warnings(model, reading, cache))
+        model_warnings.extend(
+            _literal_warnings(model, reading, cache, manifest=effective_manifest)
+        )
         if parent_draft is not None and parent_draft.model is not None:
             model_warnings.append(_parent_draft_warning(model, parent_draft))
         if (
@@ -573,7 +612,7 @@ def _declared_from(entry: dict[str, Any]) -> dict[str, Any]:
         out["description"] = entry["description"]
     dex = entry_meta(entry).get(DEX_META_KEY)
     if isinstance(dex, dict):
-        for key in ("grain", "population", "assumptions", "history"):
+        for key in ("grain", "population", "assumptions", "history", "partitions"):
             if dex.get(key):
                 out[key] = dex[key]
     columns: dict[str, Any] = {}
@@ -604,15 +643,20 @@ def read(
     vars: Mapping[str, Any] | None,
     files: Mapping[str, str] | None = None,
     model_paths: list[str] | None = None,
+    manifest: Mapping[str, Any] | None = None,
     known_keys: Mapping[str, Any] | None = None,
+    references: bool = False,
 ) -> _Reading:
     """Read one model's SQL statically.
 
     ``files`` and ``model_paths`` let profile lookups resolve a relation to the
     model's configured alias; readers without them still read everything that
-    needs no alias. ``known_keys`` maps a lowered relation name to keys the
-    project tests or declares unique on it, which stand in where the cache has
-    no profile (#1228, #1252).
+    needs no alias. ``manifest`` is the compiled dbt manifest, used to resolve
+    ambiguous ``ref()`` inputs (#989). ``known_keys`` maps a lowered relation
+    name to keys the project tests or declares unique on it, which stand in
+    where the cache has no profile (#1228, #1252). ``references`` also records
+    every column the statement reads and the role it is read in, under
+    ``referenced`` (#1282).
     """
     reading = _Reading()
     try:
@@ -656,15 +700,19 @@ def read(
         )
         return reading
 
-    _Lineage(
+    lineage = _Lineage(
         tree,
         relations,
         cache,
         reading,
         files=files,
         model_paths=model_paths,
+        manifest=manifest,
         known_keys=known_keys,
-    ).run()
+    )
+    lineage.run()
+    if references:
+        lineage.collect_references()
     return reading
 
 
@@ -688,6 +736,7 @@ class _Lineage:
         reading: _Reading,
         files: Mapping[str, str] | None = None,
         model_paths: list[str] | None = None,
+        manifest: Mapping[str, Any] | None = None,
         known_keys: Mapping[str, Any] | None = None,
     ) -> None:
         from .. import sql_shape
@@ -701,6 +750,7 @@ class _Lineage:
         self.reading = reading
         self.files = files or {}
         self.model_paths = list(model_paths or [])
+        self.manifest = manifest
         self.ctes = {
             name: scope
             for name, scope in sql_shape.scopes(tree).items()
@@ -713,6 +763,10 @@ class _Lineage:
 
         shape = self.shape
         self._read_driving()
+        # Inputs first: a statement whose columns cannot be followed (a set
+        # operation) still names what it reads, so a reader can say which
+        # protected relation an untraced output may carry (#1100).
+        self._read_inputs()
         if shape.SET_OPERATIONS and isinstance(self.tree, shape.SET_OPERATIONS):
             self.reading.incomplete.append(
                 "the model is a set operation (UNION and the like), so no column "
@@ -740,6 +794,12 @@ class _Lineage:
                 if origin is not None:
                     self.reading.origins[name] = origin
             self._read_children(outputs)
+            noted = len(self.reading.incomplete)
+            for name, expression in outputs.items():
+                self.reading.value_paths[name] = self.value_paths(self.tree, expression)
+            # Commentary only, as `_read_children` is: what `origin` could not
+            # follow is already recorded once.
+            del self.reading.incomplete[noted:]
 
         keys, evidence = self.keys(self.tree)
         if keys:
@@ -760,22 +820,31 @@ class _Lineage:
             else:
                 self._collect_usage(scope)
 
+    def _read_inputs(self) -> None:
+        from sqlglot import expressions as exp
+
         # Warehouse relations only, in the order the statement names them.
         # ``range()`` and ``read_csv_auto()`` parse as a table with an empty
         # name, and a VALUES clause is not a table at all. Neither is a
         # relation ``explore profile`` can read.
         named: list[str] = []
+        input_origins: list[tuple[str, bool]] = []
         parentless = False
         for table in self.tree.find_all(exp.Table):
             kind, target = self.target(table)
             if kind == "generated":
                 parentless = True
                 continue
-            if kind == "physical" and target and target not in named:
-                named.append(target)
+            if kind in {"physical", "ref"} and target:
+                if target not in named:
+                    named.append(target)
+                origin_entry = (target, kind == "ref")
+                if origin_entry not in input_origins:
+                    input_origins.append(origin_entry)
         if any(True for _ in self.tree.find_all(exp.Values)):
             parentless = True
         self.reading.relations = named
+        self.reading.input_origins = input_origins
         self.reading.generated_sql = parentless and not named
 
     def _read_driving(self) -> None:
@@ -814,10 +883,10 @@ class _Lineage:
                 kind, target = self.target(relation)
                 if kind == "scope":
                     pending.append(target)
-                elif kind == "physical":
+                elif kind in {"physical", "ref"}:
                     if target not in reading.driving:
                         reading.driving.append(target)
-                    literal = relation.name not in self.relations
+                    literal = kind == "physical"
                     if literal and target not in reading.driving_literal:
                         reading.driving_literal.append(target)
                 elif relation is driving:
@@ -941,7 +1010,7 @@ class _Lineage:
             if not name and not relation.db and not relation.catalog:
                 return "generated", None
             if not relation.db and name in self.relations:
-                return "physical", self.relations[name]
+                return "ref", self.relations[name]
             if not relation.db and name.lower() in self.ctes:
                 return "scope", self.ctes[name.lower()]
             return "physical", ".".join(
@@ -954,8 +1023,9 @@ class _Lineage:
         if kind == "scope":
             outputs = self.outputs(target)
             return None if outputs is None else list(outputs)
-        if kind == "physical":
-            dataset = dataset_for(self.cache, target)
+        if kind in {"physical", "ref"}:
+            manifest = self.manifest if kind == "ref" else None
+            dataset = dataset_for(self.cache, target, manifest=manifest)
             if dataset is not None and dataset.columns:
                 return [column.name for column in dataset.columns]
         return None
@@ -1075,8 +1145,8 @@ class _Lineage:
         _alias, relation, join = found
         outer = self.outer_join(select, join)
         kind, target = self.target(relation)
-        if kind == "physical":
-            return _Origin(target, node.name, outer)
+        if kind in {"physical", "ref"}:
+            return _Origin(target, node.name, outer, is_ref=(kind == "ref"))
         if kind != "scope":
             return None
         outputs = self.outputs(target)
@@ -1087,6 +1157,98 @@ class _Lineage:
         if carried is not None and carried.outer_join is None:
             carried.outer_join = outer
         return carried
+
+    def value_paths(
+        self, select: Any, expression: Any, depth: int = 0
+    ) -> list[tuple[_Origin, str]] | None:
+        """Every upstream column ``expression``'s value is computed from, each
+        with how it gets there (see ``_Reading.value_paths``), followed through
+        CTEs and subqueries. ``None`` where any column it reads cannot be
+        followed, so a partial answer never reads as a complete one."""
+
+        from sqlglot import expressions as exp
+
+        if depth > 32 or expression is None:
+            return None
+        if self.shape.SET_OPERATIONS and isinstance(select, self.shape.SET_OPERATIONS):
+            return None
+        node = expression.this if isinstance(expression, exp.Alias) else expression
+        while isinstance(node, exp.Paren):
+            node = node.this
+        if isinstance(node, exp.Column):
+            if isinstance(node.this, exp.Star):
+                return None
+            return self._column_paths(select, node, depth)
+        if isinstance(node, (exp.Subquery, exp.Select)) or (
+            self.shape.SET_OPERATIONS and isinstance(node, self.shape.SET_OPERATIONS)
+        ):
+            # A scalar subquery reads its own scope, which this walk does not
+            # enter: not followed, rather than read against the wrong scope.
+            return None
+        if isinstance(node, exp.Window):
+            # The function's value is the output; its partition and order are
+            # not part of it.
+            return self.value_paths(select, node.this, depth + 1)
+        layer = _value_layer(node)
+        paths: list[tuple[_Origin, str]] = []
+        for child in _value_children(node, layer):
+            found = self.value_paths(select, child, depth + 1)
+            if found is None:
+                return None
+            paths.extend(
+                (origin, _VALUE_KINDS[max(_VALUE_RANK[kind], _VALUE_RANK[layer])])
+                for origin, kind in found
+            )
+        return paths
+
+    def _column_paths(
+        self, select: Any, column: Any, depth: int
+    ) -> list[tuple[_Origin, str]] | None:
+        from sqlglot import expressions as exp
+
+        found = self.source_of(select, column)
+        if found is None:
+            return None
+        _alias, relation, _join = found
+        kind, target = self.target(relation)
+        if kind in {"physical", "ref"}:
+            return [
+                (
+                    _Origin(target, column.name, None, is_ref=(kind == "ref")),
+                    "pass_through",
+                )
+            ]
+        if kind == "generated":
+            return []
+        if kind != "scope":
+            return None
+        outputs = self.outputs(target)
+        inner = None if outputs is None else outputs.get(column.name.lower())
+        if inner is None:
+            # `select *` over one relation: a column of that name can only come
+            # from it.
+            if not isinstance(target, exp.Select) or len(self.sources(target)) != 1:
+                return None
+            stars = [
+                e.this if isinstance(e, exp.Column) else e
+                for e in target.expressions
+                if isinstance(e, exp.Star)
+                or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star))
+            ]
+            if not stars:
+                return None
+            if any(
+                star.args.get(modifier)
+                for star in stars
+                # sqlglot stores EXCLUDE/EXCEPT as `except_` (older releases
+                # as `except`), and an ILIKE filter narrows the star too.
+                for modifier in ("except_", "except", "replace", "rename", "ilike")
+            ):
+                # `* REPLACE (phone AS note)` puts another column under the
+                # name: an unmodified star is the only one the name follows.
+                return None
+            return self._column_paths(target, exp.column(column.name), depth + 1)
+        return self.value_paths(target, inner, depth + 1)
 
     def resolve_expression(self, select: Any, expression: Any, depth: int = 0) -> Any:
         """Resolve a column expression back through CTEs to its producing expression."""
@@ -1261,7 +1423,11 @@ class _Lineage:
             if origin is None:
                 continue
             dataset = _dataset_for_model(
-                self.cache, origin.relation, self.files, self.model_paths
+                self.cache,
+                origin.relation,
+                self.files,
+                self.model_paths,
+                manifest=self.manifest if origin.is_ref else None,
             )
             profile = _column(dataset, origin.column)
             if profile is not None and profile.pii is not None:
@@ -1276,9 +1442,10 @@ class _Lineage:
             return self.keys(target, depth + 1)
         if kind == "generated":
             return [], "it is generated in SQL, so no key of it is proven"
-        if kind != "physical":
+        if kind not in {"physical", "ref"}:
             return [], "its driving relation is not one dex can follow"
-        dataset = dataset_for(self.cache, target)
+        manifest = self.manifest if kind == "ref" else None
+        dataset = dataset_for(self.cache, target, manifest=manifest)
         if dataset is not None and dataset.columns:
             proven = proven_keys(dataset)
             if proven:
@@ -1406,9 +1573,227 @@ class _Lineage:
 
     def _display(self, relation: Any) -> str:
         kind, target = self.target(relation)
-        if kind == "physical":
+        if kind in {"physical", "ref"}:
             return target
         return relation.alias_or_name or "a subquery"
+
+    # -- every column read, for the referenced tier (#1282) ----------------------
+
+    def collect_references(self) -> None:
+        """Record every column each SELECT in the statement reads, and its role.
+
+        Walks every SELECT, set-operation branches and subqueries included, so
+        a ``UNION ALL`` of checks (the usual shape of a singular test) is read
+        branch by branch. A column carried through a CTE or subquery resolves
+        to the relation it comes from; one a scope computes (``amount * 2 as
+        a2``) passes its role on to the columns its expression reads.
+        """
+
+        from sqlglot import expressions as exp
+
+        for select in self.tree.find_all(exp.Select):
+            nested_in_predicate = self._under_predicate(select)
+            aliases = {
+                e.alias.lower(): e.this
+                for e in select.expressions
+                if isinstance(e, exp.Alias) and e.alias
+            }
+            for column in select.find_all(exp.Column):
+                if column.find_ancestor(exp.Select) is not select:
+                    continue
+                if isinstance(column.this, exp.Star):
+                    continue
+                roles = self._roles(select, column)
+                if nested_in_predicate:
+                    roles.add("predicate")
+                origins = self._read_alias(select, column, aliases)
+                if origins is None:
+                    origins = self._trace(select, column, 0)
+                if origins is None:
+                    self.reading.unreferenced.add(column.name.lower())
+                for origin in origins or []:
+                    key = (origin.relation, origin.column, origin.is_ref)
+                    self.reading.referenced.setdefault(key, set()).update(roles)
+            self._using_keys(select)
+
+    def _read_alias(
+        self, select: Any, column: Any, aliases: dict[str, Any]
+    ) -> list[_Origin] | None:
+        """A SELECT alias read back in the same SELECT (``having total < 0``).
+
+        Outside the select list an unqualified name matching an alias is the
+        alias, so it resolves to the columns its expression reads rather than
+        to a column of that name on the source. ``None`` when it is not one.
+        """
+
+        from sqlglot import expressions as exp
+
+        if column.table or column.name.lower() not in aliases:
+            return None
+        node = column
+        while node.parent is not None and node.parent is not select:
+            node = node.parent
+        if node.arg_key not in {"having", "qualify", "order", "group"}:
+            return None
+        traced: list[_Origin] = []
+        for read in aliases[column.name.lower()].find_all(exp.Column):
+            found = self._trace(select, read, 1)
+            if found is None:
+                return None
+            traced.extend(found)
+        return traced
+
+    def _using_keys(self, select: Any) -> None:
+        """Join keys a ``USING`` names: identifiers sqlglot does not parse as
+        columns, read on the joined relation and on the left side's relation
+        that carries the key.
+
+        The left side is the one relation before the join, or among several
+        the one whose columns are known to hold the key; a key the left side
+        cannot place is untraced, never credited to every relation there.
+        Each side is traced, so a key a CTE computes reaches its columns.
+        """
+
+        from sqlglot import expressions as exp
+
+        sources = self.sources(select)
+        for join in select.args.get("joins") or []:
+            names = [
+                getattr(item, "name", None) or str(item)
+                for item in join.args.get("using") or []
+            ]
+            if not names:
+                continue
+            # As sources() names it: an unaliased ref() goes by its dbt name.
+            joined = self.alias(join.this).lower()
+            position = next(
+                (i for i, s in enumerate(sources) if s[0] == joined), len(sources)
+            )
+            left = sources[:position]
+            for name in names:
+                sides = [sources[position]] if position < len(sources) else []
+                if len(left) == 1:
+                    sides.append(left[0])
+                else:
+                    holding = [
+                        s
+                        for s in left
+                        if name.lower()
+                        in [c.lower() for c in self.columns_of(s[1]) or []]
+                    ]
+                    if len(holding) == 1:
+                        sides.append(holding[0])
+                    else:
+                        self.reading.unreferenced.add(name.lower())
+                for alias, _relation, _join in sides:
+                    traced = self._trace(select, exp.column(name, table=alias), 0)
+                    if traced is None:
+                        self.reading.unreferenced.add(name.lower())
+                        continue
+                    for origin in traced:
+                        key = (origin.relation, origin.column, origin.is_ref)
+                        self.reading.referenced.setdefault(key, set()).add("join")
+
+    @staticmethod
+    def _under_predicate(select: Any) -> bool:
+        """Whether this SELECT sits in another's WHERE, HAVING or QUALIFY."""
+
+        node = select
+        while node.parent is not None:
+            if node.arg_key in {"where", "having", "qualify"}:
+                return True
+            node = node.parent
+        return False
+
+    @staticmethod
+    def _roles(select: Any, column: Any) -> set[str]:
+        from sqlglot import expressions as exp
+
+        roles: set[str] = set()
+        node = column
+        clause = None
+        while node is not None and node is not select:
+            parent = node.parent
+            if isinstance(node, exp.AggFunc):
+                roles.add("aggregation")
+            if (
+                isinstance(parent, exp.If)
+                and node.arg_key == "this"
+                and isinstance(parent.parent, exp.Case)
+            ):
+                roles.add("predicate")
+            if parent is select:
+                clause = node.arg_key
+            node = parent
+        if clause in {"where", "having", "qualify"}:
+            roles.add("predicate")
+        elif clause == "joins":
+            roles.add("join")
+        elif clause in {"group", "order"}:
+            roles.add("grouping")
+        elif (clause == "expressions" and not roles) or not roles:
+            roles.add("projection")
+        return roles
+
+    def _trace(self, select: Any, column: Any, depth: int) -> list[_Origin] | None:
+        """Where a read column comes from, through computed scope outputs too.
+
+        ``None`` when it could not be traced; an empty list when it was, and
+        the scope computes it from no column at all (``count(*) as c``).
+        """
+
+        from sqlglot import expressions as exp
+
+        if depth > 16:
+            return None
+        origin = self.origin(select, column)
+        if origin is not None:
+            return [origin]
+        found = self.source_of(select, column)
+        if found is None:
+            return None
+        kind, target = self.target(found[1])
+        if kind != "scope":
+            return None
+        outputs = self.outputs(target)
+        if outputs is None:
+            return self._through_star(target, column, depth)
+        inner = outputs.get(column.name.lower())
+        if inner is None:
+            return self._through_star(target, column, depth)
+        traced: list[_Origin] = []
+        for read in inner.find_all(exp.Column):
+            if read.find_ancestor(exp.Select) is not target:
+                continue
+            found_origins = self._trace(target, read, depth + 1)
+            if found_origins is None:
+                return None
+            traced.extend(found_origins)
+        return traced
+
+    def _through_star(
+        self, scope: Any, column: Any, depth: int
+    ) -> list[_Origin] | None:
+        """A column read through ``select *`` over exactly one relation.
+
+        With no catalog the star cannot be expanded, but over a single source a
+        column of that name can only come from it.
+        """
+
+        from sqlglot import expressions as exp
+
+        if not isinstance(scope, exp.Select):
+            return None
+        stars = [
+            e
+            for e in scope.expressions
+            if isinstance(e, exp.Star)
+            or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star))
+        ]
+        sources = self.sources(scope)
+        if not stars or len(sources) != 1:
+            return None
+        return self._trace(scope, exp.column(column.name), depth + 1)
 
     # -- what the SQL filters and branches on -------------------------------------
 
@@ -1456,9 +1841,9 @@ class _Lineage:
         origin = self.origin(select, column)
         if origin is None:
             return
-        self.reading.used.setdefault((origin.relation, origin.column), set()).add(
-            clause
-        )
+        self.reading.used.setdefault(
+            (origin.relation, origin.column, origin.is_ref), set()
+        ).add(clause)
 
     def _fragment(self, select: Any, node: Any, clause: str) -> None:
         """Record ``node`` as one usage of each upstream column it resolves to."""
@@ -1510,8 +1895,81 @@ class _Lineage:
                     literals=(
                         literals[1] if literals and literals[0] is column else None
                     ),
+                    is_ref=origin.is_ref,
                 )
             )
+
+
+# How a value travels from an upstream column into an output (#1100), ranked so
+# the strongest step on the path decides: a `count` over a hash is a count, and
+# a hash over a cast is a hash.
+_VALUE_KINDS = ("pass_through", "preserved", "unresolved", "measured")
+_VALUE_RANK = {kind: rank for rank, kind in enumerate(_VALUE_KINDS)}
+
+
+def _value_layer(node: Any) -> str:
+    """How one expression node treats the values of what it reads."""
+
+    from sqlglot import expressions as exp
+
+    from ..guards.query_firewall import measures
+
+    if isinstance(node, exp.Func) and measures(node):
+        return "measured"
+    if isinstance(node, _preserving_types()):
+        return "preserved"
+    return "unresolved"
+
+
+def _value_children(node: Any, layer: str) -> list[Any]:
+    """The child expressions whose values flow into ``node``'s value.
+
+    A preserving function passes its value-bearing arguments through (a cast's
+    operand, every argument of ``coalesce``, ``lag``'s first); a type or a
+    literal carries nothing. Any other node reads every column beneath it.
+    """
+
+    from sqlglot import expressions as exp
+
+    if layer == "preserved":
+        if isinstance(node, (exp.Lag, exp.Lead)):
+            # The value, and the default a missing neighbour falls back to;
+            # never the offset, which is a count of rows.
+            default = node.args.get("default")
+            return [node.this] + ([default] if default is not None else [])
+        if isinstance(node, (exp.Cast, exp.TryCast)):
+            return [node.this]
+        children = [node.this] if node.this is not None else []
+        children.extend(node.expressions or [])
+        return [c for c in children if isinstance(c, exp.Expression)]
+    return [c for c in node.iter_expressions() if not isinstance(c, exp.DataType)]
+
+
+def _preserving_types() -> tuple[type, ...]:
+    """Functions whose result is one of their arguments' values, or that value
+    re-typed, re-cased or trimmed: what reaches the output is still the input's
+    value, so a stamp on the input belongs on the output too (#1100)."""
+
+    from sqlglot import expressions as exp
+
+    names = (
+        "Cast",
+        "TryCast",
+        "Lower",
+        "Upper",
+        "Trim",
+        "Coalesce",
+        "Min",
+        "Max",
+        "AnyValue",
+        "First",
+        "Last",
+        "FirstValue",
+        "LastValue",
+        "Lag",
+        "Lead",
+    )
+    return tuple(getattr(exp, name) for name in names if hasattr(exp, name))
 
 
 def _conjuncts(node: Any) -> list[Any]:
@@ -1644,32 +2102,95 @@ def _alias_of_model(
     return None
 
 
+def _matches_manifest_relation(candidate: str, relation: str) -> bool:
+    """Whether a cached dataset identifier matches a manifest relation name.
+
+    Handles exact match or matching schema.table suffix / prefix when catalog
+    qualification differs.
+    """
+    c = candidate.lower()
+    r = relation.lower()
+    return c == r or c.endswith(f".{r}") or r.endswith(f".{c}")
+
+
+def _manifest_model_relations(
+    manifest: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    """Map lowercased model, seed, or snapshot names and aliases to their
+    stripped relation_name from the compiled manifest (#989).
+
+    Model names take precedence over physical aliases, and colliding entries
+    for the same name or alias across multiple nodes are omitted as ambiguous.
+    """
+    if not manifest or not isinstance(manifest, Mapping):
+        return {}
+    nodes = manifest.get("nodes")
+    if not isinstance(nodes, Mapping):
+        return {}
+    name_to_rels: dict[str, set[str]] = {}
+    alias_to_rels: dict[str, set[str]] = {}
+    for node in nodes.values():
+        if not isinstance(node, Mapping):
+            continue
+        rel = node.get("relation_name")
+        if not isinstance(rel, str) or not rel:
+            continue
+        stripped = strip_relation_quoting(rel)
+        name = node.get("name")
+        if isinstance(name, str) and name:
+            name_to_rels.setdefault(name.lower(), set()).add(stripped)
+        alias = node.get("alias")
+        if isinstance(alias, str) and alias:
+            alias_to_rels.setdefault(alias.lower(), set()).add(stripped)
+
+    out: dict[str, str] = {}
+    for name, rels in name_to_rels.items():
+        if len(rels) == 1:
+            out[name] = next(iter(rels))
+    for alias, rels in alias_to_rels.items():
+        if alias not in out and alias not in name_to_rels and len(rels) == 1:
+            out[alias] = next(iter(rels))
+    return out
+
+
 def _dataset_for_model(
     cache: DexCache | None,
     name: str,
     files: Mapping[str, str],
     model_paths: list[str],
+    manifest: Mapping[str, Any] | None = None,
 ) -> Dataset | None:
     """Cache dataset for a model name, falling back to its literal alias."""
 
-    found = dataset_for(cache, name)
+    found = dataset_for(cache, name, manifest=manifest)
     if found is not None:
         return found
     alias = _alias_of_model(files, model_paths, name)
     if alias is None:
         return None
-    return dataset_for(cache, alias)
+    return dataset_for(cache, alias, manifest=manifest)
 
 
-def dataset_for(cache: DexCache | None, name: str) -> Dataset | None:
+def dataset_for(
+    cache: DexCache | None,
+    name: str,
+    manifest: Mapping[str, Any] | None = None,
+) -> Dataset | None:
     """The cache's one dataset ``name`` resolves to, or None (absent or ambiguous)."""
 
     if cache is None:
         return None
     matches = match_identifier(name, [d.identifier for d in cache.datasets])
-    if len(matches) != 1:
-        return None
-    return next(d for d in cache.datasets if d.identifier == matches[0])
+    if len(matches) == 1:
+        return next(d for d in cache.datasets if d.identifier == matches[0])
+    if len(matches) > 1 and manifest:
+        relations = _manifest_model_relations(manifest)
+        target_rel = relations.get(name.lower())
+        if target_rel:
+            matched = [m for m in matches if _matches_manifest_relation(m, target_rel)]
+            if len(matched) == 1:
+                return next(d for d in cache.datasets if d.identifier == matched[0])
+    return None
 
 
 def proven_keys(dataset: Dataset) -> list[list[str]]:
@@ -1740,6 +2261,7 @@ def _drafted(
     model: str | None = None,
     dev_namespace: str | None = None,
     packaged: Callable[[str], str | None] | None = None,
+    manifest: Mapping[str, Any] | None = None,
     package_target: Callable[[str], Any] | None = None,
     prior: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -1764,27 +2286,68 @@ def _drafted(
             cumulative=cumulative,
             model=model,
             packaged=packaged,
+            manifest=manifest,
         )
         if facts:
             columns[name] = facts
     if columns:
         drafted["columns"] = columns
 
+    domain_clauses: dict[tuple[str, str], tuple[set[str], bool]] = {}
+    for (relation, column, is_ref), clauses in reading.used.items():
+        key = (relation, column)
+        if key not in domain_clauses:
+            domain_clauses[key] = (set(clauses), is_ref)
+        else:
+            existing_clauses, existing_ref = domain_clauses[key]
+            existing_clauses.update(clauses)
+            domain_clauses[key] = (existing_clauses, existing_ref or is_ref)
+
     domains = []
-    for (relation, column), clauses in sorted(reading.used.items()):
-        entry = _domain(relation, column, clauses, cache, domain_cap)
+    for (relation, column), (clauses, is_ref) in sorted(domain_clauses.items()):
+        effective_manifest = manifest if is_ref else None
+        entry = _domain(
+            relation,
+            column,
+            clauses,
+            cache,
+            domain_cap,
+            manifest=effective_manifest,
+        )
         if entry is not None:
             domains.append(entry)
     if domains:
         drafted["domains"] = domains
 
     inputs = []
-    for relation in reading.relations:
-        dataset = _dataset_for_model(cache, relation, files, model_paths)
+    input_origins = reading.input_origins or [(r, True) for r in reading.relations]
+    for relation, is_ref in input_origins:
+        effective_manifest = manifest if is_ref else None
+        dataset = _dataset_for_model(
+            cache,
+            relation,
+            files,
+            model_paths,
+            manifest=effective_manifest,
+        )
         entry: dict[str, Any] = {"relation": relation}
         if dataset is not None and dataset.columns:
             entry["profiled"] = True
             entry["identifier"] = dataset.identifier
+            if is_ref and cache is not None and manifest:
+                ambiguous = match_identifier(
+                    relation, [d.identifier for d in cache.datasets]
+                )
+                if len(ambiguous) > 1:
+                    target_name = (
+                        (manifest.get("metadata") or {}).get("target_name")
+                        if isinstance(manifest, Mapping)
+                        else None
+                    ) or "dev"
+                    entry["evidence"] = (
+                        f"resolved through the compiled manifest's relation for "
+                        f"target `{target_name}`"
+                    )
         else:
             entry["profiled"] = False
             ambiguous = (
@@ -1887,10 +2450,17 @@ def _column_facts(
     cumulative: Mapping[str, set[str]],
     model: str | None = None,
     packaged: Callable[[str], str | None] | None = None,
+    manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     facts: dict[str, Any] = {}
     if origin is not None:
-        dataset = _dataset_for_model(cache, origin.relation, files, model_paths)
+        dataset = _dataset_for_model(
+            cache,
+            origin.relation,
+            files,
+            model_paths,
+            manifest=manifest if origin.is_ref else None,
+        )
         profile = _column(dataset, origin.column)
         source: str | None = f"{origin.relation}.{origin.column}"
         facts["from"] = source
@@ -1920,7 +2490,9 @@ def _column_facts(
             # A staging model's column comes from a raw table, whose joins on a
             # warehouse reach only other raw tables (#892). Once the model is
             # built, its own relation's joins reach the models beside it.
-            built = _dataset_for_model(cache, model, files, model_paths)
+            built = _dataset_for_model(
+                cache, model, files, model_paths, manifest=manifest
+            )
             if built is not None and built is not dataset:
                 own = _verified_reference(
                     cache,
@@ -2296,8 +2868,9 @@ def _domain(
     clauses: set[str],
     cache: DexCache | None,
     cap: int,
+    manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    dataset = dataset_for(cache, relation)
+    dataset = dataset_for(cache, relation, manifest=manifest)
     profile = _column(dataset, column)
     if profile is None:
         return None
@@ -2370,7 +2943,10 @@ def _precedent(
 
 
 def _literal_warnings(
-    model: str, reading: _Reading, cache: DexCache | None
+    model: str,
+    reading: _Reading,
+    cache: DexCache | None,
+    manifest: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """A compared literal the column's complete, exact domain never holds.
 
@@ -2387,7 +2963,12 @@ def _literal_warnings(
     for usage in reading.usages:
         if not usage.literals:
             continue
-        profile = _column(dataset_for(cache, usage.relation), usage.column)
+        profile = _column(
+            dataset_for(
+                cache, usage.relation, manifest=manifest if usage.is_ref else None
+            ),
+            usage.column,
+        )
         if profile is None or profile.pii is not None:
             continue
         domain = profile.value_domain
@@ -2471,10 +3052,7 @@ def _reads_snapshot_history(sql: str, files: Mapping[str, str]) -> bool:
 
     if not _VERSION_WALK.search(sql):
         return False
-    return any(
-        snapshot_defined(files, name)
-        for name in re.findall(r"ref\(\s*['\"]([^'\"]+)['\"]\s*\)", sql)
-    )
+    return any(snapshot_defined(files, name) for name, *_ in REF_PATTERN.findall(sql))
 
 
 def _missing(declared: dict[str, Any], reading: _Reading) -> list[str]:

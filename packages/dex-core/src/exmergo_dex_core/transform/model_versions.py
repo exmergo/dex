@@ -37,6 +37,8 @@ from typing import Any
 
 from .. import model_versions as mv
 from ..dbt_project import DbtProjectView, jinja_regions, strip_relation_quoting
+from ..manifest_paths import node_file
+from ..node_ids import label_of, unique_id_of
 from .plans import EditKind, EditOp, PlanEdit, PlanError
 
 #: The model versions need: dbt added them in 1.5.
@@ -63,7 +65,7 @@ def _manifest_path(node: Mapping[str, Any]) -> str:
     ``models/dim_teams_v2.sql`` a version entry records.
     """
 
-    return str(node.get("original_file_path") or "").replace("\\", "/")
+    return node_file(node)
 
 
 def _files(view: DbtProjectView) -> dict[str, str]:
@@ -696,13 +698,18 @@ def confirm(
             continue
         mismatches: list[dict[str, str]] = []
 
-        def miss(code: str, detail: str, subject: str, into=mismatches) -> None:
-            into.append({"code": code, "subject": subject, "detail": detail})
+        def miss(
+            code: str, detail: str, subject: str, ref: str = "", into=mismatches
+        ) -> None:
+            into.append(
+                {"code": code, "subject": subject, "detail": detail}
+                | ({"ref": ref} if ref else {})
+            )
 
         expected_uid: dict[str, str] = {}
         default = entry.get("default", {}).get("after")
         for version in entry.get("versions") or []:
-            uid = f"model.{package}.{base}.v{version['v']}"
+            uid = unique_id_of(package, label_of(base, version["v"]))
             expected_uid[version["label"]] = uid
             node = nodes.get(uid)
             version["unique_id"] = uid
@@ -737,7 +744,7 @@ def confirm(
                     version["label"],
                 )
         if entry.get("unversioned"):
-            expected_uid[base] = f"model.{package}.{base}"
+            expected_uid[base] = unique_id_of(package, base)
         for consumer in entry.get("consumers") or []:
             uid = by_file.get(consumer["path"])
             if uid is None:
@@ -753,8 +760,8 @@ def confirm(
                 for d in (nodes[uid].get("depends_on") or {}).get("nodes") or []
                 if isinstance(d, str)
                 and (
-                    d == f"model.{package}.{base}"
-                    or d.startswith(f"model.{package}.{base}.v")
+                    d == unique_id_of(package, base)
+                    or d.startswith(unique_id_of(package, base) + ".v")
                 )
             ]
             consumer["depends_on"] = depends
@@ -765,6 +772,7 @@ def confirm(
                     f"{consumer['model']}'s {consumer['ref']} resolves to "
                     f"{', '.join(depends) or 'nothing'} in the manifest, not {want}",
                     consumer["model"],
+                    ref=str(consumer["ref"]),
                 )
         entry["manifest"] = (
             {"status": "contradicted", "mismatches": mismatches}
@@ -871,7 +879,7 @@ def records(report: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 def findings(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Each contradicted record as a finding: ``code``, ``model``, ``severity``,
-    ``detail``."""
+    ``detail``, ``data``."""
 
     out: list[dict[str, Any]] = []
     for base, entry in report.items():
@@ -883,6 +891,7 @@ def findings(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "model": m["subject"],
                 "severity": _SEVERITY.get(m["code"], "high"),
                 "detail": f"'{base}': {m['detail']}",
+                "data": {"base": base} | ({"ref": m["ref"]} if "ref" in m else {}),
             }
             for m in (entry.get("manifest") or {}).get("mismatches") or []
         )
@@ -895,6 +904,7 @@ def findings(report: Mapping[str, Any]) -> list[dict[str, Any]]:
                     f"'{version['label']}' did not build in this run "
                     f"({version.get('build_status')})"
                 ),
+                "data": {"base": base},
             }
             for version in entry.get("versions") or []
             if version.get("build_status") not in (None, "success", "not_run")

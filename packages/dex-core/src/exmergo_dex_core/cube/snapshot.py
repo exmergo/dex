@@ -50,6 +50,7 @@ from ..maintain.snapshot import (
     SemanticModelDef,
     native_declaration_fingerprint,
 )
+from ..metric_annotations import native_annotations
 from . import catalog as catalog_mod
 from .model import Cube, View
 from .validator import canonical_key
@@ -113,7 +114,7 @@ def semantic_layer(
                 name=catalog_mod.member_token(cube.name, measure.name),
                 path=cube.file,
                 content_sha256=_hash(measure.raw),
-            )
+            ).annotate(native_annotations(measure.raw.get("meta")), hashed=False)
             for measure in cube.measures
         )
         for join in cube.joins:

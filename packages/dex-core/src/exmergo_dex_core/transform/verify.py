@@ -31,6 +31,7 @@ a standalone sweep:
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -39,8 +40,11 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..adapters.base import Adapter
     from ..engine import DexEngine
+    from ..maintain.acknowledgements import Acknowledged, NotApplied
     from ..maintain.drift import DriftFinding
     from ..results import ConfirmationRequest
+    from .downstream_impact import ImpactInput
+    from .finding_attribution import AttributionInput
 
 # What a build's findings are worth reading in one sitting. A build that trips
 # this many detectors has one upstream cause, and the tail is the same cause
@@ -83,6 +87,11 @@ class BuildVerification:
     parent_population: list[dict] = field(default_factory=list)
     #: One record per declared ``history`` among the built models (#1027).
     temporal_contracts: list[dict] = field(default_factory=list)
+    #: One record per declared ``freshness`` among the built models (#1460).
+    freshness: list[dict] = field(default_factory=list)
+    unchecked_ranges: list[dict] = field(default_factory=list)
+    #: One record per declared ``not_future`` among the built models (#2053).
+    not_future: list[dict] = field(default_factory=list)
     #: One record per built model measured against a drafted parent, and per
     #: model the plan is about that no parent could be drafted for (#1228).
     population_delta: list[dict] = field(default_factory=list)
@@ -100,9 +109,30 @@ class BuildVerification:
     #: Findings ranked below :data:`MAX_FINDINGS` and left out of ``findings``,
     #: counted so a summary can say the list is not the whole answer.
     dropped: int = 0
+    #: Which findings the plan introduced (#1230): one entry per finding in
+    #: ``findings``, in the same order, and empty when no plan was named.
+    finding_attribution: list[Any] = field(default_factory=list)
+    #: The introduced findings, as references into ``findings``, and what the
+    #: classification rested on; ``None`` when no plan was named.
+    introduced: list[dict[str, Any]] | None = None
+    attribution: dict[str, Any] | None = None
+    #: Every finding's fingerprint, the capped tail included, which is what the
+    #: sweep history records as the next build's baseline.
+    fingerprints: list[str] = field(default_factory=list)
+    #: What the named plan did to the models it rewrote and the unedited models
+    #: below them (#1231); ``None`` when no plan was named.
+    impact: dict[str, Any] | None = None
+    #: Findings ``maintain.acknowledged_findings`` accounts for, out of
+    #: ``findings``, and the entries that name one here and do not (#646).
+    acknowledged: list[Acknowledged] = field(default_factory=list)
+    acknowledgements_not_applied: list[NotApplied] = field(default_factory=list)
+    #: The acknowledged findings' fingerprints, kept apart in the history.
+    acknowledged_fingerprints: list[str] = field(default_factory=list)
 
     def payload(self) -> dict[str, Any]:
         """Serialize the measured build checks and their explicit suppressions."""
+
+        from ..maintain.results import acknowledgement_data
 
         if not self.ran:
             return {"ran": False, "reason": self.reason}
@@ -110,16 +140,32 @@ class BuildVerification:
             "ran": True,
             "scope": self.scope,
             "scope_not_built": self.scope_not_built,
-            "findings": [f.model_dump(mode="json") for f in self.findings],
+            "findings": self._findings(),
             "finding_count": len(self.findings),
+            **acknowledgement_data(
+                self.acknowledged, self.acknowledgements_not_applied
+            ),
             "suppressed": self.suppressed,
         }
+        if self.attribution is not None:
+            # Ahead of the per-record lists: what the plan introduced is the
+            # part of the sweep a reader must not miss (#1230).
+            payload["introduced"] = self.introduced or []
+            payload["attribution"] = self.attribution
+        if self.impact is not None:
+            payload["impact"] = self.impact
         if self.join_coverage is not None:
             payload["join_coverage"] = self.join_coverage
         if self.parent_population:
             payload["parent_population"] = self.parent_population
         if self.temporal_contracts:
             payload["temporal_contracts"] = self.temporal_contracts
+        if self.unchecked_ranges:
+            payload["unchecked_ranges"] = self.unchecked_ranges
+        if self.freshness:
+            payload["freshness"] = self.freshness
+        if self.not_future:
+            payload["not_future"] = self.not_future
         if self.population_delta:
             payload["population_delta"] = self.population_delta
         if self.column_contract is not None:
@@ -131,6 +177,16 @@ class BuildVerification:
         if self.model_versions:
             payload["model_versions"] = self.model_versions
         return payload
+
+    def _findings(self) -> list[dict[str, Any]]:
+        """Each finding, with its attribution where the build named a plan."""
+
+        dumped = [f.model_dump(mode="json") for f in self.findings]
+        if len(self.finding_attribution) == len(dumped):
+            for entry, judged in zip(dumped, self.finding_attribution, strict=True):
+                entry["attribution"] = judged.attribution
+                entry["attribution_basis"] = judged.basis
+        return dumped
 
 
 def built_models(summary: dict[str, Any]) -> dict[str, str]:
@@ -193,6 +249,10 @@ def price_verification(
     ``recomputed`` is what the sweep will compare beyond the usual: the
     incremental models a full refresh rebuilds. Each brings its parent's count,
     and a parent that is a view costs a scan.
+
+    The note is returned only when the counts could not be priced, and the
+    build reads it so: its estimate then names ``verification`` in
+    ``cost.unpriced`` (#1099). The same holds for every ``price_*`` phase here.
     """
 
     from ..maintain import verify as verify_mod
@@ -286,6 +346,8 @@ def verify_build(
     toggle: dict[str, Any] | None = None,
     plan_edits: list[Any] | None = None,
     selection: str | None = None,
+    attribution: AttributionInput | None = None,
+    impact: ImpactInput | None = None,
 ) -> BuildVerification:
     """Sweep the nodes this build ran, and report what it could not sweep.
 
@@ -302,6 +364,14 @@ def verify_build(
     ``selection`` carries the build selector, when one was used, so
     declared-fact checks can attribute missing parents to narrow selection.
 
+    ``attribution`` is the named plan's edits and the sweep recorded before it
+    was applied: with it, each finding is classified ``introduced``,
+    ``unattributed`` or ``existing`` before the list is capped (#1230).
+
+    ``impact`` is the named plan's edits and pre-plan sources: with it, the
+    models the plan rewrote and every unedited model below them are measured
+    against the tree before the plan (#1231).
+
     Never raises except on a cost-guard refusal, which is re-raised untouched:
     a build that has already run must report what it found, so every other
     failure here becomes a suppression reason or a warning. An over-ceiling
@@ -310,6 +380,7 @@ def verify_build(
     they set.
     """
 
+    from ..maintain import acknowledgements as ack_mod
     from ..maintain import drift as drift_mod
     from ..maintain import verify as verify_mod
 
@@ -326,6 +397,11 @@ def verify_build(
         scope_not_built=sorted(
             label for uid, label in built.items() if uid not in successful
         ),
+    )
+    # A limit is held to live values, and dev often carries part of the data: it
+    # would fail there for reasons the build has nothing to do with (#2055).
+    result.suppressed["metric_limit"] = (
+        "a build does not hold metrics to their declared limits; run `maintain verify`"
     )
 
     # Every sweep below reads the namespaces dbt derived from the dev namespace
@@ -354,9 +430,16 @@ def verify_build(
             opened.append(resolve_adapter())
         return opened[0]
 
+    # Compiled before anything opens the warehouse: on DuckDB dbt has to hold
+    # the file while it compiles, which a read-only handle of ours would block.
+    if impact is not None:
+        from .downstream_impact import ensure_prepared
+
+        ensure_prepared(engine, project_dir, impact, None)
+
     findings, notes = verify_mod.build_status_findings(project_dir)
     result.warnings.extend(notes)
-    if notes:
+    if any("no dbt run results found" in n for n in notes):
         result.suppressed["build_status"] = notes[0]
 
     # dbt just told us which nodes it built, and it is a better authority on
@@ -414,10 +497,29 @@ def verify_build(
         proven = {**verify_mod.passed_grain_tests(project_dir), **proven}
     result.findings = verify_mod.damp_fanout(result.findings, proven)
 
-    result.findings = drift_mod.rank_findings(findings + result.findings)
+    if impact is not None:
+        _downstream_impact(engine, summary, impact, adapter_once, result)
+
+    # Before attribution and the cap (#646): what a person accepted is neither
+    # introduced nor worth one of the listed places.
+    applied = ack_mod.apply(
+        drift_mod.rank_findings(findings + result.findings), engine.config.maintain
+    )
+    ack_mod.mark_records(result.join_coverage, applied)
+    result.findings = applied.findings
+    result.acknowledged = applied.acknowledged
+    result.acknowledgements_not_applied = applied.not_applied
+    result.warnings.extend(applied.warnings())
+    _attribute(project_dir, attribution, result)
     if len(result.findings) > MAX_FINDINGS:
         dropped = len(result.findings) - MAX_FINDINGS
         result.dropped = dropped
+        if result.attribution is not None:
+            cut = Counter(
+                a.attribution for a in result.finding_attribution[MAX_FINDINGS:]
+            )
+            result.attribution["dropped"] = dict(sorted(cut.items()))
+            result.finding_attribution = result.finding_attribution[:MAX_FINDINGS]
         result.findings = result.findings[:MAX_FINDINGS]
         result.warnings.append(
             f"{dropped} further finding(s) are not listed: a build reporting "
@@ -425,6 +527,196 @@ def verify_build(
             "model, so fix the ranked ones and re-run"
         )
     return result
+
+
+def _downstream_impact(
+    engine: DexEngine,
+    summary: dict[str, Any],
+    impact: ImpactInput,
+    resolve_adapter: Callable[[], Adapter],
+    result: BuildVerification,
+) -> None:
+    """Measure the plan's rewritten models and the unedited ones below them
+    against the tree before the plan (#1231), as a phase of the build."""
+
+    from .. import command_args
+    from ..errors import DexError
+    from ..guards.cost_guard import CostGuardError
+    from . import downstream_impact as impact_mod
+
+    prepared = impact.prepared
+    if prepared is None:
+        return
+    # Read off the nodes, not `success`: the sweep marks a build whose only
+    # failures are tests as judgeable, while a model that failed or was skipped
+    # leaves a relation both sides could read as stale input.
+    unbuilt = [
+        str(node.get("unique_id"))
+        for node in summary.get("nodes") or []
+        if str(node.get("unique_id") or "").startswith("model.")
+        and str(node.get("status") or "").lower() != "success"
+    ]
+    if unbuilt or not summary.get("success"):
+        reason = (
+            "the build did not complete, so the relations both sides read are a "
+            "mix of this run's output and the last one's"
+        )
+        result.suppressed["downstream_impact"] = reason
+        result.impact = {"ran": False, "reason_code": "build_failed", "reason": reason}
+        return
+    if prepared.reason_code is not None:
+        outcome = impact_mod.unmeasured(prepared)
+        result.suppressed["downstream_impact"] = prepared.reason or ""
+        result.impact = outcome.payload()
+        return
+    try:
+        adapter = resolve_adapter()
+    except CostGuardError:
+        raise
+    except DexError as exc:
+        reason = f"warehouse unreachable: {exc}"
+        result.suppressed["downstream_impact"] = reason
+        result.impact = {"ran": False, "reason_code": "unreachable", "reason": reason}
+        return
+    config = engine.config
+    ceiling = engine.budget if engine.budget is not None else config.budget.ceiling
+    billed = command_args.cost_gate(adapter) is not None
+    try:
+        outcome = impact_mod.run(
+            prepared,
+            adapter,
+            timeout_seconds=config.query.timeout_seconds,
+            handshake=_impact_handshake(adapter),
+            ceiling=ceiling,
+            billed=billed,
+        )
+    except CostGuardError:
+        raise
+    except Exception as exc:
+        from ..envelope import failure_text, redact
+
+        reason = redact(f"the impact could not be measured ({failure_text(exc)})")
+        result.suppressed["downstream_impact"] = reason
+        result.impact = {"ran": False, "reason_code": "failed", "reason": reason}
+        return
+    result.findings.extend(outcome.findings)
+    result.notes.extend(outcome.notes)
+    result.impact = outcome.payload()
+    if outcome.offer is not None and result.offer is None:
+        result.offer = outcome.offer
+
+
+def _impact_handshake(adapter: Adapter):
+    """The impact statements as a phase of the build (#1231), gated like the
+    declared facts: extend the reservation, offer rather than refuse."""
+
+    from .. import command_args
+
+    def ask(estimate: float, model_count: int):
+        return command_args.phase_handshake(
+            "transform build",
+            adapter,
+            estimate,
+            phase="downstream_impact",
+            per_table_key="(downstream impact)",
+            extra={"model_count": model_count},
+            skip=model_count == 0,
+            notes=[
+                "the build is complete and its spend is settled; this estimate "
+                "buys only the comparison of the models below the plan's edits "
+                "with the tree before it"
+            ],
+            hint=lambda cost, unit, budget: (
+                f"{model_count} model(s) below the plan's edits are compared with "
+                f"the tree before it, estimated at {cost:.0f} {unit} beyond what "
+                "remains of the confirmed budget. The build itself is done and "
+                f"billed; re-run with --verify --confirm --budget {budget} to "
+                "build and judge in one pass"
+            ),
+        )
+
+    return ask
+
+
+def price_impact(
+    engine: DexEngine,
+    adapter: Adapter,
+    project_dir: Path,
+    impact: ImpactInput,
+    manifest_path: Path | None,
+) -> tuple[float, list[str]]:
+    """The impact statements priced before the build (#1231), folded into the
+    build's one estimate. Best-effort: the phase prices again after the build.
+    A note is returned only when it could not be priced (#1099)."""
+
+    from . import downstream_impact as impact_mod
+
+    try:
+        prepared = impact_mod.ensure_prepared(
+            engine, project_dir, impact, manifest_path
+        )
+        if prepared.reason_code is not None or not prepared.compiled:
+            return 0.0, []
+        config = engine.config
+        ceiling = engine.budget if engine.budget is not None else config.budget.ceiling
+        return impact_mod.price(prepared, adapter, ceiling), []
+    except Exception as exc:
+        from ..envelope import failure_text, redact
+
+        return 0.0, [
+            redact(
+                "could not price the comparison of the models below the plan's "
+                f"edits upfront ({failure_text(exc)}); it is priced again after "
+                "the build and offered if it does not fit the confirmed budget"
+            )
+        ]
+
+
+def _attribute(
+    project_dir: Path,
+    given: AttributionInput | None,
+    result: BuildVerification,
+) -> None:
+    """Split the ranked findings into what the plan introduced and the rest
+    (#1230), before the cap, so an introduced finding is never the one cut.
+
+    Introduced findings lead, then the ones nothing can place, then the ones
+    that were there before, each class keeping its own ranking. Total: a
+    manifest that cannot be read only loses the lineage rule.
+    """
+
+    from . import finding_attribution as attr
+
+    result.fingerprints = [attr.fingerprint(f) for f in result.findings]
+    result.acknowledged_fingerprints = [
+        attr.fingerprint(a.finding) for a in result.acknowledged
+    ]
+    if given is None:
+        return
+    reach: attr.Reach | None = None
+    try:
+        import json
+
+        from ..dbt_project import manifest_file
+
+        manifest = json.loads(manifest_file(project_dir).read_text(encoding="utf-8"))
+        reach = attr.plan_reach(given.edits, manifest)
+    except (OSError, ValueError):
+        reach = None
+    moved = {
+        n.finding_id
+        for n in result.acknowledgements_not_applied
+        if n.reason_code == "moved"
+    }
+    ordered, judged = attr.attribute(result.findings, given.baseline, reach, moved)
+    result.findings = ordered
+    result.finding_attribution = judged
+    result.introduced = attr.introduced_refs(ordered, judged)
+    result.attribution = attr.summary(ordered, judged, given, reach)
+    # Read before the findings cap, which can cut them from `findings`.
+    result.attribution["unattributed_high"] = attr.unattributed_high_refs(
+        ordered, judged
+    )
 
 
 def _judgeable(
@@ -509,6 +801,7 @@ def _model_versions_contract(
             identifier=item["model"],
             severity=item["severity"],
             detail=item["detail"],
+            data=item["data"],
         )
         for item in versions_mod.findings(report)
     )
@@ -925,7 +1218,8 @@ def price_join_contract(
     """What this build's join coverage probes and NULL counts would cost, priced
     before it runs and folded into the build's estimate the way
     :func:`price_verification` folds the row counts. Best-effort for the same
-    reason: on a first build the relations are not there to dry-run against."""
+    reason: on a first build the relations are not there to dry-run against.
+    A note is returned only when the probes could not be priced (#1099)."""
 
     from ..maintain import verify as verify_mod
 
@@ -1082,6 +1376,7 @@ def _declared_facts(
             [meta.identifier for meta in live],
             check_grain=True,
             selection=effective_selection,
+            pii_overrides=_pii_overrides(engine),
         )
         facts = facts_mod.findings(
             adapter,
@@ -1106,6 +1401,15 @@ def _declared_facts(
     result.warnings.extend(facts.notes)
     result.parent_population = facts.parent_coverage
     result.temporal_contracts = facts.temporal_contracts
+    result.freshness = facts.freshness
+    # A measured sibling must not supply a baseline for an unchecked range.
+    result.unchecked_ranges = [
+        {"model": m.model, "column": column}
+        for m in models
+        for column, _ in m.ranges
+        if (m.model, "range", column.lower()) not in facts.measured
+    ]
+    result.not_future = facts.not_future
     result.population_delta.extend(facts.population_delta)
     for finding_class, reason in facts.suppressed.items():
         result.suppressed[finding_class] = reason
@@ -1262,6 +1566,7 @@ def price_declared_facts(
     Best-effort for the same reason: on the first build the relations are not
     there to dry-run against, so this returns zero and a note, and the phase
     check after the build prices the statements against the confirmed budget.
+    A note is returned only then (#1099).
     """
 
     from ..maintain import declared_facts as facts_mod

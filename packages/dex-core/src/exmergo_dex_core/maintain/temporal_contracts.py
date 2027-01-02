@@ -46,10 +46,13 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from .. import generated_tests as gt
 from ..cache import match_identifier
 from ..dbt_project import strip_relation_quoting
 from ..semantic_declarations import History
+from ..transform.evidence import status_kind
 from .drift import DriftFinding
+from .drift_codes import DriftCode
 
 if TYPE_CHECKING:
     from .declared_facts import DeclaredFactsResult, Prepared, _Probe
@@ -59,9 +62,9 @@ _DEFAULT_UPDATED_AT = "dbt_updated_at"
 
 #: The output column each measure compares, and the finding that names a mismatch.
 _MEASURE_FINDINGS = {
-    "transition_count": "temporal_transition_count_mismatch",
-    "latest_target_transition_at": "temporal_latest_transition_mismatch",
-    "first_target_at": "temporal_first_attainment_mismatch",
+    "transition_count": DriftCode.TEMPORAL_TRANSITION_COUNT_MISMATCH.value,
+    "latest_target_transition_at": DriftCode.TEMPORAL_LATEST_TRANSITION_MISMATCH.value,
+    "first_target_at": DriftCode.TEMPORAL_FIRST_ATTAINMENT_MISMATCH.value,
 }
 
 
@@ -109,10 +112,9 @@ class Written:
 def snapshot_nodes(nodes: dict[str, Any], project_dir: Path) -> dict[str, SnapshotNode]:
     """Every snapshot the manifest holds, by lowered name, with its last status."""
 
-    from .verify import _run_results
+    from .verify import node_results
 
-    results = _run_results(project_dir) or []
-    status = {str(r.get("unique_id")): str(r.get("status")) for r in results}
+    status = node_results(project_dir).statuses()
     out: dict[str, SnapshotNode] = {}
     for uid, node in nodes.items():
         if (
@@ -225,9 +227,10 @@ def write_probe(
     """Write the statement that measures one contract onto ``probe``, or record
     why none could be written. Free: at most one metadata read."""
 
+    from ..explore.cumulative import _transpile_probe
     from ..guards.cost_guard import CostGuardError
     from ..guards.sql_guard import assert_select_only
-    from .declared_facts import _refusal, _transpile
+    from .declared_facts import _refusal
 
     model = probe.model.model
     rule = probe.model.history
@@ -278,7 +281,10 @@ def write_probe(
             f"could not be read ({why})",
         )
         return
-    if node.execution in ("error", "fail", "skipped"):
+    if node.execution and (
+        status_kind(node.execution) in ("failed", "skipped", "unrecognized")
+        or node.execution in ("error", "fail", "skipped")
+    ):
         _unwritten(
             prepared,
             model,
@@ -384,7 +390,9 @@ def write_probe(
     )
     dialect = adapter.dialect
     probe.temporal = Written(
-        sql=assert_select_only(_transpile(sql, dialect), dialect=dialect),
+        # ClickHouse has no LAG: its lagInFrame needs the frame spelled out and
+        # a NULL default, as the cumulative detector writes it (#1458).
+        sql=assert_select_only(_transpile_probe(sql, dialect), dialect=dialect),
         rule=rule,
         snapshot_identifier=identifier,
     )
@@ -736,7 +744,7 @@ def _judge(
 
     def finding(code: str, detail: str, severity: str = "high", **data: Any) -> None:
         result.findings.append(
-            DriftFinding(
+            DriftFinding.builtin(
                 axis="declaration",
                 code=code,
                 identifier=model,
@@ -773,12 +781,10 @@ def _judge(
             }
         )
 
+    # The table the generated test reads too (#1458), so the measures left
+    # policy_missing here are the ones that render no dex_temporal_contract.
     policy_owed: dict[str, list[str]] = {
-        "transition_count": _owed(history, "initial_observation", "null_status"),
-        "latest_target_transition_at": _owed(
-            history, "initial_observation", "null_status", "time"
-        ),
-        "first_target_at": _owed(history, "time"),
+        name: gt.policy_owed(history, name) for name in gt.TEMPORAL_MEASURES
     }
     measure_columns = {
         "transition_count": history.measures.transition_count,
@@ -868,7 +874,7 @@ def _judge(
         if missing:
             contradicted = True
             finding(
-                "temporal_population_missing",
+                DriftCode.TEMPORAL_POPULATION_MISSING.value,
                 f"'{model}' declares the history population {rule_text}, but "
                 f"{missing} of {eligible} eligible entit(ies) in '{history.snapshot}' "
                 "have no row in it",
@@ -878,7 +884,7 @@ def _judge(
         if unexpected:
             contradicted = True
             finding(
-                "temporal_population_unexpected",
+                DriftCode.TEMPORAL_POPULATION_UNEXPECTED.value,
                 f"'{model}' declares the history population {rule_text}, but "
                 f"{unexpected} of its {row.get('dex_out_keys', 0)} key(s) are not in "
                 f"that population of '{history.snapshot}'",
@@ -896,7 +902,7 @@ def _judge(
                 {"assertion": "time_provenance", "status": "contradicted"}
             )
             finding(
-                "temporal_provenance_contradicted",
+                DriftCode.TEMPORAL_PROVENANCE_CONTRADICTED.value,
                 f"'{model}' declares its time column '{history.time.column}' as "
                 f"{history.time.provenance.value} time, but {problem}",
                 severity="medium",
@@ -947,17 +953,6 @@ def _judge(
 
 def _value(item: Any) -> str | None:
     return item.value if item is not None else None
-
-
-def _owed(history: History, *fields: str) -> list[str]:
-    owed = []
-    for name in fields:
-        if name == "time":
-            if history.time is None or history.time.provenance is None:
-                owed.append("time.provenance")
-        elif getattr(history, name) is None:
-            owed.append(name)
-    return owed
 
 
 def _policy_text(history: History) -> str:

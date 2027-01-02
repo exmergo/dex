@@ -114,6 +114,14 @@ DBX_MAX_SECONDS = float(os.environ.get("DEX_TEST_DATABRICKS_MAX_SECONDS", "60"))
 
 RS_MAX_SECONDS = float(os.environ.get("DEX_TEST_REDSHIFT_MAX_SECONDS", "60"))
 
+# The warehouses a live Cube test runs on beside DuckDB: the variable that
+# reaches each, and the driver it needs.
+_CUBE_WAREHOUSES = {
+    "postgres": ("DEX_TEST_PG_DSN", "psycopg"),
+    "clickhouse": ("DEX_TEST_CH_DSN", "clickhouse_connect"),
+    "trino": ("DEX_TEST_TRINO_URL", "trino"),
+}
+
 CH_MAX_SECONDS = float(os.environ.get("DEX_TEST_CH_MAX_SECONDS", "60"))
 
 TRINO_MAX_SECONDS = float(os.environ.get("DEX_TEST_TRINO_MAX_SECONDS", "60"))
@@ -190,24 +198,52 @@ def _snowflake_enabled() -> bool:
 
 @pytest.fixture(autouse=True)
 def _require_cloud_env(request):
-    if request.node.get_closest_marker("cube"):
-        # Ahead of every warehouse branch: a Cube test needs its renderer as
-        # well as its warehouse, and one without `postgres` runs on DuckDB.
-        warehouse = (
-            "postgres" if request.node.get_closest_marker("postgres") else "duckdb"
-        )
-        required = ["CUBEJS_API_SECRET", f"DEX_TEST_CUBE_URL_{warehouse.upper()}"]
-        if warehouse == "postgres":
-            required.append("DEX_TEST_PG_DSN")
-        missing = [name for name in required if not os.environ.get(name)]
+    if request.node.get_closest_marker("cube_cloud"):
+        # A Cube Cloud deployment serving scripts/cube/model over the rows of
+        # scripts/cube/shop.sql (scripts/setup_cube_cloud_ci.sh), and dex's own
+        # DuckDB file for `--local`.
+        missing = [
+            name
+            for name in ("DEX_TEST_CUBE_CLOUD_URL", "CUBE_API_TOKEN")
+            if not os.environ.get(name)
+        ]
         if missing:
             pytest.skip(
+                f"Cube Cloud integration disabled: set {', '.join(missing)} (see "
+                "scripts/setup_cube_cloud_ci.sh)"
+            )
+        pytest.importorskip("httpx")
+        pytest.importorskip("duckdb")
+        return
+    if request.node.get_closest_marker("cube"):
+        # Ahead of every warehouse branch: a Cube test needs its renderer as
+        # well as its warehouse, and one that names none runs on DuckDB.
+        warehouse = next(
+            (
+                name
+                for name in _CUBE_WAREHOUSES
+                if request.node.get_closest_marker(name)
+            ),
+            "duckdb",
+        )
+        dsn, driver = _CUBE_WAREHOUSES.get(warehouse, (None, "duckdb"))
+        required = ["CUBEJS_API_SECRET", f"DEX_TEST_CUBE_URL_{warehouse.upper()}"]
+        if request.node.get_closest_marker("cube_execute"):
+            required.append(f"DEX_TEST_CUBE_EXEC_URL_{warehouse.upper()}")
+        if dsn:
+            required.append(dsn)
+        missing = [name for name in required if not os.environ.get(name)]
+        if missing:
+            execute = (
+                "--execute " if request.node.get_closest_marker("cube_execute") else ""
+            )
+            pytest.skip(
                 f"Cube integration disabled: set {', '.join(missing)} (run "
-                f"scripts/setup_cube_dev.sh --db {warehouse}, then source "
+                f"scripts/setup_cube_dev.sh {execute}--db {warehouse}, then source "
                 "~/.cache/dex-dogfood/cube.env)"
             )
         pytest.importorskip("httpx")
-        pytest.importorskip("psycopg" if warehouse == "postgres" else "duckdb")
+        pytest.importorskip(driver)
         return
     if request.node.get_closest_marker("snowflake"):
         if not _snowflake_enabled():
@@ -302,6 +338,14 @@ def _require_cloud_env(request):
                 "scripts/setup_clickhouse_dev.sh for a seeded local container)"
             )
         pytest.importorskip("clickhouse_connect")
+        return
+    if request.node.get_closest_marker("motherduck"):
+        if not os.environ.get("DEX_TEST_MOTHERDUCK_TOKEN"):
+            pytest.skip(
+                "MotherDuck integration disabled: set DEX_TEST_MOTHERDUCK_TOKEN "
+                "(a read-scaling token) and DEX_TEST_MOTHERDUCK_DATABASE"
+            )
+        pytest.importorskip("duckdb")
         return
     missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
     if missing:
@@ -445,6 +489,112 @@ def assert_unpivot_build(built: dict) -> None:
     assert statuses.get("stg_entities") == "success"
     assert statuses.get("entity_relations") == "success"
     assert all(s in {"success", "pass"} for s in statuses.values()), statuses
+
+
+def assert_generated_test_parity(
+    run_cli,
+    capsys,
+    root: Path,
+    *,
+    connector: str,
+    budget: float | None,
+    null_int: str = "cast(null as integer)",
+):
+    """The parity harness (#1450, #1451) on one live warehouse: every row's
+    generated test and ``maintain verify`` agree on its violating and clean
+    fixtures, or the test declares the connector unsupported and renders
+    nothing there. ``root`` holds a ``.dex/config.yml`` and the project
+    ``transform init`` wrote; ``null_int`` is the connector's typed integer NULL.
+    ``budget`` covers one build of every row's fixture models and tests: a
+    connector priced by a per-node heuristic (Snowflake, Databricks, Redshift)
+    estimates more with every row, so a new row can need a larger one (#1454:
+    the parent rows took Snowflake's estimate past 600 seconds).
+    Returns the report, so a caller can drop the fixture models it built."""
+
+    from transform.generated_parity import ROWS, run_parity
+
+    _parity_threads(root, connector)
+    report = run_parity(
+        lambda argv: run_cli(argv, capsys),
+        root,
+        connector=connector,
+        budget=budget,
+        null_int=null_int,
+    )
+    # What the run spent, per command, for a job log (#1451): `-s` shows it.
+    print(f"generated-test parity on {connector}: {report.spend}")
+    assert report.disagreements == [], report.disagreements
+    assert sorted(report.agreed + report.unsupported + report.withheld) == sorted(
+        r.label for r in ROWS
+    )
+    return report
+
+
+def assert_raw_log_recipes(
+    run_cli,
+    capsys,
+    root: Path,
+    *,
+    connector: str,
+    schema: str,
+    database: str,
+    budget: float | None,
+) -> None:
+    """Each staging recipe of a declared raw log (#2113) on one live warehouse, held
+    through three rounds of loads to the rows it owes on DuckDB."""
+
+    from transform.raw_log_harness import run_live
+
+    _parity_threads(root, connector)
+    run_live(
+        lambda argv: run_cli(argv, capsys),
+        root,
+        connector=connector,
+        schema=schema,
+        database=database,
+        budget=budget,
+    )
+
+
+#: The dbt threads the parity build runs with on a metered warehouse. `transform
+#: init` renders one thread there (BigQuery four), which is right for a user's
+#: project and leaves the harness's ~170 tiny, independent fixture models to
+#: build one at a time: most of each warehouse job's run, and on Redshift most of
+#: the RPU-hours its daily usage limit allows. The models are independent and
+#: each statement keeps its own timeout, so only the wall time changes.
+PARITY_THREADS = 8
+_THREADED_CONNECTORS = frozenset({"bigquery", "snowflake", "databricks", "redshift"})
+
+
+def beside_parity(names):
+    """``names`` without the parity harness's relations (``dex_parity_*``).
+
+    CI runs the parity test in a group of its own, beside the rest of the
+    transform suite and in the same scratch scope (tests/integration_groups.py),
+    so a listing that proves a command materialized nothing has to leave out
+    the relations that group creates and drops meanwhile. Works on bare names
+    and on ``(schema, name)`` pairs, in either case."""
+
+    def parity(item) -> bool:
+        name = item[-1] if isinstance(item, tuple) else item
+        return str(name).lower().startswith(("dex_parity_", "stg_dex_parity_"))
+
+    return {item for item in names if not parity(item)}
+
+
+def _parity_threads(root: Path, connector: str) -> None:
+    """Raise the dev output's threads in the project ``transform init`` wrote."""
+
+    if connector not in _THREADED_CONNECTORS:
+        return
+    import yaml
+
+    [profiles] = root.glob("*/profiles.yml")
+    rendered = yaml.safe_load(profiles.read_text(encoding="utf-8"))
+    for profile in rendered.values():
+        dev = profile["outputs"]["dev"]
+        dev["threads"] = max(int(dev.get("threads") or 1), PARITY_THREADS)
+    profiles.write_text(yaml.safe_dump(rendered, sort_keys=False), encoding="utf-8")
 
 
 #: The downstream probe (#648): an intermediate model with one row its filter

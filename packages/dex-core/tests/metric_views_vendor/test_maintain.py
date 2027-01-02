@@ -772,7 +772,10 @@ def test_a_project_grain_and_a_rely_key_on_the_same_columns_are_both_named():
 
 def test_a_having_name_both_alias_and_column_is_unchecked_not_dropped(tmp_path, capsys):
     """Databricks reads a table column before an alias in HAVING, so a name
-    that is both was a read only while the table had it: named, not judged."""
+    that is both was a read only while the table had it: named, not judged.
+    The source is an aggregate query, so it claims no relation at all: the
+    whole source goes uncompared, which is the stronger form of not judged.
+    """
 
     _sql(
         tmp_path,
@@ -795,6 +798,100 @@ def test_a_having_name_both_alias_and_column_is_unchecked_not_dropped(tmp_path, 
     assert not findings
     rc, envelope = _run(capsys, root, "maintain", "schema")
     assert rc == 0, envelope["errors"]
-    assert "whether it read the table was not checked" in json.dumps(
-        envelope["warnings"]
+    assert (
+        "view 'orders': its source carries no physical relation dex can read, "
+        "so what reads it was not compared to the warehouse"
+        in json.dumps(envelope["warnings"])
+    )
+
+
+def test_reconcile_links_covered_advisories_and_keeps_unrelated(warehouse, capsys):
+    """Covered advisories link to the validated semantic plan while unrelated
+    advisories remain independent manual actions, preserving counts."""
+
+    _sql(
+        warehouse,
+        "ALTER TABLE orders DROP COLUMN amount",
+    )
+    assert _run_ok(warehouse, "explore", "map", "--refresh")
+    rc, checked = _run(capsys, warehouse, "maintain", "check")
+    assert rc == 0, checked["errors"]
+
+    rc, envelope = _run(capsys, warehouse, "maintain", "reconcile")
+    assert rc == 0, envelope["errors"]
+    data = envelope["data"]
+    plan_id = data.get("semantic_plan_id")
+    assert plan_id is not None
+
+    covered = [
+        p
+        for p in data["proposals"]
+        if p["axis"] == "semantic" and p["finding_code"] == "dangling_reference"
+    ]
+    assert covered, "expected dangling_reference advisory for dropped amount"
+    for p in covered:
+        assert p["kind"] == "advisory"
+        assert p["plan_id"] == plan_id
+        assert p["paths"] == ["views/orders.yaml"]
+        assert f"covered by the databricks semantic plan ({plan_id})" in p["action"]
+        assert f"`transform apply {plan_id}`" in p["action"]
+
+    assert data["mechanical_count"] == sum(
+        1 for p in data["proposals"] if p["kind"] == "mechanical"
+    )
+    assert data["advisory_count"] == sum(
+        1 for p in data["proposals"] if p["kind"] == "advisory"
+    )
+    assert data["proposal_count"] == data["mechanical_count"] + data["advisory_count"]
+
+
+def test_reconcile_refused_repair_leaves_advisories_uncovered(warehouse, capsys):
+    """When a semantic plan is refused, no plan is stored and advisories remain."""
+
+    path = warehouse / "views" / "orders.yaml"
+    path.write_text(
+        path.read_text() + "\nunknown_key: true\n",
+        encoding="utf-8",
+    )
+    _sql(warehouse, "ALTER TABLE orders DROP COLUMN amount")
+    assert _run_ok(warehouse, "explore", "map", "--refresh")
+    rc, checked = _run(capsys, warehouse, "maintain", "check")
+    assert rc == 0, checked["errors"]
+
+    rc, reconciled = _run(capsys, warehouse, "maintain", "reconcile")
+    assert rc == 0, reconciled["errors"]
+    data = reconciled["data"]
+    assert data.get("semantic_plan_id") is None
+
+    proposals = data["proposals"]
+    assert proposals
+    assert all(p["kind"] == "advisory" for p in proposals)
+    assert all(p["plan_id"] is None for p in proposals)
+    assert all("covered by" not in p["action"] for p in proposals)
+    assert data.get("mechanical_count", 0) == 0
+    assert data["advisory_count"] == len(proposals)
+
+
+def test_reconcile_cuts_a_removed_measures_limit_with_it(warehouse, capsys):
+    """The companion entry of a measure the plan removes goes too, or the plan
+    would strand a limit on a metric nothing defines (#2055)."""
+
+    companion = warehouse / "views" / "orders.dex.yaml"
+    companion.write_text(
+        "version: 1\nmetrics:\n"
+        "  orders.revenue:\n    limit: {min: 1, period: all}\n"
+        "  # kept\n"
+        "  orders.order_count:\n    limit: {min: 1, period: all}\n"
+    )
+    _drift(capsys, warehouse, "ALTER TABLE orders DROP COLUMN amount")
+    rc, envelope = _run(capsys, warehouse, "maintain", "reconcile")
+    assert rc == 0, envelope["errors"]
+    assert "semantic_plan_id" in envelope["data"], envelope["warnings"]
+    plan_id = envelope["data"]["semantic_plan_id"]
+    rc, applied = _run(capsys, warehouse, "transform", "apply", plan_id)
+    assert rc == 0, applied["errors"]
+    assert companion.read_text() == (
+        "version: 1\nmetrics:\n"
+        "  # kept\n"
+        "  orders.order_count:\n    limit: {min: 1, period: all}\n"
     )

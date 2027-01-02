@@ -422,6 +422,112 @@ def test_a_column_that_became_a_list_is_a_reingest_conflict(repo: Path, capsys):
     assert (repo / BASE / ORDERS).read_text() == before
 
 
+def test_retyping_joined_column_lists_dependent_measures_in_breaks_measures(
+    repo: Path, capsys
+):
+    """When a joined model column is retyped, dependent measures are listed."""
+
+    _sql(
+        repo,
+        "ALTER TABLE customers ADD COLUMN score DOUBLE",
+        "UPDATE customers SET score = 10.0",
+    )
+    cust = _customers()
+    cust["columns"].append({"name": "score", "type": "DOUBLE"})
+    _write_model(repo, CUSTOMERS, cust)
+
+    ord_entry = _orders()
+    ord_entry["measures"].append(
+        {"name": "customer_score_sum", "formula": "customers.score:sum"}
+    )
+    _write_model(repo, ORDERS, ord_entry)
+
+    _cli(repo, capsys, "maintain", "snapshot")
+    _sql(repo, "ALTER TABLE customers ALTER score TYPE VARCHAR")
+
+    payload = _cli(repo, capsys, "maintain", "schema")
+
+    assert payload["_exit"] == 0, payload
+    conflict = _finding(payload, "declared_type_conflict", column="score")
+    assert conflict["data"]["semantic_model"] == "customers"
+    assert conflict["data"]["breaks_measures"] == [
+        {"measure": "orders.customer_score_sum", "aggregation": "sum"}
+    ]
+    assert "orders.customer_score_sum (sum)" in conflict["data"]["remedy"]
+
+
+def test_retyping_joined_column_to_list_breaks_dependent_distinct_count(
+    repo: Path, capsys
+):
+    """When a joined column becomes a list, dependent measures are listed."""
+
+    _sql(
+        repo,
+        "ALTER TABLE customers ADD COLUMN tag VARCHAR",
+        "UPDATE customers SET tag = 'vip'",
+    )
+    cust = _customers()
+    cust["columns"].append({"name": "tag", "type": "TEXT"})
+    _write_model(repo, CUSTOMERS, cust)
+
+    ord_entry = _orders()
+    ord_entry["measures"].append(
+        {"name": "customer_tag_count", "formula": "customers.tag:count_distinct"}
+    )
+    _write_model(repo, ORDERS, ord_entry)
+
+    _cli(repo, capsys, "maintain", "snapshot")
+    _sql(repo, "ALTER TABLE customers ALTER tag TYPE VARCHAR[] USING [tag]")
+
+    payload = _cli(repo, capsys, "maintain", "schema")
+
+    assert payload["_exit"] == 0, payload
+    conflict = _finding(payload, "declared_type_conflict", column="tag")
+    assert conflict["data"]["semantic_model"] == "customers"
+    assert conflict["data"]["slayer_type"] == "ARRAY"
+    assert conflict["data"]["breaks_measures"] == [
+        {"measure": "orders.customer_tag_count", "aggregation": "count_distinct"}
+    ]
+    assert "orders.customer_tag_count (count_distinct)" in conflict["data"]["remedy"]
+
+
+def test_retyping_joined_column_breaks_expanded_named_measure(repo: Path, capsys):
+    """When a joined column changes type, expanded named measures are listed."""
+
+    _sql(
+        repo,
+        "ALTER TABLE customers ADD COLUMN score DOUBLE",
+        "UPDATE customers SET score = 10.0",
+    )
+    cust = _customers()
+    cust["columns"].append({"name": "score", "type": "DOUBLE"})
+    cust.setdefault("measures", []).append(
+        {"name": "cust_score", "formula": "score:sum"}
+    )
+    _write_model(repo, CUSTOMERS, cust)
+
+    ord_entry = _orders()
+    ord_entry["measures"].append(
+        {"name": "expanded_score", "formula": "sum(customers.cust_score)"}
+    )
+    _write_model(repo, ORDERS, ord_entry)
+
+    _cli(repo, capsys, "maintain", "snapshot")
+    _sql(repo, "ALTER TABLE customers ALTER score TYPE VARCHAR")
+
+    payload = _cli(repo, capsys, "maintain", "schema")
+
+    assert payload["_exit"] == 0, payload
+    conflict = _finding(payload, "declared_type_conflict", column="score")
+    assert conflict["data"]["semantic_model"] == "customers"
+    assert conflict["data"]["breaks_measures"] == [
+        {"measure": "orders.expanded_score", "aggregation": "sum"},
+        {"measure": "cust_score", "aggregation": "sum"},
+    ]
+    assert "cust_score (sum)" in conflict["data"]["remedy"]
+    assert "orders.expanded_score (sum)" in conflict["data"]["remedy"]
+
+
 def test_a_dropped_source_column_still_declared_is_caught(repo: Path, capsys):
     _cli(repo, capsys, "maintain", "snapshot")
     _sql(repo, "ALTER TABLE orders DROP COLUMN status")
@@ -505,6 +611,40 @@ def test_reconcile_plans_the_removal_through_semantic_slayer(repo: Path, capsys)
     ]
     # The only lines that went are the column's own.
     assert len(before.splitlines()) - len(after.splitlines()) == 2
+
+
+def test_a_selected_finding_plans_its_model_and_names_what_that_answers(
+    repo: Path, capsys
+):
+    """SLayer computes one removal per model, so a second finding on the model is
+    answered by the same edit, and one on another model is left out (#2048)."""
+
+    _cli(repo, capsys, "maintain", "snapshot")
+    _sql(
+        repo,
+        "ALTER TABLE orders DROP COLUMN status",
+        "ALTER TABLE orders DROP COLUMN amount",
+        "ALTER TABLE customers DROP COLUMN region",
+    )
+    found = {
+        f["column"]: f["finding_id"]
+        for f in _cli(repo, capsys, "maintain", "schema")["data"]["findings"]
+        if f["code"] == "declared_column_missing"
+    }
+
+    data = _cli(repo, capsys, "maintain", "reconcile", "--finding", found["status"])[
+        "data"
+    ]
+
+    assert data["selection"]["also_answered"] == [found["amount"]]
+    assert data["selection"]["shared_files"] == []
+    assert data["answers"] == [
+        {
+            "plan_id": data["semantic_plan_id"],
+            "paths": [ORDERS],
+            "finding_ids": [found["status"], found["amount"]],
+        }
+    ]
 
 
 def test_reconcile_never_removes_a_whole_model(repo: Path, capsys):
@@ -768,3 +908,36 @@ def test_a_pre_declaration_baseline_is_unchecked_until_project_only(repo: Path, 
     payload = _cli(repo, capsys, "maintain", "semantic")
     assert payload["data"]["declaration_drift"]["checked"] is True
     assert _declarations(payload) == []
+
+
+def test_one_slayer_definition_advances_with_its_declaration(repo: Path, capsys):
+    """The baseline accepts one model's edit and still reports the other's (#2049)."""
+
+    _cli(repo, capsys, "maintain", "snapshot")
+    for name in ("orders", "customers"):
+        [path] = [p for p in repo.rglob(f"{name}.y*ml") if ".dex" not in p.parts]
+        path.write_text(path.read_text() + "description: reworded\n")
+    ids = {
+        f["data"]["name"]: f["finding_id"]
+        for f in _cli(repo, capsys, "maintain", "check")["data"]["findings"]
+        if f["code"] == "definition_changed"
+    }
+    edited, other = ids["orders"], ids["customers"]
+
+    # The relation under a definition is another part of the baseline.
+    table = _cli(repo, capsys, "maintain", "snapshot", "--relation", "orders")
+    assert table["data"]["advance"]["accepted_findings"] == []
+    assert table["data"]["advance"]["still_reported"] == []
+
+    advance = _cli(repo, capsys, "maintain", "snapshot", "--finding", edited)["data"][
+        "advance"
+    ]
+    assert advance["accepted_findings"] == [edited]
+    assert [(p["kind"], p["name"]) for p in advance["advanced"]] == [
+        ("definition", "orders")
+    ]
+    left = {
+        f["finding_id"]
+        for f in _cli(repo, capsys, "maintain", "check")["data"]["findings"]
+    }
+    assert edited not in left and other in left

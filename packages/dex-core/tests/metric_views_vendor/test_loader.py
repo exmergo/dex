@@ -406,7 +406,9 @@ def test_every_rule_is_in_the_table_with_a_severity():
     assert set(RULES.values()) == {ERROR, WARNING}
 
 
-def test_a_missing_file_and_one_outside_the_repository_are_named(tmp_path: Path):
+def test_a_missing_file_and_one_outside_the_repository_are_named(
+    tmp_path: Path, symlinks: None
+):
     """A symlink out of the repository is caught on the resolved path."""
     outside = tmp_path.parent / f"{tmp_path.name}-outside.yaml"
     outside.write_text(yaml.safe_dump(ORDERS), encoding="utf-8")

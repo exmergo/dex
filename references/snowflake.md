@@ -264,7 +264,11 @@ per command as its own `(warehouse uptime)` line, by whichever handshake shows
 the caller an estimate first, and a phase whose budget cannot cover it asks
 rather than running. Where the idle tail is most of the estimate, a note states
 the command's own work, what `AUTO_SUSPEND` makes it bill, and what a 60-second
-`AUTO_SUSPEND` or a suspend would bring it to. The estimate carries its credit
+`AUTO_SUSPEND` or a suspend would bring it to. An over-ceiling refusal carries
+the same note and, while the setting is off, names the `OPERATE` grant with it,
+as `connect test` does; until a suspend has worked, it also says the setting
+lowers the estimate only after a run whose budget covers the tail has suspended
+the warehouse once. The estimate carries its credit
 translation; the handshake itself is in [`cost-controls.md`](cost-controls.md).
 
 ### Suspending after a command
@@ -352,6 +356,40 @@ scale and length are not recorded anywhere dex can compare. Two things follow:
 `maintain schema` reports no `column_retyped` for a precision, scale or length
 change, and `is_integer_type` treats `FIXED` as a known, accepted false negative
 rather than guessing at the scale behind it.
+
+## The shape of a JSON column
+
+`explore shape <relation> --column <column>` reads a text column, or a `VARIANT`,
+`OBJECT` or `ARRAY` one, priced as one read of the table
+([Pricing the shape of a JSON column](cost-controls.md#pricing-the-shape-of-a-json-column)).
+
+- Text is parsed with `TRY_PARSE_JSON`, which keeps the last of a key an object
+  repeats, and takes `NaN`.
+- The parser reads `1.0` as `1`, so a number written that way counts under the
+  `integer` format. On most other connectors it does not.
+- A `VARIANT` can hold a date or a binary value, which JSON has no type for. It is
+  reported as a `string`.
+- `snowflake.max_full_profile_bytes` applies as it does to a profile. The block sample
+  is seeded, so a second read of a map sees the same rows as the first.
+
+## Semantic Views
+
+`semantic.vendor: snowflake` reads Snowflake Semantic View YAML files from the
+repository with no connection (see
+[Snowflake Semantic View compatibility](snowflake-semantic-views-compatibility.md)).
+On the warehouse side, a deployed semantic view is never inventoried: `SHOW
+VIEWS` does not list one, `SHOW COLUMNS` lists its members with a `kind` other
+than `COLUMN` and the inventory skips them, and a plain `SELECT` on one fails.
+The dev-namespace existence check lists them with `SHOW SEMANTIC VIEWS`, so a
+schema holding one is not read as empty.
+
+Dogfooding against deployed views is a maintainer's setup, outside Dex:
+`scripts/setup_snowflake_semantic_views.sh` creates a capped warehouse and
+resource monitor, a transient scratch database, a deployer role, and read roles
+granted to the CI role (SELECT and REFERENCES, and a SELECT-only variant), and
+`scripts/snowflake_semantic_views.py` runs `verify_only` over the fixture
+corpus, deploys it, captures each view's read-back YAML, and tears it down. Dex
+itself never calls `SYSTEM$CREATE_SEMANTIC_VIEW_FROM_YAML`.
 
 ## Testing
 

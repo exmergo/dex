@@ -17,6 +17,7 @@ them, and CI runs them because a broken install is a broken release.
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -239,8 +240,15 @@ def test_the_declared_sqlglot_floor_is_high_enough_for_the_guards(wheel: str):
         "from exmergo_dex_core.guards import query_firewall, sql_guard;"
         "import exmergo_dex_core.explore.commands, exmergo_dex_core.maintain.drift;"
         "print(sqlglot.__version__)",
-        extras=["duckdb"],
-        pins=[f"sqlglot=={_declared_sqlglot_floor()}"],
+        extras=["sql"],
+        pins=[
+            f"sqlglot=={_declared_sqlglot_floor()}",
+            *(
+                r
+                for r in _project_metadata()["optional-dependencies"]["duckdb"]
+                if not r.startswith("exmergo-dex-core[")
+            ),
+        ],
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip().startswith(_declared_sqlglot_floor())
@@ -376,6 +384,13 @@ def test_the_all_extra_installs_every_optional_capability(wheel: str):
         "from exmergo_dex_core.transform.semantic import _metricflow_validators;"
         "assert _metricflow_validators() is not None,"
         " 'MetricFlow schemas did not import';"
+        # The Dagster runtime, the package that may import it, and the beta API
+        # the floors are pinned for (#1718).
+        "import airflow, cosmos;"
+        "import dagster, dagster_dbt, dagster_dg_cli, dagster_graphql;"
+        "import dagster_webserver;"
+        "import exmergo_dex_core.dagster;"
+        "assert callable(dagster.AutomationCondition.any_downstream_conditions);"
         "print('every capability imported')",
         extras=["all"],
     )
@@ -468,11 +483,63 @@ def test_the_first_run_on_ramp_works_on_a_clean_install(wheel: str, tmp_path: Pa
 
     created, mapped = (json.loads(line) for line in done.stdout.splitlines())
     assert created["status"] == "ok"
-    assert created["data"]["created"] == ["dex_demo.duckdb", ".dex/config.yml"]
-    assert created["data"]["row_count"] == 29512
+    # The warehouse, its config, and the small dbt project whose seeded builds
+    # hold the incident (#1477), with the semantic layer that reads its column
+    # (#1478), under demo_project/ so `analytics/` stays free for the user's
+    # own `dex transform init analytics`.
+    assert created["data"]["created"] == [
+        "dex_demo.duckdb",
+        ".dex/config.yml",
+        "demo_project/dbt/dbt_project.yml",
+        "demo_project/dbt/packages.yml",
+        "demo_project/dbt/profiles.yml",
+        "demo_project/dbt/models/staging/_sources.yml",
+        "demo_project/dbt/models/staging/_staging.yml",
+        "demo_project/dbt/models/staging/stg_shipments.yml",
+        "demo_project/dbt/macros/dex_freshness.sql",
+        "demo_project/dbt/models/staging/stg_orders.sql",
+        "demo_project/dbt/models/staging/stg_order_items.sql",
+        "demo_project/dbt/models/staging/stg_shipments.sql",
+        "demo_project/dbt/models/semantic/metricflow_time_spine.sql",
+        "demo_project/dbt/models/semantic/_semantic.yml",
+        "demo_project/dbt/models/marts/fct_landed_shipments.sql",
+        "demo_project/dbt/models/marts/fct_landed_shipments.yml",
+        "demo_project/dbt/dbt_packages/elementary/dbt_project.yml",
+        "demo_project/dbt/target/manifest.json",
+        "demo_project/dbt/target/run_results.json",
+        "demo_project/dbt/target/semantic_manifest.json",
+        # The orchestration project (#1741), written on `[duckdb]` alone.
+        "demo_project/orchestration/pyproject.toml",
+        "demo_project/orchestration/src/dex_demo/__init__.py",
+        "demo_project/orchestration/src/dex_demo/definitions.py",
+        "demo_project/orchestration/src/dex_demo/defs/__init__.py",
+        "demo_project/orchestration/src/dex_demo/defs/analytics/defs.yaml",
+        "demo_project/orchestration/profiles.yml",
+        "demo_project/orchestration/dex_schedule.yml",
+        "demo_project/dagster_home/dagster.yaml",
+    ]
+    commands = [step["command"] for step in created["data"]["next_steps"]]
+    assert 'uv tool install "exmergo-dex-core[duckdb,dagster]"' in commands
+    (dg_dev,) = [c for c in commands if " dev --target-path " in c]
+    path, home, dg = shlex.split(dg_dev)[:3]
+    assert path.startswith("PATH=") and path.endswith(":$PATH")
+    assert home.startswith("DAGSTER_HOME=")
+    folder = Path(dg).parent
+    entry = folder.as_posix()
+    if folder.drive.endswith(":"):
+        # A drive's colon would split PATH, so `C:/x` is printed as `/c/x`.
+        entry = f"/{folder.drive[0].lower()}{entry.removeprefix(folder.drive)}"
+    assert path == f"PATH={entry}:$PATH"
+    assert Path(dg).name == ("dg.exe" if sys.platform == "win32" else "dg")
+    # The shop's 29,512 rows, the loader's 168 shipments, and the 48 the seeded
+    # history puts in Elementary's 4 tables.
+    assert created["data"]["row_count"] == 29512 + 168 + 48
     # The second command found the config the first one wrote, with no flags.
+    # It counts Elementary's 4 tables and ranks none of them, so the shop's
+    # 7 and the shipments are the tour and their personal data is all it flags.
     assert mapped["status"] == "ok"
-    assert mapped["data"]["object_count"] == 7
+    assert mapped["data"]["object_count"] == 12
+    assert mapped["data"]["excluded"]["count"] == 4
     assert mapped["data"]["pii_column_count"] == 6
 
 
@@ -594,6 +661,7 @@ def test_the_wheel_ships_the_host_conformance_vectors(wheel: str):
         "the package has the reader and none of the fixtures"
     )
     assert any(n.endswith("plan-valid.json") for n in vectors), sorted(vectors)[:10]
+    assert sum("/subset-" in n for n in vectors) >= 27
 
 
 def test_the_wheel_ships_the_agent_procedure(wheel: str):
@@ -668,6 +736,10 @@ class TinyStore:
     else, keyed by tenant and durable: state lives in a process-wide registry, so
     two instances built from one key see the same documents. That is what a hosted
     backend does between requests, and nothing here resets it."""
+
+    # A plain string: a backend needs no import from dex to declare its reach.
+    # The spend lock below is a threading lock, so it reaches this process.
+    lock_scope = "process"
 
     _state: dict = {}
 
@@ -806,6 +878,9 @@ from exmergo_dex_core.storage.conformance import ExploreStoreContract
 
 class TinyExploreStore:
     """The narrow tier, written from `ExploreStore` alone, and durable per key."""
+
+    # No spend lock, so the cumulative ceiling is advisory here, and it says so.
+    lock_scope = "none"
 
     _state: dict = {}
 
@@ -1547,7 +1622,8 @@ def test_a_base_install_imports_no_reader_and_no_optional_dependency(wheel: str)
         "if m.startswith(watched)}))\n"
         "assert 'exmergo_dex_core.ossie' not in sys.modules\n"
         "assert 'exmergo_dex_core.cube' not in sys.modules\n"
-        "assert 'exmergo_dex_core.metric_views' not in sys.modules\n",
+        "assert 'exmergo_dex_core.metric_views' not in sys.modules\n"
+        "assert 'exmergo_dex_core.semantic_views' not in sys.modules\n",
     )
 
     assert done.returncode == 0, done.stderr
@@ -1838,6 +1914,237 @@ def test_the_slayer_extra_installs_the_pinned_release_inside_the_dialect_bounds(
     assert done.stdout.strip() == "SlayerSemanticLayer"
 
 
+# --- the Dagster install boundary, from an actual wheel ------------------------
+#
+# `[dagster]` is the heaviest runtime an extra brings (#1718), and the one package
+# that may import it is `exmergo_dex_core.dagster`. Three things hold that true:
+# every other module imports on an install that has every extra but this one; the
+# package itself refuses by name there, as a prerequisite and not an ImportError;
+# and no other module in the wheel names Dagster in an import at all, which a
+# `sys.modules` probe could not see when the import sits inside a function.
+
+DAGSTER_PACKAGE = "exmergo_dex_core/dagster/"
+
+
+def _is_dagster_module(name: str) -> bool:
+    top = name.split(".", 1)[0]
+    return top == "dagster" or top.startswith("dagster_")
+
+
+def _literal_import_call(node) -> str | None:
+    """The literal module name a call imports, where the call is `__import__` or
+    `import_module`, however it is reached: `importlib.import_module`, an alias of
+    `importlib`, or the bare name `from importlib import import_module` binds,
+    which is how dex's own package root spells it. The name is the first
+    positional argument or the `name=` keyword."""
+
+    import ast
+
+    if not isinstance(node, ast.Call):
+        return None
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        called = func.attr
+    elif isinstance(func, ast.Name):
+        called = func.id
+    else:
+        return None
+    if called not in {"__import__", "import_module"}:
+        return None
+    if node.args:
+        argument = node.args[0]
+    else:
+        argument = next((k.value for k in node.keywords if k.arg == "name"), None)
+    if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+        return argument.value
+    return None
+
+
+def _dagster_imports(source: str) -> list[tuple[int, str]]:
+    """Every import of a Dagster distribution's module in `source`: the import
+    statements, wherever they sit, and `__import__` or `import_module` called with
+    a literal name (see `_literal_import_call`). Relative imports name dex's own
+    modules."""
+
+    import ast
+
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names = [node.module]
+        elif (called := _literal_import_call(node)) is not None:
+            names = [called]
+        else:
+            continue
+        found.extend((node.lineno, n) for n in names if _is_dagster_module(n))
+    return found
+
+
+def test_no_module_outside_the_dagster_package_imports_dagster(wheel: str):
+    """Read from the wheel itself, so a module the source tree holds and the
+    wheel does not, or the other way round, cannot slip past. A source scan,
+    because an import inside a function is invisible until the function runs."""
+
+    import zipfile
+
+    offenders = []
+    with zipfile.ZipFile(wheel) as archive:
+        modules = [
+            n
+            for n in archive.namelist()
+            if n.startswith("exmergo_dex_core/") and n.endswith(".py")
+        ]
+        assert any(n.startswith(DAGSTER_PACKAGE) for n in modules), modules
+        for name in modules:
+            if name.startswith(DAGSTER_PACKAGE):
+                continue
+            source = archive.read(name).decode("utf-8")
+            offenders.extend(
+                f"{name}:{line}: {module}" for line, module in _dagster_imports(source)
+            )
+    assert offenders == [], offenders
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("import dagster\n", ["dagster"]),
+        ("import os, dagster_dbt.cli as cli\n", ["dagster_dbt.cli"]),
+        ("from dagster_graphql import DagsterGraphQLClient\n", ["dagster_graphql"]),
+        ("def f():\n    from dagster_dg_cli.cli import cli\n", ["dagster_dg_cli.cli"]),
+        ("import importlib\nimportlib.import_module('dagster')\n", ["dagster"]),
+        (
+            "from importlib import import_module\nimport_module('dagster_dbt')\n",
+            ["dagster_dbt"],
+        ),
+        ("import importlib\nimportlib.import_module(name='dagster')\n", ["dagster"]),
+        ("__import__('dagster_dg_core')\n", ["dagster_dg_core"]),
+        # dex's own modules, a relative import and an unrelated name are not Dagster.
+        ("from . import dagster\nfrom .dagster_dependency import x\n", []),
+        ("import exmergo_dex_core.dagster\nimport dagsterish\n", []),
+    ],
+)
+def test_the_scan_sees_every_way_to_import_dagster(source: str, expected: list[str]):
+    """The scan above is only as good as what it recognises, so it is held to the
+    forms an import of Dagster can take."""
+
+    assert [name for _, name in _dagster_imports(source)] == expected
+
+
+CONNECTOR_EXTRAS = (
+    "bigquery",
+    "clickhouse",
+    "databricks",
+    "duckdb",
+    "motherduck",
+    "postgres",
+    "redshift",
+    "snowflake",
+    "trino",
+)
+
+
+def _every_extra_but_dagster() -> list[str]:
+    extras = _project_metadata()["optional-dependencies"]
+    return sorted(set(extras) - {"all", "dev", "dagster"})
+
+
+def test_connector_extras_leave_dagster_optional():
+    extras = _project_metadata()["optional-dependencies"]
+    with_adapter = {
+        name
+        for name, requirements in extras.items()
+        if name not in ("dev", "dagster")
+        and any(r.startswith("dbt-") for r in requirements)
+    }
+    assert with_adapter == set(CONNECTOR_EXTRAS)
+    for name in CONNECTOR_EXTRAS:
+        assert "exmergo-dex-core[dagster]" not in extras[name], name
+
+
+def test_every_module_but_dagster_imports_on_an_install_without_dagster(wheel: str):
+    """Every other module of the installed package imports where everything but
+    Dagster is installed, and the Dagster package refuses by name there.
+
+    Everything the other extras install goes in, so a module behind some other
+    extra is not mistaken for one that needs Dagster: the only thing this
+    environment lacks is Dagster, and the first assertion checks that.
+    """
+
+    done = _run_isolated(
+        wheel,
+        "import importlib, sys\n"
+        "from importlib import metadata\n"
+        "from pathlib import Path\n"
+        "import exmergo_dex_core\n"
+        "assert not [d.name for d in metadata.distributions()"
+        " if d.name.lower().startswith('dagster')]\n"
+        "base = Path(exmergo_dex_core.__file__).parent\n"
+        "modules = []\n"
+        "for path in sorted(base.rglob('*.py')):\n"
+        "    parts = list(path.relative_to(base.parent).with_suffix('').parts)\n"
+        "    if parts[-1] == '__init__':\n"
+        "        parts = parts[:-1]\n"
+        "    modules.append('.'.join(parts))\n"
+        "failed = {}\n"
+        "for name in modules:\n"
+        "    if name == 'exmergo_dex_core.dagster' or name.startswith("
+        "'exmergo_dex_core.dagster.'):\n"
+        "        continue\n"
+        "    try:\n"
+        "        importlib.import_module(name)\n"
+        "    except BaseException as exc:\n"
+        "        failed[name] = f'{type(exc).__name__}: {exc}'\n"
+        "assert not failed, failed\n"
+        "assert not [m for m in sys.modules if m.split('.')[0] == 'dagster'"
+        " or m.split('.')[0].startswith('dagster_')]\n"
+        "from exmergo_dex_core import DagsterDependencyError\n"
+        "from exmergo_dex_core.envelope import Reason, reason_for\n"
+        "try:\n"
+        "    import exmergo_dex_core.dagster\n"
+        "except DagsterDependencyError as exc:\n"
+        "    assert not isinstance(exc, ImportError), type(exc).__mro__\n"
+        "    assert 'exmergo-dex-core[dagster]' in str(exc), exc\n"
+        "    assert reason_for(exc) is Reason.PREREQUISITE\n"
+        "    print(len(modules), 'refused')\n",
+        extras=_every_extra_but_dagster(),
+    )
+
+    assert done.returncode == 0, done.stderr
+    count, verdict = done.stdout.split()
+    assert verdict == "refused"
+    assert int(count) > 100, count
+
+
+def test_a_bare_install_refuses_the_dagster_package_by_name(wheel: str):
+    """The cheapest install there is: no extra at all. Importing the Dagster
+    package is still a prerequisite naming the extra, and asking whether Dagster
+    is here imports nothing of it."""
+
+    done = _run_isolated(
+        wheel,
+        "import sys\n"
+        "from exmergo_dex_core.dagster_dependency import (\n"
+        "    DAGSTER_DISTRIBUTIONS, DagsterDependencyError, missing_distributions,\n"
+        ")\n"
+        "assert missing_distributions() == list(DAGSTER_DISTRIBUTIONS)\n"
+        "try:\n"
+        "    import exmergo_dex_core.dagster\n"
+        "except ImportError as exc:\n"
+        "    raise SystemExit(f'an ImportError, not the prerequisite: {exc!r}')\n"
+        "except DagsterDependencyError as exc:\n"
+        "    assert 'pip install \"exmergo-dex-core[dagster]\"' in str(exc), exc\n"
+        "    print('refused')\n"
+        "assert 'exmergo_dex_core.dagster' not in sys.modules\n"
+        "assert not [m for m in sys.modules if m.split('.')[0] == 'dagster']\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "refused"
+
+
 # --- the Cube install boundary, from an actual wheel ---------------------------
 #
 # `[cube]` is the dialect engine and nothing Cube ships: the reader is dex's own.
@@ -2019,6 +2326,97 @@ def test_the_metric_views_extra_catalogs_a_layer_with_no_workspace(
 
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "databricks ['orders.order_count']"
+
+
+SEMANTIC_VIEW_CONFIG = """connector: duckdb
+semantic:
+  vendor: snowflake
+  snowflake:
+    files:
+      - views/sales.yaml
+"""
+
+SEMANTIC_VIEW = """name: sales
+tables:
+  - name: orders
+    base_table: {database: demo, schema: main, table: orders}
+    primary_key: {columns: [order_id]}
+    dimensions:
+      - name: status
+        expr: status
+    metrics:
+      - name: order_count
+        expr: COUNT(order_id)
+"""
+
+
+def _semantic_view_repo(tmp_path: Path) -> Path:
+    root = tmp_path / "semantic_view_repo"
+    (root / ".dex").mkdir(parents=True)
+    (root / "views").mkdir()
+    (root / ".dex" / "config.yml").write_text(SEMANTIC_VIEW_CONFIG, encoding="utf-8")
+    (root / "views" / "sales.yaml").write_text(SEMANTIC_VIEW, encoding="utf-8")
+    return root
+
+
+def test_a_base_install_refuses_semantic_views_by_name_and_imports_no_dialect_engine(
+    wheel: str, tmp_path: Path
+):
+    root = _semantic_view_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import sys\n"
+        "from exmergo_dex_core import DexEngine, SemanticViewDependencyError\n"
+        "from exmergo_dex_core.envelope import Reason, reason_for\n"
+        f"engine = DexEngine.from_repo({str(root)!r})\n"
+        "assert engine.config.semantic.snowflake.files\n"
+        "try:\n"
+        "    engine.semantic_catalog_source()\n"
+        "except SemanticViewDependencyError as exc:\n"
+        "    assert 'exmergo-dex-core[semantic-views]' in str(exc), exc\n"
+        "    assert reason_for(exc) is Reason.PREREQUISITE\n"
+        "    print('refused')\n"
+        "assert 'sqlglot' not in sys.modules\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "refused"
+
+
+def test_config_validate_reads_a_semantic_view_block_on_a_base_install(
+    wheel: str, tmp_path: Path
+):
+    root = _semantic_view_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import json, subprocess, sys\n"
+        "out = subprocess.run([sys.executable, '-m', 'exmergo_dex_core', "
+        f"'--repo-root', {str(root)!r}, 'config', 'validate'], "
+        "capture_output=True, text=True).stdout\n"
+        "print(json.loads(out)['status'])\n",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "ok"
+
+
+def test_the_semantic_views_extra_catalogs_a_layer_with_no_account(
+    wheel: str, tmp_path: Path
+):
+    root = _semantic_view_repo(tmp_path)
+    done = _run_isolated(
+        wheel,
+        "import json, subprocess, sys\n"
+        "out = subprocess.run([sys.executable, '-m', 'exmergo_dex_core', "
+        f"'--repo-root', {str(root)!r}, 'explore', 'semantic', 'list'], "
+        "capture_output=True, text=True).stdout\n"
+        "data = json.loads(out)['data']\n"
+        "print(data['vendor'], [m['name'] for m in data['metrics']])\n",
+        extras=["semantic-views"],
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "snowflake ['sales.orders.order_count']"
 
 
 def test_the_bundled_source_builds_at_the_pinned_release(tmp_path: Path):

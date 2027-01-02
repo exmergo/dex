@@ -11,6 +11,9 @@ from .backend import SemanticBackendError
 _RENDER_ROOT = "metricflow.sql.render"
 _RENDERERS: dict[str, tuple[str, str, str]] = {
     "duckdb": ("duckdb_renderer", "DuckDbSqlPlanRenderer", "DUCKDB"),
+    # MotherDuck speaks DuckDB's dialect; Dex executes what is rendered, under
+    # the cost guard.
+    "motherduck": ("duckdb_renderer", "DuckDbSqlPlanRenderer", "DUCKDB"),
     "bigquery": ("big_query", "BigQuerySqlPlanRenderer", "BIGQUERY"),
     "snowflake": ("snowflake", "SnowflakeSqlPlanRenderer", "SNOWFLAKE"),
     "databricks": ("databricks", "DatabricksSqlPlanRenderer", "DATABRICKS"),
@@ -91,8 +94,11 @@ def metricflow_engine(
 
     manifest_path = dbt_project.semantic_manifest_file(project)
     if not manifest_path.is_file():
+        from ...transform.artifact_runtime import artifact_search_description
+
         raise SemanticBackendError(
-            "no compiled semantic manifest at target/semantic_manifest.json; "
+            "no compiled semantic manifest; looked in "
+            f"{artifact_search_description(project, 'semantic_manifest.json')}; "
             "run `dbt parse` in the project first"
         )
     manifest = parse_manifest_from_dbt_generated_manifest(

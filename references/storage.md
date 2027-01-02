@@ -61,11 +61,16 @@ at runtime. Passing an explore-only store to a transform command refuses with a
 message naming the tier and the missing members, rather than failing on a missing
 attribute several frames down.
 
-Four capabilities sit alongside the tiers rather than inside them, and all are
+Five capabilities sit alongside the tiers rather than inside them, and all are
 optional: `SpendLock`, so the cumulative spend ceiling binds when two commands
 overlap; `CacheLock`, so one command's cache write never reverts another's;
 `SpendHistory`, so an over-ceiling refusal can say how far this connector's past
-estimates ran from what they actually billed; and the construction contract, so
+estimates ran from what they actually billed; `MutationRecords`
+(`save_mutation_record`, `load_mutation_records`), so the latest `transform test
+--mutate` result per model survives for `maintain coverage` to read back, one
+current record per model keyed by its manifest `unique_id`, handed back as saved
+(without it, `--mutate` records nothing and coverage says every model's strength
+is missing); and the construction contract, so
 your backend can be named in configuration. A backend is a complete backend
 without any of them, and the two locks are ones every concurrent host wants.
 
@@ -79,6 +84,10 @@ from exmergo_dex_core.storage import Document, spend_total
 
 
 class MyStore:
+    # How far the spend lock reaches: none, process, host or shared. A plain
+    # string is enough; see "How far the spend lock reaches" below.
+    lock_scope = "none"
+
     def __init__(self, tenant: str):
         self.tenant = tenant
 
@@ -155,6 +164,14 @@ Raise the builtin `TimeoutError` when `timeout` elapses; dex turns it into a
 named refusal carrying the cost. The builtin is what the protocol asks for so
 your backend needs no import from dex to satisfy it.
 
+**The holder's own reads and writes must still work inside it.** The gate calls
+`spend_since` and `append_spend_log` on the same store while it holds the lock.
+A lock that is a database transaction on one connection (SQLite's `BEGIN
+IMMEDIATE`, a row lock) will block those calls if they go through a second
+connection, so route the holder's operations through the lock's own connection
+while it is held. `SqliteStore` does exactly that, and the day's spend the gate
+reads and the reservation it books then commit together.
+
 **Without it your backend still works.** dex books the headroom regardless, which
 narrows the race from the duration of a warehouse query to the microseconds
 around the ledger read, and every billed command carries a warning that the
@@ -165,6 +182,57 @@ skip the lock on anything serving concurrent requests.
 
 `SpendLockContract` in the conformance suite is the executable version of all of
 the above.
+
+## How far the spend lock reaches
+
+Every store declares one more thing, as a `lock_scope` class attribute: how far
+its spend lock reaches. It is the one property of a lock the gate cannot observe
+from inside a command, and the cumulative ceiling binds within that reach and no
+further: two commands outside it can each be admitted against the same headroom.
+
+| `lock_scope` | Reaches | Declared by |
+|---|---|---|
+| `none` | nothing: there is no spend lock, so the ceiling is advisory and every billed command warns so | a store with no `spend_lock` |
+| `process` | the threads of one process | `MemoryStore` (a `threading.RLock`) |
+| `host` | every process on one machine opening the same files | `FilesystemStore` (a file lock beside the ledger), `SqliteStore` (`BEGIN IMMEDIATE` on the one file) |
+| `shared` | every process on every host reaching the backend | none of the shipped stores; a backend whose lock a database server holds |
+
+The value is a `LockScope` (`from exmergo_dex_core.storage import LockScope`) or
+its plain string, so a backend needs no import from dex to declare it. A network
+filesystem gives `host` and no more: its file locking is not something dex relies
+on.
+
+**What the ceiling is for decides how far it needs to reach.**
+`budget.session_ceiling` is an agent-session guard: it stops a loop of commands
+from spending past a day's limit. An agent session's commands share one `.dex/`
+on one machine, and so does an orchestrator the agent runs in development, whose
+default launcher starts every run as a process on that machine from the same
+checkout. `host` covers both, so what dex runs inside such a run (its checks and
+probes, which go through the cost gate) counts against the same cumulative
+ceiling as the session that started it. A `dbt build` the orchestrator runs
+directly does not pass through dex's gate and is not in the ledger. A production deployment has
+no session to bound: there the per-command ceiling (`budget.ceiling`, which dex
+hands the warehouse with every statement it runs, as `maximum_bytes_billed` or a
+statement timeout, so it holds in each worker with no shared state) and a
+schedule priced on the plan before anyone approves it are what bound the spend.
+A `dbt build` the orchestrator runs is not a dex statement: it is capped only by
+whatever the project's profile sets, which may be nothing, and `transform
+preflight` reports whether a cap binds.
+
+**Reading it back.** `lock_scope_of(store)` returns the declared `LockScope`, or
+`None` when the reach is unknown: no declaration, a value that is not a scope, or
+a reach beyond `none` claimed with no `spend_lock` behind it. `connect test`
+reports it as `data.lock_scope`, beside the day's spend, so the report that says
+what the budget looks like also says how far it holds.
+
+**The conformance suite requires it.** Every tier's contract fails a store that
+declares nothing, one that has a lock and declares `none`, and one that claims a
+reach with no lock. A backend that passed before the declaration existed fails
+until it adds the one line. Set `expected_lock_scope` on your conformance subclass
+to hold it to the value you mean as well. Proving a reach beyond one process is a
+backend's own job: the suite exercises threads, so the shipped file-backed stores
+carry cross-process assertions of their own in dex's suite, including a
+calibration twin that hides the lock and watches two processes both get admitted.
 
 ## Serializing cache writes
 
@@ -524,6 +592,11 @@ same way. It checks the three properties from
 uninterpreted, oldest first, and `limit` caps the most recent entries *after* the
 connector filter rather than before it.
 
+**If your backend implements `save_mutation_record`**, mix in
+`MutationRecordsContract`. It checks that a record round-trips with every key,
+that a second save replaces only that model's record, that two versions of a
+model are two records, and that two keys share nothing.
+
 ## Which calls need nothing on the filesystem
 
 A host with no project on disk can run the whole explore surface: `inventory`,
@@ -578,6 +651,10 @@ order:
 | shipped | `filesystem`, `sqlite` | dex's own backends, and never shadowable by anything installed |
 | dotted path | `mypkg.stores:my_store` | a factory reachable by import, with no packaging work |
 | entry point | `acme` | a name an installed distribution registered under `exmergo_dex_core.stores` |
+
+A dotted path names a module installed beside dex, or one in a directory the user
+put on `PYTHONPATH`. The repository dex runs in is not searched, so its committed
+configuration cannot by itself have dex import a file from it.
 
 The entry point is what makes a published backend feel like a shipped one:
 

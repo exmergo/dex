@@ -32,13 +32,15 @@ from ..cache import (
     KeyEvidence,
     PIICategory,
     PIIFlag,
+    ShapeRefinement,
     ValueCount,
     ValueDomain,
 )
 from ..config import PIIOverrideMatcher
 from ..errors import WarehouseQueryError
+from ..guards import elementary_values
 from ..progress import ProgressReporter
-from ..semantic_types import list_element
+from ..semantic_types import RANGE_TYPES, UNPLACEABLE, list_element, spelled, unwrapped
 
 # approx_count_distinct error observed in practice reaches ~14% in both
 # directions at tens of thousands of rows (27,044 approx on 26,599 unique;
@@ -245,6 +247,35 @@ _NONPERSON_NAME_QUALIFIERS = frozenset(
         "company",
         "app",
         "service",
+        # Geography: a nation, country, region or continent is named, but it is
+        # not a person. City, street and state stay flagged, since those sit
+        # beside address data.
+        "nation",
+        "country",
+        "region",
+        "continent",
+        # Organizations (#647): a team, lab or university is named, but it is
+        # not a person. `developer`, `owner`, `author`, `vendor`, `provider`,
+        # `supplier`, `merchant` and `publisher` stay flagged, since each names
+        # an individual (a sole trader, a physician, a self-publisher) as often
+        # as an organization; such a column clears on value evidence (an
+        # organization suffix) or a reviewed pii_overrides entry, never on its
+        # name.
+        "team",
+        "org",
+        "organization",
+        "organisation",
+        "lab",
+        "manufacturer",
+        "retailer",
+        "store",
+        "league",
+        "agency",
+        "institution",
+        "university",
+        "school",
+        "bank",
+        "carrier",
     }
 )
 
@@ -304,6 +335,9 @@ _PERSON_FRACTION_ABSENT = 0.05
 _UPPER_VOCAB_FRACTION = 0.9
 _UPPER_VOCAB_MAX_DISTINCT = 32
 _LABEL_AVG_TOKENS = 3.5
+# An organization column (#647): person shape absent and most values ending in
+# a legal-entity or organization suffix ("Acme Inc", "Stability AI").
+_ORG_SUFFIX_FRACTION = 0.5
 
 # A closed enumeration: distinct count small in absolute terms AND as a
 # fraction of non-null rows, so a genuinely small table of distinct people
@@ -329,15 +363,53 @@ def _is_string_type(data_type: str) -> bool:
     return _base_is_string_type(data_type)
 
 
+def _is_composite_type(data_type: str) -> bool:
+    """Whether the type spells a container, not a scalar: a list (``ARRAY<T>``,
+    ``T[]``), a struct (``STRUCT<...>``, ``RECORD``), a map (``MAP<...>``), a
+    range (Postgres's ``int4range``/`numrange`/...), a ``row(...)`` (Trino), a
+    ``Tuple(...)`` (ClickHouse), or any other spelling in
+    ``semantic_types.UNPLACEABLE``. The element spelling can carry a numeric
+    hint (``ARRAY<INT64>``), so this is checked before any hint match, never
+    after it. A ``Nullable(...)`` or ``LowCardinality(...)`` wrapper is seen
+    through first, through ``unwrapped``: it decorates storage, so
+    ``Nullable(Array(Int64))`` is the array underneath it while
+    ``Nullable(Int64)`` stays the scalar. The list check then runs on the
+    unwrapped spelling through ``list_element``, which already matches every
+    ``T[]`` and ``T[N]`` spelling first: ``spelled`` strips parameters, so a
+    parameterized array (``DECIMAL(10,2)[]``) or a fixed-size one
+    (``INTEGER[3]``) never ends with ``[]`` after it, and no separate suffix
+    check is needed. A Postgres range is one of ``semantic_types.RANGE_TYPES``
+    (``int4range``, ``numrange``, ``daterange``, the multiranges too), which
+    is a list of names rather than a ``RANGE`` suffix: a domain over a
+    numeric type carries a name the user chose (``int_price_range``), and
+    the adapter reads that name, so the suffix alone would reject a number.
+    ``row`` and ``tuple`` spell the container name up front.
+    """
+
+    text = unwrapped(data_type)
+    if list_element(text) is not None:
+        return True
+    name = spelled(text)
+    return (
+        name.startswith(UNPLACEABLE) or name in RANGE_TYPES or name in ("ROW", "TUPLE")
+    )
+
+
 def is_numeric_type(data_type: str) -> bool:
     """Whether a connector's raw column type is numeric (integer, decimal, or
     float). Substring-matched against ``_NUMERIC_HINTS`` so it holds across
-    dialects (DuckDB BIGINT/HUGEINT, BigQuery INT64/FLOAT64/NUMERIC, Snowflake
-    NUMBER, Postgres double precision). Booleans and temporals are excluded
-    first, because ``INTERVAL`` and ``BOOL`` would otherwise match the ``INT``
-    hint. Shared so numeric-feature selection for `explore cluster` and min/max
-    safety stay single-sourced on one hint set."""
+    dialects (DuckDB BIGINT/HUGEINT, BigQuery INT64/FLOAT64/NUMERIC,
+    Postgres double precision). Snowflake's ``NUMBER`` never reaches this:
+    ``SHOW COLUMNS`` spells it ``FIXED``, which the hints do carry. Booleans
+    and temporals are excluded first, because ``INTERVAL`` and ``BOOL``
+    would otherwise match the ``INT`` hint, and composite spellings before
+    that, because ``ARRAY<INT64>`` or ``STRUCT<x INT64>`` would otherwise
+    match it through the element. Shared so numeric-feature selection for
+    `explore cluster` and min/max safety stay single-sourced on one hint
+    set."""
 
+    if _is_composite_type(data_type):
+        return False
     upper = data_type.upper()
     if any(h in upper for h in _BOOLEAN_HINTS + _TEMPORAL_HINTS):
         return False
@@ -513,8 +585,11 @@ def classify_pii(column_name: str, data_type: str) -> tuple[PIIFlag | None, bool
             return PIIFlag(category=category, confidence=confidence), False
 
     if _is_string_type(data_type):
-        match = _GENERIC_NAME.search(name)
-        if match is not None:
+        # Every `name` token is judged, not only the first: a qualified token
+        # such as `region.customer_name` normalizes to `region__customer_name`,
+        # whose first match is qualified by `region` and whose second is a
+        # person's name. A column is cleared only when each match is.
+        for match in _GENERIC_NAME.finditer(name):
             qualifier = name[: match.start()].rstrip("_").rsplit("_", 1)[-1]
             if qualifier not in _NONPERSON_NAME_QUALIFIERS:
                 flag = PIIFlag(
@@ -533,9 +608,11 @@ def is_min_max_safe(data_type: str, pii: PIIFlag | None) -> bool:
 
     if pii is not None:
         return False
+    if _is_composite_type(data_type):
+        return False
     upper = data_type.upper()
     return (
-        any(h in upper for h in _NUMERIC_HINTS)
+        is_numeric_type(data_type)
         or any(h in upper for h in _TEMPORAL_HINTS)
         or any(h in upper for h in _BOOLEAN_HINTS)
     )
@@ -976,10 +1053,16 @@ def profile(
                 ):
                     overridden[c.name] = flag.category
                     prelim_pii[c.name] = None
+            # Columns of Elementary's schema that hold source rows (#1310): no
+            # minimum, maximum or value domain, whatever the name detector said.
+            withheld = elementary_values.withheld_columns(
+                identifier, (c.name for c in columns)
+            )
             safe = {
                 c.name
                 for c in columns
                 if is_min_max_safe(c.data_type, prelim_pii[c.name])
+                and c.name not in withheld
             }
             # Shape evidence is bought only for generic-name flags that still stand:
             # exact person tokens need no corroboration, and a human-cleared column
@@ -997,6 +1080,7 @@ def profile(
                 c.name
                 for c in columns
                 if prelim_pii[c.name] is None
+                and c.name not in withheld
                 and (_is_string_type(c.data_type) or is_integer_type(c.data_type))
             }
             # Heterogeneous-key-shape checks (#205) are string-only, unlike
@@ -1005,14 +1089,18 @@ def profile(
             key_shape_stats = {
                 c.name
                 for c in columns
-                if prelim_pii[c.name] is None and _is_string_type(c.data_type)
+                if prelim_pii[c.name] is None
+                and c.name not in withheld
+                and _is_string_type(c.data_type)
             }
             # Temporal-continuity checks (#206): non-PII date/timestamp columns
             # only, same eligibility rule as above.
             temporal_stats = {
                 c.name
                 for c in columns
-                if prelim_pii[c.name] is None and is_temporal_type(c.data_type)
+                if prelim_pii[c.name] is None
+                and c.name not in withheld
+                and is_temporal_type(c.data_type)
             }
 
             # Blob-type columns can only ever yield a null fraction and a distinct
@@ -1068,6 +1156,7 @@ def profile(
                 aggregates,
                 prelim_pii,
                 composite_keys,
+                withheld=withheld,
             )
         except WarehouseQueryError as exc:
             named = exc.naming(identifier)
@@ -1161,7 +1250,7 @@ def profile(
             composite_keys=composite_keys,
             key_evidence=composite_probe.evidence,
             data_quality=data_quality,
-            profiled_at=datetime.now(UTC).isoformat(),
+            profiled_at=_profiled_at(adapter),
         )
         if progress is not None:
             progress.advance()
@@ -1576,6 +1665,8 @@ def _probe_value_domains(
     aggregates: dict[str, ColumnAggregate],
     prelim_pii: dict[str, PIIFlag | None],
     composite_keys: list[list[str]],
+    *,
+    withheld: set[str] | None = None,
 ) -> dict[str, ValueDomain]:
     """Report the value domain of a column with no PII flag at any
     confidence, a distinct count that clears both the absolute cap and the
@@ -1607,6 +1698,8 @@ def _probe_value_domains(
     for name, agg in aggregates.items():
         if prelim_pii.get(name) is not None:
             continue  # flagged at any confidence: never a domain
+        if withheld and name in withheld:
+            continue  # source rows Elementary wrote (#1310): never a domain
         if name in composite_members:
             continue
         if agg.is_unique and agg.null_fraction in (0.0, None):
@@ -1664,7 +1757,11 @@ def _refine_confidence(
     missing evidence.
     """
 
-    if pii is None or aggregate is None:
+    if pii is None:
+        return pii
+    if aggregate is None:
+        if generic and pii.category is PIICategory.NAME:
+            return pii.model_copy(update={"refinement": ShapeRefinement.NO_EVIDENCE})
         return pii
     confidence = pii.confidence
     # A near-unique column strengthens identity-like categories (emails, ids).
@@ -1681,29 +1778,33 @@ def _refine_confidence(
         and pii.category in {PIICategory.LOCATION, PIICategory.ADDRESS}
     ):
         confidence = max(0.1, confidence - 0.3)
+    refinement = None
     if generic and pii.category is PIICategory.NAME:
-        confidence = _shape_verdict(confidence, aggregate, row_count)
-    return PIIFlag(category=pii.category, confidence=round(confidence, 4))
+        confidence, refinement = _shape_verdict(confidence, aggregate, row_count)
+    return PIIFlag(
+        category=pii.category, confidence=round(confidence, 4), refinement=refinement
+    )
 
 
 def _shape_verdict(
     confidence: float, aggregate: ColumnAggregate, row_count: int | None = None
-) -> float:
-    """Map value-shape evidence to a generic-name confidence.
+) -> tuple[float, ShapeRefinement]:
+    """Map value-shape evidence to a generic-name confidence and its verdict.
 
     Fail closed: whenever the evidence is missing or ambiguous the name-derived
     confidence stands unchanged, which keeps the column blocked. Only the
     provably non-person shapes de-rate, and a person-shaped distribution
-    corroborates up to the exact-token level.
+    corroborates up to the exact-token level. The verdict names the rule that
+    decided (#647), so a flag that held says why it held.
     """
 
     person = aggregate.person_shape_fraction
     if person is None:
-        return confidence
+        return confidence, ShapeRefinement.NO_EVIDENCE
     if person >= _PERSON_FRACTION_RAISE:
-        return _SHAPE_PERSON_CONFIDENCE
+        return _SHAPE_PERSON_CONFIDENCE, ShapeRefinement.PERSON_SHAPE
     if person > _PERSON_FRACTION_ABSENT:
-        return confidence
+        return confidence, ShapeRefinement.PARTIAL_PERSON_SHAPE
     upper = aggregate.upper_vocab_fraction
     if (
         upper is not None
@@ -1711,13 +1812,16 @@ def _shape_verdict(
         and aggregate.distinct_count is not None
         and aggregate.distinct_count <= _UPPER_VOCAB_MAX_DISTINCT
     ):
-        return _SHAPE_REFERENCE_CONFIDENCE
+        return _SHAPE_REFERENCE_CONFIDENCE, ShapeRefinement.REFERENCE_VOCABULARY
     tokens = aggregate.avg_token_count
     if tokens is not None and tokens >= _LABEL_AVG_TOKENS:
-        return _SHAPE_REFERENCE_CONFIDENCE
+        return _SHAPE_REFERENCE_CONFIDENCE, ShapeRefinement.LABEL_TEXT
     if _is_closed_enumeration(aggregate, row_count):
-        return _SHAPE_REFERENCE_CONFIDENCE
-    return confidence
+        return _SHAPE_REFERENCE_CONFIDENCE, ShapeRefinement.ENUMERATION
+    org = aggregate.org_suffix_fraction
+    if org is not None and org >= _ORG_SUFFIX_FRACTION:
+        return _SHAPE_REFERENCE_CONFIDENCE, ShapeRefinement.ORGANIZATION
+    return confidence, ShapeRefinement.UNSETTLED
 
 
 def _is_closed_enumeration(aggregate: ColumnAggregate, row_count: int | None) -> bool:
@@ -1738,3 +1842,28 @@ def _is_closed_enumeration(aggregate: ColumnAggregate, row_count: int | None) ->
     if not non_null:
         return False
     return (distinct / non_null) <= _ENUM_MAX_DISTINCT_FRACTION
+
+
+def _profiled_at(adapter: object) -> str:
+    """When the data a profile describes was read from its source.
+
+    Now, on a warehouse. An adapter reading a copy says how old the copy is
+    with ``data_as_of`` (the local mirror of a MotherDuck database is as old as
+    its last refresh), and the profile takes that date where it is earlier: its
+    evidence, a PII flag's confidence included, is that old however recently
+    the scan ran, and every freshness and newer-profile comparison downstream
+    then reads the data's age and not the scan's.
+    """
+
+    now = datetime.now(UTC)
+    as_of = getattr(adapter, "data_as_of", None)
+    if as_of:
+        try:
+            stamp = datetime.fromisoformat(str(as_of))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            if stamp < now:
+                return stamp.isoformat()
+        except ValueError:
+            pass
+    return now.isoformat()

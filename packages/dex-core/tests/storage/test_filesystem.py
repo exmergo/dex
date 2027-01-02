@@ -248,3 +248,52 @@ def test_interrupted_write_leaves_previous_document_readable_and_cleans_temp(
     dex_dir = tmp_path / DEX_DIR
     tmp_files = list(dex_dir.glob(".*.tmp"))
     assert tmp_files == [], f"temp files were not cleaned up: {tmp_files}"
+
+
+#: A child that waits for the start file, then appends its rows to the ledger
+#: with no lock held, as a gate settles each statement.
+_APPEND_CHILD = """
+import sys, time
+from pathlib import Path
+from exmergo_dex_core.storage import FilesystemStore
+root, start = Path(sys.argv[1]), Path(sys.argv[2])
+child, rows = sys.argv[3], int(sys.argv[4])
+store = FilesystemStore(root)
+while not start.exists():
+    time.sleep(0.001)
+for row in range(rows):
+    store.append_spend_log({"child": child, "row": row, "amount": 1.0})
+"""
+
+
+def test_processes_appending_to_the_ledger_at_once_lose_no_row(tmp_path: Path):
+    """Each settlement row is appended outside the spend lock, so two commands
+    running at once write the ledger together. Every row has to land: one lost
+    is spend the next command's ceiling never sees. Windows' C runtime appends
+    with a seek and then a write, which two processes can interleave."""
+
+    import subprocess
+    import sys as _sys
+
+    children, rows = 4, 150
+    start = tmp_path / "start"
+    procs = [
+        subprocess.Popen(  # noqa: S603
+            [
+                _sys.executable,
+                "-c",
+                _APPEND_CHILD,
+                *(str(tmp_path), str(start), str(child), str(rows)),
+            ]
+        )
+        for child in range(children)
+    ]
+    time.sleep(1.0)  # every child imported and waiting
+    start.touch()
+    for proc in procs:
+        assert proc.wait(timeout=120) == 0
+
+    lines = (tmp_path / DEX_DIR / SPEND_FILE).read_text(encoding="utf-8").splitlines()
+    written = {(entry["child"], entry["row"]) for entry in map(json.loads, lines)}
+    assert len(lines) == children * rows
+    assert written == {(str(c), r) for c in range(children) for r in range(rows)}

@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 from math import ceil
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from ..envelope import Paradigm
 from ..errors import StatementStage, WarehouseQueryError
@@ -99,6 +99,10 @@ class ColumnAggregate:
     upper_vocab_fraction: float | None = None
     person_shape_fraction: float | None = None
     avg_token_count: float | None = None
+    #: Fraction of non-null values ending in an organization suffix ("Acme Inc",
+    #: "Stability AI", "Bell Labs"), the evidence that a ``*_name`` column holds
+    #: organizations rather than people (#647).
+    org_suffix_fraction: float | None = None
     #: Declared-type-vs-content statistics, computed only for columns the
     #: engine requested via ``type_stats`` (non-PII string/integer columns).
     #: Fractions, and for epoch the min and max of the values inside the
@@ -364,17 +368,21 @@ def warehouse_refusal(
     it can rely on.
     """
 
-    first = next((ln.strip() for ln in message.splitlines() if ln.strip()), "")
-    # Masked before the cap: a cap that cut through a quoted value would leave
+    # Masked whole, before the first line is taken and before the cap: a value
+    # can span a line break (#1412), and a cap that cut through it would leave
     # it without the closing quote the mask reads its end from (#1070).
-    detail = mask_values(first) or "the server gave no message"
+    masked = mask_values(message)
+    first = next((ln.strip() for ln in masked.splitlines() if ln.strip()), "")
+    detail = first or "the server gave no message"
     if len(detail) > _SERVER_DETAIL_CAP:
         detail = detail[:_SERVER_DETAIL_CAP].rstrip() + "..."
     return WarehouseQueryError(f"{detail} [{code}]" if code else detail, stage=stage)
 
 
 def json_safe(value: object | None) -> object | None:
-    """Coerce a connector scalar to a JSON-serializable primitive for the envelope."""
+    """Coerce a connector scalar or collection to a JSON-serializable primitive
+    for the envelope.
+    """
 
     if value is None or isinstance(value, (int, float, bool, str)):
         return value
@@ -382,7 +390,41 @@ def json_safe(value: object | None) -> object | None:
         return float(value)
     if isinstance(value, (date, datetime, time)):
         return value.isoformat()
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    if hasattr(value, "tolist") and callable(value.tolist):
+        return json_safe(value.tolist())
+    if isinstance(value, dict):
+        return {str(k): json_safe(v) for k, v in value.items()}
     return str(value)
+
+
+def clip_cell_value(value: Any, max_chars: int) -> tuple[Any, bool]:
+    """Truncate strings in scalar or nested collection cells to max_chars."""
+
+    if isinstance(value, str):
+        if len(value) > max_chars:
+            return value[:max_chars] + "...", True
+        return value, False
+    if isinstance(value, list):
+        clipped = False
+        new_list = []
+        for item in value:
+            new_item, item_clipped = clip_cell_value(item, max_chars)
+            new_list.append(new_item)
+            if item_clipped:
+                clipped = True
+        return new_list, clipped
+    if isinstance(value, dict):
+        clipped = False
+        new_dict = {}
+        for k, v in value.items():
+            new_v, item_clipped = clip_cell_value(v, max_chars)
+            new_dict[k] = new_v
+            if item_clipped:
+                clipped = True
+        return new_dict, clipped
+    return value, False
 
 
 # Substring hints for arbitrary binary-blob column types across dialects
@@ -513,6 +555,19 @@ def affordable_combinations(
 # misread multi-word labels ("Australian Grand Prix") as person-shaped.
 UPPER_VOCAB_PATTERN = "^[A-Z]+([ -][A-Z]+)*$"
 PERSON_SHAPE_PATTERN = "^[A-Z][a-z]+ [A-Z][a-z]+$"
+# ORG_SUFFIX: a value whose last token is a legal-entity or organization suffix
+# ("Acme Inc.", "Acme, LLC", "Stability AI", "Bell Labs"), the signature of an
+# organization name rather than a person's (#647). The suffix must stand as its
+# own token (after the start, a space or a comma), so "Kain" or "Collabs" do not
+# match, and the list is case-exact, since "Ai" or "Lab" as a person's surname
+# would read as a person-shaped value first. Anchored at both ends, with `[.]`
+# rather than an escaped dot, so it reads the same under full-match engines and
+# string literals that consume backslashes.
+ORG_SUFFIX_PATTERN = (
+    "^(.*[ ,])?(Inc|INC|LLC|L[.]L[.]C|Ltd|LTD|Limited|Corp|CORP|Corporation|"
+    "GmbH|PLC|plc|LLP|AI|Lab|Labs|Group|Holdings|Technologies|Foundation|"
+    "Institute|University)[.]?$"
+)
 
 
 #: The one and zero every fraction builder averages over. A dialect that types
@@ -529,8 +584,9 @@ def shape_stat_expressions(
     *,
     fraction_literals: tuple[str, str] = DEFAULT_FRACTION_LITERALS,
 ) -> list[str]:
-    """The three value-shape aggregate expressions for one column, read back by
-    aliases ``su_{i}`` / ``sp_{i}`` / ``st_{i}``.
+    """The four value-shape aggregate expressions for one column, read back by
+    aliases ``su_{i}`` / ``sp_{i}`` / ``st_{i}`` / ``so_{i}`` (see
+    :func:`shape_aggregate_kwargs`).
 
     Results are numeric fractions and an average token count, never values. The
     CASE has no ELSE so a NULL input yields NULL, which AVG skips: nulls never
@@ -541,19 +597,38 @@ def shape_stat_expressions(
 
     one, zero = fraction_literals
 
-    def fraction(pattern: str, alias: str) -> str:
-        predicate = regexp_predicate(qcol, pattern)
+    def fraction(predicate: str, alias: str) -> str:
         return (
             f"AVG(CASE WHEN {predicate} THEN {one} "
             f"WHEN {qcol} IS NOT NULL THEN {zero} END) AS {alias}"
         )
 
+    org = regexp_predicate(qcol, ORG_SUFFIX_PATTERN)
+    # "Bell Labs" and "Globex Corp" are two capitalized words too: a value that
+    # ends in an organization suffix is not counted as person-shaped (#647).
+    person = f"({regexp_predicate(qcol, PERSON_SHAPE_PATTERN)}) AND NOT ({org})"
     token_count = f"LENGTH({qcol}) - LENGTH(REPLACE({qcol}, ' ', '')) + 1"
     return [
-        fraction(UPPER_VOCAB_PATTERN, f"su_{i}"),
-        fraction(PERSON_SHAPE_PATTERN, f"sp_{i}"),
+        fraction(regexp_predicate(qcol, UPPER_VOCAB_PATTERN), f"su_{i}"),
+        fraction(person, f"sp_{i}"),
         f"AVG({token_count}) AS st_{i}",
+        fraction(org, f"so_{i}"),
     ]
+
+
+def shape_aggregate_kwargs(
+    values: dict[str, object], i: int, wanted: bool
+) -> dict[str, float | None]:
+    """The value-shape fields of a :class:`ColumnAggregate`, read back from the
+    aliases :func:`shape_stat_expressions` wrote, so every adapter reads the same
+    statistics under the same names."""
+
+    return {
+        "upper_vocab_fraction": shape_stat_value(values, f"su_{i}", wanted),
+        "person_shape_fraction": shape_stat_value(values, f"sp_{i}", wanted),
+        "avg_token_count": shape_stat_value(values, f"st_{i}", wanted),
+        "org_suffix_fraction": shape_stat_value(values, f"so_{i}", wanted),
+    }
 
 
 def shape_stat_value(
@@ -571,6 +646,38 @@ def shape_stat_value(
 def is_string_type(data_type: str) -> bool:
     upper = data_type.upper()
     return any(h in upper for h in ("CHAR", "TEXT", "STRING", "VARCHAR"))
+
+
+_PLAIN_TEXT_TYPES = frozenset(
+    {"VARCHAR", "TEXT", "STRING", "CHAR", "BPCHAR", "CHARACTER VARYING", "CHARACTER"}
+)
+
+
+def is_plain_text_type(data_type: str) -> bool:
+    """A scalar text column, whatever its length. Unlike :func:`is_string_type`,
+    a list of text, a struct holding text and an enum are not."""
+
+    return data_type.upper().split("(", 1)[0].strip() in _PLAIN_TEXT_TYPES and (
+        not data_type.endswith("]")
+    )
+
+
+def is_json_type(data_type: str) -> bool:
+    """A native JSON column. Matched whole, so ``ARRAY<JSON>`` is not one."""
+
+    return data_type.upper().strip() in {"JSON", "JSONB"}
+
+
+def json_column_kind(
+    data_type: str, native: frozenset[str] = frozenset({"JSON", "JSONB"})
+) -> str | None:
+    """How ``explore shape`` reads a column: ``text`` it parses, ``native`` JSON it
+    takes as it is, or ``None`` where the type holds no document. An adapter whose
+    warehouse names its own types defines ``json_column_kind(data_type)``."""
+
+    if data_type.upper().strip() in native:
+        return "native"
+    return "text" if is_plain_text_type(data_type) else None
 
 
 def is_integer_type(data_type: str) -> bool:
@@ -1101,6 +1208,44 @@ class Adapter(Protocol):
       an object missing from this run's inventory was looked for and is gone
       from the warehouse (dropped), versus lived outside a narrowed ``--scope``
       or allowlist and must be carried forward untouched (#111, #149).
+    - ``listing_covered(namespace)``: whether this command's ``list_objects``
+      enumeration actually covered the namespace — the resolved scope in
+      warehouse spelling, exactly as the inventory filtered on it, where
+      ``in_scope`` is the committed scope's membership test under the
+      connector's folding. A drop verdict needs coverage, not membership:
+      a permission-filtered enumeration (a BigQuery dataset the caller lost
+      access to) can omit a namespace ``in_scope`` still claims, and a fold
+      can claim a case-differing namespace the read never held (#1661).
+      Absent, the only coverage evidence is an object the listing placed in
+      the namespace.
+    - ``size_estimate(byte_sizes)``: one statement scanning tables of these
+      byte sizes, in the paradigm's unit, with none of this command's own
+      overhead (#1462). How a plan prices a generated test per production run
+      from catalog sizes alone. Absent, the test's estimate is unknown
+      (``no_size_estimator``); DuckDB's is ``0.0``, since nothing bills.
+    - ``catalog_meta(identifier)``: one relation's :class:`ObjectMeta` from the
+      catalog, reading no row, raising ``LookupError`` where there is none.
+      Offered where ``table_metadata`` counts rows (DuckDB); absent,
+      ``table_metadata`` answers it.
+    - ``catalog_read_billed()``: ``True`` where reading a relation's catalog
+      metadata bills (Redshift Serverless wakes its workgroup, with a 60-second
+      minimum), so a plan reports a production size as unknown rather than
+      spend unasked. Absent reads as free.
+    - ``metadata_probe_estimate(*, serverless)``: a static method, read off
+      the class with no connection: what one ``metadata`` probe of an observed
+      source (one relation's catalog entry, no row) costs per tick, in the
+      paradigm's unit (#1724). ``0.0`` only where the connector's catalog read
+      is free; ``serverless`` says whether the deployment is a serverless one,
+      where a catalog query is billed activity. Absent, a plan reports the
+      rung's cost as unknown (``rung_cost_unknown``), never as zero.
+    - ``last_modified(identifier)``: when the relation's data last changed,
+      read from catalog metadata a ``metadata`` probe reads (#1729), a
+      timezone-aware ``datetime``, or ``None`` where the catalog keeps none for
+      it; ``LookupError`` where there is no such relation. Offered only where
+      the read bills nothing and reads no row (BigQuery's ``tables.get``).
+      Absent, a source observation sensor reads a ``metadata`` probe through
+      the ``scan`` statement on a connector that bills nothing, and records it
+      ``unchecked`` (``metadata_unavailable``) on one that bills.
     """
 
     #: Stable connector name, e.g. "duckdb", "snowflake".

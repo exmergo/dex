@@ -634,7 +634,7 @@ def test_init_postgres_bootstraps_a_project(tmp_path: Path, capsys, monkeypatch)
     config = yaml.safe_load(
         (tmp_path / ".dex" / "config.yml").read_text(encoding="utf-8")
     )
-    assert config["postgres"]["dev_schema"] == "dbt_dev"
+    assert config["postgres"]["dev"] == "dbt_dev"
 
 
 def test_init_postgres_renders_the_committed_build_identity(
@@ -730,7 +730,7 @@ def test_init_redshift_bootstraps_a_password_profile(
     config = yaml.safe_load(
         (tmp_path / ".dex" / "config.yml").read_text(encoding="utf-8")
     )
-    assert config["redshift"]["dev_schema"] == "dbt_dev"
+    assert config["redshift"]["dev"] == "dbt_dev"
 
 
 def test_init_redshift_renders_the_committed_build_identity(
@@ -809,7 +809,7 @@ def test_init_bigquery_bootstraps_a_project(tmp_path: Path, capsys):
     )
     assert config["connector"] == "bigquery"
     assert config["bigquery"]["project"] == "test-proj"
-    assert config["bigquery"]["dev_dataset"] == "dbt_dev"
+    assert config["bigquery"]["dev"] == "dbt_dev"
 
 
 def _no_ambient_bigquery(monkeypatch) -> None:
@@ -866,7 +866,7 @@ def test_init_bigquery_honors_an_explicit_project_on_a_fresh_root(
         (tmp_path / ".dex" / "config.yml").read_text(encoding="utf-8")
     )
     assert config["bigquery"]["project"] == "example-project"
-    assert config["bigquery"]["dev_dataset"] == "dbt_dev"
+    assert config["bigquery"]["dev"] == "dbt_dev"
 
 
 def test_init_bigquery_explicit_project_beats_the_configured_one(
@@ -1448,7 +1448,7 @@ def test_init_clickhouse_bootstraps_a_two_part_namespace_profile(
     config = yaml.safe_load(
         (tmp_path / ".dex" / "config.yml").read_text(encoding="utf-8")
     )
-    assert config["clickhouse"]["dev_database"] == "dbt_dev"
+    assert config["clickhouse"]["dev"] == "dbt_dev"
 
 
 def test_init_clickhouse_renders_a_cap_the_build_can_tighten(
@@ -1625,7 +1625,7 @@ def test_init_trino_needs_a_dev_catalog(tmp_path: Path, capsys, monkeypatch):
     _seed_trino_config(tmp_path)
     rc, envelope = _run(_init_argv(tmp_path, "--connector", "trino"), capsys)
     assert rc == 1
-    assert "trino.dev_catalog" in envelope["errors"][0]
+    assert "trino.dev" in envelope["errors"][0]
 
 
 def test_init_trino_refuses_a_dev_target_that_is_a_source(
@@ -1655,3 +1655,47 @@ def test_init_trino_refuses_galaxy_before_rendering(
     assert rc == 1
     assert "Starburst Galaxy" in envelope["errors"][0]
     assert not (tmp_path / "analytics").exists()
+
+
+@pytest.mark.parametrize("name", ["dbt", "DBT", "dbt!"])
+def test_reserved_dbt_directory_name_is_refused(tmp_path: Path, capsys, name: str):
+    rc, envelope = _run(
+        _init_argv(tmp_path, "--connector", "duckdb", name=name), capsys
+    )
+    assert rc == 1
+    assert "reserved" in envelope["errors"][0]
+    assert "dbt" in envelope["errors"][0]
+    assert not (tmp_path / "dbt").exists()
+    assert not (tmp_path / ".dex").exists()
+
+
+def test_installed_adapter_project_names_are_reserved(tmp_path: Path, monkeypatch):
+    from importlib import resources
+
+    from exmergo_dex_core.transform.init import InitError, sanitize_project_name
+
+    for adapter in ("duckdb", "postgres"):
+        directory = tmp_path / adapter
+        directory.mkdir()
+        (directory / "dbt_project.yml").write_text(
+            f"name: dbt_{adapter}\nversion: '1.0'\n", encoding="utf-8"
+        )
+    monkeypatch.setattr(resources, "files", lambda package: tmp_path)
+    for name in ("dbt_duckdb", "dbt_postgres"):
+        with pytest.raises(InitError, match=f"reserved.*{name}"):
+            sanitize_project_name(name)
+    assert sanitize_project_name("My Analytics!") == "my_analytics"
+
+
+def test_project_names_without_dbt_installed(monkeypatch):
+    from importlib import resources
+
+    from exmergo_dex_core.transform.init import InitError, sanitize_project_name
+
+    def missing(package):
+        raise ModuleNotFoundError("dbt is not installed")
+
+    monkeypatch.setattr(resources, "files", missing)
+    assert sanitize_project_name("analytics") == "analytics"
+    with pytest.raises(InitError, match=r"reserved.*dbt"):
+        sanitize_project_name("dbt")

@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -61,6 +60,8 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import ConnectorError, StatementStage
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from ..semantic_types import unwrapped
+from . import json_shape_dialects
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -74,12 +75,13 @@ from .base import (
     is_blob_type,
     is_integer_type,
     is_string_type,
+    json_column_kind,
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
     name_list,
+    shape_aggregate_kwargs,
     shape_stat_expressions,
-    shape_stat_value,
     temporal_alignment_expressions,
     temporal_continuity_aggregate_kwargs,
     temporal_continuity_sql,
@@ -89,6 +91,7 @@ from .base import (
     warehouse_refusal,
     with_dev_target,
 )
+from .json_shape import JsonShapeStatement, walk_seconds
 
 PARADIGM = "db_load"
 DIALECT = "clickhouse"
@@ -200,12 +203,6 @@ _CAPACITY_REFUSAL = (
     "system.asynchronous_metrics and system.clusters, then retry"
 )
 
-# Wrapper constructors that decorate a type without changing what it holds.
-_TYPE_WRAPPERS = ("Nullable", "LowCardinality")
-_WRAPPER_RE = re.compile(
-    r"^(?:" + "|".join(_TYPE_WRAPPERS) + r")\((.*)\)$", re.IGNORECASE
-)
-
 
 def unwrap_type(data_type: str) -> str:
     """The innermost ClickHouse type under any number of ``Nullable`` and
@@ -221,12 +218,7 @@ def unwrap_type(data_type: str) -> str:
     ``Nullable(Array(String))`` is never recognized as degraded at all.
     """
 
-    current = data_type.strip()
-    while True:
-        match = _WRAPPER_RE.match(current)
-        if match is None:
-            return current
-        current = match.group(1).strip()
+    return unwrapped(data_type)
 
 
 def is_nullable_type(data_type: str) -> bool:
@@ -313,6 +305,8 @@ class ClickHouseAdapter:
         scope_origin: str | None = None,
         owns_connection: bool = True,
     ):
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self._client = connection
         self._owns_connection = owns_connection
         self.cost_gate = cost_gate
@@ -705,6 +699,18 @@ class ClickHouseAdapter:
             return True
         return token in {d.lower() for d in self._resolve_databases()}
 
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the database set this command's listing read covered
+        ``namespace``, spelled the warehouse's way — the resolved scope set
+        ``_load_inventory`` filtered on. ClickHouse database names keep case,
+        so a committed ``sales`` never covers a cached ``Sales`` the way
+        ``in_scope``'s folded comparison says (#1661)."""
+
+        token = namespace.strip()
+        if "." in token:
+            token = token.split(".")[0]
+        return token in set(self._resolve_databases())
+
     def _resolve_databases(self) -> list[str]:
         visible = self._databases()
         if not self.target.databases:
@@ -877,6 +883,16 @@ class ClickHouseAdapter:
             per_table[identifier] = batches * self._scan_seconds(meta.byte_size)
         return sum(per_table.values()), per_table
 
+    def size_estimate(self, byte_sizes: Sequence[int]) -> float:
+        """The estimate for one statement that scans tables of these byte sizes
+        once each, in this connector's unit (#1462): their summed bytes over the
+        scan rate. What a generated test costs per production run, priced from
+        the production tables' catalog sizes; nothing this command bills (a
+        startup, wake or uptime charge) is added, since the run it prices is not
+        dex's."""
+
+        return self._scan_seconds(sum(int(b) for b in byte_sizes))
+
     def query_estimate(self, sql: str) -> float:
         """The estimate for one firewall-approved query, from the free
         non-executing EXPLAIN ESTIMATE (which reports rows after primary-key and
@@ -892,6 +908,8 @@ class ClickHouseAdapter:
     def _statement_estimate(self, sql: str) -> tuple[float, str]:
         """Seconds plus which source priced them, so the handshake can say."""
 
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql], "json_walk"
         estimated = self._explain_estimate(sql)
         if estimated is not None:
             return max(
@@ -1232,13 +1250,7 @@ class ClickHouseAdapter:
                         if wants_min_max and not sampled
                         else None
                     ),
-                    upper_vocab_fraction=shape_stat_value(
-                        values, f"su_{i}", wants_shape
-                    ),
-                    person_shape_fraction=shape_stat_value(
-                        values, f"sp_{i}", wants_shape
-                    ),
-                    avg_token_count=shape_stat_value(values, f"st_{i}", wants_shape),
+                    **shape_aggregate_kwargs(values, i, wants_shape),
                     **type_contradiction_aggregate_kwargs(values, i, wants_type),
                     **key_shape_aggregate_kwargs(values, i, wants_key_shape),
                     **temporal_continuity_aggregate_kwargs(values, i, wants_temporal),
@@ -1362,6 +1374,60 @@ class ClickHouseAdapter:
 
     # --- execution (the single billed door) --------------------------------------
 
+    def json_column_kind(self, data_type: str) -> str | None:
+        """How ``explore shape`` reads a column of this type, under any number of
+        ``Nullable`` and ``LowCardinality`` wrappers. A ``JSON`` type may carry
+        parameters."""
+
+        bare = unwrap_type(data_type)
+        if bare.upper().startswith("JSON("):
+            return "native"
+        return json_column_kind(bare)
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``: the whole column, or
+        the sample ``max_full_profile_bytes`` asks of a profile, where the table
+        declares the sampling key that needs."""
+
+        meta, _ = self.table_metadata(identifier)
+        ratio = self._sample_ratio(identifier, meta.byte_size)
+        threshold = self.target.max_full_profile_bytes
+        notes: tuple[str, ...] = ()
+        source = self._quote(identifier)
+        if ratio is not None:
+            source += f" SAMPLE {ratio}"
+        elif threshold is not None and (meta.byte_size or 0) > threshold:
+            notes = (
+                "read in full although the table exceeds "
+                "clickhouse.max_full_profile_bytes: it declares no sampling key, and "
+                "ClickHouse can only sample where one exists",
+            )
+        statement = JsonShapeStatement(
+            json_shape_dialects.clickhouse_statement(
+                source,
+                _quote_ident(column.name),
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+            None if ratio is None else round(ratio * 100, 2),
+            notes,
+        )
+        self._walk_seconds[statement.sql] = walk_seconds(
+            self.name, meta.row_count, meta.byte_size, statement.sample_percent
+        )
+        return statement
+
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, from ``DESCRIBE`` of it, which reads no
         data. A statement Cloud would have to wake for is held to the same
@@ -1419,6 +1485,18 @@ class ClickHouseAdapter:
         rows, labels, _types = self._run_rows(sql)
         return rows, labels
 
+    def pin_utc_session(self) -> None:
+        """Run this adapter's later billed statements in a UTC session.
+
+        For SQL rendered by a layer that assumes one: Cube names UTC wherever it
+        converts a column, but the date series of a rolling window is parsed
+        from strings with no zone, which ClickHouse reads in the session time
+        zone (the server's, unless set). Only UTC, so nothing caller-supplied
+        is interpolated.
+        """
+
+        self._utc_session = True
+
     def _run_rows(
         self,
         sql: str,
@@ -1463,6 +1541,8 @@ class ClickHouseAdapter:
 
         remaining = self.cost_gate.statement_cap(unit="database-second")
         settings: dict[str, Any] = dict(_SESSION_SETTINGS)
+        if getattr(self, "_utc_session", False):
+            settings["session_timezone"] = "UTC"
         seconds: int | None = None
         budget_bound = False
         if remaining is not None:

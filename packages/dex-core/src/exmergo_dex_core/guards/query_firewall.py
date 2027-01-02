@@ -55,7 +55,7 @@ from ..cache import (
 )
 from ..config import QueryLimits
 from ..errors import DexError
-from . import PII_BLOCK_CONFIDENCE
+from . import PII_BLOCK_CONFIDENCE, elementary_values
 from .sql_guard import NotSelectOnlyError, assert_select_only
 from .sql_guard import function_name as _func_name
 
@@ -309,9 +309,46 @@ class _Taint(NamedTuple):
     identifier: str
     column: str
     category: PIICategory
+    #: Why the column is held whatever the cache says (#1310): set on the
+    #: columns of Elementary's schema that hold source rows, which no
+    #: `pii_overrides` entry clears. ``None`` for a cache flag.
+    protected: str | None = None
+    #: The value-shape verdict of a generic name flag (#647), else None.
+    refinement: str | None = None
 
 
 _Outputs = dict[str, set[_Taint]]
+
+# Why a generic name flag still blocks, by its refinement verdict (#647).
+_HELD_BECAUSE = {
+    "no_evidence": "no value-shape statistic came back",
+    "person_shape": "most values look like a given name and a surname",
+    "partial_person_shape": "some values look like a given name and a surname",
+    "unsettled": "no shape rule settled whether its values name people",
+}
+
+
+class _Projected(dict[str, set[_Taint]]):
+    """A select's outputs by name, with how many columns it projects.
+
+    Two projections may share a name, and then the dict holds fewer entries
+    than the select has columns; a set operation, which pairs columns by
+    position, cannot pair them by these names (see :func:`_query_outputs`).
+    ``width`` is :data:`_UNKNOWN_WIDTH` where the select's own text does not
+    say how many columns it projects.
+    """
+
+    width: int = 0
+    #: A ``*`` was expanded from the cache, whose column order is not the
+    #: table's by any promise, so no output may be renamed by its position.
+    starred: bool = False
+
+
+#: Never equal to a number of names, so whatever pairs columns by position
+#: falls back to every column carrying every taint.
+_UNKNOWN_WIDTH = -1
+
+
 _Source = Dataset | dict
 
 # Warehouse-layer prefixes stripped before entity matching, so stg_products and
@@ -517,6 +554,8 @@ def inspect_query(
     root = assert_query_shape(sql, dialect=dialect)
 
     known = {d.identifier: d for d in cache.datasets}
+    _refuse_protected_relations(root, known)
+    _refuse_ambiguous_cte_names(root, known)
     tables: set[str] = set()
     outputs = _query_outputs(root, {}, known, tables, dialect)
 
@@ -525,6 +564,9 @@ def inspect_query(
         (t for t in flagged if t.confidence >= PII_BLOCK_CONFIDENCE),
         key=lambda t: t.label,
     )
+    held = [t for t in blocking if t.protected]
+    if held:
+        raise QueryRefusedError(_held_message(held, blocking))
     offending = [t.label for t in blocking]
     if offending:
         message = (
@@ -547,6 +589,16 @@ def inspect_query(
             + "; ".join(_override_suggestion(t, cache) for t in blocking)
             + "."
         )
+        held = [t for t in blocking if t.refinement is not None]
+        if held:
+            message += (
+                " The value-shape evidence did not clear "
+                + "; ".join(
+                    f"{t.label} ({_HELD_BECAUSE.get(t.refinement, t.refinement)})"
+                    for t in held
+                )
+                + "."
+            )
         if cache.schema_version < CACHE_SCHEMA_VERSION and any(
             "(name)" in label for label in offending
         ):
@@ -574,7 +626,284 @@ def inspect_query(
     )
 
 
+def _refuse_protected_relations(
+    root: exp.Expression, known: dict[str, Dataset]
+) -> None:
+    """Refuse a query naming a relation held whole, wherever it names it.
+
+    Checked over every table the statement names rather than along the value
+    paths, which skip what a measuring aggregate reads (``SUM((SELECT COUNT(*)
+    FROM t))``): a held relation is refused for being read at all (#1310).
+    """
+
+    for table in root.find_all(exp.Table):
+        name = ".".join(
+            part.name for part in table.parts if isinstance(part, exp.Identifier)
+        )
+        if not name:
+            continue
+        # The name as written too: a held relation the cache has never seen
+        # is refused here rather than told to profile itself first.
+        for identifier in [name, *match_identifier(name, list(known))]:
+            if elementary_values.protected_relation(identifier):
+                _refuse_protected(identifier)
+
+
+def _refuse_ambiguous_cte_names(
+    root: exp.Expression, known: dict[str, Dataset]
+) -> None:
+    """Refuse a reference that may read a CTE or a cached table by its quoting.
+
+    CTE names are matched here without case. Postgres and Snowflake match a
+    quoted name with its case and fold an unquoted one, so ``"Orders"`` and
+    ``orders`` can be a CTE and a table. Where the two spellings differ in that
+    way and a cached table has the name too, which one is read depends on the
+    dialect, so the query is asked to say.
+    """
+
+    ctes: dict[str, set[tuple[str, bool]]] = {}
+    for cte in root.find_all(exp.CTE):
+        alias = cte.args.get("alias")
+        name = alias.this if alias is not None else None
+        if isinstance(name, exp.Identifier):
+            spelling = (name.name, bool(name.args.get("quoted")))
+            ctes.setdefault(name.name.lower(), set()).add(spelling)
+    for table in root.find_all(exp.Table):
+        name = table.this
+        if table.catalog or table.db or not isinstance(name, exp.Identifier):
+            continue
+        quoted = bool(name.args.get("quoted"))
+        for cte_name, cte_quoted in ctes.get(name.name.lower(), ()):
+            same = quoted == cte_quoted and (not quoted or name.name == cte_name)
+            if not same and match_identifier(name.name, list(known)):
+                raise QueryRefusedError(
+                    f"'{name.name}' may name the CTE '{cte_name}' or a cached table, "
+                    "depending on how the dialect reads quoted names; give the CTE "
+                    "a name of its own"
+                )
+
+
+def _refuse_protected(identifier: str) -> None:
+    raise QueryRefusedError(
+        f"'{identifier}' is in the Elementary package's schema and is "
+        "none of the package's models, so it can hold a test's whole result "
+        "(Elementary writes one there with tests_use_temp_tables): no query "
+        "reads it, not even a count. Query the package's own models instead, "
+        "such as elementary_test_results, by their aggregate columns"
+    )
+
+
+def _held_message(held: list[_Taint], blocking: list[_Taint]) -> str:
+    """The refusal for a projection of Elementary's row values (#1310)."""
+
+    reasons = sorted({t.protected for t in held if t.protected})
+    message = (
+        "the projection would carry source values the Elementary package wrote "
+        "into its schema: "
+        + "; ".join(t.label for t in held)
+        + ". "
+        + " ".join(reasons)
+        + " Use a measuring aggregate over them (COUNT, COUNTIF, "
+        "APPROX_COUNT_DISTINCT, AVG(LENGTH(...))), or drop them from the output. "
+        "A pii_overrides entry does not clear these columns: they are held for "
+        "where their values come from, not for their names."
+    )
+    others = [t.label for t in blocking if not t.protected]
+    if others:
+        message += (
+            " The projection also carries PII-flagged column(s): "
+            + "; ".join(others)
+            + "."
+        )
+    return message
+
+
+_ROW_VALUES = (
+    "Elementary stores failing rows of a test there, serialized, which can hold "
+    "any value of the tested model."
+)
+_DIMENSION_UNBOUNDED = (
+    "dimension_value holds the raw values of whichever column each row's "
+    "dimension names, so it carries their flags only where the SELECT that "
+    "reads the table bounds its rows to named dimensions: add WHERE "
+    "dimension = '<column>' (or IN (...)) there, naming columns dex has "
+    "profiled."
+)
+
+
+def _held_dimension(identifier: str, table: str) -> _Taint:
+    return _Taint(
+        f"{table}.dimension_value (a monitored dimension's raw values)",
+        PII_BLOCK_CONFIDENCE,
+        identifier,
+        elementary_values.DIMENSION_VALUE_COLUMN,
+        PIICategory.OTHER,
+        _DIMENSION_UNBOUNDED,
+    )
+
+
+def _named_dimensions(
+    select: exp.Select, alias: str, only_source: bool
+) -> set[str] | None:
+    """The dimension columns the select's WHERE bounds ``alias``'s rows to.
+
+    Read from the top-level conjuncts ``dimension = '<lit>'`` and ``dimension
+    IN ('<lit>', ...)``, the column bare where the table is the select's only
+    source, or qualified by ``alias``. A row's ``dimension`` joins several
+    columns with ``"; "`` (``dimension_monitoring_query``), so each literal is split
+    there. ``None`` where nothing bounds them: any other shape, including a
+    function over the column, leaves the rows unbounded.
+    """
+
+    where = select.args.get("where")
+    if where is None:
+        return None
+    clause = where.this
+    conjuncts = list(clause.flatten()) if isinstance(clause, exp.And) else [clause]
+
+    def is_dimension(node: exp.Expression) -> bool:
+        if not isinstance(node, exp.Column) or node.name.lower() != "dimension":
+            return False
+        qualifier = node.table.lower() if node.table else ""
+        return qualifier == alias if qualifier else only_source
+
+    def literal(node: exp.Expression) -> str | None:
+        if isinstance(node, exp.Literal) and node.is_string:
+            return node.this
+        return None
+
+    bound: set[str] | None = None
+    for conjunct in conjuncts:
+        values: list[str | None] | None = None
+        if isinstance(conjunct, exp.EQ):
+            if is_dimension(conjunct.this):
+                values = [literal(conjunct.expression)]
+            elif is_dimension(conjunct.expression):
+                values = [literal(conjunct.this)]
+        elif (
+            isinstance(conjunct, exp.In)
+            and is_dimension(conjunct.this)
+            and not conjunct.args.get("query")
+        ):
+            values = [literal(e) for e in conjunct.expressions]
+        if values is None:
+            continue
+        if not values or any(v is None for v in values):
+            return None
+        names = {
+            part.strip().lower()
+            for v in values
+            if v is not None
+            for part in v.split(";")
+            if part.strip()
+        }
+        bound = names if bound is None else bound & names
+    return bound
+
+
+def _dimension_taint(
+    known: dict[str, Dataset], names: set[str], identifier: str, table: str
+) -> set[_Taint]:
+    """The flags a ``dimension_value`` bounded to ``names`` carries.
+
+    A row's ``dimension`` names a column, not the relation it came from, and
+    rows a test since removed wrote stay in the table, so each name takes the
+    flags of every profiled column of that name outside the package's own
+    tables. A name no profiled column carries leaves the value held.
+    """
+
+    taint: set[_Taint] = set()
+    for name in names:
+        found = False
+        for dataset in known.values():
+            if elementary_values.documented(
+                dataset.identifier
+            ) or elementary_values.in_elementary_schema(dataset.identifier):
+                continue
+            for col in dataset.columns:
+                if col.name.lower() == name:
+                    found = True
+                    taint |= _column_taint(dataset, col.name)
+        if not found:
+            return {_held_dimension(identifier, table)}
+    return taint
+
+
+def _bound_dimension_values(
+    select: exp.Select, sources: dict[str, _Source], known: dict[str, Dataset]
+) -> dict[str, _Source]:
+    """Each of Elementary's tables read here, its ``dimension_value`` carrying
+    the flags of the dimensions this select bounds its rows to (#1310)."""
+
+    bound = dict(sources)
+    for alias, source in sources.items():
+        if not isinstance(source, Dataset) or not any(
+            elementary_values.dimension_value_column(source.identifier, c.name)
+            for c in source.columns
+        ):
+            continue
+        table = _table(source)
+        names = _named_dimensions(select, alias, len(sources) == 1)
+        dimension = (
+            _dimension_taint(known, names, source.identifier, table)
+            if names
+            else {_held_dimension(source.identifier, table)}
+        )
+        bound[alias] = {
+            c.name.lower(): (
+                set(dimension)
+                if elementary_values.dimension_value_column(source.identifier, c.name)
+                else _column_taint(source, c.name)
+            )
+            for c in source.columns
+        }
+    return bound
+
+
 # --- taint analysis ------------------------------------------------------------
+
+
+def _everything(*outputs: _Outputs) -> set[_Taint]:
+    """Every taint any of these outputs carries."""
+
+    return set().union(*(taint for each in outputs for taint in each.values()))
+
+
+def _alias_columns(node: exp.Expression) -> list[exp.Expression]:
+    """The column list on an alias: the ``(b, a)`` of ``AS t(b, a)``."""
+
+    alias = node.args.get("alias")
+    return list(alias.args.get("columns") or []) if alias is not None else []
+
+
+def _rename_columns(columns: list[exp.Expression], source: _Source) -> _Source:
+    """``source`` under a declared column list, which renames by position.
+
+    Where positions cannot be told, every name, new or old, carries every
+    taint: a cached table's columns (the profile promises no order), a ``*``
+    over one, two outputs that share a name, or a list of another length.
+    """
+
+    if not columns:
+        return source
+    names = [column.name.lower() for column in columns]
+    if isinstance(source, Dataset):
+        outputs = _expand_star(source, "")
+        exact = False
+    else:
+        outputs = source
+        exact = (
+            len(names) == len(outputs)
+            and getattr(outputs, "width", len(outputs)) == len(outputs)
+            and not getattr(outputs, "starred", False)
+        )
+    if not exact:
+        everything = _everything(outputs)
+        return {name: set(everything) for name in (*names, *outputs)}
+    renamed: _Outputs = {}
+    for name, taint in zip(names, outputs.values(), strict=True):
+        renamed[name] = renamed.get(name, set()) | taint
+    return renamed
 
 
 def _query_outputs(
@@ -600,8 +929,9 @@ def _query_outputs(
     # ones.
     local_env = dict(env)
     for cte in node.ctes:
-        local_env[cte.alias_or_name.lower()] = _query_outputs(
-            cte.this, local_env, known, tables, dialect
+        local_env[cte.alias_or_name.lower()] = _rename_columns(
+            _alias_columns(cte),
+            _query_outputs(cte.this, local_env, known, tables, dialect),
         )
 
     if isinstance(node, exp.Select):
@@ -611,16 +941,28 @@ def _query_outputs(
         right = _query_outputs(
             node.right, local_env, known, tables, dialect, correlated
         )
+        if node.args.get("by_name"):
+            # Paired by name, and either side may name a column the other lacks.
+            everything = _everything(left, right)
+            return {name: set(everything) for name in (*left, *right)}
         # Column names come from the left side; taints merge positionally, and a
         # length mismatch (invalid SQL anyway) merges everything conservatively.
         left_items = list(left.items())
         right_taints = list(right.values())
-        if len(left_items) != len(right_taints):
-            everything = set().union(*left.values(), *right.values())
+        if (
+            len(left_items) != len(right_taints)
+            or getattr(left, "width", len(left)) != len(left)
+            or getattr(right, "width", len(right)) != len(right)
+        ):
+            everything = _everything(left, right)
             return {name: set(everything) for name, _ in left_items}
-        return {
-            name: taint | right_taints[i] for i, (name, taint) in enumerate(left_items)
-        }
+        merged = _Projected(
+            (name, taint | right_taints[i])
+            for i, (name, taint) in enumerate(left_items)
+        )
+        merged.width = len(merged)
+        merged.starred = any(getattr(side, "starred", False) for side in (left, right))
+        return merged
     if isinstance(node, exp.Subquery):
         return _query_outputs(node.this, local_env, known, tables, dialect, correlated)
 
@@ -691,7 +1033,9 @@ def _select_outputs(
 ) -> _Outputs:
     env = dict(outer_env)
 
-    sources = _resolve_sources(select, env, known, tables, dialect)
+    sources = _bound_dimension_values(
+        select, _resolve_sources(select, env, known, tables, dialect), known
+    )
     _resolve_clause_subqueries(select, sources, env, known, tables, dialect, correlated)
     if correlated:
         # A correlated subquery's projection may name the enclosing query's
@@ -699,20 +1043,49 @@ def _select_outputs(
         # enclosing sources are a fallback, never a peer.
         sources = _ScopedSources(sources, outer=correlated)
 
-    outputs: _Outputs = {}
+    outputs = _Projected()
+
+    def add(name: str, taint: set[_Taint]) -> None:
+        # Two outputs may share a name (`SELECT a AS x, b AS x`, or one column
+        # in two sources under `*`): the name carries both, never the last.
+        outputs[name] = outputs.get(name, set()) | taint
+        outputs.width += 1
+
+    def star(node: exp.Star, over: dict[str, _Source]) -> None:
+        nonlocal width_known
+        outputs.starred = True
+        for alias, source in over.items():
+            for name, taint in _expand_star(source, alias).items():
+                add(name, taint)
+        for item in node.args.get("replace") or []:
+            name = item.alias_or_name.lower()
+            taint = _expr_taint(item, sources, known, tables, dialect)
+            outputs[name] = outputs.get(name, set()) | taint
+        for item in node.args.get("rename") or []:
+            name, old = item.alias_or_name.lower(), item.this.name.lower()
+            outputs[name] = outputs.get(name, set()) | outputs.get(old, set())
+        # EXCLUDE, RENAME and ILIKE are not applied to the names above, so the
+        # number of columns there is not the number the star projects.
+        if any(value for key, value in node.args.items() if key != "replace"):
+            width_known = False
+
+    width_known = True
     for projection in select.expressions:
         if isinstance(projection, exp.Star):
-            for alias, source in sources.items():
-                outputs.update(_expand_star(source, alias))
+            star(projection, sources)
             continue
         if isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star):
             alias = projection.table.lower()
             if alias not in sources:
                 raise QueryRefusedError(f"unknown table or alias '{projection.table}'")
-            outputs.update(_expand_star(sources[alias], alias))
+            star(projection.this, {alias: sources[alias]})
             continue
         name = (projection.alias_or_name or projection.sql()).lower()
-        outputs[name] = _expr_taint(projection, sources, known, tables, dialect)
+        add(name, _expr_taint(projection, sources, known, tables, dialect))
+        if projection.find(exp.Columns, exp.Apply):
+            width_known = False  # one projection, as many columns as it matches
+    if not width_known:
+        outputs.width = _UNKNOWN_WIDTH
     return outputs
 
 
@@ -759,12 +1132,16 @@ def _resolve_sources(
         if isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier):
             dotted = ".".join(p for p in (node.catalog, node.db, node.name) if p)
             if node.name.lower() in env and not (node.catalog or node.db):
-                sources[alias] = env[node.name.lower()]  # a CTE shadows tables
-                continue
-            sources[alias] = _resolve_dataset(dotted, known, tables)
+                source = env[node.name.lower()]  # a CTE shadows tables
+            else:
+                source = _resolve_dataset(dotted, known, tables)
+            sources[alias] = _rename_columns(_alias_columns(node), source)
         elif isinstance(node, exp.Subquery):
             merged = env | sources
-            sources[alias] = _query_outputs(node.this, merged, known, tables, dialect)
+            sources[alias] = _rename_columns(
+                _alias_columns(node),
+                _query_outputs(node.this, merged, known, tables, dialect),
+            )
         elif isinstance(
             node, (exp.Unnest, exp.Lateral, exp.TableFromRows, exp.Table)
         ) or (isinstance(node, exp.Pivot) and node.args.get("unpivot")):
@@ -904,6 +1281,8 @@ def _resolve_dataset(
             f"'{dotted}' is ambiguous in the cache: {', '.join(matches)}; qualify it"
         )
     dataset = known[matches[0]]
+    if elementary_values.protected_relation(dataset.identifier):
+        _refuse_protected(dataset.identifier)
     if not dataset.columns:
         raise QueryRefusedError(
             f"'{dataset.identifier}' is inventoried but not profiled; run "
@@ -922,9 +1301,29 @@ def _expand_star(source: _Source, alias: str) -> _Outputs:
     return {name: set(taint) for name, taint in source.items()}
 
 
+def _table(dataset: Dataset) -> str:
+    return dataset.identifier.rsplit(".", 1)[-1]
+
+
 def _column_taint(dataset: Dataset, column_name: str) -> set[_Taint]:
     for col in dataset.columns:
         if col.name.lower() == column_name.lower():
+            if elementary_values.row_value_column(dataset.identifier, col.name):
+                table = dataset.identifier.rsplit(".", 1)[-1]
+                return {
+                    _Taint(
+                        f"{table}.{col.name} (failing rows of a test)",
+                        PII_BLOCK_CONFIDENCE,
+                        dataset.identifier,
+                        col.name,
+                        PIICategory.FREE_TEXT,
+                        _ROW_VALUES,
+                    )
+                }
+            if elementary_values.dimension_value_column(dataset.identifier, col.name):
+                # Reached only where no select bounds the rows (see
+                # `_bound_dimension_values`), so the value is held.
+                return {_held_dimension(dataset.identifier, _table(dataset))}
             if col.pii is None:
                 return set()
             table = dataset.identifier.rsplit(".", 1)[-1]
@@ -936,6 +1335,7 @@ def _column_taint(dataset: Dataset, column_name: str) -> set[_Taint]:
                     dataset.identifier,
                     col.name,
                     col.pii.category,
+                    refinement=col.pii.refinement.value if col.pii.refinement else None,
                 )
             }
     raise QueryRefusedError(
@@ -953,9 +1353,13 @@ def _expr_taint(
 ) -> set[_Taint]:
     if isinstance(node, exp.Column):
         return _resolve_column(node, sources)
-    if isinstance(node, exp.Star):
+    if isinstance(node, (exp.Star, exp.Columns, exp.PositionalColumn)) or (
+        isinstance(node, exp.Parameter) and node.this.is_int
+    ):
         # A bare * as a function argument: conservatively the union of every
-        # source column (COUNT(*) never gets here; COUNT is cut first).
+        # source column (COUNT(*) never gets here; COUNT is cut first). The same
+        # for columns chosen by a pattern (`COLUMNS('...')`) or by position (`#2`,
+        # Snowflake's `$2`), which name no column to look up.
         taint: set[_Taint] = set()
         for alias, source in sources.items():
             for sub in _expand_star(source, alias).values():
@@ -974,7 +1378,16 @@ def _expr_taint(
         # PARTITION BY / ORDER BY route rows; only the function's output crosses.
         return _expr_taint(node.this, sources, known, tables, dialect)
     if isinstance(node, exp.Func) and _measures(node):
-        return set()
+        # The aggregate cuts the path from the rows it reads, not from a
+        # subquery inside it: `SUM((SELECT x FROM t LIMIT 1))` is one value of
+        # `x`. Each subquery is resolved, which checks every relation it reads,
+        # and keeps its taint.
+        taint = set()
+        for query in _clause_queries(node):
+            inner = query.this if isinstance(query, exp.Subquery) else query
+            outputs = _query_outputs(inner, dict(sources), known, tables, dialect)
+            taint |= set().union(*outputs.values()) if outputs else set()
+        return taint
     # Everything else (carrying/unknown functions, operators, CASE, casts)
     # passes taint through from all children: fail closed.
     taint = set()
@@ -1214,6 +1627,13 @@ def _source_column_taint(source: _Source, name: str) -> set[_Taint]:
     if taint is None:
         raise QueryRefusedError(f"column '{name}' does not exist in the subquery")
     return set(taint)
+
+
+def measures(node: exp.Func) -> bool:
+    """Whether ``node`` is a measuring aggregate, the function that cuts the
+    value path from its arguments to its result (public for #1100's lineage)."""
+
+    return _measures(node)
 
 
 def _measures(node: exp.Func) -> bool:

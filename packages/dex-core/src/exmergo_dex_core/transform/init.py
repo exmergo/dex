@@ -20,9 +20,14 @@ shipped connector renders.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import secrets
+import shutil
 from collections.abc import Callable
+from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +42,8 @@ from ..config import (
     DuckDBTarget,
     SnowflakeTarget,
     load_config,
-    save_config,
 )
-from ..config_document import ABSENT, ConfigDocument
+from ..config_document import ABSENT, ConfigDocument, refuse_linked_config
 from ..dbt_project import (
     PROFILES_FILE,
     PROJECT_FILE,
@@ -48,7 +52,9 @@ from ..dbt_project import (
 )
 from ..diffs import file_diff
 from ..errors import DexError
+from ..file_writes import remove_temporary
 from ..storage import DEX_DIR
+from .interrupts import note_second_interrupt, run_rollback_steps
 
 VALID_CONNECTORS = (
     "duckdb",
@@ -59,6 +65,7 @@ VALID_CONNECTORS = (
     "redshift",
     "clickhouse",
     "trino",
+    "motherduck",
 )
 
 
@@ -85,9 +92,8 @@ _BIGQUERY_PROJECT_ID = re.compile(
 )
 
 
-def sanitize_project_name(raw: str) -> str:
-    """Reduce free-form input to a valid dbt project name (lowercase,
-    underscores, no leading digit)."""
+def normalize_project_name(raw: str) -> str:
+    """Normalize an identifier without applying dbt package-name restrictions."""
 
     name = re.sub(r"[^a-z0-9_]+", "_", (raw or "").lower()).strip("_")
     if not name:
@@ -99,7 +105,42 @@ def sanitize_project_name(raw: str) -> str:
     return name
 
 
-def init_project(
+def sanitize_project_name(raw: str) -> str:
+    """Normalize a new dbt project name and refuse installed package names."""
+    name = normalize_project_name(raw)
+    reserved = {"dbt"}
+    try:
+        includes = resources.files("dbt.include")
+    except ModuleNotFoundError:
+        # dbt is optional until a connector is installed, but its own package
+        # name is always reserved.
+        includes = None
+    if includes is not None:
+        for directory in includes.iterdir():
+            project = directory.joinpath(PROJECT_FILE)
+            if project.is_file():
+                # Read only the name node: dbt also ships a starter template
+                # whose Jinja mapping keys cannot be constructed by safe_load.
+                metadata = yaml.compose(project.read_text(encoding="utf-8"))
+                if isinstance(metadata, yaml.MappingNode):
+                    for key, value in metadata.value:
+                        if key.value == "name" and isinstance(value, yaml.ScalarNode):
+                            reserved.add(value.value)
+    if name in reserved:
+        raise InitError(
+            f"reserved dbt project name '{name}'; choose another project name"
+        )
+    return name
+
+
+@dataclass
+class ProjectScaffold:
+    result: InitResult
+    files: dict[str, str]
+    config: DexConfig
+
+
+def prepare_project(
     name: str,
     connector: str,
     *,
@@ -108,7 +149,10 @@ def init_project(
     layered_schemas: bool = False,
     in_place: bool = False,
     project: str | None = None,
-) -> InitResult:
+    config: DexConfig | None = None,
+    resume: bool = False,
+    elementary: bool = False,
+) -> ProjectScaffold:
     """Render a fresh dbt project skeleton and record the choices in config.
 
     Creates ``<name>/dbt_project.yml``, ``models/staging/`` and ``models/marts/``
@@ -126,6 +170,12 @@ def init_project(
     ``project`` is the explicit BigQuery project (the CLI's ``--project``). It
     wins over a configured or discovered one, and both the rendered profile and
     the saved config carry it, so the choice is stated once and stays ambient.
+
+    ``elementary`` also declares the Elementary package in ``packages.yml`` and
+    configures it in ``dbt_project.yml``, disabled on the ``dev`` target, so the
+    install shows in the scaffold's own diff (#1464, see
+    :mod:`.elementary_install`). ``dex init`` asks for it; ``transform init``
+    does not.
     """
 
     root = Path(repo_root)
@@ -147,18 +197,23 @@ def init_project(
     if name.strip() in {".", "./"}:
         in_place = True
         name = root.resolve().name
-    project_name = sanitize_project_name(name)
+    project_name = normalize_project_name(name)
     project_prefix = "" if in_place else f"{project_name}/"
     project_dir = "." if in_place else project_name
+    # A resumed, authored project may have a historical reserved directory/name
+    # in setup.json after its YAML has already been corrected. Never regenerate
+    # a reserved name when the project file itself is missing.
+    if not (resume and (root / project_dir / PROJECT_FILE).is_file()):
+        project_name = sanitize_project_name(name)
     existing = discover_projects(root)
-    if existing:
+    if existing and not resume:
         raise InitError(
             "a dbt project already exists ("
             + ", ".join(str(p / PROJECT_FILE) for p in existing)
             + "); init is strictly additive and never touches an existing project"
         )
 
-    config = load_config(root) or DexConfig()
+    config = (config or load_config(root) or DexConfig()).model_copy(deep=True)
     # An explicit value must not read as "flag absent" when it is blank, and a
     # malformed id would otherwise reach the rendered profile and the config.
     if project is not None and not _BIGQUERY_PROJECT_ID.fullmatch(project):
@@ -189,14 +244,22 @@ def init_project(
         raise InitError(str(exc)) from exc
     profiles_text = render_profile(project_name, path, config, root, project_dir)
 
+    project_text = _project_yaml(project_name, layered_schemas=layered_schemas)
+    packages_text: str | None = None
+    if elementary:
+        from .elementary_install import install_texts
+
+        packages_text, project_text = install_texts(
+            None, "packages.yml", project_text, "dev"
+        )
     files: dict[str, str] = {
-        f"{project_prefix}{PROJECT_FILE}": _project_yaml(
-            project_name, layered_schemas=layered_schemas
-        ),
+        f"{project_prefix}{PROJECT_FILE}": project_text,
         f"{project_prefix}{PROFILES_FILE}": profiles_text,
         f"{project_prefix}models/staging/.gitkeep": "",
         f"{project_prefix}models/marts/.gitkeep": "",
     }
+    if packages_text is not None:
+        files[f"{project_prefix}packages.yml"] = packages_text
     if layered_schemas:
         from .scaffold import macro_edit
 
@@ -204,13 +267,27 @@ def init_project(
         files[f"{project_prefix}macros/generate_schema_name.sql"] = macro_edit(
             "generate_schema_name", "macros"
         ).new_content
-    collisions = sorted(rel for rel in files if (root / rel).exists())
-    if collisions:
+    # A link counts as there, dangling or not: writing through it would put the
+    # file at its target, and a rollback could not tell it from a file made here.
+    collisions = sorted(rel for rel in files if os.path.lexists(root / rel))
+    if collisions and not resume:
         raise InitError(
             "refusing to overwrite existing files: "
             + ", ".join(collisions)
             + "; init only creates, never replaces"
         )
+
+    if resume:
+        files = {
+            rel: content
+            for rel, content in files.items()
+            if not os.path.lexists(root / rel)
+        }
+        if (root / f"{project_prefix}dependencies.yml").is_file():
+            # The project moved its package list to dependencies.yml, and dbt
+            # refuses `packages:` declared in both files: never recreate
+            # packages.yml beside it.
+            files.pop(f"{project_prefix}packages.yml", None)
 
     config.connector = connector
     config.dbt_project_dir = project_dir
@@ -223,15 +300,11 @@ def init_project(
     )
 
     diffs = [file_diff(rel, None, content) for rel, content in files.items()]
-    for rel, content in files.items():
-        write_project_file(root / rel, content)
-    _persist_init_config(config, root, config_path, old_config)
-    diffs.append(
-        file_diff(config_rel, old_config, config_path.read_text(encoding="utf-8"))
-    )
+    config_text = render_init_config(config, config_path, old_config)
+    diffs.append(file_diff(config_rel, old_config, config_text))
 
     created = list(files) + ([config_rel] if old_config is None else [])
-    return InitResult(
+    result = InitResult(
         project_name=project_name,
         project_dir=project_dir,
         connector=connector,
@@ -241,6 +314,174 @@ def init_project(
         created=created,
         diffs=diffs,
     )
+    return ProjectScaffold(result, {**files, config_rel: config_text}, config)
+
+
+def init_project(
+    name: str,
+    connector: str,
+    *,
+    path: str | None = None,
+    repo_root: Path | str = ".",
+    layered_schemas: bool = False,
+    in_place: bool = False,
+    project: str | None = None,
+) -> InitResult:
+    """Create the legacy additive skeleton from the shared pure renderer."""
+    scaffold = prepare_project(
+        name,
+        connector,
+        path=path,
+        repo_root=repo_root,
+        layered_schemas=layered_schemas,
+        in_place=in_place,
+        project=project,
+    )
+    write_scaffold(repo_root, scaffold)
+    return scaffold.result
+
+
+def write_scaffold(repo_root: Path | str, scaffold: ProjectScaffold) -> None:
+    """Write the files :func:`prepare_project` rendered, the config through the
+    in-place editor, or none: a write that fails or is interrupted part way puts
+    back each file it replaced, removes each file and folder it made, and
+    raises as it came. A config that is a symbolic link is refused before any
+    of them is written."""
+
+    root = Path(repo_root)
+    refuse_linked_config(root / DEX_DIR / CONFIG_FILE)
+    # Per destination: whether anything was there, and the bytes of a file
+    # that was. Nothing here makes, replaces or removes a link, so the rollback
+    # leaves any it finds and needs no record of one.
+    replaced: list[tuple[Path, bool, bytes | None]] = []
+    made_dirs: list[Path] = []
+    try:
+        for rel, content in scaffold.files.items():
+            destination = root / rel
+            missing = []
+            parent = destination.parent
+            while not parent.exists():
+                missing.append(parent)
+                parent = parent.parent
+            for directory in reversed(missing):
+                # Recorded before it is made: an interrupt between the two
+                # would otherwise leave a folder the rollback does not know
+                # it made (#1823). A folder another process made in the
+                # meantime is not this init's to remove, so its record is
+                # dropped and the write goes on into it.
+                made_dirs.append(directory)
+                try:
+                    directory.mkdir()
+                except FileExistsError:
+                    made_dirs.remove(directory)
+            replaced.append(
+                (
+                    destination,
+                    os.path.lexists(destination),
+                    destination.read_bytes() if destination.is_file() else None,
+                )
+            )
+            if rel == f"{DEX_DIR}/{CONFIG_FILE}":
+                ConfigDocument(content, repo_root=root).write(destination)
+            else:
+                write_project_file(destination, content)
+    except BaseException as exc:
+        # Held off a second interrupt (#1823): the rollback finishes, and
+        # the error that started it is the one raised, noting the second
+        # interrupt where one arrived.
+        steps = [
+            lambda entry=entry, exc=exc: _take_back(root, exc, *entry)
+            for entry in reversed(replaced)
+        ]
+        steps += [
+            lambda directory=directory: _remove_made_dir(directory)
+            for directory in reversed(made_dirs)
+        ]
+        if run_rollback_steps(steps):
+            note_second_interrupt(exc)
+        raise
+
+
+def _take_back(
+    root: Path,
+    exc: BaseException,
+    destination: Path,
+    existed: bool,
+    previous: bytes | None,
+) -> None:
+    """One rollback step of :func:`write_scaffold`: remove a file the write
+    made, or put back the file that was there before it. A link is left as it
+    is: the write makes none, so it is one init found or one that appeared
+    since, and either is another's."""
+
+    try:
+        if destination.is_symlink():
+            if previous is not None:
+                raise FileExistsError(destination)
+        elif not existed:
+            with contextlib.suppress(OSError):
+                destination.unlink(missing_ok=True)
+        elif previous is not None:
+            _restore(destination, previous)
+    except OSError as failure:
+        # The rest of the rollback goes on, and the error that started
+        # it is the one raised: this says what it could not put back.
+        exc.add_note(
+            f"{destination.relative_to(root).as_posix()} could not be put "
+            f"back as it was before this init ({type(failure).__name__}); "
+            "check it before running init again"
+        )
+
+
+def _remove_made_dir(directory: Path) -> None:
+    """Remove a folder the write recorded, where it is still there and
+    empty. A record can name a folder an interrupt stopped before it was
+    made, and a folder with anything left in it is not this rollback's to
+    clear out."""
+
+    with contextlib.suppress(OSError):
+        directory.rmdir()
+
+
+def _restore(destination: Path, previous: bytes) -> None:
+    """Put ``previous`` back at ``destination``. A file that still holds those
+    bytes is not rewritten, and one that does not is replaced through a sibling
+    file this call creates under a name of its own, so a restore that fails
+    never leaves it cut short and never writes through a file already there."""
+
+    with contextlib.suppress(OSError):
+        if destination.read_bytes() == previous:
+            return
+    # Named and recorded before it is created, under a name of its own: an
+    # interrupt between creating and recording would leave the temporary
+    # file behind (#1823), and a name already taken is another process's
+    # file, never removed here. Created owner-only, as `mkstemp` made it,
+    # so the bytes are never briefly readable by every account.
+    temporary: Path | None = None
+    try:
+        for _attempt in range(16):
+            temporary = destination.with_name(
+                f".{destination.name}.{secrets.token_hex(8)}.dex-restore"
+            )
+            try:
+                handle = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                temporary = None
+                continue
+            break
+        else:
+            raise FileExistsError(f"no free restore name beside {destination.name}")
+        # Through the handle the create opened, never the name again.
+        with os.fdopen(handle, "wb") as out:
+            out.write(previous)
+        if destination.exists():
+            shutil.copymode(destination, temporary)
+        temporary.replace(destination)
+    finally:
+        # Gone already where the replace went through, and never created
+        # where an interrupt landed before the create.
+        if temporary is not None:
+            remove_temporary(temporary)
 
 
 # Attributes init writes back onto an existing connector block. A model
@@ -248,25 +489,25 @@ def init_project(
 # cannot grow it (``clickhouse.deployment``, ``trino.deployment``).
 _INIT_CONFIG_FIELDS: dict[str, tuple[str, ...]] = {
     "duckdb": ("path",),
-    "bigquery": ("project", "dev_dataset", "location"),
-    "snowflake": ("dev_database", "dev_schema"),
-    "databricks": ("dev_catalog", "dev_schema"),
-    "postgres": ("dev_schema",),
-    "redshift": ("dev_schema",),
-    "clickhouse": ("dev_database",),
-    "trino": ("dev_schema",),
+    "bigquery": ("project", "dev", "location"),
+    "snowflake": ("dev",),
+    "databricks": ("dev",),
+    "postgres": ("dev",),
+    "redshift": ("dev",),
+    "clickhouse": ("dev",),
+    "trino": ("dev",),
+    "motherduck": ("dev",),
 }
 
 
-def _persist_init_config(
+def render_init_config(
     config: DexConfig,
-    root: Path,
     config_path: Path,
     old_config: str | None,
-) -> None:
-    """Write the keys ``init`` sets into ``.dex/config.yml``.
+) -> str:
+    """Render the keys ``init`` sets in ``.dex/config.yml`` without writing.
 
-    A repo with no config keeps ``save_config``: there is nothing to preserve. A
+    A new config uses the same explicit-fields serialization as ``save_config``. A
     repo that already has one is amended through ``ConfigDocument`` (the same
     in-place editor ``dex config set`` uses), so comments, key order, unread
     keys, and explicit nulls survive. Only the keys ``init`` itself changes are
@@ -275,8 +516,10 @@ def _persist_init_config(
     """
 
     if old_config is None:
-        save_config(config, root)
-        return
+        return yaml.safe_dump(
+            config.model_dump(mode="json", exclude_unset=True, exclude_none=True),
+            sort_keys=False,
+        )
 
     document = ConfigDocument.read(config_path)
     amendments: list[tuple[str, Any]] = [
@@ -286,8 +529,20 @@ def _persist_init_config(
     ]
     block = getattr(config, config.connector, None)
     if block is not None:
+        from ..config import DEV_ALIASES
+
+        aliases = DEV_ALIASES.get(config.connector, ())
+        has_alias_written = any(
+            document.written(f"{config.connector}.{a}") is not ABSENT for a in aliases
+        )
         for field in _INIT_CONFIG_FIELDS[config.connector]:
-            value = getattr(block, field)
+            if field == "dev" and has_alias_written:
+                for a in aliases:
+                    alias_val = getattr(block, a, None)
+                    if alias_val is not None:
+                        amendments.append((f"{config.connector}.{a}", alias_val))
+                continue
+            value = getattr(block, field, None)
             if value is not None:
                 amendments.append((f"{config.connector}.{field}", value))
     for key, value in amendments:
@@ -297,7 +552,7 @@ def _persist_init_config(
         if current is not ABSENT and current == value:
             continue
         document = document.with_value(key, value)
-    document.write(config_path)
+    return document.text
 
 
 # --- per-connector profile renderers -------------------------------------------
@@ -390,24 +645,32 @@ def _bigquery_profile(
             ".dex/config.yml, or run `gcloud config set project <id>` (dex "
             "discovers Application Default Credentials; it never asks for keys)"
         )
-    dev_dataset = target.dev_dataset or _DEFAULT_BQ_DEV_DATASET
+    dev_val = target.dev or target.dev_dataset or _DEFAULT_BQ_DEV_DATASET
     source_datasets = {entry.split(".")[-1] for entry in target.datasets}
-    if dev_dataset in source_datasets:
+    if dev_val in source_datasets:
         raise InitError(
-            f"dev_dataset '{dev_dataset}' is also a source dataset in "
+            f"dev_dataset '{dev_val}' is also a source dataset in "
             "bigquery.datasets; dbt builds must write to a dataset dex does "
-            "not read from (set bigquery.dev_dataset to a dedicated one)"
+            "not read from (set bigquery.dev to a dedicated one)"
         )
 
     target.project = gcp_project
-    target.dev_dataset = dev_dataset
+    if (
+        "dev_dataset" in target.model_fields_set
+        and "dev" not in target.model_fields_set
+    ):
+        target.dev_dataset = dev_val
+    else:
+        target.dev = dev_val
     config.bigquery = target
 
+    dataset_name = dev_val.split(".")[-1]
+    bq_project = dev_val.split(".", 1)[0] if "." in dev_val else gcp_project
     output: dict[str, Any] = {
         "type": "bigquery",
         "method": "oauth",
-        "project": gcp_project,
-        "dataset": dev_dataset,
+        "project": bq_project,
+        "dataset": dataset_name,
         "threads": 4,
         "priority": "interactive",
     }
@@ -480,25 +743,35 @@ def _snowflake_profile(
             "(dbt builds run only on the pinned warehouse, never a "
             "connection default)"
         )
-    dev_database = target.dev_database or params.get("database")
+    if target.dev:
+        dev_database, dev_schema = target.dev.split(".", 1)
+    else:
+        dev_database = target.dev_database or params.get("database")
+        dev_schema = target.dev_schema or _DEFAULT_SF_DEV_SCHEMA
     if not dev_database:
         raise InitError(
-            "no dev database to write to: set snowflake.dev_database in "
+            "no dev database to write to: set snowflake.dev in "
             ".dex/config.yml (a scratch database the role can write; source "
             "databases stay read-only)"
         )
-    dev_schema = target.dev_schema or _DEFAULT_SF_DEV_SCHEMA
     dev_scope = f"{dev_database}.{dev_schema}".upper()
     source_scopes = {entry.upper() for entry in target.databases}
     if dev_scope in source_scopes:
         raise InitError(
             f"dev target '{dev_scope}' is also a source scope in "
             "snowflake.databases; dbt builds must write where dex does not "
-            "read (set snowflake.dev_database/dev_schema to a dedicated pair)"
+            "read (set snowflake.dev to a dedicated pair)"
         )
 
-    target.dev_database = str(dev_database)
-    target.dev_schema = dev_schema
+    has_alias = (
+        "dev_database" in target.model_fields_set
+        or "dev_schema" in target.model_fields_set
+    )
+    if has_alias and "dev" not in target.model_fields_set:
+        target.dev_database = str(dev_database)
+        target.dev_schema = dev_schema
+    else:
+        target.dev = f"{dev_database}.{dev_schema}"
     config.snowflake = target
 
     output: dict[str, Any] = {
@@ -582,25 +855,36 @@ def _databricks_profile(
             "no warehouse pinned: set databricks.warehouse in .dex/config.yml "
             "(dbt builds run only on the pinned SQL warehouse)"
         )
-    if not target.dev_catalog:
-        raise InitError(
-            "no dev catalog to write to: set databricks.dev_catalog in "
-            ".dex/config.yml (a catalog the principal can write; source "
-            "catalogs stay read-only)"
-        )
-    dev_schema = target.dev_schema or _DEFAULT_DBX_DEV_SCHEMA
-    dev_catalog = str(target.dev_catalog).lower()
+    if target.dev:
+        dev_catalog, dev_schema = target.dev.split(".", 1)
+        dev_catalog = dev_catalog.lower()
+    else:
+        if not target.dev_catalog:
+            raise InitError(
+                "no dev catalog to write to: set databricks.dev in "
+                ".dex/config.yml (a catalog the principal can write; source "
+                "catalogs stay read-only)"
+            )
+        dev_schema = target.dev_schema or _DEFAULT_DBX_DEV_SCHEMA
+        dev_catalog = str(target.dev_catalog).lower()
     dev_scope = f"{dev_catalog}.{dev_schema.lower()}"
     source_scopes = {entry.lower() for entry in target.catalogs}
     if dev_scope in source_scopes or dev_catalog in source_scopes:
         raise InitError(
             f"dev target '{dev_scope}' overlaps a source scope in "
             "databricks.catalogs; dbt builds must write where dex does not "
-            "read (set databricks.dev_catalog/dev_schema to a dedicated pair)"
+            "read (set databricks.dev to a dedicated pair)"
         )
 
-    target.dev_catalog = dev_catalog
-    target.dev_schema = dev_schema
+    has_alias = (
+        "dev_catalog" in target.model_fields_set
+        or "dev_schema" in target.model_fields_set
+    )
+    if has_alias and "dev" not in target.model_fields_set:
+        target.dev_catalog = dev_catalog
+        target.dev_schema = dev_schema
+    else:
+        target.dev = f"{dev_catalog}.{dev_schema}"
     config.databricks = target
 
     from ..adapters.databricks import warehouse_http_path
@@ -657,6 +941,13 @@ def identity_notes(connector: str, config: DexConfig, root: Path) -> list[str]:
     from ..connect import CredentialDiscoveryError
 
     target = getattr(config, connector, None)
+    if connector == "motherduck" and target is not None:
+        return [
+            f"dbt builds on MotherDuck, in schema {target.dev} of database "
+            f"{target.database}, with the token in MOTHERDUCK_TOKEN: the "
+            "profile reads it with env_var and never holds it. A build there "
+            "is priced and confirmed like any other billed read"
+        ]
     if connector not in ("postgres", "redshift") or target is None or not target.user:
         return []
     try:
@@ -725,15 +1016,18 @@ def _postgres_profile(
             "PGHOST/PGDATABASE/PGUSER), or complete the pg_service.conf entry"
         )
 
-    dev_schema = target.dev_schema or _DEFAULT_PG_DEV_SCHEMA
-    if dev_schema in set(target.schemas):
+    dev_val = target.dev or target.dev_schema or _DEFAULT_PG_DEV_SCHEMA
+    if dev_val in set(target.schemas):
         raise InitError(
-            f"dev_schema '{dev_schema}' is also a source schema in "
+            f"dev_schema '{dev_val}' is also a source schema in "
             "postgres.schemas; dbt builds must write where dex does not read "
-            "(set postgres.dev_schema to a dedicated schema)"
+            "(set postgres.dev to a dedicated schema)"
         )
 
-    target.dev_schema = dev_schema
+    if "dev_schema" in target.model_fields_set and "dev" not in target.model_fields_set:
+        target.dev_schema = dev_val
+    else:
+        target.dev = dev_val
     config.postgres = target
 
     output: dict[str, Any] = {
@@ -746,7 +1040,7 @@ def _postgres_profile(
         # keeps ~/.pgpass and peer auth working when no variable is set.
         "password": "{{ env_var('PGPASSWORD', '') }}",
         "dbname": str(dbname),
-        "schema": dev_schema,
+        "schema": dev_val,
         # One thread keeps the operational database from parallel bursts; the
         # per-statement load is the guarded quantity on db-load gating.
         "threads": 1,
@@ -829,15 +1123,18 @@ def _redshift_profile(
     except CredentialDiscoveryError as exc:
         raise InitError(str(exc)) from exc
 
-    dev_schema = target.dev_schema or _DEFAULT_REDSHIFT_DEV_SCHEMA
-    if dev_schema in set(target.schemas):
+    dev_val = target.dev or target.dev_schema or _DEFAULT_REDSHIFT_DEV_SCHEMA
+    if dev_val in set(target.schemas):
         raise InitError(
-            f"dev_schema '{dev_schema}' is also a source schema in "
+            f"dev_schema '{dev_val}' is also a source schema in "
             "redshift.schemas; dbt builds must write where dex does not read "
-            "(set redshift.dev_schema to a dedicated schema)"
+            "(set redshift.dev to a dedicated schema)"
         )
 
-    target.dev_schema = dev_schema
+    if "dev_schema" in target.model_fields_set and "dev" not in target.model_fields_set:
+        target.dev_schema = dev_val
+    else:
+        target.dev = dev_val
     config.redshift = target
 
     source = method.split(":", 1)[0]
@@ -909,7 +1206,7 @@ def _redshift_profile(
         )
     output.update(
         {
-            "schema": dev_schema,
+            "schema": dev_val,
             # One thread keeps the workgroup from parallel bursts; compute
             # seconds are the guarded quantity on compute-time gating.
             "threads": 1,
@@ -1086,15 +1383,21 @@ def _clickhouse_profile(
             "clickhouse.host in .dex/config.yml"
         )
 
-    dev_database = target.dev_database or DEFAULT_CH_DEV_DATABASE
-    if dev_database in set(target.databases):
+    dev_val = target.dev or target.dev_database or DEFAULT_CH_DEV_DATABASE
+    if dev_val in set(target.databases):
         raise InitError(
-            f"dev_database '{dev_database}' is also a source database in "
+            f"dev_database '{dev_val}' is also a source database in "
             "clickhouse.databases; dbt builds must write where dex does not "
-            "read (set clickhouse.dev_database to a dedicated database)"
+            "read (set clickhouse.dev to a dedicated database)"
         )
 
-    target.dev_database = dev_database
+    if (
+        "dev_database" in target.model_fields_set
+        and "dev" not in target.model_fields_set
+    ):
+        target.dev_database = dev_val
+    else:
+        target.dev = dev_val
     config.clickhouse = target
 
     output: dict[str, Any] = {
@@ -1106,7 +1409,7 @@ def _clickhouse_profile(
         # at dbt runtime (a Jinja reference, not a value).
         "password": "{{ env_var('CLICKHOUSE_PASSWORD', '') }}",
         # dbt-clickhouse's `schema` is the ClickHouse database.
-        "schema": dev_database,
+        "schema": dev_val,
         "secure": bool(fields.get("secure") or False),
         # One thread keeps a shared analytical server from parallel bursts; the
         # per-statement load is the guarded quantity on db-load gating.
@@ -1154,22 +1457,34 @@ def _trino_profile(
         params, _method, _warnings = resolve_trino_connection(target, os.environ, root)
     except CredentialDiscoveryError as exc:
         raise InitError(str(exc)) from exc
-    if not target.dev_catalog:
-        raise InitError(
-            "trino.dev_catalog is not set in .dex/config.yml: dbt builds into a "
-            "catalog it cannot create, so name a writable one (an iceberg, hive "
-            "or delta_lake catalog), e.g. `dex config set trino.dev_catalog lake`"
-        )
-    dev_schema = target.dev_schema or DEFAULT_TRINO_DEV_SCHEMA
-    dev = f"{target.dev_catalog}.{dev_schema}".lower()
+    if target.dev:
+        dev_catalog, dev_schema = target.dev.split(".", 1)
+    else:
+        if not target.dev_catalog:
+            raise InitError(
+                "trino.dev is not set in .dex/config.yml: dbt builds into a "
+                "catalog it cannot create, so name a writable one (an iceberg, hive "
+                "or delta_lake catalog), e.g. `dex config set trino.dev lake.dbt_dev`"
+            )
+        dev_catalog = target.dev_catalog
+        dev_schema = target.dev_schema or DEFAULT_TRINO_DEV_SCHEMA
+    dev = f"{dev_catalog}.{dev_schema}".lower()
     if any(dev == entry.strip().lower() for entry in target.catalogs):
         raise InitError(
             f"the dev target {dev} is also a source in trino.catalogs; dbt builds "
-            "must write where dex does not read (set trino.dev_schema to a "
+            "must write where dex does not read (set trino.dev to a "
             "dedicated schema)"
         )
 
-    target.dev_schema = dev_schema
+    has_alias = (
+        "dev_catalog" in target.model_fields_set
+        or "dev_schema" in target.model_fields_set
+    )
+    if has_alias and "dev" not in target.model_fields_set:
+        target.dev_catalog = dev_catalog
+        target.dev_schema = dev_schema
+    else:
+        target.dev = f"{dev_catalog}.{dev_schema}"
     config.trino = target
 
     output: dict[str, Any] = {"type": "trino"}
@@ -1206,6 +1521,63 @@ def _trino_profile(
     )
 
 
+def _motherduck_profile(
+    project_name: str,
+    path: str | None,
+    config: DexConfig,
+    root: Path,
+    project_dir: str = ".",
+) -> str:
+    """A single dbt-duckdb ``dev`` target on the configured MotherDuck
+    database itself, building into ``motherduck.dev`` (#1816).
+
+    The output is ``type: duckdb`` on ``md:<database>``, so dbt's ``database``
+    is the live database's and a model's three-part name is the one Dex reads.
+    The token is always an ``env_var`` reference, never a value written into
+    ``profiles.yml``."""
+
+    target = config.motherduck
+    if target is None:
+        raise InitError(
+            "no MotherDuck database to wire the dev target to: name it first with "
+            "`dex config set connector motherduck motherduck.database <name> "
+            "motherduck.schemas '[main]' --confirm`, then run this again"
+        )
+    if path:
+        raise InitError(
+            "--path does not apply to the motherduck connector: dbt builds on "
+            f"MotherDuck database {target.database} (motherduck.database in "
+            ".dex/config.yml)"
+        )
+    dev = target.dev or "dbt_dev"
+    if dev.lower() in {schema.lower() for schema in target.schemas}:
+        raise InitError(
+            f"the dev schema {dev} is also a source in motherduck.schemas; dbt "
+            "builds must write where dex does not read (set motherduck.dev to a "
+            "schema of its own)"
+        )
+    if target.dev != dev:
+        config.motherduck = target.model_copy(update={"dev": dev})
+    return yaml.safe_dump(
+        {
+            project_name: {
+                "target": "dev",
+                "outputs": {
+                    "dev": {
+                        "type": "duckdb",
+                        "path": f"md:{target.database}",
+                        "schema": dev,
+                        "settings": {
+                            "motherduck_token": "{{ env_var('MOTHERDUCK_TOKEN') }}"
+                        },
+                    }
+                },
+            }
+        },
+        sort_keys=False,
+    )
+
+
 _PROFILE_RENDERERS: dict[
     str, Callable[[str, str | None, DexConfig, Path, str], str]
 ] = {
@@ -1217,6 +1589,7 @@ _PROFILE_RENDERERS: dict[
     "redshift": _redshift_profile,
     "clickhouse": _clickhouse_profile,
     "trino": _trino_profile,
+    "motherduck": _motherduck_profile,
 }
 
 

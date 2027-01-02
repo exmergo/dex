@@ -40,9 +40,10 @@ from typing import Any
 
 from ..config import PostgresTarget
 from ..envelope import EstimateQuality, Paradigm
-from ..errors import ConnectorError
+from ..errors import ConnectorError, ShapeRefusedError
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape_dialects
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -56,12 +57,13 @@ from .base import (
     is_blob_type,
     is_integer_type,
     is_string_type,
+    json_column_kind,
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
     name_list,
+    shape_aggregate_kwargs,
     shape_stat_expressions,
-    shape_stat_value,
     temporal_alignment_expressions,
     temporal_continuity_aggregate_kwargs,
     temporal_continuity_sql,
@@ -71,6 +73,7 @@ from .base import (
     warehouse_refusal,
     with_dev_target,
 )
+from .json_shape import JsonShapeStatement, walk_seconds
 
 PARADIGM = "db_load"
 DIALECT = "postgres"
@@ -171,6 +174,11 @@ class PostgresConnectionError(ConnectorError):
     scope. The message always names the fix, never a credential."""
 
 
+#: The first version with ``pg_input_is_valid``, which tests text for JSON without
+#: failing the statement.
+_INPUT_CHECK_VERSION = 160000
+
+
 class PostgresAdapter:
     """Holds one Postgres connection plus the cost gate for one command.
 
@@ -204,6 +212,8 @@ class PostgresAdapter:
         clock: Callable[[], float] = time.monotonic,
         owns_connection: bool = True,
     ):
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self._conn = connection
         self._owns_connection = owns_connection
         self.cost_gate = cost_gate
@@ -468,14 +478,41 @@ class PostgresAdapter:
         """Whether a dotted namespace lies inside this Postgres scope (#984)."""
         token = namespace.strip().lower()
         if "." in token:
-            db, _, schema = token.partition(".")
-            if db != self._current_database().lower():
+            # The database's own name can hold a dot.
+            database = f"{self._current_database().lower()}."
+            if not token.startswith(database):
                 return False
+            schema = token.removeprefix(database)
         else:
             schema = token
         if not self.target.schemas:
             return True
         return schema in {s.lower() for s in self._schema_scope()}
+
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the schema set this command's inventory read covered
+        ``namespace``, spelled the warehouse's way — the resolved scope
+        ``_load_inventory`` filtered on. Quoted schema names keep case on
+        Postgres, so coverage matches the resolved entries exactly rather
+        than under ``in_scope``'s fold (#1661).
+
+        A database whose own name holds a dot is read the way ``in_scope``
+        reads it: the database's own name is the prefix, and the schema is
+        what follows it. Splitting at the first dot instead would read
+        ``shop.v2.public`` as the database ``shop`` and the schema
+        ``v2.public``, so no schema counted as covered and a dropped table
+        stayed pinned."""
+
+        token = namespace.strip()
+        database = self._current_database()
+        if "." in token:
+            prefix = f"{database}."
+            if not token.lower().startswith(prefix.lower()):
+                return False
+            schema = token[len(prefix) :]
+        else:
+            schema = token
+        return schema in set(self._schema_scope())
 
     def _resolve_schemas(self) -> list[str]:
         visible = self._schemas()
@@ -642,6 +679,16 @@ class PostgresAdapter:
             per_table[identifier] = batches * self._scan_seconds(meta.byte_size)
         return sum(per_table.values()), per_table
 
+    def size_estimate(self, byte_sizes: Sequence[int]) -> float:
+        """The estimate for one statement that scans tables of these byte sizes
+        once each, in this connector's unit (#1462): their summed bytes over the
+        scan rate. What a generated test costs per production run, priced from
+        the production tables' catalog sizes; nothing this command bills (a
+        startup, wake or uptime charge) is added, since the run it prices is not
+        dex's."""
+
+        return self._scan_seconds(sum(int(b) for b in byte_sizes))
+
     def query_estimate(self, sql: str) -> float:
         """The estimate for one firewall-approved query, from the free planner
         preflight (EXPLAIN knows about indexes, so a point lookup on a huge
@@ -652,6 +699,8 @@ class PostgresAdapter:
         return self._statement_estimate(checked)
 
     def _statement_estimate(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         cost = self._plan_cost(sql)
         if cost is not None:
             return max(
@@ -835,7 +884,11 @@ class PostgresAdapter:
             degraded = self._is_degraded(col.data_type)
             select_parts.append(f"COUNT({qcol}) AS nn_{i}")
             wants_distinct = not degraded
-            wants_min_max = (col.name in safe) and not degraded
+            # MIN and MAX take no boolean here, so asking for them refuses the
+            # whole statement (Elementary's dbt_invocations.full_refresh, #1470).
+            wants_min_max = (
+                (col.name in safe) and not degraded and not _is_boolean(col.data_type)
+            )
             if wants_min_max:
                 select_parts.append(f"MIN({qcol}) AS mn_{i}")
                 select_parts.append(f"MAX({qcol}) AS mx_{i}")
@@ -957,13 +1010,7 @@ class PostgresAdapter:
                     max_value=(
                         json_safe(values.get(f"mx_{i}")) if wants_min_max else None
                     ),
-                    upper_vocab_fraction=shape_stat_value(
-                        values, f"su_{i}", wants_shape
-                    ),
-                    person_shape_fraction=shape_stat_value(
-                        values, f"sp_{i}", wants_shape
-                    ),
-                    avg_token_count=shape_stat_value(values, f"st_{i}", wants_shape),
+                    **shape_aggregate_kwargs(values, i, wants_shape),
                     **type_contradiction_aggregate_kwargs(values, i, wants_type),
                     **key_shape_aggregate_kwargs(values, i, wants_key_shape),
                     **temporal_continuity_aggregate_kwargs(values, i, wants_temporal),
@@ -1134,6 +1181,58 @@ class PostgresAdapter:
         return result
 
     # --- execution (the single billed door) --------------------------------------
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``: the whole column, or
+        the block sample ``max_full_profile_bytes`` asks of a profile."""
+
+        checked = self._server_version_num() >= _INPUT_CHECK_VERSION
+        kind = json_column_kind(column.data_type)
+        if kind == "text" and not checked:
+            raise ShapeRefusedError(
+                f"column '{column.name}' is text, and before version 16 Postgres "
+                "has no way to test text for JSON inside a SELECT, so one value that "
+                "is not JSON would fail the read. A column of type json or jsonb is "
+                "read on any version: point the command at a view that casts this "
+                "one, if every value in it is JSON",
+                reason_code="engine_version_unsupported",
+            )
+        meta, _ = self.table_metadata(identifier)
+        percent = self._sample_percent(identifier, meta.byte_size)
+        source = self._quote(identifier)
+        if percent is not None:
+            source += f" TABLESAMPLE SYSTEM ({percent})"
+        statement = JsonShapeStatement(
+            json_shape_dialects.postgres_statement(
+                source,
+                _quote_ident(column.name),
+                checked=checked and column.data_type.lower() != "jsonb",
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+            percent,
+        )
+        self._walk_seconds[statement.sql] = walk_seconds(
+            self.name, meta.row_count, meta.byte_size, percent
+        )
+        return statement
+
+    def _server_version_num(self) -> int:
+        row = self._catalog(
+            "SELECT current_setting('server_version_num') AS version_num"
+        )[0]
+        return int(row["version_num"])
 
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, from a ``LIMIT 0`` that reads no rows."""
@@ -1437,3 +1536,9 @@ def _quote_ident(name: str) -> str:
 
 def _escape_literal(value: str) -> str:
     return value.replace("'", "''")
+
+
+def _is_boolean(data_type: str) -> bool:
+    """A boolean column, which MIN and MAX do not take on this connector."""
+
+    return data_type.strip().lower() in {"boolean", "bool"}

@@ -112,6 +112,7 @@ def test_the_vectors_ship_and_describe_themselves():
             "classification",
             "grounding",
             "build-evidence",
+            "guarded-subset",
         }
 
 
@@ -653,3 +654,71 @@ def test_build_result_docstring_documents_typed_evidence():
     assert ":class:`~exmergo_dex_core.transform.evidence.BuildEvidence`" in (
         BuildResult.__doc__ or ""
     )
+
+
+def test_host_boundary_evaluates_test_only_plans(tmp_path):
+    """Issue #1316: Test requirements resolved and outcomes verified."""
+    (tmp_path / "dbt_project.yml").write_text(
+        'name: p\nversion: "1.0.0"\n',
+        encoding="utf-8",
+    )
+    edits = [
+        host.PlanEdit(
+            path="tests/assert_positive.sql",
+            new_content="select * from {{ ref('stg_orders') }} where total <= 0",
+            kind=host.EditKind.TEST_SQL,
+        )
+    ]
+    required, basis, undetermined = host.required_nodes(edits, tmp_path)
+    assert required == ["assert_positive"]
+    assert undetermined is False
+
+    coverage = host.BuildCoverage(
+        required=["assert_positive"],
+        covered=["assert_positive"],
+        built=["assert_positive"],
+        not_built=[],
+        missing=[],
+        basis=basis,
+    )
+    node = host.BuildNode(
+        unique_id="test.p.assert_positive",
+        name="assert_positive",
+        resource_type="test",
+        status="pass",
+    )
+    evidence = host.BuildEvidence(
+        outcome=host.BuildOutcome.VALIDATED,
+        nodes=[node],
+        coverage=coverage,
+    )
+    verified = host.verify_build_evidence(evidence)
+    assert verified.outcome is host.BuildOutcome.VALIDATED
+    assert host.recompute_outcome(evidence) is host.BuildOutcome.VALIDATED
+
+    completion = host.summarize_completion(evidence, None)
+    assert completion.outcome == "validated"
+    assert completion.deliverables.built.names == ["assert_positive"]
+
+
+@pytest.mark.parametrize("connector", ["duckdb", "bigquery", "snowflake"])
+def test_subset_vectors_cover_declared_forms(connector):
+    from exmergo_dex_core.adapters import adapter_declarations
+    from exmergo_dex_core.config import DexConfig
+
+    config = DexConfig()
+    config.guards.guarded_subset = True
+    report = host.guarded_execution_preflight(
+        adapter_declarations(connector), config=config
+    )
+    policy = report.data()["statement_classification"]
+    assert policy["enforced"] and policy["covered"]
+    reasons = set()
+    for vector in vectors_for("guarded-subset"):
+        if vector["payload"]["dialect"] != connector:
+            continue
+        verdict = host.guarded_statement_verdict(**vector["payload"])
+        assert verdict.allowed == vector["expect"]["allowed"], vector["name"]
+        assert verdict.reason == vector["expect"]["reason"], vector["name"]
+        reasons.add(verdict.reason)
+    assert reasons == set(policy["forms"]) | {None}

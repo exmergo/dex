@@ -251,6 +251,35 @@ def test_explicit_artifact_directory_is_passed_as_target_path(
     argv = seen["argv"]
     assert Path(argv[argv.index("--target-path") + 1]) == custom
     assert summary["artifact_directory"] == "ci-artifacts"
+    assert summary["artifact_directory_relative_to"] == "dbt_project"
+    assert summary["nodes"] == []
+
+
+def test_external_artifact_directory_is_labelled_by_directory_name(
+    dbt_project_dir: Path, tmp_path: Path
+):
+    """A target path outside the dbt project must not claim dbt_project (#1674)."""
+
+    external = tmp_path / "elsewhere" / "dbt-artifacts"
+    seen: dict[str, list[str]] = {}
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        seen["argv"] = list(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    summary, _cost = build(
+        dbt_project_dir,
+        target="dev",
+        confirmed=True,
+        runner=runner,
+        artifact_directory=external,
+    )
+
+    argv = seen["argv"]
+    assert Path(argv[argv.index("--target-path") + 1]) == external
+    assert summary["artifact_directory"] == "dbt-artifacts"
+    assert summary["artifact_directory_relative_to"] == "directory_name"
+    assert not (dbt_project_dir / "dbt-artifacts").exists()
     assert summary["nodes"] == []
 
 
@@ -392,6 +421,116 @@ def test_readers_take_the_newest_of_dex_and_the_project_target_path(
     os.utime(shared / "manifest.json", None)
     os.utime(isolated / "manifest.json", (1_000, 1_000))
     assert manifest_file(dbt_project_dir) == shared / "manifest.json"
+
+
+def test_a_build_manifest_is_listed_without_the_build_runtime(
+    dbt_project_dir: Path, monkeypatch
+):
+    """#1859: the build wrote under its runtime key; the reader has no dbt.
+
+    The fake dbt writes only into the isolated directory Dex passes it, the
+    way a real build does, and nothing lands in the shared ``target/``. The
+    read side then runs as an install with no dbt-core to name a key from, so
+    only scanning every per-runtime directory finds the manifest.
+    """
+
+    from exmergo_dex_core.dbt_project import semantic_catalog, semantic_manifest_file
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        out = Path(argv[argv.index("--target-path") + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "semantic_manifest.json").write_text(
+            json.dumps(
+                {
+                    "semantic_models": [
+                        {
+                            "name": "orders",
+                            "entities": [{"name": "order", "type": "primary"}],
+                            "dimensions": [{"name": "status", "type": "categorical"}],
+                            "measures": [{"name": "order_count", "agg": "count"}],
+                        }
+                    ],
+                    "metrics": [
+                        {
+                            "name": "orders",
+                            "type": "simple",
+                            "label": "Orders",
+                            "type_params": {
+                                "input_measures": [{"name": "order_count"}]
+                            },
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    # The build side runs dbt 1.12.8, so the default isolated policy writes
+    # under that runtime key.
+    monkeypatch.setattr(
+        "exmergo_dex_core.transform.artifact_runtime.dbt_runtime_key",
+        lambda: "dbt-1.12.8",
+    )
+    build(dbt_project_dir, target="dev", confirmed=True, runner=runner)
+    assert not (dbt_project_dir / "target" / "semantic_manifest.json").exists()
+
+    monkeypatch.setattr(
+        "exmergo_dex_core.transform.artifact_runtime.dbt_runtime_key",
+        lambda: "dbt-unknown",
+    )
+    written = (
+        dbt_project_dir / "target" / "dex" / "dbt-1.12.8" / "semantic_manifest.json"
+    )
+    assert semantic_manifest_file(dbt_project_dir) == written
+    catalog = semantic_catalog(dbt_project_dir, resolve_paths=lambda _text: None)
+    assert [metric.name for metric in catalog.metrics] == ["orders"]
+
+
+def test_readers_take_the_newest_across_every_runtime_directory(
+    dbt_project_dir: Path, monkeypatch
+):
+    """An older Dex build and a newer one: the newer manifest wins (#1859)."""
+
+    import os
+
+    from exmergo_dex_core.dbt_project import semantic_manifest_file
+
+    older = dbt_project_dir / "target" / "dex" / "dbt-1.10.11"
+    newer = dbt_project_dir / "target" / "dex" / "dbt-1.12.8"
+    for directory in (older, newer):
+        directory.mkdir(parents=True)
+        (directory / "semantic_manifest.json").write_text("{}", encoding="utf-8")
+    os.utime(older / "semantic_manifest.json", (1_000, 1_000))
+    os.utime(newer / "semantic_manifest.json", (2_000, 2_000))
+    monkeypatch.setattr(
+        "exmergo_dex_core.transform.artifact_runtime.dbt_runtime_key",
+        lambda: "dbt-unknown",
+    )
+
+    assert semantic_manifest_file(dbt_project_dir) == (newer / "semantic_manifest.json")
+
+
+def test_a_missing_semantic_manifest_names_every_path_looked_in(
+    dbt_project_dir: Path, monkeypatch
+):
+    """#1859: the refusal names the shared path and each runtime directory."""
+
+    from exmergo_dex_core.dbt_project import DbtProjectError, semantic_catalog
+
+    (dbt_project_dir / "target" / "dex" / "dbt-1.12.8").mkdir(parents=True)
+    monkeypatch.setattr(
+        "exmergo_dex_core.transform.artifact_runtime.dbt_runtime_key",
+        lambda: "dbt-unknown",
+    )
+
+    with pytest.raises(DbtProjectError) as raised:
+        semantic_catalog(dbt_project_dir, resolve_paths=lambda _text: None)
+
+    message = str(raised.value)
+    assert "target/semantic_manifest.json" in message
+    assert "target/dex/dbt-1.12.8/semantic_manifest.json" in message
+    assert "target/dex/dbt-unknown/semantic_manifest.json" in message
 
 
 def test_target_path_resolves_like_dbt(dbt_project_dir: Path, monkeypatch):
@@ -593,7 +732,7 @@ def test_a_pinned_block_reads_the_build_directory_and_its_invocation_only(
     """A build's own sweep reads where it wrote, not the newest manifest, and
     refuses run results another invocation wrote there."""
 
-    from exmergo_dex_core.maintain.verify import _manifest_nodes, _run_results
+    from exmergo_dex_core.maintain.verify import _manifest_nodes, node_results
     from exmergo_dex_core.transform.artifact_runtime import pinned_artifacts
 
     shared = dbt_project_dir / "target"
@@ -605,10 +744,12 @@ def test_a_pinned_block_reads_the_build_directory_and_its_invocation_only(
 
     with pinned_artifacts(build_dir, "this-build"):
         assert "model.dex_test.mart" in (_manifest_nodes(dbt_project_dir) or {})
-        assert _run_results(dbt_project_dir)
+        results = node_results(dbt_project_dir)
+        assert results.nodes
+        assert [run.invocation_id for run in results.runs] == ["this-build"]
 
     with pinned_artifacts(build_dir, "a-later-build"):
-        assert _run_results(dbt_project_dir) is None
+        assert not node_results(dbt_project_dir).found
 
     # Outside a build, the newest on disk is still the answer.
     assert _manifest_nodes(dbt_project_dir) == {}

@@ -16,7 +16,11 @@ from pathlib import Path
 import pytest
 import yaml
 
-from .conftest import CH_MAX_SECONDS
+from .conftest import (
+    CH_MAX_SECONDS,
+    assert_generated_test_parity,
+    assert_raw_log_recipes,
+)
 from .test_clickhouse_connect import run_cli, seed_repo
 
 pytestmark = [pytest.mark.integration, pytest.mark.clickhouse]
@@ -322,3 +326,48 @@ def _dev_client(ch_dev_password: str):
         username="dbt_dev",
         password=ch_dev_password,
     )
+
+
+def test_generated_tests_agree_with_maintain_verify_live(
+    tmp_path: Path, capsys, dev_env
+):
+    """The generated-test parity harness (#1450, #1451) on ClickHouse: each generated
+    test and `maintain verify` agree on a violating and a clean fixture."""
+    seed_repo(tmp_path, databases=["app"], budget=BUILD_BUDGET)
+    _init(tmp_path, capsys)
+    _point_profile_at(tmp_path, "dbt_dev")
+    # ClickHouse refuses a NULL cast to a type that is not Nullable.
+    assert_generated_test_parity(
+        run_cli,
+        capsys,
+        tmp_path,
+        connector="clickhouse",
+        budget=BUILD_BUDGET,
+        null_int="cast(null as Nullable(Int32))",
+    )
+
+
+def test_the_raw_log_recipes_hold_their_rows_live(
+    tmp_path: Path, capsys, dev_env, ch_dev_password
+):
+    """Each staging recipe of a declared raw log (#2113) on ClickHouse: the rows owed on
+    DuckDB, through three rounds of loads."""
+    seed_repo(tmp_path, databases=["app"], budget=BUILD_BUDGET)
+    _init(tmp_path, capsys)
+    _point_profile_at(tmp_path, "dbt_dev")
+    from transform.raw_log_harness import LIVE_RELATIONS
+
+    try:
+        assert_raw_log_recipes(
+            run_cli,
+            capsys,
+            tmp_path,
+            connector="clickhouse",
+            schema="dbt_dev",
+            database="",
+            budget=BUILD_BUDGET,
+        )
+    finally:
+        client = _dev_client(ch_dev_password)
+        for name in LIVE_RELATIONS:
+            client.command(f"DROP TABLE IF EXISTS dbt_dev.{name}")

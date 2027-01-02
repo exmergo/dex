@@ -355,6 +355,24 @@ def test_a_free_door_never_inherits_a_billed_cap(fake_trino_connection):
         assert query.properties == {"query_max_run_time": "60s"}
 
 
+def test_a_utc_session_is_pinned_only_when_asked(fake_trino_connection):
+    """Cube's rendered SQL reads a zone-less timestamp through the session time
+    zone, and the client sends this machine's zone, so the governed Cube path
+    asks for UTC. The caps a later statement sets leave the zone alone."""
+
+    adapter = make_adapter(fake_trino_connection)
+    adapter.run_query(
+        "SELECT COUNT(*) FROM memory.shop.customers", max_rows=10, timeout_seconds=60
+    )
+    assert "time_zone_id" not in fake_trino_connection.properties
+
+    adapter.pin_utc_session()
+    adapter.run_query(
+        "SELECT COUNT(*) FROM memory.shop.customers", max_rows=10, timeout_seconds=60
+    )
+    assert fake_trino_connection.data_queries[-1].properties["time_zone_id"] == "UTC"
+
+
 # --- estimation (free) ---------------------------------------------------------
 
 
@@ -784,6 +802,39 @@ def test_a_schema_scope_narrows_to_one_schema(fake_trino_connection):
     assert {o.identifier.rsplit(".", 1)[0] for o in adapter.list_objects()} == {
         "memory.shop"
     }
+
+
+def test_a_schema_the_listing_cannot_see_is_not_covered(
+    fake_trino_connection, monkeypatch
+):
+    """#1661: a catalog-wide scope lists the schemas the identity can see, so a
+    schema it cannot see was never enumerated. The drop verdict needs the
+    enumeration, not the catalog the schema sits in."""
+
+    adapter = make_adapter(fake_trino_connection)
+    # "shop" is the schema the listing read; "hidden" is one the identity
+    # cannot see, so the schema list the listing holds does not name it.
+    monkeypatch.setattr(adapter, "_schemas", lambda catalog: {"shop"})
+
+    assert adapter.listing_covered("memory.shop") is True
+    assert adapter.listing_covered("memory.hidden") is False
+
+
+def test_coverage_is_the_schema_list_the_listing_itself_read(
+    fake_trino_connection,
+):
+    """#1661: a catalog-wide listing's coverage is the schema list that read
+    saw, not a later enumeration. A schema granted after the listing ran was
+    never enumerated by it, so a cached relation there keeps its entry even
+    though a fresh schemata read would now name the schema."""
+
+    adapter = make_adapter(fake_trino_connection)
+    adapter.list_objects()
+    # The schema becomes visible only after the listing read memory's schemas.
+    fake_trino_connection.empty_schemas.setdefault("memory", []).append("lategrant")
+
+    assert adapter.listing_covered("memory.lategrant") is False
+    assert adapter.listing_covered("memory.shop") is True
 
 
 def test_a_nonexistent_catalog_scope_is_refused_and_names_what_exists(

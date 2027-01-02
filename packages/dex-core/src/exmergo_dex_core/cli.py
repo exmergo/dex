@@ -23,7 +23,7 @@ import contextlib
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from . import command_args
 from . import envelope as env
@@ -57,6 +57,7 @@ from .values_free import (
 # surfaces from drifting apart the way `DexEngine.check()` once had (it dropped
 # the object-scope argument all four of its sibling detectors accept).
 COMMAND_SURFACE: dict[str, list[str]] = {
+    "init": [],
     "connect": ["test"],
     "explore": [
         "inventory",
@@ -64,7 +65,9 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "relationships",
         "map",
         "diagram",
+        "lineage",
         "query",
+        "shape",
         "cluster",
         "semantic",
     ],
@@ -77,6 +80,9 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "plans",
         "macro",
         "references",
+        # The index compared with the graph that runs (#1714): the manifest's
+        # `depends_on` or an orchestrator's graph file. Repo-only and free.
+        "graph-check",
         "rename",
         "remove",
         "place",
@@ -96,13 +102,16 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "ground",
         "classify",
         "preflight",
+        # The Dex component written out as Python @dbt_assets, once (#1751):
+        # one stored plan, repo-only and free.
+        "orchestration",
     ],
     # `define`/`update`/`plan` author the dbt semantic layer; each vendor whose
     # native documents dex authors gets a subcommand of its own name for them.
     "semantic": ["define", "update", "plan", *SEMANTIC_DOCUMENT_AUTHORING],
     # maintain: keep the dbt project correct as the world drifts. `snapshot`
     # captures the known-good baseline; `check` sweeps every axis against it;
-    # `schema`/`volume`/`grain`/`semantic` are the per-axis deep detectors;
+    # `schema`/`volume`/`grain`/`shape`/`semantic` are the per-axis deep detectors;
     # `reconcile` proposes the fixing diffs. Detection is read-only; only
     # reconcile emits diffs.
     "maintain": [
@@ -111,26 +120,45 @@ COMMAND_SURFACE: dict[str, list[str]] = {
         "schema",
         "volume",
         "grain",
+        "shape",
         "semantic",
         "reconcile",
         # verify: is the project correct right now, no baseline required
         # (#224), unlike every other maintain subcommand above.
         "verify",
+        # coverage: which resources the dbt tests reach, from the manifest
+        # alone (#1280); free and connectionless, no baseline required.
+        "coverage",
+        # incidents: the run history of the tests, from Elementary's tables
+        # and dbt's run results (#1472); a bounded read, priced first.
+        "incidents",
+        # diagnose: each open incident bisected to a cause, confirmed by the
+        # checks Dex already has (#1475); the incident read, then the checks,
+        # each priced first.
+        "diagnose",
     ],
     # config: read, check and change `.dex/config.yml` itself. Routed in `main`
     # before an engine is built, because every engine is built from that file
     # and a file that cannot build one is exactly when these are needed.
     "config": ["get", "validate", "set", "unset"],
     # demo: the on-ramp. No subcommands, because there is exactly one thing to
-    # do and it is the first command a new user runs. It is also the only verb
-    # that creates a data file, which is why it lives on its own path (see
-    # `demo/warehouse.py`) rather than anywhere near a connector.
+    # do and it is the first command a new user runs. With `mirror`, it is one
+    # of the two verbs that create a data file, which is why it lives on its own
+    # path (see `demo/warehouse.py`) rather than anywhere near a connector.
     "demo": [],
+    # mirror: a Dex-owned local DuckDB copy of a MotherDuck database (#1793).
+    # No subcommands. With demo, the only verb that creates a data file, and it
+    # writes through `mirror/writer.py`, off the connector path like demo's.
+    "mirror": [],
     # procedure: the agent procedure (#502), the one text every SKILL.md and
     # AGENTS.md carries between markers. No subcommands, and routed in `main`
     # before an engine is built, like `config`: an agent with only the package,
     # or a harness with no project yet, must be able to get it.
     "procedure": [],
+    # feedback: what a bug report or feature request needs and where it goes
+    # (#1299). No subcommands, routed before an engine like `procedure`: the
+    # moment to report something is often the moment the project is broken.
+    "feedback": [],
 }
 
 
@@ -156,6 +184,7 @@ def _rewrite_unambiguous_bare_subcommand(argv: list[str]) -> list[str]:
             "--project",
             "--dataset",
             "--repo-root",
+            "--config-root",
             "--cache-backend",
             "--project-format",
             "--budget",
@@ -176,11 +205,13 @@ def _rewrite_unambiguous_bare_subcommand(argv: list[str]) -> list[str]:
 
 
 def _bare_subcommand_suggestion(token: str) -> str | None:
+    """The groups an ambiguous bare subcommand could mean, else None. A group
+    name is not a bare subcommand, and a name only one group defines was already
+    rewritten by `_rewrite_unambiguous_bare_subcommand`, so argparse refused it
+    for some other reason and a tip would point an agent at the wrong fix."""
     groups = _bare_subcommand_index().get(token, [])
-    if not groups:
+    if token in COMMAND_SURFACE or len(groups) < 2:
         return None
-    if len(groups) == 1:
-        return f"did you mean '{groups[0]} {token}'?"
     listed = ", ".join(f"'{g} {token}'" for g in groups)
     return f"subcommand '{token}' is ambiguous; try one of: {listed}"
 
@@ -200,6 +231,7 @@ _CONNECTION_OPTION_HELP: dict[str, str] = {
     "--project": "BigQuery project (the older spelling of --scope)",
     "--dataset": "BigQuery dataset, repeatable (the older spelling of --scope)",
     "--repo-root": "directory to resolve .dex/config.yml from, walking up (default: .)",
+    "--config-root": "read .dex/config.yml from DIR; its relative paths resolve there",
     "--confirm": "run a billed command after its cost was quoted",
     "--budget": "spend this command may use, in the connector's cost unit",
     "--session-ceiling": (
@@ -234,6 +266,10 @@ def _add_connection_options(parser: argparse.ArgumentParser, *, suppress: bool) 
     add("--project", metavar="PROJECT")
     add("--dataset", action="append", metavar="DATASET")
     add("--repo-root", default=".", metavar="DIR")
+    # The configuration from another tree, for a host comparing two checkouts
+    # under one warehouse, allowlist and budget (#2143). Nothing of the
+    # configuration is then read from --repo-root.
+    add("--config-root", metavar="DIR")
     add("--confirm", default=False, action="store_true")
     add("--budget", type=float, metavar="AMOUNT")
     # The two answers to the one-time cumulative-ceiling ask (issue #283). Both
@@ -272,6 +308,7 @@ def _sub_connection_options() -> argparse.ArgumentParser:
 #: I run first", which is exactly what a caller piping the output into
 #: `head -30` is looking for and not finding.
 _GROUP_HELP: dict[str, str] = {
+    "init": "set up a Dex project, adopt dbt, or explore without dbt",
     "connect": "check a connector's own credentials and capabilities",
     "explore": "make sense of a warehouse: rank objects, profile columns, infer joins",
     "transform": "author and refactor dbt models, tests, and the semantic layer",
@@ -280,8 +317,12 @@ _GROUP_HELP: dict[str, str] = {
     "config": "read, check and change .dex/config.yml, as reviewable diffs",
     "demo": "create a seeded local DuckDB warehouse to try dex against "
     "(no credentials, no network)",
+    "mirror": "copy a MotherDuck database into a local DuckDB file dex owns "
+    "(priced, confirmed; refresh by running it again)",
     "procedure": "print the agent procedure, or the block to paste into "
     "CLAUDE.md / AGENTS.md (no connection)",
+    "feedback": "report a bug or suggest an improvement: the environment to "
+    "paste and prefilled issue links (no connection, nothing sent)",
 }
 
 #: (group, subcommand) -> (summary, description). The summary is the one line
@@ -297,7 +338,8 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("explore", "inventory"): (
         "list warehouse objects with counts and sizes, no rows",
         "Summarize the objects in scope from metadata. --rank orders them by "
-        "what matters and caps the list. Free metadata on every connector.",
+        "what matters and caps the list. Free metadata on every connector; a raw "
+        "log's contract is offered with its price where reading it bills.",
     ),
     ("explore", "profile"): (
         "profile columns: grain, keys, PII flags, data quality",
@@ -321,11 +363,27 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "Serialize the .dex/ map as a Mermaid erDiagram. Free and "
         "connectionless: it reads only the cache.",
     ),
+    ("explore", "lineage"): (
+        "the manifest's graph, and what a plan reached",
+        "Read the dbt manifest's graph: sources, models, seeds, snapshots, "
+        "semantic models and metrics, with typed edges, declarations, PII flags "
+        "and attached tests. With --for-plan, mark each node edited, reached or "
+        "outside, with the comparison and build evidence for each. --columns "
+        "adds the columns each edge carries, read from compiled SQL. Free and "
+        "connectionless: it reads the manifest and the .dex/ store only.",
+    ),
     ("explore", "query"): (
         "run guarded SELECTs through the query firewall",
         "Run one or more SELECT statements through the query firewall, which "
         "returns values only from profiled columns cleared of PII. Billed on "
         "metered connectors.",
+    ),
+    ("explore", "shape"): (
+        "structure of a JSON column: paths, types, presence",
+        "Read one text or JSON column that holds JSON and report every path, its "
+        "types and how many rows hold it. No value is returned, and an object used "
+        "as a map is reported without its keys. DuckDB and BigQuery; billed on "
+        "BigQuery, so it quotes the cost first.",
     ),
     ("explore", "cluster"): (
         "k-means over a sampled scan of numeric columns",
@@ -383,6 +441,22 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "and installed packages, and say how complete the answer is. With "
         "--usage, also how other models filter, branch on or aggregate each "
         "model.column. Repo-only and free.",
+    ),
+    ("transform", "graph-check"): (
+        "compare the reference index with the graph that runs",
+        "Compare the project graph dex reads from the files (the reference "
+        "index) with the graph dbt runs: the manifest's depends_on, or a graph "
+        "file an orchestrator wrote (--graph-file). Reports each edge found on "
+        "one side only, as identifiers and codes. Repo-only and free; runs no "
+        "dbt and opens no connection.",
+    ),
+    ("transform", "orchestration"): (
+        "eject the Dex Dagster component to Python @dbt_assets",
+        "`orchestration eject` stores one plan that replaces the Dex component's "
+        "defs.yaml with a Python module the team owns (@dbt_assets with a "
+        "translator reading dex_schedule.yml) and marks the orchestration project "
+        "ejected. One time: a project already ejected is refused. Repo-only and "
+        "free; imports no Dagster and runs no dbt.",
     ),
     ("transform", "rename"): (
         "plan every edit a rename needs",
@@ -470,7 +544,9 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("semantic", "ossie"): (
         "plan whole-document edits to a native Apache Ossie layer",
         "Validate whole Ossie documents at the paths semantic.ossie.files "
-        "configures, then store a plan. Needs the [ossie] extra. Repo-only.",
+        "configures, then store a plan. --from-metric-view proposes the document "
+        "from a Metric View file through dex's port of apache/ossie-converters. "
+        "Needs the [ossie] extra. Repo-only.",
     ),
     ("semantic", "slayer"): (
         "plan whole-file edits to the configured SLayer model files",
@@ -489,14 +565,25 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "plan whole-file edits to the Metric View YAML files",
         "Validate whole Metric View YAML files at the paths "
         "semantic.databricks.files configures, with dex's port of the Metric View "
-        "YAML 1.1 rules, then store a plan. Needs the [metric-views] extra. Never "
-        "deploys a view and opens no workspace connection. Repo-only.",
+        "YAML 1.1 rules, then store a plan. --from-ossie proposes the view from an "
+        "Ossie document through dex's port of apache/ossie-converters. Needs the "
+        "[metric-views] extra. Never deploys a view and opens no workspace "
+        "connection. Repo-only.",
+    ),
+    ("semantic", "snowflake"): (
+        "plan whole-file edits to the Semantic View YAML files",
+        "Validate whole Snowflake Semantic View YAML files at the paths "
+        "semantic.snowflake.files configures, with dex's port of Snowflake's "
+        "specification and validation rules, then store a plan. Needs the "
+        "[semantic-views] extra. Never deploys a view and opens no Snowflake "
+        "connection. Repo-only.",
     ),
     ("maintain", "snapshot"): (
         "capture the known-good baseline in .dex/snapshot.json",
         "Pin the current map and fingerprint the project layers as the "
-        "baseline drift is measured against. --project-only opens no "
-        "connection.",
+        "baseline drift is measured against. --finding and --relation advance "
+        "only what they name and carry the rest forward. --project-only opens "
+        "no connection.",
     ),
     ("maintain", "check"): (
         "sweep every drift axis against the snapshot",
@@ -518,6 +605,13 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
         "Re-measure key uniqueness, grain and join fanout, plus declared "
         "grains. Scans the data, so it is billed on metered connectors.",
     ),
+    ("maintain", "shape"): (
+        "detect paths added, dropped or retyped in a JSON column",
+        "Compare the shape of each JSON column the project declares as a payload "
+        "(meta.dex.payload, or a raw log's payload) with the one the snapshot pinned: "
+        "paths, types and presence, never a value. Scans the column, so it is billed "
+        "on metered connectors.",
+    ),
     ("maintain", "semantic"): (
         "detect semantic definition drift and dangling references",
         "Report changed, added and removed semantic definitions and references "
@@ -532,8 +626,36 @@ _SUBCOMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("maintain", "verify"): (
         "check the project is correct now, with no baseline",
         "Check build status, column contracts, row population, grain and join "
-        "contracts against the built relations. Mostly free metadata; view row "
-        "counts and join probes are offered with an estimate.",
+        "contracts against the built relations, and metrics against their declared "
+        "limits. Mostly free metadata; view row counts, join probes and metric "
+        "queries are offered with an estimate.",
+    ),
+    ("maintain", "coverage"): (
+        "inventory the tests the dbt project declares",
+        "Count each model's, source's, snapshot's and seed's own tests by kind, "
+        "its downstream tests, incremental branch tests and asserted columns, "
+        "each against a stated denominator; each test's last run status, each "
+        "model's recorded mutation score (fresh or stale), the columns singular "
+        "tests read, and what checks each declared fact. Free; reads the "
+        "manifest, run results and .dex/ only. --mutate refreshes stale and "
+        "missing scores in one batch, behind one cost handshake.",
+    ),
+    ("maintain", "incidents"): (
+        "list the test incidents the run history holds",
+        "Fold test outcomes from Elementary's tables and dbt's run results into "
+        "incidents: open, closed or no longer observed, each with its coverage "
+        "and retention bound. Reads the newest 20 invocations by default "
+        "(--invocations widens it), priced first on billed connectors; never "
+        "reads past the source allowlist.",
+    ),
+    ("maintain", "diagnose"): (
+        "diagnose each open test incident to a cause",
+        "Bisect each open incident over its coverage timeline, bound the break "
+        "with the committed maintain snapshot series where there is one, and "
+        "confirm each candidate cause with a check Dex already has. Answers one "
+        "cause, several, or none, with what was ruled out and the window no "
+        "recorded state covers; a confirmed cause's repair is handed to "
+        "transform, never written here.",
     ),
     ("config", "get"): (
         "show effective settings and where each came from",
@@ -592,10 +714,25 @@ ranks what matters, profiles it, and infers how the tables join.
 """
 
 
+class _Parser(argparse.ArgumentParser):
+    """Subparsers are built with the parser's own class, so every verb uses this
+    ``error``. It still raises SystemExit(2), what argparse always raised, so a
+    caller of ``parse_args`` sees no change; the refusal text rides on the cause
+    so ``main`` can print it as an envelope (#1404). Not a class of its own: a
+    SystemExit subclass in the package would be a refusal that cannot be caught
+    as DexError."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        text = f"{self.prog}: error: {message}"
+        print(text, file=sys.stderr)
+        raise SystemExit(2) from argparse.ArgumentError(None, text)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """The argparse tree for every group and subcommand."""
 
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="dex",
         description=(
             "Explore an unfamiliar warehouse, transform it with reviewable\n"
@@ -630,6 +767,59 @@ def _build_parser() -> argparse.ArgumentParser:
             help=_GROUP_HELP.get(group),
             description=_GROUP_HELP.get(group),
         )
+        if group == "init":
+            from .onboarding import MODES
+
+            gp.add_argument(
+                "name",
+                nargs="?",
+                help="dbt project name; '.' is in-place; .dex stays at repo root",
+            )
+            gp.add_argument(
+                "--mode",
+                choices=MODES,
+                help="new project, complete demo, adopt dbt, or explore without dbt",
+            )
+            gp.add_argument(
+                "--project-dir",
+                help="existing dbt project to adopt (repository-relative)",
+            )
+            gp.add_argument("--target", help="existing dev target to adopt")
+            gp.add_argument(
+                "--dev-destination",
+                help="dev namespace: dataset, schema, or database/catalog.schema",
+            )
+            gp.add_argument(
+                "--agent-file",
+                action="append",
+                choices=["AGENTS.md", "CLAUDE.md"],
+                help="agent instruction file to update; repeat to select both",
+            )
+            gp.add_argument(
+                "--no-agent-instructions",
+                action="store_true",
+                help="skip managed agent instructions",
+            )
+            gp.add_argument(
+                "--no-interactive",
+                action="store_true",
+                help="return structured missing inputs without terminal questions",
+            )
+            gp.add_argument(
+                "--layered-schemas",
+                action="store_true",
+                help="build each dbt layer into its own schema",
+            )
+            gp.add_argument(
+                "--in-place",
+                action="store_true",
+                help="scaffold dbt in the current directory",
+            )
+            gp.add_argument(
+                "--no-elementary",
+                action="store_true",
+                help="leave the Elementary package out of the project or plan",
+            )
         if group == "demo":
             # Positional rather than --path: --path names the warehouse dex
             # reads, everywhere, and this is the one command that writes one.
@@ -653,6 +843,13 @@ def _build_parser() -> argparse.ArgumentParser:
                 metavar="FILE",
                 default=None,
                 help="report whether FILE carries the current procedure (repeatable)",
+            )
+        if group == "feedback":
+            gp.add_argument(
+                "--command",
+                metavar="SUBCOMMAND",
+                default=None,
+                help="the command that misbehaved, named in the bug report link",
             )
         if subcommands:
             sub = gp.add_subparsers(dest="subcommand", required=True)
@@ -680,6 +877,14 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=(
                             "one or more key and YAML value pairs, applied as one "
                             "change"
+                        ),
+                    )
+                    sp.add_argument(
+                        "--comment",
+                        default=None,
+                        help=(
+                            "a reason written into the file beside the value "
+                            "(one pair only)"
                         ),
                     )
                 if group == "config" and name == "unset":
@@ -710,6 +915,23 @@ def _build_parser() -> argparse.ArgumentParser:
                             "refingerprint only the project layers; opens no connection"
                         ),
                     )
+                    for flag, dest, metavar, what in (
+                        (
+                            "--finding",
+                            "findings",
+                            "ID",
+                            "the part this finding_id is on",
+                        ),
+                        ("--relation", "relations", "NAME", "this warehouse relation"),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            dest=dest,
+                            action="append",
+                            default=None,
+                            metavar=metavar,
+                            help=f"advance only {what}; repeatable, comma-separated",
+                        )
                 if group == "explore" and name == "inventory":
                     sp.add_argument(
                         "--rank",
@@ -777,6 +999,43 @@ def _build_parser() -> argparse.ArgumentParser:
                     # A model `transform build` just wrote lives in the dev
                     # namespace, outside the source scope (#1133); this reads it
                     # for one command, as `explore profile --target dev` does.
+                    sp.add_argument(
+                        "--target",
+                        default=None,
+                        help=(
+                            "also read this dbt dev target's namespace; "
+                            "prod-looking targets are refused"
+                        ),
+                    )
+                if group == "explore" and name == "shape":
+                    sp.add_argument("relation", help="table or view to read")
+                    sp.add_argument(
+                        "--column",
+                        required=True,
+                        metavar="COLUMN",
+                        help="the text or JSON column that holds the documents",
+                    )
+                    sp.add_argument(
+                        "--depth",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="levels to walk below the root (default 6, at most 12)",
+                    )
+                    sp.add_argument(
+                        "--max-paths",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="paths to list (default 500, at most 5000)",
+                    )
+                    sp.add_argument(
+                        "--map-keys",
+                        type=int,
+                        default=argparse.SUPPRESS,
+                        metavar="N",
+                        help="distinct keys that make an object a map (default 100)",
+                    )
                     sp.add_argument(
                         "--target",
                         default=None,
@@ -880,6 +1139,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         metavar="TERM",
                         help="list mode: match names, labels and descriptions",
                     )
+                    # The worklist of a documentation pass: what has no words yet.
+                    sp.add_argument(
+                        "--undocumented",
+                        action="store_true",
+                        default=False,
+                        help="list mode: only elements with no label or description",
+                    )
                     # Lifts the catalog's payload caps. Deliberately `--full`
                     # rather than `--detail`: nothing here scans, so the word
                     # carries its usual sense on this surface (stop selecting,
@@ -889,6 +1155,16 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="store_true",
                         default=False,
                         help="list mode: lift the catalog's payload caps",
+                    )
+                    # Reads the definitions deployed from the repository's files
+                    # rather than the files, on a layer that has a deployment to
+                    # read (Snowflake Semantic Views). Explicit, never ambient:
+                    # a plain `list` contacts no warehouse.
+                    sp.add_argument(
+                        "--deployed",
+                        action="store_true",
+                        default=False,
+                        help="list mode: read the deployed definitions instead",
                     )
                     sp.add_argument(
                         "--group-by",
@@ -934,6 +1210,79 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="store_true",
                         default=False,
                         help="dbt Cloud runs the query; no cost guard applies",
+                    )
+                if group == "explore" and name == "lineage":
+                    sp.add_argument(
+                        "--select",
+                        nargs="+",
+                        action="extend",
+                        default=None,
+                        metavar="SELECTOR",
+                        help="dbt selection; a method only dbt evaluates is refused",
+                    )
+                    for flag, direction in (
+                        ("--upstream", "ancestors"),
+                        ("--downstream", "descendants"),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            nargs="?",
+                            const="unbounded",
+                            default=None,
+                            metavar="N",
+                            help=(
+                                f"add the selection's {direction}, all of them or "
+                                "within N hops"
+                            ),
+                        )
+                    sp.add_argument(
+                        "--for-plan",
+                        default=None,
+                        metavar="PLAN-ID",
+                        help="mark what this stored plan edited and reached",
+                    )
+                    sp.add_argument(
+                        "--for-plan-file",
+                        default=None,
+                        metavar="FILE",
+                        help="the same for an exported plan document (edits only)",
+                    )
+                    sp.add_argument(
+                        "--compare",
+                        nargs=2,
+                        default=None,
+                        metavar="SELECTOR",
+                        help="mark what both selectors read and what only one reads",
+                    )
+                    sp.add_argument(
+                        "--feeds",
+                        action="store_true",
+                        default=False,
+                        help="with --compare: compare what each feeds instead",
+                    )
+                    sp.add_argument(
+                        "--columns",
+                        action="store_true",
+                        default=False,
+                        help="add the columns each edge carries, from compiled SQL",
+                    )
+                    sp.add_argument(
+                        "--column",
+                        default=None,
+                        metavar="MODEL.COLUMN",
+                        help="follow one column to its sources (or --downstream)",
+                    )
+                    sp.add_argument(
+                        "--json-paths",
+                        action="store_true",
+                        default=False,
+                        help="with --column on a JSON column: each path read, by what",
+                    )
+                    sp.add_argument(
+                        "--full",
+                        action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="lift every node, edge, test and PII cap",
                     )
                 # `map --full` profiles every object rather than the top-ranked;
                 # `diagram --full` draws every eligible object and column rather
@@ -1047,6 +1396,44 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=argparse.SUPPRESS,
                         help="also read the configured hosted semantic layer's catalog",
                     )
+                # Ranking leaves the Elementary dbt package's own tables out by
+                # default (#1311), and so do the diagram and relationship
+                # inference (#1494); this brings them back. Spends nothing on
+                # inventory or diagram; on map and relationships it makes them
+                # worth profiling, so the usual handshake prices them like any
+                # other object.
+                include_elementary_help = {
+                    "inventory": "rank the Elementary package's own tables too",
+                    "map": "rank the Elementary package's own tables too",
+                    "relationships": "profile the Elementary package's own tables too",
+                    "diagram": "draw the Elementary package's own tables too",
+                }
+                if group == "explore" and name in include_elementary_help:
+                    sp.add_argument(
+                        "--include-elementary",
+                        action="store_true",
+                        default=argparse.SUPPRESS,
+                        help=f"{include_elementary_help[name]} (left out by default)",
+                    )
+                # maintain check and its warehouse axes leave the package's own
+                # relations out too (#1613); this checks them with the rest. On a
+                # metered connector the grain axis then prices them like any
+                # other relation.
+                if group == "maintain" and name in {
+                    "check",
+                    "schema",
+                    "volume",
+                    "grain",
+                }:
+                    sp.add_argument(
+                        "--include-elementary",
+                        action="store_true",
+                        default=argparse.SUPPRESS,
+                        help=(
+                            "check the Elementary package's own relations too "
+                            "(left out by default)"
+                        ),
+                    )
                 # transform init takes the project name; plan the intent; apply
                 # the plan id; macro the shipped-macro name (none lists them).
                 # One `argument` dest across these, so the handlers read one
@@ -1103,6 +1490,12 @@ def _build_parser() -> argparse.ArgumentParser:
                         metavar="HEX",
                         help="refuse a plan document whose digest is not this one",
                     )
+                    sp.add_argument(
+                        "--accept-population-change",
+                        default=None,
+                        metavar="REASON",
+                        help=("apply an undeclared population change, stating why"),
+                    )
                 if group == "transform" and name == "classify":
                     sp.add_argument(
                         "--edits-file",
@@ -1131,6 +1524,18 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="store_true",
                         default=False,
                         help="scaffold into the current directory instead of <name>/",
+                    )
+                    # Not `choices=`: argparse's refusal is not an envelope, and
+                    # the engine's names the supported set the same way on every
+                    # surface (#1722).
+                    sp.add_argument(
+                        "--orchestrator",
+                        default=None,
+                        metavar="NAME",
+                        help=(
+                            "also scaffold a Dagster project; with no name, "
+                            "around the existing dbt project"
+                        ),
                     )
                 if group == "transform" and name == "plan":
                     # The agent-authored edits payload: a JSON file, or - for stdin.
@@ -1164,6 +1569,12 @@ def _build_parser() -> argparse.ArgumentParser:
                         dest="attribute_rows",
                         action="store_false",
                         help="name row-affecting changes without measuring them",
+                    )
+                    sp.add_argument(
+                        "--no-parse",
+                        action="store_true",
+                        default=False,
+                        help="store the plan without running dbt: no parse, no compile",
                     )
                 if group == "transform" and name == "build":
                     sp.add_argument(
@@ -1268,6 +1679,36 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="store_true",
                         default=False,
                         help="also report how other models use each model.column",
+                    )
+                if group == "transform" and name == "orchestration":
+                    # The action is validated in the command, not by argparse
+                    # `choices`, so a typo still returns one JSON envelope.
+                    sp.add_argument(
+                        "action",
+                        nargs="?",
+                        default=None,
+                        help="what to do: eject",
+                    )
+                    sp.add_argument(
+                        "--component",
+                        default=None,
+                        metavar="FOLDER",
+                        help="the Dex component's folder, where the project "
+                        "holds more than one",
+                    )
+                if group == "transform" and name == "graph-check":
+                    sp.add_argument(
+                        "--graph-file",
+                        default=None,
+                        metavar="PATH",
+                        help="a dex.project_graph file to compare against "
+                        "(default: the dbt manifest on disk)",
+                    )
+                    sp.add_argument(
+                        "--full",
+                        action="store_true",
+                        default=False,
+                        help="lift the cap of 100 entries per list",
                     )
                 if group == "transform" and name in {"rename", "remove"}:
                     # The write half of `references`, so it sits behind the
@@ -1398,7 +1839,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         action="append",
                         default=None,
                         metavar="COLUMN",
-                        help="baseline key column, repeatable; default: declared grain",
+                        help=(
+                            "baseline key column, repeatable or comma-separated; "
+                            "default: declared grain"
+                        ),
                     )
                     sp.add_argument(
                         "--accept-type",
@@ -1550,6 +1994,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         metavar="FILE",
                         help="whole-document edits payload as JSON; '-' reads stdin",
                     )
+                    # The Ossie bridge (#1260): the configured layer proposed from
+                    # one file of the other format, through the ported converter.
+                    # The flags are the bridge table's, so no vendor is named here.
+                    from .transform.semantic_bridge import bridge_arguments
+
+                    for flag, kwargs in bridge_arguments(name):
+                        sp.add_argument(flag, **kwargs)
                 # maintain detectors take an optional object scope (default: whole
                 # project); reconcile takes an optional drift class to fix.
                 if group == "maintain" and name in {
@@ -1557,8 +2008,12 @@ def _build_parser() -> argparse.ArgumentParser:
                     "schema",
                     "volume",
                     "grain",
+                    "shape",
                     "semantic",
                     "verify",
+                    "coverage",
+                    "incidents",
+                    "diagnose",
                 }:
                     sp.add_argument(
                         "objects",
@@ -1567,7 +2022,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=(
                             "model names: repeated, comma-separated or "
                             "space-separated (default: all)"
-                            if name == "verify"
+                            if name in {"verify", "incidents", "diagnose"}
+                            else "model, source.table, snapshot or seed names "
+                            "(default: all)"
+                            if name == "coverage"
                             else "object to check (default: the whole project)"
                         ),
                     )
@@ -1580,15 +2038,121 @@ def _build_parser() -> argparse.ArgumentParser:
                             "prod-looking targets are refused"
                         ),
                     )
+                    sp.add_argument(
+                        "--local",
+                        action="store_true",
+                        default=False,
+                        help="have Dex compute metrics with a declared limit",
+                    )
+                    sp.add_argument(
+                        "--api",
+                        action="store_true",
+                        default=False,
+                        help="have the vendor compute limited metrics; no cost ceiling",
+                    )
+                if group == "maintain" and name == "coverage":
+                    sp.add_argument(
+                        "--full",
+                        action="store_true",
+                        default=False,
+                        help="lift the caps on every listed section and name",
+                    )
+                    sp.add_argument(
+                        "--mutate",
+                        action="store_true",
+                        default=False,
+                        help="refresh stale and missing mutation scores",
+                    )
+                    sp.add_argument(
+                        "--max-models",
+                        type=int,
+                        default=None,
+                        metavar="N",
+                        help="refresh at most N models (25, never more)",
+                    )
+                    sp.add_argument(
+                        "--target",
+                        default=None,
+                        help=(
+                            "dbt dev target --mutate runs against; "
+                            "prod-looking targets are refused"
+                        ),
+                    )
+                if group == "maintain" and name in {"incidents", "diagnose"}:
+                    sp.add_argument(
+                        "--invocations",
+                        type=int,
+                        default=None,
+                        metavar="N",
+                        help=(
+                            "read the newest N invocations of Elementary's "
+                            "tables (default 20, at most 2000)"
+                        ),
+                    )
                 if group == "maintain" and name == "reconcile":
                     sp.add_argument(
                         "drift_class",
                         nargs="?",
-                        choices=["schema", "volume", "grain", "semantic"],
+                        choices=[
+                            "schema",
+                            "volume",
+                            "grain",
+                            "shape",
+                            "semantic",
+                            "orchestration",
+                        ],
                         default=None,
                         help="reconcile only this drift class (default: all)",
                     )
+                    for flag, dest, metavar, what in (
+                        ("--finding", "findings", "ID", "this finding_id"),
+                        (
+                            "--relation",
+                            "relations",
+                            "NAME",
+                            "findings on this relation",
+                        ),
+                    ):
+                        sp.add_argument(
+                            flag,
+                            dest=dest,
+                            action="append",
+                            default=None,
+                            metavar=metavar,
+                            help=f"reconcile only {what}; repeatable, comma-separated",
+                        )
+                    sp.add_argument(
+                        "--rename",
+                        dest="renames",
+                        action="append",
+                        default=None,
+                        metavar="RELATION.OLD=NEW",
+                        help="confirm a possible_rename; repeatable, comma-separated",
+                    )
     return parser
+
+
+def _serve_from_mirror(args: argparse.Namespace, engine: DexEngine) -> None:
+    """Under ``connector: motherduck``, switch the engine onto the local mirror
+    for the ``explore`` and ``maintain`` reads ``motherduck.read_from: mirror``
+    sends there. Applied once, before dispatch."""
+
+    from . import connect
+
+    if (engine.connector or engine.config.connector) != "motherduck":
+        return
+    group = getattr(args, "group", None)
+    subcommand = getattr(args, "subcommand", None)
+    if connect.served_from_mirror(
+        engine.config,
+        group,
+        subcommand,
+        # A read of the dev target, and a refresh that runs dbt, go to
+        # MotherDuck, where dbt builds (#1816); the mirror holds neither.
+        target_dev=getattr(args, "target", None) is not None
+        or bool(getattr(args, "mutate", False)),
+    ):
+        engine.serve_from_mirror(required=connect.mirror_required(group, subcommand))
 
 
 def dispatch(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
@@ -1667,10 +2231,20 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     # run it, which is the one a first-time user has.
     """Dispatch one parsed command to its handler and return its envelope."""
 
+    if args.group == "init":
+        from .onboarding_cli import cmd_init
+
+        return cmd_init(args, engine)
+
     if args.group == "demo":
         from .demo.commands import cmd_demo
 
         return cmd_demo(args, engine)
+
+    if args.group == "mirror":
+        from .mirror.commands import cmd_mirror
+
+        return cmd_mirror(args, engine)
 
     if args.group == "connect" and args.subcommand == "test":
         from .results import to_envelope
@@ -1690,6 +2264,13 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             from .explore.semantic.commands import cmd_semantic
 
             return cmd_semantic(args, engine)
+        # `lineage` reads the manifest and parses no SQL, so it runs on a base
+        # install too, ahead of the dialect gate. Its `--columns` and `--column` do
+        # parse SQL, and ask for the dialect engine themselves.
+        if args.subcommand == "lineage":
+            from .explore.lineage import cmd_lineage
+
+            return cmd_lineage(args, engine)
 
         ensure_dialect_available()
         from .explore import commands as explore_cmds
@@ -1701,6 +2282,7 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             "map": explore_cmds.cmd_map,
             "diagram": explore_cmds.cmd_diagram,
             "query": explore_cmds.cmd_query,
+            "shape": explore_cmds.cmd_shape,
             "cluster": explore_cmds.cmd_cluster,
         }
         return handlers[args.subcommand](args, engine)
@@ -1709,7 +2291,17 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         # Project-only snapshot refreshes use only the store and project seam;
         # requiring a warehouse dialect here would make a zero-connection path
         # depend on the very connector it deliberately does not touch.
-        if not (args.subcommand == "snapshot" and getattr(args, "project_only", False)):
+        # `coverage` reads a parsed manifest and nothing else (#1280).
+        # `--mutate` is the one part of it that runs dbt against the warehouse.
+        # `incidents` reads dbt's run results from files, and opens a connection
+        # only for Elementary's tables, whose reader asks for the sql extra
+        # itself and reports the source refused where it is missing (#1472).
+        connectionless = (
+            (args.subcommand == "coverage" and not getattr(args, "mutate", False))
+            or (args.subcommand == "snapshot" and getattr(args, "project_only", False))
+            or args.subcommand == "incidents"
+        )
+        if not connectionless:
             ensure_dialect_available()
         from .maintain import commands as maintain_cmds
 
@@ -1719,9 +2311,13 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             "schema": maintain_cmds.cmd_schema,
             "volume": maintain_cmds.cmd_volume,
             "grain": maintain_cmds.cmd_grain,
+            "shape": maintain_cmds.cmd_shape,
             "semantic": maintain_cmds.cmd_semantic,
             "reconcile": maintain_cmds.cmd_reconcile,
             "verify": maintain_cmds.cmd_verify,
+            "coverage": maintain_cmds.cmd_coverage,
+            "incidents": maintain_cmds.cmd_incidents,
+            "diagnose": maintain_cmds.cmd_diagnose,
         }
         return handlers[args.subcommand](args, engine)
 
@@ -1764,6 +2360,17 @@ def _run(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         from .references import cmd_references
 
         return cmd_references(args, engine)
+    # The graph check reads files and a manifest, for the same reason.
+    if args.group == "transform" and args.subcommand == "graph-check":
+        from .graph_check import cmd_graph_check
+
+        return cmd_graph_check(args, engine)
+    # The eject reads the orchestration project's files and renders text: no
+    # dialect engine, no Dagster, no dbt (#1751).
+    if args.group == "transform" and args.subcommand == "orchestration":
+        from .transform.orchestration_eject import cmd_orchestration
+
+        return cmd_orchestration(args, engine)
 
     # Native semantic authoring is routed around the table for the same trade,
     # and without `ensure_dialect_available`: it authors whole documents through
@@ -1830,9 +2437,47 @@ def _apply_authors_sql(args: argparse.Namespace, engine: Any) -> bool:
             if latest is None:
                 return True
             plan_id = latest.plan_id
-        return store.load_plan(plan_id).edit_target != "semantic"
+        return store.load_plan(plan_id).edit_target == "project"
     except Exception:
         return True
+
+
+def _asks_values_free(parser: argparse.ArgumentParser, raw: list[str]) -> bool:
+    """Whether ``raw`` turns on ``--values-free`` the way argparse reads it, an
+    unambiguous abbreviation (``--values-fr``) included, for a refusal that never
+    got parsed args to read the flag off."""
+
+    for token in raw:
+        name = token.split("=", 1)[0]
+        if name == "--values-free":
+            return True
+        if not name.startswith("--") or name in parser._option_string_actions:
+            continue
+        # argparse's own prefix match, so ambiguity and minimum length agree.
+        matches = parser._get_option_tuples(name)
+        if len(matches) == 1 and matches[0][0].dest == "values_free":
+            return True
+    return False
+
+
+def _supplied_config(config_root: str | None) -> dict:
+    """The ``config=`` and ``config_root=`` that ``--config-root`` stands for, or
+    nothing. A directory without a configuration is an error, not a fallback to
+    the project's own: the caller asked for that tree's configuration."""
+
+    if config_root is None:
+        return {}
+    from .config import load_config
+    from .errors import ConfigurationError
+
+    if not config_root.strip():
+        raise ConfigurationError("--config-root needs a directory")
+    config = load_config(config_root)
+    if config is None:
+        raise ConfigurationError(
+            f"--config-root {config_root}: no .dex/config.yml in that directory"
+        )
+    return {"config": config, "config_root": config_root}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1865,6 +2510,7 @@ def main(argv: list[str] | None = None) -> int:
                     "--project",
                     "--dataset",
                     "--repo-root",
+                    "--config-root",
                     "--cache-backend",
                     "--project-format",
                     "--budget",
@@ -1878,6 +2524,25 @@ def main(argv: list[str] | None = None) -> int:
             tip = _bare_subcommand_suggestion(token) if token else None
             if tip:
                 print(f"dex: {tip}", file=sys.stderr)
+            if isinstance(exc.__cause__, argparse.ArgumentError):
+                # Every outcome prints one envelope, an argument refusal too (#1404).
+                refusal = env.error(str(exc.__cause__), reason=env.Reason.REQUEST)
+                if tip:
+                    refusal.errors.append(tip)
+                # No parsed args, so the mode and cap come from what main would
+                # have read; a malformed value leaves them unset rather than
+                # replacing the argument error that is the real refusal here.
+                result_mode: ResultMode | None = None
+                session_cap: SessionCeilingCap | None = None
+                with contextlib.suppress(Exception):
+                    result_mode = _result_mode(
+                        argparse.Namespace(values_free=_asks_values_free(parser, raw))
+                    )
+                with contextlib.suppress(Exception):
+                    session_cap = parse_session_ceiling_cap(
+                        os.environ.get(SESSION_CEILING_CAP_ENV), source="environment"
+                    )
+                return _emit(refusal, result_mode, session_cap)
         raise
     # The connector in play, for envelopes that never priced anything and so
     # never stamped a paradigm of their own. Read off the engine as soon as it
@@ -1895,13 +2560,16 @@ def main(argv: list[str] | None = None) -> int:
     # and it runs before the handlers below.
     spend: dict | None = None
     connection = env.Connection()
+    # The class of an exception the catch-all below rendered, for the report
+    # pointer an internal error carries (#1299); None when a handler built it.
+    internal_exception: str | None = None
     # Resolved before anything can refuse, so even a refusal states the mode. An
     # unknown DEX_RESULT_MODE is itself a refusal, rendered below like any other.
-    result_mode: ResultMode | None = None
+    result_mode = None
     # The host's cap on the daily ceiling (#787), resolved alongside the mode for
     # the same reason: a refusal should still say it, and a malformed one is
     # itself a refusal.
-    session_cap: SessionCeilingCap | None = None
+    session_cap = None
     # Building the engine is inside the handler, not before it: it reads the
     # config file and constructs the configured storage backend, and both can
     # refuse. Every agent wrapper expects exactly one envelope on stdout, so a
@@ -1927,14 +2595,60 @@ def main(argv: list[str] | None = None) -> int:
 
             require_allowed(result_mode, _command_label(args))
             envelope = cmd_procedure(args)
+        elif args.group == "feedback":
+            # No engine: a broken config or connection is a common reason to
+            # report something, and must not stop the command that helps (#1299).
+            from .feedback import cmd_feedback
+
+            require_allowed(result_mode, _command_label(args))
+            envelope = cmd_feedback(
+                args,
+                repo_root=repo_root(args),
+                result_mode=result_mode.value if result_mode else None,
+            )
         else:
             # One engine per process, built from the resolved repo root. The default
             # backend is what lets the subcommands stay stateless across invocations:
             # `.dex/` on disk is how the exploration cache and the cumulative session
             # budget survive from one command to the next, and any backend selected
             # here has to be durable across processes for the same reason.
+            if args.group == "init" and (
+                getattr(args, "session_ceiling", None) is not None
+                or getattr(args, "no_session_ceiling", False)
+                or getattr(args, "budget", None) is not None
+            ):
+                from .errors import RequestError
+
+                raise RequestError(
+                    "dex init does not set spending limits; use the "
+                    "cost-confirmation flow when running exploration or builds"
+                )
+            if getattr(args, "config_root", None) is not None and (
+                args.group in {"init", "demo"}
+                # Naming a sample scaffolds a dbt project and amends the
+                # project's config; the bare, orchestrator-only form does not.
+                or (
+                    args.group == "transform"
+                    and args.subcommand == "init"
+                    and bool((getattr(args, "argument", None) or "").strip())
+                )
+                or getattr(args, "session_ceiling", None) is not None
+                or getattr(args, "no_session_ceiling", False)
+            ):
+                from .errors import RequestError
+
+                # Each writes the project's own .dex/config.yml, which a supplied
+                # configuration is not.
+                raise RequestError(
+                    "--config-root reads a configuration from another tree and "
+                    "writes none; dex init, dex demo, transform init <name> and "
+                    "the session-ceiling answers write the project's own "
+                    ".dex/config.yml, so run them without it"
+                )
+            supplied = _supplied_config(getattr(args, "config_root", None))
             engine = DexEngine.from_repo(
                 repo_root(args),
+                **supplied,
                 cache_backend=getattr(args, "cache_backend", None),
                 project_format_name=getattr(args, "project_format", None),
                 connector=getattr(args, "connector", None),
@@ -1950,6 +2664,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_ceiling_cap=session_cap,
             )
             try:
+                _serve_from_mirror(args, engine)
                 envelope = dispatch(args, engine)
             finally:
                 # Unlike an adapter, the paradigm survives a connection that could
@@ -1976,6 +2691,7 @@ def main(argv: list[str] | None = None) -> int:
         if paradigm is None and getattr(args, "connector", None):
             paradigm = paradigm_for(args.connector)
         envelope = env.error_for(exc, env.redact(str(exc)))
+        internal_exception = type(exc).__name__
 
     # A command that failed still spent what it spent. Only the two-phase
     # refusals used to say so (budget exhaustion carries its own spend), so a
@@ -2038,12 +2754,42 @@ def main(argv: list[str] | None = None) -> int:
     # semantic query --api` sets `hosted` because dbt Cloud owns that spend, and
     # a genuine "no connector resolved" stays null rather than borrowing
     # `free_local`, which is DuckDB's answer and not a way to say nothing.
-    if envelope.cost.paradigm is None and paradigm is not None:
+    if (
+        envelope.cost.paradigm is None
+        and paradigm is not None
+        and (args.group != "init" or envelope.data.get("connector") is not None)
+    ):
         envelope.cost.paradigm = paradigm
 
     # The connection identity is stamped centrally, just like cost paradigm:
     # handlers cannot drift, and filling it performs no extra warehouse read.
-    envelope.connection = connection
+    if args.group != "init" or not envelope.connection.connector:
+        envelope.connection = connection
+
+    # An exception dex did not anticipate is most likely dex's own defect, so the
+    # envelope says so and hands over a prefilled report link (#1299). The link
+    # names the command, connector and exception class, never the error text.
+    if envelope.reason is env.Reason.INTERNAL and "report" not in envelope.data:
+        from .feedback import report_pointer
+
+        envelope.data["report"] = report_pointer(
+            command=command_args.command_name(args) or None,
+            # An engine that never got built stamped no connection, so the flag
+            # is the only evidence of a connector, as for the paradigm above.
+            connector=envelope.connection.connector or getattr(args, "connector", None),
+            exception=internal_exception,
+            result_mode=result_mode.value if result_mode else None,
+        )
+
+    return _emit(envelope, result_mode, session_cap)
+
+
+def _emit(
+    envelope: env.Envelope,
+    result_mode: ResultMode | None,
+    session_cap: SessionCeilingCap | None,
+) -> int:
+    """Stamp what every envelope carries, print it, and return the exit code."""
 
     # Every envelope a values-free process prints says so, refusals and asks
     # included, so a host can assert the mode on whatever comes back (#591).

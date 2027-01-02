@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,11 +35,18 @@ from sqlglot import expressions as exp
 from .. import command_args, dbt_project
 from .. import envelope as env
 from ..adapters import get_dialect
-from ..adapters.base import Adapter, ObjectMeta, name_list
+from ..adapters.base import (
+    Adapter,
+    ColumnMeta,
+    ObjectMeta,
+    clip_cell_value,
+    name_list,
+)
 
 # Aliased: `QueryResult` here is the explore record, and the adapter's
 # same-named row carrier is only a type hint on one shaping helper.
 from ..adapters.base import QueryResult as AdapterQueryResult
+from ..adapters.json_shape import ROW_LIMIT, JsonShapeStatement
 from ..cache import (
     CACHE_SCHEMA_VERSION,
     ColumnProfile,
@@ -67,6 +75,7 @@ from ..errors import (
     DexError,
     PrerequisiteError,
     RequestError,
+    ShapeRefusedError,
     WarehouseQueryError,
 )
 from ..guards.cost_guard import (
@@ -110,7 +119,10 @@ from ..values_free import (
 from . import cluster as cluster_mod
 from . import cumulative as cumulative_mod
 from . import diagram as diagram_mod
+from . import elementary as elementary_mod
 from . import inventory as inventory_mod
+from . import json_shape as json_shape_mod
+from . import landed_logs as landed_mod
 from . import profile as profile_mod
 from . import rank as rank_mod
 from . import relationships as rel_mod
@@ -128,11 +140,19 @@ from .results import (
     QueryStatementResult,
     RankedObject,
     RelationshipsResult,
+    ShapeResult,
 )
-from .summary import MAX_DECLARED_COLUMNS, summarize_map, summarize_skipped
+from .schedule import object_schedules
+from .summary import (
+    MAX_DECLARED_COLUMNS,
+    ExcludedObjects,
+    summarize_map,
+    summarize_skipped,
+)
 
 if TYPE_CHECKING:
     from ..engine import DexEngine
+    from ..recognized_log import RecognizedLog
 
 # Below this many objects, profile everything: enumeration is cheap and complete.
 # Above it, profile only the top-ranked unless --full is passed.
@@ -339,6 +359,7 @@ def inventory(
     rank: bool = False,
     limit: int | None = None,
     show_all: bool = False,
+    include_elementary: bool = False,
     result_mode: ResultMode | None = None,
 ) -> InventoryResult:
     """Every object the connection can see, metadata only.
@@ -351,16 +372,37 @@ def inventory(
     ``limit``/``show_all`` only act on a ranked call: an unranked list carries
     no order to cut a shortlist from, so it is returned whole either way, the
     same as it always has been.
+
+    A ranked call leaves the Elementary dbt package's own tables out (#1311),
+    recognised by their signature (see :mod:`.elementary`): they are not scored,
+    not listed, and named under ``excluded``. ``include_elementary`` ranks them
+    with the rest. An unranked call lists every object, theirs included.
+
+    A listed table that is a raw log by its column names carries ``raw_log``
+    (#2114). Recognizing it is free. Its contract is in rows of the ledger beside
+    it, which a free connector reads at once and a billed one offers, priced, as
+    ``pending_offer``: the inventory itself never waits on an answer.
     """
 
     mode = engine.resolve_result_mode(result_mode)
     adapter = engine._adapter("explore inventory")
     metas = inventory_mod.inventory(adapter)
+    live = [m.identifier for m in metas]
     cost = command_args.preflight_cost(adapter)
 
     notes: list[str] = []
     elided = 0
+    excluded: ExcludedObjects | None = None
     if rank:
+        found = (
+            elementary_mod.ElementaryTables()
+            if include_elementary
+            else elementary_mod.recognise(metas)
+        )
+        excluded = found.excluded()
+        if found:
+            left_out = found.lowered
+            metas = [m for m in metas if m.identifier.lower() not in left_out]
         # Honor the same configured ranking_hints as `map`; without them, a
         # ranked inventory would silently ignore the user's bias.
         scores = rank_mod.rank(metas, None, engine.config.ranking_hints)
@@ -403,10 +445,30 @@ def inventory(
                     f"{cap}, kept by rank. Pass --limit to widen it, or --all "
                     "for the complete ranking"
                 )
+        if found:
+            notes.append(elementary_mod.note(found, command="explore inventory --rank"))
     else:
         scores = {}
 
-    return InventoryResult(
+    raw_logs = _RawLogs(
+        engine,
+        adapter,
+        dbt_project.ProjectDefinitions(),
+        landed_mod.candidates(metas),
+        live=lambda: live,
+        cached=lambda: readable_cache(engine.store),
+    )
+    values_free = mode is ResultMode.VALUES_FREE
+    logs_offer = raw_logs.settle(
+        "explore inventory", asked=False, blocked=False, values_free=values_free
+    )
+    blocks = {
+        m.identifier: raw_logs.block(m.identifier, values_free=values_free)
+        for m in metas
+    }
+    notes.extend(raw_logs.notes)
+
+    result = InventoryResult(
         objects=[
             InventoryEntry(
                 identifier=m.identifier,
@@ -414,15 +476,19 @@ def inventory(
                 row_estimate=m.row_count,
                 column_count=m.column_count,
                 rank_score=scores.get(m.identifier) if rank else None,
+                raw_log=blocks[m.identifier],
             )
             for m in metas
         ],
         ranked=rank,
         elided_object_count=elided,
+        excluded=excluded,
         notes=notes,
         cost=cost,
+        pending_offer=logs_offer,
         result_mode=mode,
     )
+    return command_args.stamp_spend(result, adapter) if raw_logs else result
 
 
 def cmd_inventory(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
@@ -432,6 +498,7 @@ def cmd_inventory(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             rank=getattr(args, "rank", False),
             limit=getattr(args, "limit", None),
             show_all=getattr(args, "all", False),
+            include_elementary=getattr(args, "include_elementary", False),
         )
     )
 
@@ -500,32 +567,73 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
     """The dev namespace this command's source scope does not reach, and a test
     for whether a relation name lies in it or in a namespace dbt derives from it.
 
-    ``None`` where the scope reaches the dev namespace (an empty allowlist reads
-    everything, so it is a source like any other there), where no dev namespace
-    is configured, and on DuckDB, which reads its whole file. A derived namespace
+    ``None`` where no dev namespace is configured, on DuckDB, which reads its
+    whole file, and where the source scope is empty (an empty allowlist reads
+    everything, so the dev namespace is a source like any other there). Where
+    the scope reaches the dev namespace itself, the test still returns, but
+    matches only the namespaces dbt derives from it that the scope does not
+    reach: the dev namespace reads as a source there, and a derivation the
+    scope names exactly (or a coarser entry covers) reads as one too. The
+    allowlist wins over the dev rule (#1673): a derived namespace
     (``<dev schema>_<name>``, where a package or a folder sets ``+schema``,
-    #1155) counts only where the scope does not reach it either.
+    #1155) the scope reaches is a source like any other, in every spelling
+    either side writes it; one the scope does not reach still reads only
+    with ``--target dev``.
 
     Names are compared aligned at the end, case-insensitively, so a name written
     with fewer parts than the dev namespace (``dbt_dev.orders``) matches it, and
     one written with more must agree on every part the dev namespace spells. A
-    bare BigQuery dev dataset lives in the configured project, as the adapter
+    bare BigQuery dev dataset lives in the effective project, as the adapter
     reads it; a dataset of that name in another project is not it. This only
     ever decides what is held back or how a refusal is worded: it widens no read.
     """
 
     from ..adapters.base import scope_within
-    from ..connect import dev_namespace_outside_allowlist, source_scope
+    from ..connect import (
+        dev_namespace_outside_allowlist,
+        dev_target_scope,
+        source_scope,
+    )
 
     connector = engine.connector or engine.config.connector
     if not connector:
         return None
     target = getattr(engine.config, connector, None)
-    dev = dev_namespace_outside_allowlist(connector, target, engine.scopes)
-    if dev is None:
-        return None
-    committed = source_scope(connector, target, engine.scopes)
     project = engine.project or getattr(target, "project", None)
+    dev = dev_namespace_outside_allowlist(connector, target, engine.scopes, project)
+    derived_only = False
+    if dev is None:
+        # The scope reaches the dev namespace itself, so it reads as a
+        # source -- but a namespace dbt derives from it that the scope does
+        # not reach (an exact dev entry, say, where a whole-database entry
+        # would reach both) still reads only with `--target dev` (#1673:
+        # the allowlist wins, so reach is what decides). The other ways
+        # this returns ``None`` -- no dev namespace, a connector with no
+        # scope, an empty allowlist -- all fail the checks below: no dev
+        # to test, or no committed scope to reach it.
+        dev = dev_target_scope(connector, target)
+        if dev is None:
+            return None
+        if connector == "bigquery" and "." not in dev and project:
+            # A bare dev dataset lives in the effective project, as the
+            # adapter reads it: compare the qualified namespace, or a
+            # reached dev namespace fails this check and the exact dev
+            # relation is refused as outside the source scope.
+            dev = f"{project}.{dev}"
+        committed = source_scope(connector, target, engine.scopes)
+        if connector == "bigquery" and project:
+            # A bare allowlist entry names a dataset in the effective
+            # project, as the adapter reads it: without this the qualified
+            # dev namespace fails this check and the derived-only test never
+            # returns, so derived namespaces stop being held back. Entries
+            # are stripped first, as the adapter strips them.
+            committed = [
+                entry if "." in entry else f"{project}.{entry}"
+                for entry in (str(e).strip() for e in committed)
+            ]
+        if not committed or not scope_within(dev, committed):
+            return None
+        derived_only = True
     wanted = dev.lower().split(".")
     if connector == "bigquery" and len(wanted) == 1 and project:
         wanted = [str(project).lower(), *wanted]
@@ -540,14 +648,24 @@ def _dev_relation_test(engine: DexEngine) -> tuple[str, Callable[[str], bool]] |
         if ours[:-1] != theirs[:-1]:
             return False
         if ours[-1] == theirs[-1]:
-            return True
+            # The dev namespace itself reads as a source where the scope
+            # reaches it; only its derivations are still held back, and
+            # only where the scope does not reach them either.
+            return not derived_only
         if not ours[-1].startswith(theirs[-1] + "_"):
             return False
-        # A derived namespace the scope reaches is a source like any other.
-        spelled = ".".join(namespace)
-        return not (
-            scope_within(spelled, committed) or scope_within(namespace[-1], committed)
-        )
+        # A derived namespace the scope reaches is a source like any
+        # other (#1673: the allowlist wins). The name as written may
+        # spell fewer parts than the allowlist entry -- a bare schema
+        # against `database.schema`, a bare dataset against
+        # `project.dataset` -- so qualify it with the container the dev
+        # namespace spells before asking whether the scope reaches it:
+        # aligned at the end above, it already agreed with that
+        # container on every part it did spell.
+        qualified = namespace
+        if len(namespace) < len(wanted):
+            qualified = wanted[: len(wanted) - len(namespace)] + namespace
+        return not _scope_reaches_namespace(engine, ".".join(qualified))
 
     return dev, in_dev
 
@@ -562,8 +680,8 @@ def _without_dev_profiles(engine: DexEngine, cache: DexCache) -> DexCache:
     without ever having agreed to read that namespace. Only the dev namespace
     outside the scope this command reads (the allowlist, or the ``--scope``
     narrowing it), and the namespaces dbt derives from it, are held back; one
-    that scope reaches is a source like any other. A copy, so the entries stay
-    in the cache for drafting.
+    that scope reaches is a source like any other (#1673: the allowlist
+    wins). A copy, so the entries stay in the cache for drafting.
     """
 
     reach = _dev_relation_test(engine)
@@ -576,6 +694,80 @@ def _without_dev_profiles(engine: DexEngine, cache: DexCache) -> DexCache:
     return cache.model_copy(update={"datasets": kept})
 
 
+def _scope_reaches_namespace(engine: DexEngine, namespace: str) -> bool:
+    """Whether the committed source scope names this namespace (#1673).
+
+    The allowlist and the name as written may spell the container
+    differently -- a bare BigQuery dataset lives in the effective project,
+    as the adapter reads it, so a bare namespace qualifies against it
+    before the comparison, and a bare allowlist entry qualifies the same
+    way (a bare entry spelling the project names one dataset in it, not
+    every namespace under it). A bare leaf is tried too where scope
+    entries are leaf names (a Postgres schema, a ClickHouse database), so
+    a name written with its database still reaches the entry that lists
+    its schema; on BigQuery the leaf matches only in the effective
+    project. Snowflake tries the leaf too: ``--scope`` accepts a bare
+    schema and the adapter resolves one in ``snowflake.databases``, so a
+    bare entry names that schema even though it can also name a database.
+    Databricks and Trino entries spell the container above the leaf, so
+    there the leaf must not match a bare entry: a catalog is not the
+    schema that shares its name. Prefix containment is the same rule
+    :func:`~..adapters.base.scope_within` applies: a coarser entry (a
+    whole database) reaches everything under it, a finer one (one table)
+    reaches nothing but itself.
+    """
+
+    from ..adapters.base import scope_within
+    from ..connect import source_scope
+
+    connector = engine.connector or engine.config.connector
+    target = getattr(engine.config, connector, None)
+    committed = source_scope(connector, target, engine.scopes)
+    if not committed:
+        return False
+    project = engine.project or getattr(target, "project", None)
+    if connector == "bigquery" and project:
+        # A bare allowlist entry names a dataset in the effective project,
+        # as the adapter reads it: without this a bare entry spelling the
+        # project (`datasets=["shop"]`, the dataset `shop.shop`)
+        # prefix-matches every namespace in that project, and a namespace
+        # the scope never named reads as a source. Entries that already
+        # contain a dot, including foreign-project entries, stay
+        # unchanged. Entries are stripped first, as the adapter strips
+        # them.
+        committed = [
+            entry if "." in entry else f"{project}.{entry}"
+            for entry in (str(e).strip() for e in committed)
+        ]
+    spelled = namespace.lower()
+    if connector == "bigquery" and "." not in spelled and project:
+        spelled = f"{str(project).lower()}.{spelled}"
+    if scope_within(spelled, committed):
+        return True
+    leaf = spelled.rsplit(".", 1)[-1]
+    if connector in {"postgres", "redshift", "motherduck", "clickhouse", "snowflake"}:
+        # Scope entries here can be leaf names (schemas, ClickHouse
+        # databases, or a bare Snowflake schema, which `--scope` accepts
+        # and the adapter resolves in `snowflake.databases` too), so a
+        # namespace written with its container still reaches the entry
+        # that lists the leaf. A qualified entry still only reaches its
+        # own container: the leaf never prefix-matches one.
+        return scope_within(leaf, committed)
+    if connector != "bigquery":
+        return False
+    if (
+        project is not None
+        and "." in spelled
+        and spelled.partition(".")[0] != str(project).lower()
+    ):
+        # A bare allowlist entry names a dataset in the effective project
+        # only: the leaf must not match it against a namespace in another
+        # project, or a namespace the scope never named reads as a
+        # source.
+        return False
+    return scope_within(leaf, committed)
+
+
 def _dev_namespace_refusal(engine: DexEngine, names: list[str]) -> str | None:
     """The refusal for a statement naming a dev-built relation without
     ``--target dev`` (#1133), or ``None`` when it names none.
@@ -584,7 +776,10 @@ def _dev_namespace_refusal(engine: DexEngine, names: list[str]) -> str | None:
     cache and names `explore profile`, which a caller who just ran
     `explore profile --target dev` has already done: the advice loops. The dev
     namespace is outside the source scope on purpose, so the answer is the one
-    flag that reads it for one command.
+    flag that reads it for one command. A derived namespace the allowlist
+    names never reaches this refusal: the allowlist wins (#1673), so it
+    reads as a source and only an unreached namespace is named here, which
+    "outside the source scope" describes honestly.
     """
 
     reach = _dev_relation_test(engine)
@@ -606,9 +801,9 @@ def _dev_namespace_refusal(engine: DexEngine, names: list[str]) -> str | None:
     if derived:
         where += f" or a namespace dbt derives from it ({', '.join(derived)})"
     return (
-        f"'{', '.join(named)}' is in {where}, where `transform build` writes. It "
-        "is outside the source scope, so `explore query` reads it only for one "
-        "command: rerun with `--target dev`"
+        f"'{', '.join(named)}' is in {where}, where `transform build` "
+        "writes. It is outside the source scope, so `explore query` reads it "
+        "only for one command: rerun with `--target dev`"
     )
 
 
@@ -646,7 +841,11 @@ def _dev_target_adapter(engine: DexEngine, command: str) -> tuple[Adapter, list[
         return adapter, [
             "--target dev widened nothing: "
             + (
-                "DuckDB's dev target is the file this connection already reads"
+                (
+                    "the dev schema is in the local mirror this command already reads"
+                    if getattr(engine, "_mirror_of", None)
+                    else "DuckDB's dev target is the file this connection already reads"
+                )
                 if adapter.name == "duckdb"
                 else f"no dev namespace is configured under `{adapter.name}:` in "
                 ".dex/config.yml"
@@ -779,7 +978,16 @@ def _profile_into_cache(
     accumulated: list[Dataset] = []
     if command_args.cost_gate(adapter) is not None:
         checkpoint, accumulated = _profile_checkpointer(
-            store, prior, adapter.name, now, withhold=withhold
+            store,
+            prior,
+            adapter.name,
+            now,
+            partial(
+                _annotate_grain,
+                high_null_fraction=config.profile_high_null_fraction,
+                dialect=adapter.dialect,
+            ),
+            withhold=withhold,
         )
     reporter = _reporter(len(identifiers), "profiled", "objects")
     try:
@@ -861,7 +1069,11 @@ def profile(
     if target is not None:
         from ..transform.build import assert_dev_target
 
-        assert_dev_target(target, engine.config.dbt_target)
+        assert_dev_target(
+            target,
+            engine.config.dbt_target,
+            prod=getattr(engine.config, "dbt_prod_target", None),
+        )
         reads_dev_target = True
     mode = engine.resolve_result_mode(result_mode)
     values_free = mode is ResultMode.VALUES_FREE
@@ -897,6 +1109,16 @@ def profile(
         values_free=values_free,
     )
     estimate, per_table = _profile_estimate(adapter, stale, include_blobs=blob_paths)
+    raw_logs = _RawLogs(
+        engine,
+        adapter,
+        defs,
+        identifiers,
+        live=lambda: _live_identifiers(adapter),
+        cached=lambda: prior,
+    )
+    if stale:
+        estimate, per_table = raw_logs.priced_with(estimate, per_table)
     handshake_notes = None
     if fresh_reused:
         handshake_notes = [
@@ -947,6 +1169,7 @@ def profile(
     # what to test, so it runs after the base profile is already saved and can
     # come back pending rather than discarding it.
     cumulative_pending: ConfirmationRequest | None = None
+    loads_offer: ConfirmationRequest | None = None
     if check_cumulative:
         candidates, candidate_notes = _cumulative_candidates(datasets)
         notes.extend(candidate_notes)
@@ -1045,6 +1268,15 @@ def profile(
         notes.extend(declaration_notes)
         if not show_all_columns:
             notes.extend(_declared_column_cap_notes(datasets, "--columns all"))
+    loads_offer = raw_logs.settle(
+        "explore profile",
+        asked=bool(stale),
+        blocked=cumulative_pending is not None,
+        values_free=values_free,
+    )
+    raw_logs.keep(store, now, cache, values_free=values_free)
+    datasets = raw_logs.apply(datasets, values_free=values_free)
+    notes.extend(raw_logs.notes)
     if values_free:
         # A fresh full entry was served as it is cached; the scanned ones are
         # already withheld. Copies, so the cache document is not touched.
@@ -1063,6 +1295,7 @@ def profile(
             *_override_mismatches(datasets, config.pii_overrides),
         ],
         pending_confirmation=cumulative_pending,
+        pending_offer=loads_offer,
         result_mode=mode,
     )
     return command_args.stamp_spend(result, adapter)
@@ -1090,6 +1323,7 @@ def relationships(
     refresh: bool = False,
     use_project: bool = False,
     use_hosted_semantic_layer: bool = False,
+    include_elementary: bool = False,
     result_mode: ResultMode | None = None,
 ) -> RelationshipsResult:
     """Infer joins across every object in scope, optionally probing them.
@@ -1104,6 +1338,18 @@ def relationships(
     independent opt-in phase with the same priced-after-the-fact shape,
     which runs after ``verify`` so at most one checkpoint is ever pending at
     once.
+
+    The Elementary dbt package's own tables are left out (#1494), recognised by
+    the signature ranking uses (#1311, :mod:`.elementary`): not profiled, not
+    priced, and not in the set inference reads, so no join among them (their
+    shared ``unique_id`` columns) is inferred. A profile of one the cache already
+    holds is left as it is, read by nothing here, and the joins among them an
+    earlier ``--include-elementary`` run cached are dropped from the cache, as on
+    ``map``: an unexamined endpoint in a namespace this run listed reads as gone.
+    Carried forward from outside a narrower ``--scope`` instead, they are
+    recognised too (``recognise(..., cached=...)``, as ``map`` does) and kept in
+    the cache but out of ``data.relationships``. ``data.excluded`` names the
+    tables and a note says so; ``include_elementary`` profiles them with the rest.
 
     In values-free mode the profiles it scans are written without their values;
     the relationships it reports never carried any.
@@ -1138,11 +1384,21 @@ def relationships(
     # See map()'s identical computation: tells carry-forward "out of this
     # run's scope" apart from "gone from the warehouse" (issues #149, #984).
     observed_namespaces = _compute_observed_namespaces(metas, prior, adapter)
+    # The package's tables are left out before anything is priced or profiled
+    # (#1494). `metas` stays whole for the scope bookkeeping above, which asks
+    # what the warehouse holds rather than what this run reads.
+    elementary = (
+        elementary_mod.ElementaryTables()
+        if include_elementary
+        else elementary_mod.recognise(metas)
+    )
+    left_out = elementary.lowered
+    inferable = [m for m in metas if m.identifier.lower() not in left_out]
     # Skip re-scanning objects whose cached profile is still fresh (same
     # connector, schema unchanged, within the freshness window); only the stale
     # remainder is estimated, confirmed, and profiled below.
     stale, fresh_reused = _split_fresh_stale(
-        [m.identifier for m in metas],
+        [m.identifier for m in inferable],
         prior,
         connector,
         adapter,
@@ -1188,7 +1444,16 @@ def relationships(
         checkpoint = None
         if command_args.cost_gate(adapter) is not None:
             checkpoint, accumulated = _profile_checkpointer(
-                store, prior, connector, now, withhold=values_free
+                store,
+                prior,
+                connector,
+                now,
+                partial(
+                    _annotate_grain,
+                    high_null_fraction=config.profile_high_null_fraction,
+                    dialect=adapter.dialect,
+                ),
+                withhold=values_free,
             )
 
         profile_reporter = _reporter(len(stale), "profiled", "objects")
@@ -1255,6 +1520,7 @@ def relationships(
 
     identifiers = [d.identifier for d in datasets]
     declared, declared_notes = rel_mod.declared_relationships(defs, identifiers)
+    test_keys = {_relationship_edge_key(rel) for rel in declared}
     declaration_edges, declaration_edge_notes = rel_mod.declaration_relationships(
         defs, identifiers
     )
@@ -1271,9 +1537,21 @@ def relationships(
         identifiers,
         use_hosted_semantic_layer=use_hosted_semantic_layer,
     )
+    native_keys = {_relationship_edge_key(rel) for rel in native_edges}
     declared, _native_already_declared = _fold_semantic_edges(declared, native_edges)
     semantic_edges, semantic_edge_notes = _semantic_edges(catalog, identifiers)
-    declared, semantic_already_declared = _fold_semantic_edges(declared, semantic_edges)
+    declared, _semantic_already_declared = _fold_semantic_edges(
+        declared, semantic_edges
+    )
+    semantic_test_declared = sum(
+        1 for rel in semantic_edges if _relationship_edge_key(rel) in test_keys
+    )
+    semantic_native_declared = sum(
+        1
+        for rel in semantic_edges
+        if _relationship_edge_key(rel) in native_keys
+        and _relationship_edge_key(rel) not in test_keys
+    )
     relationship_conflicts = _declared_relationship_conflicts(declared)
     rels, confirmed = _merge_relationships(declared, inferred)
 
@@ -1413,12 +1691,44 @@ def relationships(
         rels,
         observed_namespaces=observed_namespaces,
     )
+    # A package table a prior run cached outside this run's scope (an include
+    # run over a wider --scope) has the joins among its kind carried forward
+    # above, into the cache, as map carries them; recognise it too, so they stay
+    # out of the reported set, as on map, where only the objects in view carry
+    # edges. Only namespaces this run did not observe: an edge onto an absent
+    # object in an observed one the carry-forward itself dropped (see map).
+    if reusable is not None and not include_elementary:
+        listed = {m.identifier.lower() for m in metas}
+        out_of_scope_cached = [
+            d.identifier
+            for d in reusable.datasets
+            if d.identifier.lower() not in listed
+            and d.identifier.rpartition(".")[0].lower() not in observed_namespaces
+        ]
+        if out_of_scope_cached:
+            elementary = elementary_mod.recognise(metas, cached=out_of_scope_cached)
+            left_out = elementary.lowered
+    # What the envelope reports; the cache below keeps `rels` whole. The carried
+    # count answers for the reported list, as `inferred_count` does: a package
+    # join carried from outside the scope stays in the cache and out of
+    # `data.relationships`, so it is not counted, else the count and the list
+    # would disagree. The carried edges are the tail `_carry_forward_relationships`
+    # appended.
+    reported = _without_endpoints(rels, left_out)
+    if carried_relationships and left_out:
+        carried_edges = rels[len(rels) - carried_relationships :]
+        carried_relationships = len(_without_endpoints(carried_edges, left_out))
     notes = _relationship_notes(datasets, declared, inferred, defs)
     notes.extend(declared_notes)
     notes.extend(native_edge_notes)
     notes.extend(semantic_edge_notes)
     notes.extend(
-        _semantic_join_notes(semantic_edges, semantic_already_declared, inferred)
+        _semantic_join_notes(
+            semantic_edges,
+            semantic_test_declared,
+            inferred,
+            native_already_declared=semantic_native_declared,
+        )
     )
     notes.extend(_relationship_conflict_notes(relationship_conflicts))
     notes.extend(defs.notes)
@@ -1467,6 +1777,19 @@ def relationships(
             f"reused {len(fresh_reused)} fresh cached profile(s) (schema "
             f"unchanged, profiled within {window:g}h); pass --refresh to force "
             "re-profiling"
+        )
+    if elementary:
+        notes.append(
+            elementary_mod.note(
+                elementary,
+                command="explore relationships",
+                left_out_of="inference",
+                why=(
+                    "the joins among them are the package's own, and profiling "
+                    "them says nothing about the project's tables"
+                ),
+                way_back="profile them and infer joins among them",
+            )
         )
     if verify_pending is not None:
         notes.append(
@@ -1536,13 +1859,14 @@ def relationships(
     )
 
     result = RelationshipsResult(
-        relationships=rels,
+        relationships=reported,
         declared_count=len(declared),
         semantic_join_count=len(semantic_edges),
         profiled_count=len(profiled),
         cache_hit_count=len(fresh_reused),
         carried_relationship_count=carried_relationships,
         conflicts=relationship_conflicts,
+        excluded=elementary.excluded(),
         cache_path=locator,
         updated_at=now.isoformat(),
         notes=notes,
@@ -1567,6 +1891,7 @@ def cmd_relationships(args: argparse.Namespace, engine: DexEngine) -> env.Envelo
             refresh=getattr(args, "refresh", False),
             use_project=getattr(args, "use_project", False),
             use_hosted_semantic_layer=getattr(args, "use_hosted_semantic_layer", False),
+            include_elementary=getattr(args, "include_elementary", False),
         )
     )
 
@@ -1756,7 +2081,11 @@ def _reads_dev_target(engine: DexEngine, target: str | None) -> bool:
         return False
     from ..transform.build import assert_dev_target
 
-    assert_dev_target(target, engine.config.dbt_target)
+    assert_dev_target(
+        target,
+        engine.config.dbt_target,
+        prod=getattr(engine.config, "dbt_prod_target", None),
+    )
     return True
 
 
@@ -1779,6 +2108,7 @@ def _run_statements(
     adapter: Adapter | None = None,
     handshake: Callable[..., None] | None = None,
     reads_dev_target: bool = False,
+    limits: QueryLimits | None = None,
 ) -> tuple[list[_Statement], _Batch]:
     """Drive every statement of one call through the firewall and the warehouse.
 
@@ -1796,6 +2126,11 @@ def _run_statements(
     ``auto_profile: false`` in config) restores the strict prerequisite, and on
     that path nothing here touches the connection before the firewall has spoken.
 
+    ``limits`` replaces ``query`` in config for this call's result caps, for an
+    engine reader whose bounds are its own rather than an agent's context
+    (the Elementary incident reader, #1471). The firewall, the allowlist, the
+    profile on demand, the cost handshake and the ledger are unchanged by it.
+
     Every decision, allowed or refused, lands in the query ledger, one entry per
     statement whatever the call carried.
 
@@ -1809,7 +2144,7 @@ def _run_statements(
 
     store = engine.store
     config = engine.config
-    limits = config.query
+    limits = config.query if limits is None else limits
     now = datetime.now(UTC)
     at = now.isoformat()
     cache = readable_cache(store)
@@ -2668,6 +3003,7 @@ def map(
     refresh: bool = False,
     use_project: bool = False,
     use_hosted_semantic_layer: bool = False,
+    include_elementary: bool = False,
     result_mode: ResultMode | None = None,
 ) -> MapResult:
     """The whole landscape in one pass: inventory, ranked profiling, and joins.
@@ -2689,6 +3025,13 @@ def map(
     In values-free mode the profiles it scans are written without their values,
     and the cache handed back on the result is a copy with every value withheld.
     The payload itself never carries a value in either mode.
+
+    The Elementary dbt package's own tables are left out of ranking (#1311),
+    recognised by their signature (see :mod:`.elementary`): never scored, never
+    selected for profiling, ``--full`` included, and never described in the
+    payload, even where an earlier ``explore profile`` cached one. They stay in the
+    cache as inventory entries with no rank, and ``data.excluded`` names them.
+    ``include_elementary`` ranks them with the rest.
     """
 
     mode = engine.resolve_result_mode(result_mode)
@@ -2715,6 +3058,16 @@ def map(
     warnings: list[str] = _prior_cache_warnings(prior)
 
     metas = inventory_mod.inventory(adapter)
+    elementary = (
+        elementary_mod.ElementaryTables()
+        if include_elementary
+        else elementary_mod.recognise(metas)
+    )
+    left_out = elementary.lowered
+    # What ranking scores and profiling chooses from. `metas` stays whole for
+    # everything that asks what the warehouse holds: the cache's composition,
+    # scope bookkeeping, and resolving declared joins.
+    rankable = [m for m in metas if m.identifier.lower() not in left_out]
     orphaned = _orphan_candidates(metas, defs)
     baselined = _baselined_identifiers(store) if orphaned else set()
     # The schema/dataset namespaces this run's inventory actually saw, so
@@ -2724,8 +3077,8 @@ def map(
     observed_namespaces = _compute_observed_namespaces(metas, prior, adapter)
     # First-pass rank on cheap signals (no connectivity yet) to choose what to
     # profile; re-ranked with connectivity once relationships are known.
-    first_pass = rank_mod.rank(metas, None, hints, orphaned)
-    selected = _select_for_profiling(metas, first_pass, config, full)
+    first_pass = rank_mod.rank(rankable, None, hints, orphaned)
+    selected = _select_for_profiling(rankable, first_pass, config, full)
     # Skip re-scanning a selected object whose cached profile is still fresh
     # (same connector, schema unchanged, within the freshness window); only
     # the stale remainder is estimated, confirmed, and profiled below.
@@ -2743,6 +3096,16 @@ def map(
     # them on re-issue; only the profiling scans below need the handshake.
     blob_paths = blob_override_paths(config.blob_overrides)
     estimate, per_table = _profile_estimate(adapter, stale, include_blobs=blob_paths)
+    raw_logs = _RawLogs(
+        engine,
+        adapter,
+        defs,
+        [m.identifier for m in metas],
+        candidates=landed_mod.candidates(metas),
+        cached=lambda: prior,
+    )
+    if stale:
+        estimate, per_table = raw_logs.priced_with(estimate, per_table)
     handshake_notes: list[str] = []
     if verify:
         handshake_notes.append(
@@ -2773,7 +3136,18 @@ def map(
         checkpoint = None
         if command_args.cost_gate(adapter) is not None:
             checkpoint, accumulated = _profile_checkpointer(
-                store, prior, adapter.name, now, withhold=values_free
+                store,
+                prior,
+                adapter.name,
+                now,
+                partial(
+                    _annotate_grain,
+                    orphaned=orphaned,
+                    baselined=baselined,
+                    high_null_fraction=config.profile_high_null_fraction,
+                    dialect=adapter.dialect,
+                ),
+                withhold=values_free,
             )
 
         profile_reporter = _reporter(len(stale), "profiled", "objects")
@@ -2841,6 +3215,7 @@ def map(
     # about this warehouse, and both channels are read on the same terms.
     identifiers = [m.identifier for m in metas]
     declared, declared_notes = rel_mod.declared_relationships(defs, identifiers)
+    test_keys = {_relationship_edge_key(rel) for rel in declared}
     declaration_edges, declaration_edge_notes = rel_mod.declaration_relationships(
         defs, identifiers
     )
@@ -2857,9 +3232,21 @@ def map(
         identifiers,
         use_hosted_semantic_layer=use_hosted_semantic_layer,
     )
+    native_keys = {_relationship_edge_key(rel) for rel in native_edges}
     declared, _native_already_declared = _fold_semantic_edges(declared, native_edges)
     semantic_edges, semantic_edge_notes = _semantic_edges(catalog, identifiers)
-    declared, semantic_already_declared = _fold_semantic_edges(declared, semantic_edges)
+    declared, _semantic_already_declared = _fold_semantic_edges(
+        declared, semantic_edges
+    )
+    semantic_test_declared = sum(
+        1 for rel in semantic_edges if _relationship_edge_key(rel) in test_keys
+    )
+    semantic_native_declared = sum(
+        1
+        for rel in semantic_edges
+        if _relationship_edge_key(rel) in native_keys
+        and _relationship_edge_key(rel) not in test_keys
+    )
     relationship_conflicts = _declared_relationship_conflicts(declared)
     relationship_set, confirmed = _merge_relationships(declared, inferred)
 
@@ -2991,7 +3378,33 @@ def map(
         relationship_set,
         observed_namespaces=observed_namespaces,
     )
-    final_scores = rank_mod.rank(metas, relationship_set, hints, orphaned)
+    # A package table a prior run cached outside this run's scope (an include
+    # run over a wider --scope) is carried forward below with the rank it had
+    # then; recognise it too, so it is left out like one this run listed. Only
+    # namespaces this run did not observe: an absent object in an observed one
+    # is gone, and `_compose_datasets` drops it.
+    # Read on an include run too, for the cache's sake: the package's entries a
+    # run carries from outside its scope are kept below either way.
+    package_cached: frozenset[str] = frozenset()
+    if reusable is not None:
+        listed = {m.identifier.lower() for m in metas}
+        out_of_scope_cached = [
+            d.identifier
+            for d in reusable.datasets
+            if d.identifier.lower() not in listed
+            and d.identifier.rpartition(".")[0].lower() not in observed_namespaces
+        ]
+        if out_of_scope_cached:
+            signature = elementary_mod.recognise(metas, cached=out_of_scope_cached)
+            package_cached = signature.lowered
+            if not include_elementary:
+                elementary = signature
+                left_out = elementary.lowered
+    # A join to a table ranking leaves out (one an earlier include run or a
+    # hand-run profile cached) must not count toward connectivity: its degree
+    # would set the scale every rankable object is normalised against.
+    rankable_relationships = _without_endpoints(relationship_set, left_out)
+    final_scores = rank_mod.rank(rankable, rankable_relationships, hints, orphaned)
     # After inference, so it saw the same profiles in either mode.
     if values_free:
         for dataset in profiled:
@@ -3003,6 +3416,26 @@ def map(
         reusable,
         observed_namespaces=observed_namespaces,
     )
+    # A left-out table has no rank, including one carried forward from outside
+    # this run's scope with the rank an earlier include run gave it.
+    for ds in datasets:
+        if ds.identifier.lower() in left_out:
+            ds.rank_score = None
+    # `_compose_datasets` carries only profiled entries forward from outside the
+    # scope, so the package's inventory-only tables would leave the cache here,
+    # and the next out-of-scope run would hold too few names to recognise a
+    # profiled one beside them. Keep the recognised ones, on an include run too:
+    # they are the evidence a later default run reads.
+    if package_cached and reusable is not None:
+        present = {ds.identifier.lower() for ds in datasets}
+        for previous in reusable.datasets:
+            key = previous.identifier.lower()
+            if key in package_cached and key not in present:
+                kept = previous.model_copy(deep=True)
+                if key in left_out:
+                    kept.rank_score = None
+                datasets.append(kept)
+                present.add(key)
     failed_reasons = {
         ident: "warehouse_refused" if values_free else (err.detail or str(err))
         for ident, err in profile_errors
@@ -3078,7 +3511,12 @@ def map(
     notes.extend(native_edge_notes)
     notes.extend(semantic_edge_notes)
     notes.extend(
-        _semantic_join_notes(semantic_edges, semantic_already_declared, inferred)
+        _semantic_join_notes(
+            semantic_edges,
+            semantic_test_declared,
+            inferred,
+            native_already_declared=semantic_native_declared,
+        )
     )
     notes.extend(_relationship_conflict_notes(relationship_conflicts))
     for ident, err in profile_errors:
@@ -3107,7 +3545,7 @@ def map(
     # Rank-cutoff skip is an axis of its own: objects not selected for profiling.
     # It is decoupled from len(profiled), which no longer equals len(selected)
     # once some selected objects are served from cache.
-    skipped = len(metas) - len(selected)
+    skipped = len(rankable) - len(selected)
     # Named, not only counted (#540): in the first-pass rank order that chose
     # what to profile, so the head of the list is what only just missed the cut
     # and is the first worth a targeted `explore profile`.
@@ -3115,7 +3553,7 @@ def map(
     skipped_ranked = [
         m.identifier
         for m in sorted(
-            metas, key=lambda m: (-first_pass.get(m.identifier, 0.0), m.identifier)
+            rankable, key=lambda m: (-first_pass.get(m.identifier, 0.0), m.identifier)
         )
         if m.identifier not in chosen
     ]
@@ -3123,7 +3561,7 @@ def map(
     if skipped > 0:
         lead = ", ".join(skipped_ranked[:3])
         notes.append(
-            f"profiled top {len(selected)} of {len(metas)} objects by rank "
+            f"profiled top {len(selected)} of {len(rankable)} objects by rank "
             f"(profile_top_n={config.profile_top_n}; all objects are profiled "
             f"automatically at {_AUTO_PROFILE_ALL} or fewer); data.skipped names "
             f"the {skipped} not profiled. Profile the ones you need with "
@@ -3212,7 +3650,10 @@ def map(
     # Same ordering the payload's own selection uses: rank first, identifier
     # second. Two orderings derived from one cache inside one envelope would be a
     # bug, and rank alone does not break ties.
-    top = sorted(datasets, key=lambda d: (-(d.rank_score or 0.0), d.identifier))[:5]
+    top = sorted(
+        (d for d in datasets if d.identifier.lower() not in left_out),
+        key=lambda d: (-(d.rank_score or 0.0), d.identifier),
+    )[:5]
     # The declaration overlay (#498) reads the repository, not the warehouse, so
     # it runs over the composed set on a copy after the cache is saved: an object
     # served from the cache is annotated as accurately as one just profiled, and
@@ -3227,8 +3668,31 @@ def map(
             values_free=values_free,
         )
         notes.extend(declaration_notes)
-    view = summarize_map(displayed, detail=detail)
+    loads_offer = raw_logs.settle(
+        "explore map",
+        asked=bool(stale),
+        blocked=verify_pending is not None or overlap_pending is not None,
+        values_free=values_free,
+    )
+    known_logs = raw_logs.keep(store, now, cache, values_free=values_free)
+    if known_logs or raw_logs:
+        displayed = displayed.model_copy(deep=True)
+        displayed.recognized_logs = known_logs
+        displayed.datasets = raw_logs.apply(displayed.datasets, values_free=values_free)
+        notes.extend(raw_logs.notes)
+    # The schedule file is the repository's too, so it is read here for the same
+    # reason and reaches the payload only (#1750).
+    schedules, schedule_warnings, schedule_notes = object_schedules(
+        engine, defs, [d.identifier for d in displayed.datasets]
+    )
+    warnings.extend(schedule_warnings)
+    notes.extend(schedule_notes)
+    view = summarize_map(
+        displayed, detail=detail, excluded=left_out, schedules=schedules
+    )
     notes.extend(view.notes)
+    if elementary:
+        notes.append(elementary_mod.note(elementary, command="explore map"))
     if values_free:
         handed_back = displayed.model_copy(deep=True)
         for dataset in handed_back.datasets:
@@ -3243,6 +3707,7 @@ def map(
         cache_hit_count=len(fresh_reused),
         skipped_count=skipped,
         skipped=skipped_block,
+        excluded=elementary.excluded(),
         carried_forward_count=carried,
         out_of_scope_carried_count=out_of_scope,
         dropped_count=len(dropped),
@@ -3267,6 +3732,7 @@ def map(
         pending_confirmation=verify_pending
         if verify_pending is not None
         else overlap_pending,
+        pending_offer=loads_offer,
         result_mode=mode,
     )
     return command_args.stamp_spend(result, adapter)
@@ -3283,6 +3749,258 @@ def cmd_map(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
             refresh=getattr(args, "refresh", False),
             use_project=getattr(args, "use_project", False),
             use_hosted_semantic_layer=getattr(args, "use_hosted_semantic_layer", False),
+            include_elementary=getattr(args, "include_elementary", False),
+        )
+    )
+
+
+def shape(
+    engine: DexEngine,
+    relation: str,
+    *,
+    column: str,
+    depth: int | None = None,
+    max_paths: int | None = None,
+    map_keys: int | None = None,
+    target: str | None = None,
+    result_mode: ResultMode | None = None,
+) -> ShapeResult:
+    """The structure of one text or JSON column that holds JSON (#2109).
+
+    Reads the column whole, or the block sample a profile of the relation would
+    read, and reports every path with its types and the rows that hold it. The
+    payload is the same in both result modes, because no field of it carries a
+    value; :mod:`.json_shape` states what makes an object a map, whose keys are
+    withheld. Nothing is cached, and no cached profile is needed: the column's name
+    and type come from the live catalog.
+
+    One read is priced and confirmed up front. A map found by its number of keys
+    needs one more read per nested level, admitted against what is left of the
+    confirmed budget, and asked for as ``pending_confirmation`` when it does not
+    fit.
+    """
+
+    command = "explore shape"
+    limits = json_shape_mod.ShapeLimits(
+        depth=json_shape_mod.DEFAULT_DEPTH if depth is None else depth,
+        max_paths=json_shape_mod.DEFAULT_MAX_PATHS if max_paths is None else max_paths,
+        map_keys=json_shape_mod.DEFAULT_MAP_KEYS if map_keys is None else map_keys,
+    )
+    mode = engine.resolve_result_mode(result_mode)
+    notes: list[str] = []
+    if target is not None:
+        from ..transform.build import assert_dev_target
+
+        assert_dev_target(
+            target,
+            engine.config.dbt_target,
+            prod=getattr(engine.config, "dbt_prod_target", None),
+        )
+        adapter, notes = _dev_target_adapter(engine, command)
+    else:
+        adapter = engine._adapter(command)
+    build = getattr(adapter, "json_shape_statement", None)
+    if not callable(build):
+        raise ShapeRefusedError(
+            f"`{command}` cannot read this connection: the {adapter.name} adapter "
+            "defines no `json_shape_statement`",
+            reason_code="unsupported_on_connector",
+        )
+
+    identifiers = _resolve_identifiers(adapter, [relation])
+    if len(identifiers) != 1:
+        raise RequestError(f"`{command}` reads one relation, and one column of it")
+    identifier = identifiers[0]
+    meta = _shape_column(adapter, identifier, column)
+    json_shape_mod.check_column_type(adapter, meta.name, meta.data_type)
+
+    def statement(map_parents: list[str]) -> JsonShapeStatement:
+        return build(
+            identifier,
+            meta,
+            depth=limits.depth,
+            map_parents=map_parents,
+            key_cap=limits.map_keys,
+            limit=ROW_LIMIT,
+        )
+
+    estimate = json_shape_mod.price(
+        adapter, statement([]).sql
+    ) + json_shape_mod.probe_price(adapter, identifier)
+    command_args.billed_handshake(
+        command,
+        adapter,
+        estimate,
+        per_table={identifier: estimate},
+        notes=[
+            "one read of the column. An object with more than "
+            f"{limits.map_keys} keys that do not read as identifiers is a map, and "
+            "the shape of its values takes one more read of the same size per "
+            "nested level of such maps; "
+            "those run inside the confirmed budget and are asked for when they do "
+            "not fit"
+        ],
+    )
+    json_shape_mod.probe(adapter, identifier)
+
+    def run(sql: str) -> list[list[Any]]:
+        return adapter.run_query(
+            sql,
+            max_rows=ROW_LIMIT,
+            timeout_seconds=json_shape_mod.SCAN_TIMEOUT_SECONDS,
+        ).cells
+
+    pending: list[ConfirmationRequest] = []
+
+    def admit(sql: str, number: int) -> bool:
+        ask = command_args.phase_handshake(
+            command,
+            adapter,
+            json_shape_mod.price(adapter, sql),
+            phase="map_values",
+            hint=partial(_map_values_hint, number=number),
+        )
+        if ask is not None:
+            pending.append(ask)
+        return ask is None
+
+    read = json_shape_mod.settle(statement, run, admit, limits)
+
+    flag, overridden = _shape_column_pii(engine, identifier, meta)
+    result = ShapeResult(
+        schema_name=json_shape_mod.SCHEMA,
+        schema_version=json_shape_mod.SCHEMA_VERSION,
+        object=identifier,
+        column=meta.name,
+        column_type=meta.data_type,
+        pii=flag,
+        limits={
+            "depth": limits.depth,
+            "max_paths": limits.max_paths,
+            "map_keys": limits.map_keys,
+        },
+        notes=notes,
+        result_mode=mode,
+    )
+    if overridden:
+        result.notes.append(
+            f"a pii_overrides entry clears the PII flag of column '{meta.name}'"
+        )
+    if read is None:
+        result.pending_confirmation = pending[0]
+        return command_args.stamp_spend(result, adapter)
+
+    result.shape = json_shape_mod.assemble(read, limits)
+    result.scan = {
+        "mode": "full" if read.sample_percent is None else "sample",
+        "sample_percent": read.sample_percent,
+        "reads": read.reads,
+    }
+    if any(entry["kind"] == "map" for entry in result.shape["paths"]):
+        result.withheld_fields = ["map_keys"]
+    result.notes.extend(read.notes)
+    result.notes.extend(_shape_notes(result, limits))
+    return command_args.stamp_spend(result, adapter)
+
+
+def _shape_column(adapter: Adapter, identifier: str, column: str) -> ColumnMeta:
+    """The named column from the live catalog, by exact name and then by case."""
+
+    table_columns = getattr(adapter, "table_columns", None)
+    columns = (
+        table_columns(identifier)
+        if table_columns
+        else adapter.table_metadata(identifier)[1]
+    )
+    found = [c for c in columns if c.name == column] or [
+        c for c in columns if c.name.lower() == column.lower()
+    ]
+    if len(found) != 1:
+        raise ShapeRefusedError(
+            f"'{identifier}' has no column '{column}'; it has "
+            f"{name_list([c.name for c in columns])}",
+            reason_code="column_not_found",
+        )
+    return found[0]
+
+
+def _shape_column_pii(
+    engine: DexEngine, identifier: str, meta: ColumnMeta
+) -> tuple[dict[str, Any] | None, bool]:
+    """The column's own flag, as a profile reports it, and whether a reviewed
+    override cleared one. A label: nothing here is gated on it."""
+
+    flag, _ = profile_mod.classify_pii(meta.name, meta.data_type)
+    if flag is None:
+        return None, False
+    cleared = f"{identifier}.{meta.name}".lower() in pii_override_paths(
+        engine.config.pii_overrides
+    )
+    return (None, True) if cleared else (flag.model_dump(mode="json"), False)
+
+
+def _shape_notes(result: ShapeResult, limits: json_shape_mod.ShapeLimits) -> list[str]:
+    """What the payload left out, or read only in part, in words."""
+
+    shape_data = result.shape or {}
+    notes: list[str] = []
+    percent = result.scan["sample_percent"]
+    if percent is not None:
+        notes.append(
+            f"read from a ~{percent}% sample (the table exceeds "
+            "max_full_profile_bytes): counts describe the sample, and a path rare "
+            "enough to miss it is not listed"
+        )
+    elided = shape_data["elided"]
+    if elided["cut_at_depth"]:
+        notes.append(
+            f"{elided['cut_at_depth']} path(s) hold something below depth "
+            f"{limits.depth} that was not walked; each is marked `truncated`, and "
+            "--depth walks further"
+        )
+    if elided["beyond_max_paths"]:
+        notes.append(
+            f"{elided['beyond_max_paths']} more path(s), the deepest, are not listed; "
+            "--max-paths lists more"
+        )
+    if any(
+        entry.get("map", {}).get("rule") == "distinct_keys"
+        for entry in shape_data["paths"]
+    ):
+        notes.append(
+            f"an object with more than {limits.map_keys} distinct keys is reported as "
+            "a map; if its keys are field names, --map-keys lists them"
+        )
+    return notes
+
+
+def _map_values_hint(
+    cost: float, paradigm: str, budget: int, confirmed: bool = True, *, number: int
+) -> str:
+    condition = (
+        "beyond what remains of the confirmed budget"
+        if confirmed
+        else "and needs confirming"
+    )
+    return (
+        "an object with more keys than --map-keys was found, and the shape of its "
+        f"values takes read {number} of the column, estimated at {cost:.0f} "
+        f"{paradigm} {condition}. Re-run with --confirm --budget {budget}, which "
+        "covers every read so far and this one; a map nested in that one takes one "
+        "more. Nothing is cached, so the re-run reads again from the start"
+    )
+
+
+def cmd_shape(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
+    return to_envelope(
+        shape(
+            engine,
+            args.relation,
+            column=args.column,
+            depth=getattr(args, "depth", None),
+            max_paths=getattr(args, "max_paths", None),
+            map_keys=getattr(args, "map_keys", None),
+            target=getattr(args, "target", None),
         )
     )
 
@@ -3552,7 +4270,11 @@ def _null_drop_note(
 
 
 def diagram(
-    engine: DexEngine, *, full: bool = False, result_mode: ResultMode | None = None
+    engine: DexEngine,
+    *,
+    full: bool = False,
+    include_elementary: bool = False,
+    result_mode: ResultMode | None = None,
 ) -> DiagramResult:
     """Serialize the cached map as a Mermaid ER diagram.
 
@@ -3569,6 +4291,20 @@ def diagram(
 
     It draws no column value in any mode (see :mod:`.diagram`), so values-free
     mode changes nothing here but the stamp on the result.
+
+    The Elementary dbt package's own tables are left out (#1494), as ranking
+    leaves them out (#1311): the signature is read over the cache's identifiers,
+    names only, so a cache an ``--include-elementary`` map filled with the
+    package's profiles still draws none of them, ``--full`` included, and so
+    does one where a hand-run ``explore profile`` added a profile beside the
+    inventory entries a ``map`` keeps for them. The signature has to be in the
+    cache to read: a cache only ``explore relationships`` has written holds no
+    entry for the tables it left out (a ``map`` keeps their inventory entries,
+    and no later write drops them), so a single package table profiled by hand
+    into it is a lone name, below :data:`.elementary.MIN_SIGNATURE`, and
+    ``--full`` draws it until an ``explore map`` writes the rest.
+    ``data.excluded`` names them and a note says so; ``include_elementary``
+    draws them with the rest. Free, as the command is.
     """
 
     mode = engine.resolve_result_mode(result_mode)
@@ -3579,17 +4315,47 @@ def diagram(
             "map to draw"
         )
 
-    rendered = diagram_mod.render_er_mermaid(cache, full=full)
+    elementary = (
+        elementary_mod.ElementaryTables()
+        if include_elementary
+        else elementary_mod.recognise((), cached=[d.identifier for d in cache.datasets])
+    )
+    left_out = elementary.lowered
+    rendered = diagram_mod.render_er_mermaid(cache, full=full, excluded=left_out)
     if not rendered.entity_count:
-        if not full and cache.ranked_datasets(profiled_only=True, connected_only=False):
+        profiled = [
+            d
+            for d in cache.ranked_datasets(profiled_only=True, connected_only=False)
+            if d.identifier.lower() not in left_out
+        ]
+        if not full and profiled:
             raise CacheRequiredError(
                 "the exploration cache holds profiled objects but no edges: "
                 "run `explore diagram --full` to draw the unjoined objects"
+            )
+        if elementary:
+            raise CacheRequiredError(
+                "the exploration cache holds no object that can be drawn apart "
+                f"from {len(elementary.identifiers)} table(s) of the Elementary dbt "
+                "package, left out by default: pass --include-elementary to draw "
+                "them, or run `explore map` (or `explore profile <object>`) so the "
+                "project's own objects carry profiles and inferred joins"
             )
         raise CacheRequiredError(
             "the exploration cache holds no object that can be drawn: run "
             "`explore map` (or `explore profile <object>`) so objects carry "
             "profiles and inferred joins"
+        )
+    notes = list(rendered.notes)
+    if elementary:
+        notes.append(
+            elementary_mod.note(
+                elementary,
+                command="explore diagram",
+                left_out_of="the diagram",
+                why="they say nothing about the project's own model",
+                way_back="draw them with the rest",
+            )
         )
     return DiagramResult(
         mermaid=rendered.mermaid,
@@ -3599,16 +4365,23 @@ def diagram(
         elided_entity_count=rendered.elided_entity_count,
         elided_column_count=rendered.elided_column_count,
         elided_edge_count=rendered.elided_edge_count,
+        excluded=elementary.excluded(),
         full=full,
         updated_at=cache.provenance.updated_at or "",
-        notes=rendered.notes,
+        notes=notes,
         result_mode=mode,
     )
 
 
 def cmd_diagram(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
     try:
-        return to_envelope(diagram(engine, full=getattr(args, "full", False)))
+        return to_envelope(
+            diagram(
+                engine,
+                full=getattr(args, "full", False),
+                include_elementary=getattr(args, "include_elementary", False),
+            )
+        )
     except (CacheRequiredError, CacheUnreadableError, ValueError) as exc:
         return env.error_for(exc)
 
@@ -3850,18 +4623,17 @@ def _shape_query_payload(
     for row in result.cells:
         shaped: list = []
         for value in row:
-            if isinstance(value, str) and len(value) > limits.max_cell_chars:
-                shaped.append(value[: limits.max_cell_chars] + "...")
+            capped_val, was_clipped = clip_cell_value(value, limits.max_cell_chars)
+            shaped.append(capped_val)
+            if was_clipped:
                 clipped += 1
-            else:
-                shaped.append(value)
         cells.append(shaped)
     if clipped:
         notes.append(f"{clipped} cell(s) truncated to {limits.max_cell_chars} chars")
 
     budget = limits.max_payload_bytes if budget_bytes is None else max(budget_bytes, 0)
     dropped = 0
-    while cells and len(json.dumps(cells)) > budget:
+    while cells and len(json.dumps(cells, default=str)) > budget:
         cells.pop()
         dropped += 1
     if dropped and budget_bytes is None:
@@ -4195,6 +4967,7 @@ _DECLARING_LAYER = {
     "slayer": "the SLayer layer",
     "cube": "the Cube layer",
     "databricks": "the Databricks Metric View layer",
+    "snowflake": "the Snowflake Semantic View layer",
 }
 
 
@@ -4203,10 +4976,10 @@ def _drop_metricflow_under_native_vendor(
 ) -> dbt_project.ProjectDefinitions:
     """Drop MetricFlow grain and metric lineage when a native vendor owns the layer.
 
-    Under ``semantic.vendor: ossie|slayer|cube|databricks`` the vendor layer is the
-    repository's one semantic layer (#922). ``explore`` still reads the dbt
-    project for transformation declarations (``config.meta.dex``, unique and
-    relationships tests), but MetricFlow-derived ``primary_entities`` and
+    Under ``semantic.vendor: ossie|slayer|cube|databricks|snowflake`` the vendor
+    layer is the repository's one semantic layer (#922). ``explore`` still reads
+    the dbt project for transformation declarations (``config.meta.dex``, unique
+    and relationships tests), but MetricFlow-derived ``primary_entities`` and
     ``metric_models`` must not fold into exploration beside that vendor. Under
     ``vendor: dbt`` (or an unset vendor) the definitions are unchanged.
     """
@@ -4350,6 +5123,7 @@ def _semantic_catalog(
     """
 
     from .semantic import resolve_semantic_layer
+    from .semantic.backend import resolve_hosted_semantic_layer
 
     if not use_project and not use_hosted_semantic_layer:
         return None
@@ -4375,12 +5149,20 @@ def _semantic_catalog(
 
     hosted_view = None
     try:
-        hosted_view = resolve_semantic_layer(engine, api=True).list_definitions().view
-        hosted_view.notes.append(
-            "hosted semantic metadata was read by --use-hosted-semantic-layer; "
-            "this backend does not expose physical relations, so it cannot add "
-            "map exposure annotations or relationship edges on its own"
-        )
+        hosted_view = resolve_hosted_semantic_layer(engine).list_definitions().view
+        if any(model.relation for model in hosted_view.semantic_models):
+            # A deployment read through dex's own connection (Snowflake's
+            # account, #1357) names the relations its definitions sit on.
+            hosted_view.notes.append(
+                "deployed semantic metadata was read by --use-hosted-semantic-"
+                "layer, with the relations each definition sits on"
+            )
+        else:
+            hosted_view.notes.append(
+                "hosted semantic metadata was read by --use-hosted-semantic-layer; "
+                "this backend does not expose physical relations, so it cannot add "
+                "map exposure annotations or relationship edges on its own"
+            )
     except (DexError, ValueError, OSError):
         hosted_view = None
 
@@ -4462,6 +5244,359 @@ def _compose_semantic_catalogs(
             **local_view.computed_columns,
         },
     )
+
+
+class _RawLogs:
+    """The raw logs among the relations a command reads: the source tables declared
+    as one (#2112), and the tables that are one by their column names (#2114). What
+    is left to read of each is priced with the rest, and each one's dataset carries
+    the block.
+
+    Applied at output time to copies, as :func:`_apply_declarations` is, and for
+    its reason: the declaration is the repository's current word and is never
+    cached. Empty, and free, where there is no log of either kind.
+
+    **A declaration wins.** Exploration reads the project under ``--use-project``
+    alone, with one exception: where a table is recognized, the project is asked
+    whether it declares that table, so no report contradicts it.
+    """
+
+    def __init__(
+        self,
+        engine: DexEngine,
+        adapter: Adapter,
+        defs: dbt_project.ProjectDefinitions,
+        identifiers: list[str],
+        *,
+        candidates: list[str] | None = None,
+        live: Callable[[], list[str]] | None = None,
+        cached: Callable[[], DexCache | None] | None = None,
+    ) -> None:
+        from ..maintain import raw_logs as checks
+
+        self._engine = engine
+        self._adapter = adapter
+        self._cached = cached
+        self._timeout = engine.config.query.timeout_seconds
+        self.notes: list[str] = []
+        found = landed_mod.find_logs(
+            adapter, identifiers if candidates is None else candidates
+        )
+        declared, among = defs.raw_logs, identifiers
+        if found and not defs.present:
+            # Only the recognized: a bare run reports no other declaration.
+            defs = self._project()
+            declared, among = defs.raw_logs, found
+        # A model can keep the layout (a staging model of a log whose payload is
+        # text does), and what a model builds is no landing table.
+        built = {
+            checks.resolve(relation, found)
+            for relation in defs.model_relations.values()
+        }
+        found = [name for name in found if name not in built]
+        self._logs = {
+            identifier.lower(): log
+            for log in declared
+            if (identifier := checks.resolve(log.relation, among)) is not None
+        }
+        self._loads = (
+            checks.latest_loads(adapter, declared, set(self._logs_shown()))
+            if self._logs
+            else None
+        )
+        self._landed = landed_mod.LandedLogs(
+            adapter,
+            [name for name in found if name.lower() not in self._logs],
+            live or (lambda: identifiers),
+        )
+
+    def _project(self) -> dbt_project.ProjectDefinitions:
+        """The project, for a run that reads nothing of it but which raw logs it
+        declares and which relations it builds. Empty where there is none."""
+
+        root = self._engine.repo_root
+        if root is not None and (
+            self._engine.config.project.format != "dbt"
+            or dbt_project.discover_projects(root)
+        ):
+            try:
+                return self._engine.project_format().definitions()
+            except DexError:
+                self.notes.append(
+                    "the project could not be read, so whether it declares the raw "
+                    "logs recognized here is not known"
+                )
+        return dbt_project.ProjectDefinitions()
+
+    def _logs_shown(self) -> list[str]:
+        return [log.label for log in self._logs.values()]
+
+    def __bool__(self) -> bool:
+        return bool(self._logs) or bool(self._landed)
+
+    def _priced(self) -> dict[str, float]:
+        """Each read still to be made, by the name its price goes under."""
+
+        out = {}
+        if self._loads is not None and self._loads.estimate:
+            out["(raw log loads)"] = self._loads.estimate
+        if self._landed.estimate:
+            out["(raw log ledger)"] = self._landed.estimate
+        return out
+
+    def priced_with(
+        self, estimate: float, per_table: dict[str, float] | None
+    ) -> tuple[float, dict[str, float] | None]:
+        """The command's estimate with those reads folded into it."""
+
+        priced = self._priced()
+        if not priced:
+            return estimate, per_table
+        return estimate + sum(priced.values()), {**(per_table or {}), **priced}
+
+    def settle(
+        self, command: str, *, asked: bool, blocked: bool, values_free: bool
+    ) -> ConfirmationRequest | None:
+        """Read the loads and the ledgers, or hand back the offer to. ``asked``: this
+        command's own confirmation already covered the reads. ``blocked``: it is
+        waiting on another answer, and a result carries one question."""
+
+        from ..guards.cost_guard import CostGuardError
+        from ..maintain.raw_logs import BUDGET_EXHAUSTED
+        from ..recognized_log import ContractReason
+
+        loads = self._loads if self._loads and self._loads.statements else None
+        landed = self._landed if self._landed.statements else None
+
+        def decline(reason: ContractReason) -> None:
+            if landed is not None:
+                landed.decline(reason, self._kept(values_free))
+
+        if loads is None and landed is None:
+            return None
+        if blocked:
+            if loads is not None:
+                loads.decline()
+            decline(ContractReason.NOT_CONFIRMED)
+            return None
+        if not asked:
+            priced = self._priced()
+            axes, bought = [], []
+            if loads is not None:
+                axes.append("raw_log_loads")
+                bought.append(
+                    "the age of each declared raw log's latest complete load, read "
+                    "from the relation that records its loads"
+                )
+            if landed is not None:
+                axes.append("raw_log_contracts")
+                bought.append(
+                    "the contract and the latest complete load of each raw log "
+                    "recognized by its column names, read from the ledger beside it "
+                    "and never from the log"
+                )
+            try:
+                offer = command_args.confirmation_request(
+                    command,
+                    self._adapter,
+                    sum(priced.values()),
+                    per_table=priced,
+                    axes=axes,
+                    notes=[
+                        "everything in this envelope is final; the estimate buys "
+                        + ", and ".join(bought)
+                    ],
+                )
+            except CostGuardError as exc:
+                # Nobody asked for this read, so what it would cost cannot refuse
+                # an answer that is already complete.
+                self.notes.append(f"the raw logs' contracts were not read: {exc}")
+                if loads is not None:
+                    loads.decline(BUDGET_EXHAUSTED)
+                decline(ContractReason.BUDGET_EXHAUSTED)
+                return None
+            if offer is not None:
+                if loads is not None:
+                    loads.decline()
+                decline(ContractReason.NOT_CONFIRMED)
+                return offer
+        try:
+            if loads is not None:
+                loads.read(self._timeout)
+            if landed is not None:
+                landed.read(self._timeout, datetime.now(UTC).isoformat())
+        except CostGuardError:
+            # The profiles are saved and complete; only these reads are missing.
+            if loads is not None:
+                loads.decline(BUDGET_EXHAUSTED)
+            decline(ContractReason.BUDGET_EXHAUSTED)
+        return None
+
+    def _kept(self, values_free: bool) -> dict[str, RecognizedLog]:
+        """The contracts an earlier run read. One kept without its values serves a
+        values-free run alone."""
+
+        try:
+            cached = self._cached() if self._cached is not None else None
+        except DexError:
+            cached = None
+        if cached is None or cached.provenance.connector != self._adapter.name:
+            return {}
+        return {
+            log.identifier: log
+            for log in cached.recognized_logs
+            if log.known and (values_free or not log.values_withheld)
+        }
+
+    def keep(
+        self,
+        store: ExploreStore,
+        now: datetime,
+        cache: DexCache,
+        *,
+        values_free: bool,
+    ) -> list[RecognizedLog]:
+        """Save what was learned of each recognized log, and hand back every one the
+        cache then holds, as this run's mode may show it. One not read this time does
+        not replace a contract an earlier run did read."""
+
+        from ..adapters.base import scope_within
+        from ..recognized_log import UNREAD, ContractReason
+
+        def shown(logs: list[RecognizedLog]) -> list[RecognizedLog]:
+            return [log.withheld() if values_free else log for log in logs]
+
+        if not self._landed:
+            return shown(cache.recognized_logs)
+        unseen = {
+            ContractReason.LEDGER_NOT_FOUND.value,
+            ContractReason.STREAM_NOT_IN_LEDGER.value,
+        }
+        learned = self._landed.answers
+
+        def left_out(ledger: str | None) -> bool:
+            """Whether ``--scope`` narrowed this command past the ledger, so not
+            finding it says nothing of it."""
+
+            scopes = self._engine.scopes
+            if not scopes or ledger is None:
+                return False
+            return not (
+                scope_within(ledger, scopes)
+                or scope_within(ledger.rpartition(".")[2], scopes)
+            )
+
+        def stands(held: RecognizedLog, log: RecognizedLog) -> bool:
+            """Whether what is stored is kept over what this run learned."""
+
+            if log.reason_code in UNREAD:
+                return True
+            if held.known and log.reason_code in unseen and left_out(held.ledger):
+                return True
+            if held.known and log.known and (held.read_at or "") > (log.read_at or ""):
+                # Another command read the ledger after this one did.
+                return True
+            # Compared in full: a mode that withholds a path still has to see it
+            # change. The same contract stays as the run that could kept it.
+            return _same_contract(held, log)
+
+        def fold(latest: DexCache | None) -> DexCache:
+            same = (
+                latest is not None
+                and latest.provenance.connector == cache.provenance.connector
+            )
+            base = latest if latest is not None and same else cache
+            logs = {log.identifier: log for log in base.recognized_logs}
+            for identifier, log in learned.items():
+                held = logs.get(identifier)
+                if held is None or not stands(held, log):
+                    logs[identifier] = log.withheld() if values_free else log
+                elif _same_contract(held, log):
+                    # Read again and unchanged: it is as recent as this read.
+                    held.read_at = max(held.read_at or "", log.read_at or "") or None
+            base.recognized_logs = [logs[name] for name in sorted(logs)]
+            return base
+
+        saved, _locator = _save_over_latest(store, now, cache, fold)
+        return shown(saved.recognized_logs)
+
+    def apply(self, datasets: list[Dataset], *, values_free: bool) -> list[Dataset]:
+        from ..recognized_log import POSITIONS
+
+        out: list[Dataset] = []
+        for dataset in datasets:
+            block = self.block(dataset.identifier, values_free=values_free)
+            if block is None:
+                out.append(dataset)
+                continue
+            log = self._logs.get(dataset.identifier.lower())
+            copy = dataset.model_copy(deep=True)
+            copy.raw_log = block
+            if log is None:
+                _read_as_log(copy, POSITIONS)
+            elif log.raw_log is not None:
+                _read_as_log(copy, log.raw_log.positions())
+            out.append(copy)
+        return out
+
+    def block(self, identifier: str, *, values_free: bool) -> dict[str, Any] | None:
+        """What says the relation is a raw log, or ``None`` for any other."""
+
+        if identifier in self._landed.answers:
+            self._say(
+                "some tables are append-only raw logs by their column names, and "
+                "nothing declares them (`status: recognized` in raw_log on each): "
+                "every version of a record is a row, so the record key repeats by "
+                "design. `transform plan --scaffold <table>` writes the declaration"
+            )
+            return self._landed.block(identifier, values_free=values_free)
+        log = self._logs.get(identifier.lower())
+        if log is None:
+            return None
+        self._say(
+            "some objects are declared append-only raw logs (see raw_log on each): "
+            "every version of a record is a row, so the record key repeats by design. "
+            "Reduce one to its newest versions before joining to it"
+        )
+        block: dict[str, Any] = {"source": log.label}
+        if log.raw_log is None:
+            block |= {"status": "unreadable", "reason_code": log.reason_code}
+            if not values_free:
+                block["reason"] = log.problem
+            return block
+        block |= {"status": "declared", **log.raw_log.report()}
+        if self._loads is not None and log.label in self._loads.answers:
+            block["latest_complete_load"] = self._loads.answers[log.label]
+        return block
+
+    def _say(self, note: str) -> None:
+        if note not in self.notes:
+            self.notes.append(note)
+
+
+def _same_contract(held: RecognizedLog, log: RecognizedLog) -> bool:
+    apart = {"read_at"}
+    return held.model_dump(exclude=apart) == log.model_dump(exclude=apart)
+
+
+def _read_as_log(dataset: Dataset, positions: frozenset[str]) -> None:
+    """Take back what a profile says of a table with one row per record and is not
+    true of a log: that its record key is broken, or that it has no key at all.
+    ``positions`` are the columns that say where a row sits in the log."""
+
+    dataset.data_quality = [
+        note
+        for note in dataset.data_quality
+        if rel_mod.NOT_UNIQUE_NOTE not in note
+        and not note.startswith(rel_mod.NO_KEY_NOTE)
+    ]
+    if dataset.grain and not ({name.lower() for name in dataset.grain} & positions):
+        # One load deep, every record is there once. That is not what a row is, so
+        # what was found about that grain goes with it.
+        dataset.grain = None
+        dataset.findings = [
+            found for found in dataset.findings if found.code != "nullable_grain_column"
+        ]
 
 
 def _apply_declarations(
@@ -4676,10 +5811,15 @@ def _apply_declared_grain(
         status = "proven"
     elif len(resolved) == 1 and live[resolved[0].lower()].is_unique is False:
         status = "contradicted"
-        dataset.data_quality.append(
-            f"{resolved[0]} is the model's declared grain but profiling found "
-            "duplicates"
-        )
+        if not any(
+            note.lower().startswith(f"{resolved[0].lower()} is declared unique in ")
+            and "profiling found duplicates" in note
+            for note in dataset.data_quality
+        ):
+            dataset.data_quality.append(
+                f"{resolved[0]} is the model's declared grain but profiling found "
+                "duplicates"
+            )
     else:
         status = "unmeasured"
     if [c.lower() for c in dataset.grain or []] != [c.lower() for c in resolved]:
@@ -4775,9 +5915,11 @@ def _native_semantic_edges(
                 resolve_semantic_layer(engine, local=True).declared_relationships()
             )
     if use_hosted_semantic_layer:
+        from .semantic.backend import resolve_hosted_semantic_layer
+
         with contextlib.suppress(DexError, ValueError, OSError):
             declarations.extend(
-                resolve_semantic_layer(engine, api=True).declared_relationships()
+                resolve_hosted_semantic_layer(engine).declared_relationships()
             )
     if not declarations:
         return [], []
@@ -4849,7 +5991,11 @@ def _declaration_join_notes(
 
 
 def _semantic_join_notes(
-    semantic: list[Relationship], already_declared: int, inferred: list[Relationship]
+    semantic: list[Relationship],
+    already_declared: int,
+    inferred: list[Relationship],
+    *,
+    native_already_declared: int = 0,
 ) -> list[str]:
     """What the declared entity graph added, and specifically what it rescued.
 
@@ -4883,6 +6029,11 @@ def _semantic_join_notes(
         notes.append(
             f"{already_declared} of them are also declared by a relationships "
             "test; counted once"
+        )
+    if native_already_declared:
+        notes.append(
+            f"{native_already_declared} of them are also declared by the "
+            "layer's own relationships; counted once"
         )
     return notes
 
@@ -5026,6 +6177,28 @@ def _carry_forward_relationships(
     if not carried:
         return relationships, 0
     return relationships + carried, len(carried)
+
+
+def _without_endpoints(
+    relationships: list[Relationship], left_out: frozenset[str]
+) -> list[Relationship]:
+    """``relationships`` less every edge with an endpoint in ``left_out``.
+
+    ``left_out`` holds lowered identifiers (the Elementary package's tables,
+    :attr:`.elementary.ElementaryTables.lowered`), and each endpoint is lowered
+    to meet them, as the cache's own edge key is case-blind: a Snowflake listing
+    spells them in upper case. ``map`` ranks with the result and ``relationships``
+    reports it, while each keeps the whole set in the cache.
+    """
+
+    if not left_out:
+        return relationships
+    return [
+        rel
+        for rel in relationships
+        if rel.from_dataset.lower() not in left_out
+        and rel.to_dataset.lower() not in left_out
+    ]
 
 
 def _carry_forward_overlap_edges(
@@ -5833,6 +7006,7 @@ def _save_over_latest(
             latest = prior
         cache = compose(latest)
         _keep_newer_profiles(cache, latest)
+        _keep_recognized_logs(cache, latest)
         locator = store.save_cache(cache, now=now)
     return cache, locator
 
@@ -5846,6 +7020,18 @@ def _profiled_later(candidate: str | None, current: str | None) -> bool:
         return datetime.fromisoformat(candidate) > datetime.fromisoformat(current)
     except (TypeError, ValueError):
         return False
+
+
+def _keep_recognized_logs(cache: DexCache, latest: DexCache | None) -> None:
+    """Carry the recognized logs (#2114) a command did not read again, for the
+    tables the cache still holds."""
+
+    if latest is None or latest.provenance.connector != cache.provenance.connector:
+        return
+    held = {d.identifier for d in cache.datasets}
+    logs = {log.identifier: log for log in latest.recognized_logs}
+    logs |= {log.identifier: log for log in cache.recognized_logs}
+    cache.recognized_logs = [logs[name] for name in sorted(logs) if name in held]
 
 
 def _keep_newer_profiles(cache: DexCache, latest: DexCache | None) -> None:
@@ -5891,6 +7077,7 @@ def _profile_checkpointer(
     prior: DexCache | None,
     connector: str,
     now: datetime,
+    annotate: Callable[[list[Dataset]], None],
     *,
     withhold: bool = False,
 ) -> tuple[Callable[[Dataset], None], list[Dataset]]:
@@ -5901,6 +7088,12 @@ def _profile_checkpointer(
     a ``cmd_profile``-shaped result: fresh profiles folded over the same-connector
     prior, prior relationships preserved, no fabricated stubs. ``accumulated`` is
     returned so the failure handler can report "N of M".
+
+    What is saved has been through ``annotate``, the caller's
+    :func:`_annotate_grain` without the project definitions, because a re-run
+    reuses it as a cache hit and does not annotate it again (#2059). The
+    definitions stay out: ``--use-project`` applies them to a reused profile on
+    every run, and ``explore profile`` never caches them (#926).
     """
 
     accumulated: list[Dataset] = []
@@ -5910,7 +7103,11 @@ def _profile_checkpointer(
             # In place, so the dataset the scan goes on to return is the
             # withheld one too, and nothing later writes its values back.
             withhold_values(ds)
-        accumulated.append(ds)
+        # A copy, because the caller annotates the scan's own datasets once it
+        # finishes, and a second pass would repeat their data-quality notes.
+        saved = ds.model_copy(deep=True)
+        annotate([saved])
+        accumulated.append(saved)
         _save_over_latest(
             store,
             now,
@@ -6076,6 +7273,16 @@ def _persist_note(stats: dict, count: int, *, keeps_relationships: bool) -> str:
     )
 
 
+def _live_identifiers(adapter: Adapter) -> list[str]:
+    """Every identifier in scope, by a names-only listing where the adapter has one
+    (BigQuery, #2136): matching a name needs no table's metadata."""
+
+    list_identifiers = getattr(adapter, "list_identifiers", None)
+    if list_identifiers is not None:
+        return list_identifiers()
+    return [m.identifier for m in adapter.list_objects()]
+
+
 def _resolve_identifiers(adapter: Adapter, requested: list[str]) -> list[str]:
     """Map user-supplied object names (possibly bare) to full identifiers.
 
@@ -6085,7 +7292,7 @@ def _resolve_identifiers(adapter: Adapter, requested: list[str]) -> list[str]:
     space-separated ones, so both are accepted.
     """
 
-    known = [m.identifier for m in adapter.list_objects()]
+    known = _live_identifiers(adapter)
     names = [part.strip() for raw in requested for part in raw.split(",")]
     resolved: list[str] = []
     for name in (n for n in names if n):

@@ -40,6 +40,7 @@
             "group": "CLI",
             "pages": [
               "cli/overview",
+              "cli/init",
               "cli/connect",
               "cli/explore",
               "cli/transform",
@@ -47,7 +48,9 @@
               "cli/maintain",
               "cli/config",
               "cli/demo",
-              "cli/procedure"
+              "cli/mirror",
+              "cli/procedure",
+              "cli/feedback"
             ]
           },
           {
@@ -60,6 +63,7 @@
               "connectors/redshift",
               "connectors/postgres",
               "connectors/clickhouse",
+              "connectors/motherduck",
               "connectors/trino"
             ]
           },
@@ -82,25 +86,31 @@
           {
             "group": "Semantic layer compatibility",
             "pages": [
+              "semantic-layers/dex-semantics",
               "semantic-layers/overview",
               "semantic-layers/ossie",
               "semantic-layers/cube",
-              "semantic-layers/databricks-metric-views"
+              "semantic-layers/databricks-metric-views",
+              "semantic-layers/snowflake-semantic-views"
             ]
           },
           {
             "group": "Integration contracts",
             "pages": [
               "reference/command-contract",
+              "reference/command-reference",
               "reference/project-formats",
               "reference/storage-backends",
-              "reference/host-integration"
+              "reference/host-integration",
+              "reference/orchestration"
             ]
           },
           {
             "group": "Project quality",
             "pages": [
-              "reference/evaluation"
+              "reference/dex-telemetry",
+              "reference/evaluation",
+              "reference/incidents"
             ]
           }
         ]

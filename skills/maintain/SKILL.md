@@ -1,6 +1,6 @@
 ---
 name: maintain
-description: 'Use this to find out whether an existing dbt project or semantic layer (dbt, Ossie, SLayer or Cube) is correct against its warehouse, and if not, why. `maintain verify` checks the project as it stands; against a .dex/ snapshot, `maintain check` finds schema, volume, grain, and semantic drift and `maintain reconcile` proposes the fix. Reach for it whenever an existing project is suspected wrong, whether or not anything is known to have changed: "this model is wrong, work out why", "the numbers look too high", "some rows are missing", "this column is empty", "duplicates in my fact table", "the project is broken", "diagnose why this test fails", "a test fails and nobody changed the model", "the dashboard moved but the code did not", "did anything drift", "the row count dropped", "the metric definition changed". Read-only; fixes come back as reviewable diffs and never overwrite hand-written work. Writing the fix, or repairing a model you just edited, is transform''s; a data question with no project is explore''s.'
+description: 'Use this to find out whether an existing dbt project or semantic layer (dbt, Ossie, SLayer or Cube) is correct against its warehouse, and if not, why. `maintain verify` checks the project as it stands; against a .dex/ snapshot, `maintain check` finds schema, volume, grain, and semantic drift and `maintain reconcile` proposes the fix. Reach for it whenever an existing project is suspected wrong, changed or not: "this model is wrong, work out why", "the numbers look too high", "some rows are missing", "this column is empty", "duplicates in my fact table", "the project is broken", "diagnose why this test fails", "when did this test start failing", "what changed when it broke", "a test fails and nobody changed the model", "which models have no tests", "how good is our test coverage", "did anything drift", "the metric definition changed". Read-only; fixes come back as reviewable diffs. Writing the fix, or repairing a model you just edited, is transform''s; a data question with no project is explore''s.'
 compatibility: 'Needs a local shell and uv. On first use, uv builds the exmergo-dex-core engine from the source bundled with the plugin, or installs it from PyPI at the version scripts/run.py pins when no source is bundled. Runs in Claude Code or another agent that loads Agent Skills and has a shell, not in claude.ai chat.'
 ---
 
@@ -15,10 +15,16 @@ each project layer. Detection is read-only; only `reconcile` proposes edits, and
 <!-- dex:procedure:begin -->
 ## Procedure
 
+For project setup, run `dex init` (or `init` through an installed skill wrapper).
+It creates or adopts a project, installs managed README and agent instructions,
+and verifies the connection. It does not explore data or build models. Read its
+structured missing inputs and readiness before continuing; installing skills
+does not necessarily install a `dex` executable.
+
 Dex works in one loop: explore, transform, maintain. `dex <command>` below is
 the `dex` CLI; where it is not installed, run the same command through the
 skill's `scripts/run.py` wrapper. Each command prints one JSON envelope: read
-it and decide the next step from it. Step 1 only reads. Steps 2 to 5 change the
+it and decide the next step from it. Step 1 only reads. Steps 2 to 6 change the
 project, so take them only when the task asks for a change; a question about the
 data stops after step 1 and reports what it found. Explore and maintain report
 findings and hand repair work to transform; only the transform workflow performs
@@ -92,29 +98,87 @@ the project edits, migrations and dev builds described below.
    which rows may be `added` and `removed` (`"none"`, `"any"`, or
    `{"where": "<predicate over output columns>"}`, which may test a column
    with `IN (SELECT <column> FROM ref('<model>') WHERE ...)`), the
-   `changed_columns` a kept key may change, and that the key holds.
+   `changed_columns` a kept key may change, and `"key": "unchanged"` (or
+   `"any"` when the key may stop being unique). The same object can come from
+   a file with `--expect-file <f>`; a complete one:
+
+   ```json
+   {"added": {"where": "region = 'emea'"}, "removed": "none",
+    "changed_columns": ["amount"], "key": "unchanged"}
+   ```
+
    `as_expected` is the verdict to relay; `unexpected` is a defect, as
    `different` is: its `findings` and `unexpected_keys` name the rows the
    change reached beyond its statement.
-4. **Apply.** `dex transform apply <plan-id>` writes the plan as a reviewable
+4. **Schedule what has to be ready by a time.** "Ready by 7 in Rome" or "never
+   more than six hours old" is a declaration, not a schedule you write: state it
+   as `freshness` on the model's `role: time` column (`deadline`, `timezone` and
+   optional `days`, or `max_lag`, each with its `basis`; a deadline belongs on a
+   `capture` column, when the rows landed) and plan. Where `orchestration.vendor`
+   is set, `transform plan` derives `dex_schedule.yml` from the declarations in
+   the same plan and loads the code location before storing it, so never edit
+   `dex_schedule.yml` or a `defs.yaml` by hand to schedule a model; an entry a
+   person edited stands and is reported, never overwritten. Relay from
+   `data.orchestration` each changed entry and its `status` (a
+   `hand_edit_stands` row shows what the declarations give, not the person's
+   text the file keeps), the `orphans` no trigger reaches, the `divergences`
+   (`edited`, `removed`, `outside_window`), and, on Dagster, always
+   `probe_cost.per_day`:
+   the price production pays each day to observe sources, which the person
+   approves with the plan (`unknown` where it is, never free). A plan whose
+   code location does not load is refused with the reason: fix the declaration
+   or file it names and plan again. With `orchestration.vendor` unset nothing
+   is derived; setting it is a config change, which is the person's.
+5. **Apply.** `dex transform apply <plan-id>` writes the plan as a reviewable
    diff. A `needs_confirmation` here means a file changed since planning:
-   plan again against it. A commit carrying files Dex wrote ends with the
+   plan again against it. Apply refuses a plan whose `change_scope` holds an
+   `undeclared` population change, naming each under
+   `data.undeclared_population_changes`: record an assumption naming its
+   `column` (a re-driven model needs `request` or `contract` tier) and plan
+   again, or undo it. `--accept-population-change "<reason>"` applies it
+   anyway and records the reason on the plan; use it only where the request
+   settles the change. A commit carrying files Dex wrote ends with the
    `data.commit_trailer` line, after a blank line.
-5. **Build and verify on dev.**
+6. **Build and verify on dev.**
    `dex transform build --target dev --verify --for-plan <plan-id>`. Read
    `data.completion` first: it leads the payload and is bounded, so it survives
    a cut-off read, and `details` names where the rest is. A required deliverable
    that `failed`, was `skipped` or is `missing` is not done, whatever relation is
    left in dev from an earlier run; fix what `blockers` names and build again.
+   `outcome: built_unverified` means every deliverable built and part of the
+   change is still open: `data.completion.unverified` names each model and
+   reason (`comparison_not_run`, `comparison_contradicted`,
+   `undeclared_population_change`, `introduced_high_finding`,
+   `unattributed_high_finding`, `downstream_population_changed`,
+   `orchestration_disagrees`, `orchestration_not_built`). It is not done.
+   A plan that touched orchestration builds through Dagster in the component's
+   `dev_build` mode on the dev target: `data.completion.orchestration` holds
+   each selected model as Dagster and dbt ran it (`built`, `skipped`,
+   `failed`, `not_run`, `not_an_asset`, `disagrees`) with the blocking checks
+   that failed; a `skipped` child of a failed blocking check is not built.
+   `data.verification.introduced` lists the findings this plan introduced,
+   judged against the last `--verify` build before it was applied, and they
+   lead `findings`; an `existing` finding predates the plan, an `unattributed`
+   one could not be placed. Never dismiss an introduced finding as inherited.
+   `data.completion.impact` says what the plan did to the models it rewrote and
+   to every unedited model below them, measured against the tree before the
+   plan, largest change first: rows, keys removed and added, and on a mart the
+   columns that changed on kept keys. A model you did not edit whose rows or
+   keys moved (`downstream_population_changed`, naming the edit upstream) is
+   a defect in that edit unless the request asked for it; when it did, record
+   the new population on that model as an assumption naming its key `column`
+   at `request` or `contract` tier. An `unchecked` model was not measured.
    `build_only` means nothing checked those rows. Then read
    `data.verification.ran`, every finding and everything under
    `suppressed`. A green build says dbt ran, not that the rows are right: a
    column that came back all NULL, a parent that vanished, or rows that
    multiplied is a defect to fix, not a data issue to report. Each record in
    `join_coverage`, `parent_population` and `temporal_contracts` is `satisfied`,
-   `contradicted` (a finding to fix), `not_applicable` (nothing to judge, such as
-   an empty input, which is not full coverage) or `unchecked` (its `reason_code`
-   says why, and it is not clean). The same holds for
+   `contradicted` (a finding to fix), `acknowledged` (a join finding a person
+   accepted in `.dex/config.yml`; adding one is never your decision),
+   `not_applicable` (nothing to judge, such as an empty input, which is not full
+   coverage) or `unchecked` (its `reason_code` says why, and it is not clean). The
+   same holds for
    `data.completion.obligations`: a `comparison` entry that is not `satisfied`
    (a rewrite applied uncompared, or compared without an `as_expected` or
    `equivalent` verdict) and an `incremental_replay` entry that is not
@@ -138,9 +202,26 @@ the project edits, migrations and dev builds described below.
    re-drive the model from the child table. A change of driving relation or
    parent is `redriven` in `data.change_scope`, settled only at `request` or
    `contract` tier.
-6. **Maintain.** `dex maintain verify` checks the project as it stands;
+7. **Maintain.** When a test fails or a model is wrong, run
+   `dex maintain incidents` first, then `dex maintain diagnose` for an open
+   incident's cause and `dex maintain verify` on the models whose tests they
+   name. Where its `data.sources` reports Elementary `missing` or `refused`,
+   the run history was not read, which is not a clean history: the source's
+   `reason_code` says why, and for a project without the package
+   `data.next_steps` names the install `dex init` offers, which starts it.
+   `dex maintain verify` checks the project as it stands;
    `dex maintain check` compares it with the last `dex maintain snapshot`;
    `dex maintain reconcile` proposes the fix as a plan for `transform apply`.
+   Where `orchestration.instance.url` names a Dagster instance, `maintain
+   incidents` reads its run history as a third source; `dagster: missing` or
+   `refused` is a history not read, never a clean one. With
+   `orchestration.vendor` set, `maintain verify` holds the schedule to the
+   project (`deadline_unreachable`, `root_untriggered`,
+   `schedule_entry_dangling`, `airflow_dependency_refused`,
+   `airflow_partitions_refused`, `orchestration_unloadable`) and `maintain check`
+   adds `orchestration_stale` and `deadline_at_risk`. Their repairs, like a
+   diagnosis's schedule steps, are plans for the transform workflow
+   (`maintain reconcile orchestration`); Dex never starts a production run.
 
 **Decide, record, continue.** When a decision is ambiguous, do not stop to ask.
 Decide on the best evidence, record it as an `assumptions` entry with its
@@ -156,7 +237,7 @@ implementation detail. Weigh evidence in this order, and never present a
    settle.
 3. `precedent`: how sibling models decide the same thing
    (`dex transform references <model.column> --usage`).
-4. `data`: what profiling showed about the data (see step 5: counts never
+4. `data`: what profiling showed about the data (see step 6: counts never
    establish the intended population).
 5. `default`: the conventional analytics-engineering choice.
 
@@ -381,7 +462,11 @@ fetches the engine's dependencies from PyPI or your configured index.
 
 ## Maintaining, step by step
 
-1. **Pick the entry point.** With a baseline, start at `maintain check`: it
+1. **Pick the entry point.** When a test fails or a model is wrong ("when did
+   this test start failing", "what changed when it broke"), start at
+   `maintain incidents`, then `maintain diagnose` for an open incident's cause
+   (both below), then `maintain verify` on the models whose tests they name.
+   Otherwise, and after them, with a baseline start at `maintain check`: it
    sweeps every axis and ranks findings by blast radius. With no baseline, or on
    a project whose numbers were never right, start at `maintain verify`, the one
    command here that needs no snapshot: it answers "is this right" rather than
@@ -396,14 +481,86 @@ fetches the engine's dependencies from PyPI or your configured index.
    never in `findings`.
 3. **Drill into one axis** when a finding needs depth: `maintain schema`
    (structure), `maintain volume` (row counts), `maintain grain` (key uniqueness,
-   declared grains, fanout), or `maintain semantic` (definitions, dangling
+   declared grains, fanout), `maintain shape` (the paths inside a JSON column
+   declared a payload), or `maintain semantic` (definitions, dangling
    references, and changed model declarations). Each takes optional `<objects>`.
+   Relay each `data.shape_coverage` entry that is not `compared`: `not_pinned` and
+   `unchecked` are never "unchanged". A shape finding's `data.readers` names the models
+   that read the path: relay it, and never `not_determined` as unread.
 4. **Reconcile.** `maintain reconcile [<class>]` stores the proposed edits as a
    plan and prints a `plan_id`. Read each proposal's `kind` (rules below), then
    apply with `transform apply <plan-id>`. A human edit made since detection
-   comes back as a conflict, never an overwrite.
+   comes back as a conflict, never an overwrite. To repair one finding or table
+   and leave the rest, add `--finding <finding_id>` or `--relation <name>`, and
+   relay `data.selection`: what the plan also answers, and which files the
+   findings left out still need. When the person confirms a `possible_rename`,
+   pass it back with `--rename <relation>.<old>=<new>`.
 5. **Re-baseline** once the result is known-good: `explore map`, then
-   `maintain snapshot`.
+   `maintain snapshot`. It accepts all drift from the baseline; a finding about the
+   state itself (`dangling_reference`, `fully_null_column`) still needs a repair.
+   After a selected repair, accept only that one: `maintain snapshot --finding <finding_id>` or
+   `--relation <name>`, then relay `data.advance` (`accepted_findings`,
+   `still_reported`, and the relations carried forward with open findings).
+
+For a question about the tests rather than the data ("which models have no
+tests", "would our tests catch a bug", "did they pass"), run `maintain coverage`.
+It is free and needs no baseline. Report its answers apart, each with the
+denominator it states: which resources and columns have tests, each test's
+status in the last run (with that run's age), each model's recorded mutation
+score (`fresh` or `stale`, never quoted as current when stale), what checks
+each declared fact, and, where orchestration is on, which models no schedule
+reaches (`data.schedule`, orphans first, with `summary.models.scheduled`). Never combine them into one coverage number. A column only
+a singular test reads is `referenced`, with the role it is read in, and never
+counts as asserted: a `join` read asserts nothing about the key. A model with
+no score is measured with `transform test --mutate <model>`; to refresh every
+stale and missing score at once, run `maintain coverage --mutate`. It takes 25
+models at most per run, and runs again on the rest. It is priced and confirmed
+once for the whole batch on a metered connector, under the same spending rules
+as any confirmation.
+
+For a question about a test's run history ("since when has this test failed",
+"is it still failing", "did it flap"), run `maintain incidents [<model>]`. It
+reads Elementary's tables over the newest 20 invocations (`--invocations <n>`
+widens it) and dbt's last run results, and folds them into incidents. Read
+`data.sources` first: each source is `read`, `missing` or `refused` with a
+reason code, and an empty `incidents` list means no failure only where a source
+reads `read`, and only where no note names a test a failed parent left
+unobserved; relay such a note's failed node and run. Relay
+`first_observed: unknown` as an unknown start, never as
+the first run read. A source `refused` for `outside_allowlist` names the
+`dex config set` that would add the schema; that change is the person's, under
+the same rules as any config change. On a metered connector the read is priced
+first, under the same spending rules as any confirmation.
+
+For "why is this test failing" or "what broke it", run
+`maintain diagnose [<model>]`. Each entry of `data.diagnoses` is one open
+incident. Relay its `verdict`: with `cause`, name the cause, its owner, the
+`check` and `finding` that confirmed it and its `evidence`; with `no_cause`,
+say no cause was confirmed, list `ruled_out` and the `unseen` windows, and
+never offer the likeliest candidate as the cause. A candidate `not_checked` was
+not ruled out. Every owner is answered: the loader (a duplicate delivery, a
+retyped source column, or rows that landed after the run read them,
+`source_arrived_late`, from the source's `loaded_at_field` against the run's
+start), the project (a model the range changed, judged by `maintain verify`), a
+package (a version `package-lock.yml` moved), a seed (its file hash) and the
+schedule (a parent model built after its child, from Elementary's build times);
+relay each `not_checked` reason, such as `unpinned`, `no_measured_before`,
+`no_capture_time` or `skipped_by_failed_parent` (kind `parent_build_failed`:
+the latest build skipped the test, with the failed node under
+`evidence.caused_by` and the run under `evidence.run`), as what the evidence
+could not show. A late source's repair
+is a rebuild once the rows have landed, and the incident read again; where the
+delay recurs, suggest a declared `freshness.deadline` or a later schedule.
+Where the project has a `dex_schedule.yml`, a schedule step
+(`schedule_parent_downstream`, `observe_late_source`) carries the `transform
+plan` command and its `edits` payload: hand both to the transform workflow,
+which pipes the payload to `--edits-file -`; `schedule_after_arrival` names
+the entry and leaves the new time to the person. `snapshots.series: none` means no baseline was committed, so a
+confirmed cause is present now and when it entered the break is unseen. The
+repair in `next_steps` is a `transform` plan for the transform workflow to
+author; diagnosis writes nothing. Each step also carries a `code` naming the
+repair (`keep_one_row_per_key`, `verify_changed_models`, ...), which is what a
+Dagster asset's `dex_diagnosis` entry holds in place of the command.
 
 Per-axis fields and finding codes are in
 `${CLAUDE_SKILL_DIR}/references/axes.md`. Read it when a finding's code or field
@@ -418,6 +575,14 @@ is not described here.
   against one reference. See the README's "What to commit in `.dex/`" for
   what else in `.dex/` is safe to commit and what must stay out on a
   private-data repo.
+- Commit the project before you snapshot, then commit the snapshot. The baseline
+  records the commit it was taken at and names the project files that commit does
+  not hold (`data.baseline.revision`); relay `uncommitted_changes: true`.
+- When a drift command reports `data.baseline.configuration.status: different`,
+  say so before any finding: the source allowlist, the target or the project
+  settings changed since the baseline, so tables or definitions can read as added
+  or dropped that nobody touched. `not_recorded` and `unchecked` are not a match.
+  A `different` `revision` alone is normal.
 - Never snapshot a state that is already drifted: `check` would then mask the
   very drift that matters. To accept a change as the new normal, re-run
   `explore map` first, then `maintain snapshot`.
@@ -429,6 +594,10 @@ is not described here.
   `maintain snapshot --project-only`. It opens no connection and carries the
   warehouse evidence forward unchanged, reporting `data.baseline.carried_forward: true`,
   so it never launders a stale warehouse into a fresh one.
+- While other drift is open, advance only the settled part with `--finding` or
+  `--relation`. A refusal names findings on the same table that would be accepted
+  too: relay them, and never add them or switch to `--relation` just to get past it.
+  Accepting drift is the user's decision.
 - When a scheduled job checks a different warehouse than the one the committed
   snapshot measured (production, a data branch), keep two baselines. The committed
   `.dex/snapshot.json` holds the reviewed project definitions; the job keeps its
@@ -494,6 +663,11 @@ is not described here.
   baseline lists is named in `warnings`, not reported dropped: it is usually a
   derived cube still pointing at a dev schema. An expression Dex could not read
   is named there as unchecked.
+- On a Databricks Metric View or Snowflake Semantic View layer the same four
+  `declared_*` codes are Dex's own rules on its metadata too, with no workspace
+  or account object created, each naming the view, the element and the column.
+  Dex never deploys: once a reconcile plan is applied, the user redeploys the
+  view (after `verify_only` on Snowflake).
 - `compiled_only_changed` means a Cube JS model, templated file or `extends`
   changed, and Dex cannot say how. The warning that compiled-only definitions
   were compared by content alone rides every run while the layer holds one, so
@@ -501,9 +675,19 @@ is not described here.
 - On `maintain verify`, read `data.suppressed` before reading an empty
   `data.findings` as a clean bill. A project that does not compile suppresses
   every other check. A `unit`, `additivity` or `population` suppression means
-  that declaration was not checked, not that it held. Row population is conservative by design, so a quiet answer
+  that declaration was not checked, not that it held. An `unchecked` record under
+  `data.metric_limits` is the same for a metric's declared limit. Row population is conservative by design, so a quiet answer
   is weaker evidence than a finding, and `warnings` names the models that could
   not be lined up.
+- **`data.acknowledged` holds findings a person accepted as intended.** Relay how
+  many there are and why, and do not treat them as open. An entry under
+  `data.acknowledgements_not_applied` no longer covers its finding: relay the
+  warning, since `moved` means the data changed.
+- Never acknowledge a finding on your own decision, to quiet a report or to make a
+  build read `validated`. Where a finding looks intended, say why, show the entry
+  (`finding_id`, `code`, `identifier`, `reason`, `measured`) and run
+  `dex config set maintain.acknowledged_findings '<list>'` without `--confirm`. The
+  person confirms the diff. The list is set whole, so include the entries it holds.
 - For a change you just made, use `transform build --verify` (same sweep, scoped
   to that build). Use `maintain verify` for the whole project, or when somebody
   else ran the build.
@@ -526,30 +710,91 @@ is not described here.
   staging model and into the YAML that already declares it, or into a
   declaration, and leaves every other line alone. Still a reviewable diff. A
   dropped column that hand-written logic reads comes back advisory naming the
-  use, readers further downstream are named in `warnings`, and drift the project
-  already reflects is advisory with a `maintain snapshot` hint.
-- **`advisory`** (grain, volume, semantic): a decision for the user, at most
-  backed by a test edit that makes the break visible in builds. Dex cannot dedup
-  a warehouse or decide whether a new `'refunded'` status belongs in a metric, so
-  relay the decision rather than make it.
+  use, and readers further downstream are named in `warnings`.
+- **`covered`** (on an advisory): the project already reflects this drift, so there
+  is no edit. Relay the model and each finding's `plan_id`, the applied plan that
+  made the change (null where none is shown to have). `maintain snapshot` clears it
+  by re-pinning the whole baseline, so settle any other finding first, then run
+  `maintain check` again: the stored report still holds the old drift until then.
+- **`advisory`**: no repair is written, and `needs` says why. `decision` (grain,
+  volume, semantic) is the user's, at most backed by a test edit that makes the
+  break visible in builds: Dex cannot dedup a warehouse or decide whether a new
+  `'refunded'` status belongs in a metric, so relay the decision rather than make
+  it. `edit` is a change Dex could not place, so relay what stopped it. `nothing`
+  owes no edit. `reason_code` names the exact reason.
+- **A possible rename is the person's to confirm.** Ask; never infer it from the
+  names. Until then it is planned as a drop and an add, so do not apply that plan
+  first. Confirmed with `--rename`, the plan renames the column everywhere it goes,
+  marts included: relay the warning that names the final models whose output
+  column changes. An advisory with `rename_not_placed` wrote nothing; relay its
+  reason and do not fall back to the drop and the add.
 - **A type change is advisory on every format.** The proposal names both
   spellings, and the edit is the user's. On ClickHouse nullability is part of the
   type, so a column that starts accepting nulls is reported as a retype.
 - With no editable dbt project, every proposal is advisory and no plan is stored.
-  Authoring into a native semantic layer is `semantic ossie`, `semantic slayer`
-  or `semantic cube` in the transform skill, never this command. The exception
-  is a SLayer or Cube layer's own schema findings (`declared_*`): reconcile
-  stores their removals as a second plan, `data.semantic_plan_id`, through the
-  `semantic slayer update` or `semantic cube update` route, even in a repository
-  with no dbt project. Relay both plan ids; each applies with `transform apply`.
+  Authoring into a native semantic layer is `semantic ossie`, `semantic slayer`,
+  `semantic cube`, `semantic databricks` or `semantic snowflake` in the
+  transform skill, never this command. The exception is a SLayer, Cube,
+  Databricks Metric View or Snowflake Semantic View layer's own schema findings
+  (`declared_*`): reconcile stores their removals as a second plan,
+  `data.semantic_plan_id`, through the `semantic slayer update`, `semantic cube
+  update`, `semantic databricks update` or `semantic snowflake update` route,
+  even in a repository with no dbt project. Relay both plan ids; each applies with `transform apply`.
   On Cube, a view source whose join path walks a removed join stays advisory,
   with that join: re-routing a view is the user's decision.
+
+### Orchestration
+
+Where `.dex/config.yml` sets `orchestration.vendor`, the schedule is a third
+project layer beside the dbt project and the semantic layer, and Dagster's run
+history is evidence.
+
+- **Incidents.** With `orchestration.instance.url` set, `maintain incidents`
+  reads Dagster's run history as the `dagster` source beside Elementary and
+  dbt's run results. Each check execution of a dbt test is an observation, and
+  Elementary's row stands where both recorded a run. Read `data.sources.dagster`
+  like any source: `missing` (`instance_unconfigured`) or `refused`
+  (`unreachable`, `token_refused`, ...) is a history not read, never a clean
+  one. A commit with `commit_basis: orchestrator` came from the run's git tag.
+  `unknown` means none was read. `data.sources.dagster.schedule` holds the runs
+  to `dex_schedule.yml`: each `on_cron` model's `missed_runs` and `on_time`, as
+  counts with their denominators, or `unchecked` with the reason.
+- **Whether it can run as it says.** `maintain verify` judges the schedule with
+  no baseline and no history. `deadline_unreachable` means no trigger reaches a
+  declared deadline in its window. `root_untriggered` means a root model above a
+  freshness declaration has no trigger. `schedule_entry_dangling` means an entry
+  names a model or source the project no longer defines.
+  `airflow_dependency_refused` means a model reads one on another cron, or one
+  nothing schedules, and `airflow_partitions_refused` that a model is built in
+  partitions: either way no Airflow DAG loads.
+  `orchestration_unloadable` means the code location does not load.
+  `data.suppressed.orchestration` says when the contract was not checked.
+- **Drift.** After `maintain snapshot`, `maintain check` re-derives the schedule
+  on its free `orchestration` axis. `orchestration_stale` is an entry Dex wrote
+  that the declarations now derive differently. `schedule_hand_edited` is an
+  entry a person changed, which stands. With an instance configured,
+  `deadline_at_risk` compares the 95th percentile of the runs' transit with the
+  lead, and is high where a run already ended after its deadline.
+  `deadline_unchecked` (under five runs, or no history) is not clean.
+- **Repairs go to transform.** `maintain reconcile orchestration` stores the
+  stale entries' re-derivation as a plan (`data.orchestration_plan_id`). For a
+  deadline at risk, it proposes a longer `lead` on the declaration
+  (`data.deadline_plan_id`), which the same plan derives into the trigger. A
+  hand-edited entry is never overwritten. That proposal stays advisory. A
+  diagnosis's schedule steps carry the `transform plan` command and payload.
+  Hand them to the transform workflow, and never edit `dex_schedule.yml` or a
+  `defs.yaml` yourself.
+- **Dex never runs production.** Each read here is the history Dagster
+  recorded. Rebuilding or backfilling in production is the person's, through
+  Dagster.
+
+Codes and fields: `${CLAUDE_SKILL_DIR}/references/axes.md`.
 
 ### Cost
 
 - Schema, volume, and the definition half of `semantic` read metadata and are
-  free everywhere. Grain and the dimension-cardinality half of `semantic` scan.
-- Asked for directly on a metered connector, `maintain grain` returns
+  free everywhere. Grain, `shape` and the dimension-cardinality half of `semantic` scan.
+- Asked for directly on a metered connector, `maintain grain` or `maintain shape` returns
   `needs_confirmation` with an estimate, in the connector's unit: bytes on
   BigQuery, warehouse-seconds on Snowflake and Databricks, compute-seconds on
   Redshift, database-seconds on Postgres and ClickHouse, cluster-seconds on

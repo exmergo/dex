@@ -37,6 +37,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import Field, ValidationError, field_validator, model_validator
 
 from ..dbt_project import DbtProjectView, jinja_calls
+from ..manifest_paths import posix
+from ..node_ids import model_name, unique_id_of
 from ..references import column_parse_limit
 from ..semantic_declarations import Assumption, _Strict
 from .compiled_tree import (
@@ -595,9 +597,9 @@ def _not_compiled(
     out = []
     for label, path in sorted(disabled.items()):
         called = {
-            str((manifest_macros.get(uid) or {}).get("original_file_path") or "")
+            posix((manifest_macros.get(uid) or {}).get("original_file_path"))
             for uid in macro_closure(
-                manifest_macros, macros_of.get(label.split(".v")[0], set())
+                manifest_macros, macros_of.get(model_name(label), set())
             )
         }
         if path in read_paths or called & macro_paths:
@@ -857,7 +859,7 @@ def governed_readers(
         return sites, limits
     hits_of: dict[tuple[str, str], list[Any]] = {}
     for label, columns in sorted(producers.items()):
-        base = label.split(".")[0]
+        base = model_name(label)
         for column in sorted(set(columns)):
             hits, query_limits = index.references_to(f"{base}.{column}", "column")
             limits.extend(query_limits)
@@ -895,8 +897,8 @@ def _tested_when_off(
     seen: set[str] = set()
     taken: set[tuple[str, int]] = set()
     for (label, column), hits in sorted(hits_of.items()):
-        uid = f"model.{project}.{label}"
-        base = label.split(".")[0]
+        uid = unique_id_of(project, label)
+        base = model_name(label)
         reading = [
             (test_id, node)
             for test_id, node in enabled
@@ -910,7 +912,7 @@ def _tested_when_off(
         for test_id, node in reading:
             if test_id in seen:
                 continue
-            path = str(node.get("original_file_path") or "")
+            path = posix(node.get("original_file_path"))
             test = str(
                 (node.get("test_metadata") or {}).get("name") or node.get("name")
             )
@@ -943,7 +945,7 @@ def _tested_when_off(
             in_file = [
                 node
                 for node in compiled
-                if node.get("original_file_path") == hit.path
+                if posix(node.get("original_file_path")) == hit.path
                 and (
                     column in _argument_columns(node)
                     if hit.form == "yaml_test_column"
@@ -1094,7 +1096,7 @@ def _in_semantic_layer(
         ("entities", "entity"),
     )
     for label, columns in sorted(producers.items()):
-        base = label.split(".")[0]
+        base = model_name(label)
         governed = {c.lower() for c in columns}
         paths = {
             hit.path

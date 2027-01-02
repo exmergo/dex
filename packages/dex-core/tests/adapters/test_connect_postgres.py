@@ -452,6 +452,7 @@ def test_shape_stats_ride_the_scan_pass(fake_pg_connection):
                 "su_1": 0.8,
                 "sp_1": 0.1,
                 "st_1": 2.5,
+                "so_1": 0.25,
             }
         ],
         seconds=0.5,
@@ -464,13 +465,14 @@ def test_shape_stats_ride_the_scan_pass(fake_pg_connection):
     sql = fake_pg_connection.data_statements[0].sql
     assert '("email"::text COLLATE "C") ~ \'' in sql
     assert '"email" ~' not in sql
-    for alias in ("su_1", "sp_1", "st_1"):
+    for alias in ("su_1", "sp_1", "st_1", "so_1"):
         assert f" AS {alias}" in sql
     assert assert_select_only(sql, dialect="postgres") == sql
     by_name = {a.name: a for a in aggregates}
     assert by_name["email"].upper_vocab_fraction == pytest.approx(0.8)
     assert by_name["email"].person_shape_fraction == pytest.approx(0.1)
     assert by_name["email"].avg_token_count == pytest.approx(2.5)
+    assert by_name["email"].org_suffix_fraction == pytest.approx(0.25)
     # id was not requested: its shape fields stay None.
     assert by_name["id"].upper_vocab_fraction is None
     assert by_name["id"].person_shape_fraction is None
@@ -1277,3 +1279,91 @@ def test_postgres_in_scope_respects_schemas_and_database(fake_pg_connection):
     scoped = make_adapter(fake_pg_connection, target=PostgresTarget(schemas=["shop"]))
     assert scoped.in_scope("dexdb.shop") is True
     assert scoped.in_scope("dexdb.legacy") is False
+
+
+def test_postgres_in_scope_with_a_dot_in_the_database_name():
+    """#2229: a quoted database name can hold a dot (``"shop.v2"``), so the
+    whole current database name is matched, not just up to the first dot."""
+
+    connection = FakePostgresConnection(
+        database="shop.v2", empty_schemas=["raw", "shop"]
+    )
+    adapter = make_adapter(connection)
+    assert adapter.in_scope("shop.v2.raw") is True
+    assert adapter.in_scope("shop.raw") is False
+    assert adapter.in_scope("shop.v3.raw") is False
+    assert adapter.in_scope("shop.v22.raw") is False
+
+    scoped = make_adapter(connection, target=PostgresTarget(schemas=["shop"]))
+    assert scoped.in_scope("shop.v2.raw") is False
+    assert scoped.in_scope("shop.v2.shop") is True
+
+
+def test_postgres_listing_covered_is_the_read_scope_exactly(fake_pg_connection):
+    """#1661: coverage names what the listing enumerated, in warehouse
+    spelling — a case-only difference is not coverage, and neither is a
+    schema outside the committed scope."""
+
+    # The fixture's database carries the "shop" schema only, so a "legacy"
+    # schema has to exist before the listing can have enumerated it: coverage
+    # follows the schema list the inventory read, not the scope it was
+    # allowed to read.
+    fake_pg_connection.empty_schemas.add("legacy")
+
+    adapter = make_adapter(fake_pg_connection)
+    assert adapter.listing_covered("dexdb.shop") is True
+    assert adapter.listing_covered("dexdb.legacy") is True
+    assert adapter.listing_covered("other_db.shop") is False
+
+    scoped = make_adapter(fake_pg_connection, target=PostgresTarget(schemas=["shop"]))
+    assert scoped.listing_covered("dexdb.shop") is True
+    assert scoped.listing_covered("dexdb.legacy") is False
+    assert scoped.listing_covered("dexdb.Shop") is False
+
+
+def test_a_boolean_column_gets_no_min_or_max(fake_pg_connection):
+    """Postgres has no MIN(boolean), so asking for one refused the whole profile
+    of Elementary's dbt_invocations (its full_refresh column, #1470)."""
+
+    from exmergo_dex_core.adapters.base import ColumnMeta
+
+    fake_pg_connection.row_resolver = lambda sql: FakeResult(
+        rows=[{"n_total": 2, "nn_0": 2, "nn_1": 2, "mn_1": 1, "mx_1": 2}],
+        seconds=0.1,
+    )
+    adapter = make_adapter(fake_pg_connection)
+    columns = [
+        ColumnMeta("full_refresh", "boolean", True, 0),
+        ColumnMeta("threads", "integer", True, 1),
+    ]
+    aggregates = adapter.column_aggregates(
+        "dexdb.shop.customers", columns, safe_min_max={"full_refresh", "threads"}
+    )
+    sql = fake_pg_connection.data_statements[0].sql
+    assert 'MIN("full_refresh")' not in sql
+    assert 'MAX("full_refresh")' not in sql
+    assert 'MIN("threads")' in sql
+    by_name = {a.name: a for a in aggregates}
+    assert by_name["full_refresh"].min_value is None
+    assert by_name["full_refresh"].null_fraction == 0.0
+
+
+def test_postgres_listing_covered_with_a_dot_in_the_database_name():
+    """#2229: a quoted database name can hold a dot (``"shop.v2"``), so the
+    whole current database name is the prefix and the schema is what follows
+    it. Splitting at the first dot instead read ``shop.v2.public`` as the
+    database ``shop`` and the schema ``v2.public``, so no schema counted as
+    covered and a dropped table stayed pinned."""
+
+    connection = FakePostgresConnection(
+        database="shop.v2", empty_schemas=["raw", "shop"]
+    )
+    adapter = make_adapter(connection)
+    assert adapter.listing_covered("shop.v2.shop") is True
+    assert adapter.listing_covered("shop.v2.raw") is True
+    assert adapter.listing_covered("shop.shop") is False
+    assert adapter.listing_covered("shop.v3.shop") is False
+
+    scoped = make_adapter(connection, target=PostgresTarget(schemas=["shop"]))
+    assert scoped.listing_covered("shop.v2.shop") is True
+    assert scoped.listing_covered("shop.v2.raw") is False

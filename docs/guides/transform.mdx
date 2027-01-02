@@ -36,6 +36,30 @@ that reads sources must be populated before the build can succeed. Follow the
 
 </Accordion>
 
+<Accordion title="Stage a raw log">
+
+A loader that appends every version of every record needs a staging model that
+picks the right rows: the newest version of each key, without the keys that are
+gone. Declare the table as a raw log in its dbt source (its key, what orders its
+versions, and what a deletion looks like), then scaffold it:
+
+```bash
+dex transform plan "Stage orders" --scaffold orders
+```
+
+Where the map shows the table as a recognized raw log, the same command writes the
+declaration too, for you to review in the diff.
+
+Dex writes the model the delete rule calls for, with the macros it reads the log
+through, and leaves mapping the payload to typed columns to you. Where the log marks
+deletions, a deleted key stays in the model with a flag, so filter on the flag to
+count records that exist. The
+[command reference](https://docs.exmergo.com/dex/reference/command-reference) names
+each recipe. A table with no
+such declaration gets a plain staging model that selects its columns.
+
+</Accordion>
+
 ## 2. Review the plan
 
 The agent submits the edits and declarations together:
@@ -145,7 +169,7 @@ the nodes the plan changed were built, failed, skipped, missing or stale (and,
 when dbt reports a status Dex does not recognize, such as a microbatch model's
 `partial success`, `unrecognized`), and `blocked` names what stopped each one. A skipped report is not done, even if dev
 still holds a table from an earlier run. `assurance.build_only` lists what built
-with nothing checking its rows, and `assurance.failed_checks.checks` says which
+with nothing checking its rows. A pass that cannot vouch for the rows does not count: an Elementary test whose package is disabled for the dev target compiled to a query that returns nothing, and an anomaly test compares against stored history Dex does not measure. `assurance.unchecked_tests` names up to five such tests with a `reason_code`, and counts the rest under `elided`. `assurance.failed_checks.checks` says which
 kind of check failed on each model: a data test by name, or a verification
 record such as `join_coverage` with its finding and join. An INNER join used as
 a filter is not a failure when the declaration says so: name the driving key in
@@ -250,12 +274,40 @@ unchecked rather than complete.
 
 By default, Dex writes dbt artifacts under `target/dex/<dbt-version>/` rather
 than mixing them with another runtime's artifacts. The build result's
-`data.artifact_directory` names the directory used. Follow that path when
-investigating a failure instead of assuming the project's previous manifest
-describes this run. See the
+`data.artifact_directory` names the directory used, relative to the dbt
+project directory, not the repository root or the working directory
+(`data.artifact_directory_relative_to` is `dbt_project`). When
+`data.artifact_directory_relative_to` is `dbt_project`, follow that path,
+joined to the dbt project, when investigating a failure instead of assuming
+the project's previous manifest describes this run. When the artifacts sit
+outside the dbt project, the value is only the final directory name and
+`data.artifact_directory_relative_to` is `directory_name`; it cannot be
+joined to the project. See the
 [build command contract](/dex/reference/command-contract).
 
 </Accordion>
+
+## Schedule a model with Dagster
+
+When a model has to be ready by a time, say so, and let Dex derive the schedule:
+
+```text
+Use Dex to make sure stg_orders is ready by 7 every morning, Rome time. Show me
+the schedule the plan derives and what observing its sources costs each day.
+```
+
+The agent records a freshness deadline on the model's time column and plans it.
+With `orchestration.vendor: dagster` in `.dex/config.yml`, the plan derives the
+orchestration project's `dex_schedule.yml` from that declaration, prices the
+source probes production will run, and loads the Dagster code location before
+the plan is stored. An entry someone edited by hand stays as they wrote it.
+`dex transform build --target dev --for-plan PLAN_ID` then materializes the plan
+through Dagster on the dev target. Dex never starts a production run.
+
+`dex transform init --orchestrator dagster` writes the Dagster project beside an
+existing dbt project, and `dex demo` writes one you can run with `dg dev`. See
+[orchestration](/dex/reference/orchestration) for the derivation, the schedule
+file and the runtime boundary.
 
 ## Keep it correct
 

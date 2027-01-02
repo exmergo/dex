@@ -168,13 +168,11 @@ def test_a_sub_threshold_cache_flag_warns_rather_than_refuses():
 
 
 def test_the_provisional_generic_name_match_warns_rather_than_refuses():
-    # `country_name` matches the generic `*_name` pattern, which the detector
+    # `owner_name` matches the generic `*_name` pattern, which the detector
     # itself calls provisional: on a warehouse column `explore` refines it
     # against value shape, and dex never reads a seed's values, so blocking on
     # it would claim a certainty the detector disclaims.
-    warnings = validate_seed(
-        "seeds/countries.csv", "country_code,country_name\nIT,Italy\n"
-    )
+    warnings = validate_seed("seeds/owners.csv", "owner_code,owner_name\nIT,Italy\n")
     assert warnings and "cannot refine on a seed" in warnings[0]
 
 
@@ -188,6 +186,98 @@ def test_detection_reads_names_and_types_and_never_values():
     # The standing limit of the whole PII subsystem, stated rather than papered
     # over: a column named `code` holding email addresses passes this gate.
     assert validate_seed("seeds/x.csv", "code\nsomeone@example.com\n") == []
+
+
+# --- a seed this plan creates (#647) ---------------------------------------------
+
+NOTED = "lab_id,lab_note\n1,frontier lab\n2,open weights\n"
+
+
+def test_a_threshold_flag_on_a_created_seed_warns_and_names_the_override():
+    """`lab_note` reads as free text at exactly the 0.5 threshold. The plan
+    authors the seed, so the gate names the override rather than refusing."""
+
+    warnings = validate_seed("seeds/labs.csv", NOTED, created=True)
+    (warning,) = warnings
+    assert "'lab_note' looks like free_text (confidence 0.5" in warning
+    assert "`- {column: labs.lab_note}`" in warning
+    assert "pii_overrides" in warning
+    assert "frontier lab" not in warning, "the warning carries no value"
+
+
+def test_the_same_flag_on_a_rewritten_seed_still_refuses():
+    with pytest.raises(EditValidationError, match="'lab_note' looks like free_text"):
+        validate_seed("seeds/labs.csv", NOTED, created=False)
+
+
+def test_a_flag_above_the_threshold_refuses_a_created_seed_too():
+    with pytest.raises(EditValidationError, match="'email' looks like email"):
+        validate_seed("seeds/labs.csv", "id,email\n1,a@b.c\n", created=True)
+    cache = _cache_flagging("lab_note", PIICategory.FREE_TEXT, 0.6)
+    with pytest.raises(EditValidationError, match="'lab_note' looks like free_text"):
+        validate_seed("seeds/labs.csv", NOTED, cache=cache, created=True)
+
+
+def test_a_profiled_column_exported_into_a_created_seed_still_refuses():
+    """The relaxation covers a header-name guess only: a column a profile
+    already flagged is a warehouse column being exported, at any threshold."""
+
+    cache = _cache_flagging("comments", PIICategory.FREE_TEXT, 0.5)
+    with pytest.raises(EditValidationError, match="'comments' looks like free_text"):
+        validate_seed(
+            "seeds/report_export.csv", "report_id,comments\n", cache=cache, created=True
+        )
+
+
+def test_an_unreadable_cache_keeps_the_threshold_refusal_on_a_created_seed():
+    """A cache that could not be read is no evidence nothing flagged the column."""
+
+    from exmergo_dex_core.transform.validate import UNREADABLE_CACHE
+
+    with pytest.raises(EditValidationError, match="'lab_note' looks like free_text"):
+        validate_seed("seeds/labs.csv", NOTED, cache=UNREADABLE_CACHE, created=True)
+
+
+def test_the_override_still_clears_a_created_seed_without_a_warning():
+    overrides = pii_override_paths([PIIOverride(column="labs.lab_note")])
+    assert (
+        validate_seed("seeds/labs.csv", NOTED, pii_overrides=overrides, created=True)
+        == []
+    )
+
+
+def test_plan_warns_on_a_seed_it_creates_and_refuses_one_it_rewrites(
+    dbt_project_dir: Path, tmp_path: Path
+):
+    store = FilesystemStore(tmp_path)
+    labs = _seed(NOTED, path="seeds/labs.csv")
+    _stored, _diffs, warnings = make_plan(
+        "add the labs lookup", [labs], dbt_project_dir, tmp_path, store=store
+    )
+    assert any("this plan creates the seed" in w for w in warnings)
+
+    (dbt_project_dir / "seeds").mkdir(exist_ok=True)
+    (dbt_project_dir / "seeds" / "labs.csv").write_text("lab_id\n1\n", encoding="utf-8")
+    with pytest.raises(EditValidationError, match="'lab_note' looks like free_text"):
+        make_plan("rewrite the lookup", [labs], dbt_project_dir, tmp_path, store=store)
+
+
+def test_an_existing_seed_the_view_could_not_read_is_not_a_created_one(
+    dbt_project_dir: Path, tmp_path: Path
+):
+    """A seed on disk the project view skipped (it does not decode) is still a
+    rewrite, so the created-seed relaxation does not apply to it."""
+
+    (dbt_project_dir / "seeds").mkdir(exist_ok=True)
+    (dbt_project_dir / "seeds" / "labs.csv").write_bytes(b"lab_id\n\xff\xfe\n")
+    with pytest.raises(EditValidationError, match="'lab_note' looks like free_text"):
+        make_plan(
+            "rewrite the lookup",
+            [_seed(NOTED, path="seeds/labs.csv")],
+            dbt_project_dir,
+            tmp_path,
+            store=FilesystemStore(tmp_path),
+        )
 
 
 # --- containment, kind agreement, and the project view ---------------------------
@@ -559,6 +649,71 @@ def test_only_a_seed_the_build_selects_is_refreshed(
     assert seed[seed.index("--select") + 1] == (
         "package:dex_test,fqn:dex_test.brand_terms,file:brand_terms.csv"
     )
+
+
+def test_a_failed_cold_seed_refresh_labels_artifacts_against_the_real_project(
+    dbt_project_dir: Path, tmp_path: Path
+):
+    # A --cold-deps build runs dbt in a copied project while its artifacts sit
+    # under the real project. A failed stale-seed refresh must publish the
+    # label relative to the dbt project, not just the copy's final directory
+    # name (#1674).
+    import importlib
+    import subprocess
+
+    build_module = importlib.import_module("exmergo_dex_core.transform.build")
+    cold = tmp_path / "cold"
+    shutil.copytree(dbt_project_dir, cold)
+    (cold / "seeds").mkdir(exist_ok=True)
+    (cold / "seeds" / "brand_terms.csv").write_text("term,property\nacme,web\n")
+    artifacts = dbt_project_dir / "target" / "cold"
+    artifacts.mkdir(parents=True)
+    uid = "seed.dex_test.brand_terms"
+    (artifacts / "manifest.json").write_text(
+        json.dumps(
+            {
+                "nodes": {
+                    uid: {
+                        "name": "brand_terms",
+                        "resource_type": "seed",
+                        "fqn": ["dex_test", "brand_terms"],
+                        "relation_name": '"dev"."main"."brand_terms"',
+                        "original_file_path": "seeds/brand_terms.csv",
+                        "config": {"delimiter": ","},
+                    }
+                }
+            }
+        )
+    )
+    printed = {
+        "info": {"name": "PrintEvent"},
+        "data": {"msg": json.dumps({"unique_id": uid})},
+    }
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str]):
+        calls.append(argv)
+        if argv[1] == "ls":
+            return subprocess.CompletedProcess(argv, 0, json.dumps(printed), "")
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    summary, _cost = build_module.build(
+        cold,
+        target="dev",
+        confirmed=True,
+        runner=runner,
+        run_cwd=dbt_project_dir,
+        artifact_directory=artifacts,
+        relation_columns=lambda relations: {r: ["other"] for r in relations},
+    )
+    assert [argv[1] for argv in calls] == ["ls", "seed"]
+    assert summary["success"] is False
+    assert summary["full_refresh"] == {
+        "seeds": ["brand_terms"],
+        "success": False,
+    }
+    assert summary["artifact_directory"] == "target/cold"
+    assert summary["artifact_directory_relative_to"] == "dbt_project"
 
 
 def test_dbt_is_asked_even_when_the_last_manifest_shows_no_change(

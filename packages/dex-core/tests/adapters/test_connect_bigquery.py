@@ -5,6 +5,7 @@ client and the (simulated) server."""
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import re
 from pathlib import Path
 
@@ -799,6 +800,351 @@ def test_the_profiles_own_aggregate_still_degrades_on_a_refused_dry_run(
     assert not [c for c in fake_bq_client.query_calls if not c.dry_run]
 
 
+_PROBE_TABLE = "test-proj.shop.customers"
+_PROBE_REFUSAL = (
+    "Aggregate functions with DISTINCT cannot be used with arguments of type GEOGRAPHY"
+)
+_PROBES = {
+    "exact_distinct_counts": lambda a: a.exact_distinct_counts(_PROBE_TABLE, ["id"]),
+    "distinct_combination_counts": lambda a: a.distinct_combination_counts(
+        _PROBE_TABLE, [["id", "email"]]
+    ),
+    "value_domain_counts": lambda a: a.value_domain_counts(
+        _PROBE_TABLE, ["email"], limit=10
+    ),
+    "table_probe": lambda a: a.table_probe(
+        _PROBE_TABLE, distinct=["id"], combinations=[], null_columns=[]
+    ),
+}
+
+
+def _refuse_at(fake_bq_client, monkeypatch, door: str, refusal: Exception) -> None:
+    """Refuse at the dry run or at the billed job's insert, the way the real
+    client does: by raising from `query()` itself, before any job exists. The
+    refused call is still logged, so a test can count the inserts it reached."""
+
+    from fakes.bigquery import FakeQueryCall
+
+    plan = fake_bq_client.query
+
+    def refuse(sql, job_config=None, location=None):
+        dry = bool(job_config is not None and job_config.dry_run)
+        if dry == (door == "dry_run"):
+            fake_bq_client.query_calls.append(
+                FakeQueryCall(
+                    sql=sql, dry_run=dry, job_config=job_config, location=location
+                )
+            )
+            raise refusal
+        return plan(sql, job_config=job_config, location=location)
+
+    monkeypatch.setattr(fake_bq_client, "query", refuse)
+
+
+@pytest.mark.parametrize("error", ["BadRequest", "NotFound"])
+@pytest.mark.parametrize(
+    ("probe", "door"),
+    [
+        (probe, door)
+        for probe in _PROBES
+        for door in ("dry_run", "insert")
+        # table_probe's own dry run hands back with None, both classes covered
+        # by the next test.
+        if (probe, door) != ("table_probe", "dry_run")
+    ],
+)
+def test_a_refusal_inside_a_statistics_probe_is_a_typed_plan_refusal(
+    fake_bq_client, monkeypatch, probe, door, error
+):
+    """The four statistics probes cross the same two doors `run_query` does, the
+    free dry run and the billed job's insert, and a refusal at either used to
+    reach the caller as a bare api exception, which reads `internal` at the
+    envelope (issue #1000). Neither door ran anything, so the refusal is the plan
+    door's, typed the way `run_query` types it, with BigQuery's own words."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.errors import StatementStage, WarehouseQueryError
+
+    refusal = getattr(api_exceptions, error)(_PROBE_REFUSAL)
+    _refuse_at(fake_bq_client, monkeypatch, door, refusal)
+    adapter = make_adapter(fake_bq_client)
+
+    with pytest.raises(WarehouseQueryError) as exc_info:
+        _PROBES[probe](adapter)
+
+    exc = exc_info.value
+    assert reason_for(exc) is Reason.EXECUTION_FAILURE
+    assert exc.stage is StatementStage.PLAN
+    assert _PROBE_REFUSAL in str(exc)  # BigQuery's own words, not a dex message
+    assert exc.__cause__ is refusal
+    billed = [c for c in fake_bq_client.query_calls if not c.dry_run]
+    assert len(billed) == (1 if door == "insert" else 0)
+
+
+@pytest.mark.parametrize("error", ["BadRequest", "NotFound"])
+def test_the_table_probes_refused_dry_run_still_hands_back_to_the_separate_probes(
+    fake_bq_client, monkeypatch, error
+):
+    """The other side of the test above: `table_probe` answers a dry run
+    BigQuery will not plan with `None`, which hands each probe back to its
+    caller to issue separately, on its own terms (#275). A `NotFound` there
+    used to escape bare and read `internal`; it now hands back too, and the
+    separate probes meet it at their own typed dry runs (issue #1000)."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    _refuse_at(
+        fake_bq_client,
+        monkeypatch,
+        "dry_run",
+        getattr(api_exceptions, error)(_PROBE_REFUSAL),
+    )
+    adapter = make_adapter(fake_bq_client)
+
+    assert _PROBES["table_probe"](adapter) is None
+    assert not [c for c in fake_bq_client.query_calls if not c.dry_run]
+
+
+def test_the_profiles_own_aggregate_still_degrades_on_a_refused_job_insert(
+    fake_bq_client, monkeypatch
+):
+    """`_run` now types a refusal at the job insert for every caller, and the
+    profile's aggregate reaches that insert through `_execute`. Its degrade to
+    metadata covered a `BadRequest` there before, and still does, with the same
+    note and without the server's words (#591)."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    _refuse_at(
+        fake_bq_client,
+        monkeypatch,
+        "insert",
+        api_exceptions.BadRequest("Permission denied while getting Drive credentials"),
+    )
+    adapter = make_adapter(fake_bq_client)
+    _meta, columns = adapter.table_metadata(_PROBE_TABLE)
+
+    aggregates = adapter.column_aggregates(_PROBE_TABLE, columns)
+
+    assert len(aggregates) == len(columns)  # metadata-only rows, not an exception
+    notes = adapter.table_notes(_PROBE_TABLE)
+    assert any("aggregate profiling failed and was skipped" in note for note in notes)
+    assert not any("Drive credentials" in note for note in notes)
+
+
+@pytest.mark.parametrize(
+    ("door", "error", "stage"),
+    [("insert", "NotFound", "plan"), ("result", "BadRequest", "run")],
+)
+def test_the_profiles_own_aggregate_still_raises_what_it_did_not_degrade_on(
+    fake_bq_client, monkeypatch, door, error, stage
+):
+    """The quiet side of the test above. The degrade reads a typed refusal only
+    where it stands for the bare `BadRequest` it caught before, a plan-stage one
+    caused by a `BadRequest`. A `NotFound` at the insert and a refusal at
+    `result()` propagated before, and still do, typed, with no note written."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.errors import WarehouseQueryError
+
+    refusal = getattr(api_exceptions, error)(_PROBE_REFUSAL)
+    if door == "insert":
+        _refuse_at(fake_bq_client, monkeypatch, "insert", refusal)
+    else:
+        fake_bq_client.result_error = refusal
+    adapter = make_adapter(fake_bq_client)
+    _meta, columns = adapter.table_metadata(_PROBE_TABLE)
+
+    with pytest.raises(WarehouseQueryError) as exc_info:
+        adapter.column_aggregates(_PROBE_TABLE, columns)
+
+    assert exc_info.value.stage == stage
+    assert exc_info.value.__cause__ is refusal
+    assert not any(
+        "aggregate profiling failed" in note
+        for note in adapter.table_notes(_PROBE_TABLE)
+    )
+
+
+def test_a_bytes_billed_refusal_at_the_profiles_job_insert_widens_and_retries(
+    fake_bq_client, monkeypatch
+):
+    """A bytes-billed answer at the insert is not a statement BigQuery would
+    not plan, so the profile's aggregate does not degrade on it: it widens and
+    retries, and gets its aggregates, as it already did when the same answer
+    came from `result()`. Before the insert was typed it reached the degrade
+    bare and left the batch metadata-only, though the budget could cover it."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    plan = fake_bq_client.query
+    refused: list[int] = []
+
+    def refuse_once(sql, job_config=None, location=None):
+        if job_config is not None and not job_config.dry_run and not refused:
+            refused.append(1)
+            raise api_exceptions.BadRequest(
+                "Query exceeded limit for bytes billed: 1. "
+                f"{30 * MB} or higher required."
+            )
+        return plan(sql, job_config=job_config, location=location)
+
+    monkeypatch.setattr(fake_bq_client, "query", refuse_once)
+    fake_bq_client.row_resolver = _aggregate_resolver
+    adapter = make_adapter(fake_bq_client, ceiling=1_000 * MB)
+    _meta, columns = adapter.table_metadata(_PROBE_TABLE)
+
+    aggregates = {a.name: a for a in adapter.column_aggregates(_PROBE_TABLE, columns)}
+
+    assert refused == [1]
+    assert aggregates["id"].is_unique is True  # measured, not metadata-only
+    assert not any(
+        "aggregate profiling failed" in note
+        for note in adapter.table_notes(_PROBE_TABLE)
+    )
+
+
+def test_a_bytes_billed_refusal_at_the_profiles_job_insert_past_the_budget_refuses(
+    fake_bq_client, monkeypatch
+):
+    """And past what is left, it refuses on cost rather than degrading, as the
+    same answer at `result()` already did: `explore profile` turns that
+    `OverCeilingError` into its partial-completion budget refusal."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    plan = fake_bq_client.query
+
+    def refuse(sql, job_config=None, location=None):
+        if job_config is not None and not job_config.dry_run:
+            raise api_exceptions.BadRequest(
+                "Query exceeded limit for bytes billed: 1. "
+                f"{900 * MB} or higher required."
+            )
+        return plan(sql, job_config=job_config, location=location)
+
+    monkeypatch.setattr(fake_bq_client, "query", refuse)
+    adapter = make_adapter(fake_bq_client, ceiling=100 * MB)
+    _meta, columns = adapter.table_metadata(_PROBE_TABLE)
+
+    with pytest.raises(OverCeilingError):
+        adapter.column_aggregates(_PROBE_TABLE, columns)
+    assert not any(
+        "aggregate profiling failed" in note
+        for note in adapter.table_notes(_PROBE_TABLE)
+    )
+
+
+@pytest.mark.parametrize("error", ["BadRequest", "InternalServerError"])
+def test_a_bytes_billed_refusal_at_the_job_insert_still_widens_and_retries(
+    fake_bq_client, monkeypatch, error
+):
+    """The insert is a `jobs.insert` POST, and the client raises whatever that
+    POST answers from `query()` itself, so a bytes-billed refusal can surface
+    there as well as at `result()`. It is a budget verdict on a statement
+    BigQuery would have run, not a plan refusal: it takes the same widen-and-
+    retry it takes at `result()`, and never reads as `plan`."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    needed = 30 * MB
+    plan = fake_bq_client.query
+    refused: list[int | None] = []
+
+    def refuse_once(sql, job_config=None, location=None):
+        dry = bool(job_config is not None and job_config.dry_run)
+        if not dry and not refused:
+            refused.append(job_config.maximum_bytes_billed)
+            raise getattr(api_exceptions, error)(
+                f"Query exceeded limit for bytes billed: {refused[0]}. "
+                f"{needed} or higher required."
+            )
+        return plan(sql, job_config=job_config, location=location)
+
+    monkeypatch.setattr(fake_bq_client, "query", refuse_once)
+    fake_bq_client.row_resolver = lambda sql: [{"d_0": 95}]
+    adapter = make_adapter(fake_bq_client, ceiling=1_000 * MB)
+    charged: list[float] = []
+    charge = adapter.cost_gate.charge
+
+    def spy(estimate: float) -> None:
+        charged.append(estimate)
+        charge(estimate)
+
+    monkeypatch.setattr(adapter.cost_gate, "charge", spy)
+
+    assert adapter.exact_distinct_counts(_PROBE_TABLE, ["id"]) == {"id": 95}
+
+    assert len(refused) == 1  # refused once, at the insert
+    billed = [c for c in fake_bq_client.query_calls if not c.dry_run]
+    assert len(billed) == 1  # and retried once, which reached the fake
+    # The probe's own charge, then the gap to what BigQuery said it needed.
+    assert len(charged) == 2
+    assert sum(charged) == needed
+
+
+def test_a_bytes_billed_refusal_at_the_job_insert_past_the_budget_refuses_on_cost(
+    fake_bq_client, monkeypatch
+):
+    """And where the real requirement is past what is left, the insert refuses
+    the way `result()` does: an `OverCeilingError` naming the budget, with no
+    second insert."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    plan = fake_bq_client.query
+    inserts: list[str] = []
+
+    def refuse(sql, job_config=None, location=None):
+        if job_config is not None and not job_config.dry_run:
+            inserts.append(sql)
+            raise api_exceptions.BadRequest(
+                "Query exceeded limit for bytes billed: 1. "
+                f"{900 * MB} or higher required."
+            )
+        return plan(sql, job_config=job_config, location=location)
+
+    monkeypatch.setattr(fake_bq_client, "query", refuse)
+    adapter = make_adapter(fake_bq_client, ceiling=100 * MB)
+
+    with pytest.raises(OverCeilingError) as exc_info:
+        adapter.exact_distinct_counts(_PROBE_TABLE, ["id"])
+    assert "budget" in str(exc_info.value)
+    assert len(inserts) == 1
+
+
+def test_a_second_bytes_billed_refusal_at_the_job_insert_refuses_without_a_third(
+    fake_bq_client, monkeypatch
+):
+    """The widen-and-retry runs once. A retry BigQuery answers with the same
+    refusal, though the widened charge was affordable, refuses on cost with
+    `_run`'s own message rather than retrying again."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    plan = fake_bq_client.query
+    inserts: list[str] = []
+
+    def always_refuse(sql, job_config=None, location=None):
+        if job_config is not None and not job_config.dry_run:
+            inserts.append(sql)
+            raise api_exceptions.BadRequest(
+                "Query exceeded limit for bytes billed: 1. "
+                f"{30 * MB} or higher required."
+            )
+        return plan(sql, job_config=job_config, location=location)
+
+    monkeypatch.setattr(fake_bq_client, "query", always_refuse)
+    adapter = make_adapter(fake_bq_client, ceiling=1_000 * MB)
+
+    with pytest.raises(OverCeilingError) as exc_info:
+        adapter.exact_distinct_counts(_PROBE_TABLE, ["id"])
+    assert "server-side maximum_bytes_billed" in str(exc_info.value)
+    assert len(inserts) == 2
+
+
 def test_a_host_can_tell_a_statement_bigquery_would_not_plan_from_one_that_failed(
     fake_bq_client, monkeypatch
 ):
@@ -936,6 +1282,307 @@ def test_timeout_cancels_the_job(fake_bq_client):
     assert fake_bq_client.cancelled_jobs
 
 
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError("deadline"), KeyboardInterrupt(), ConnectionError("reset")],
+    ids=["timeout", "interrupt", "connection"],
+)
+def test_a_started_job_that_stops_being_waited_for_is_cancelled_and_booked(
+    fake_bq_client, error
+):
+    """Issue #2060: once a job exists, a timeout, an interrupt or a dropped
+    connection must cancel it and leave spend in the ledger. Falling out of
+    result() without booking let settle() release the whole reservation and the
+    day's total read as if the statement were free."""
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    sql = "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`"
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.result_error = error
+    with pytest.raises(type(error)):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    assert len(fake_bq_client.cancelled_jobs) == 1
+    adapter.cost_gate.settle()
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 7_000
+    assert (
+        settlements[0]["statement_sha256"]
+        == hashlib.sha256(sql.encode("utf-8")).hexdigest()[:16]
+    )
+    assert settlements[0]["job_id"] == fake_bq_client.cancelled_jobs[0]
+    assert sum(e["billed_bytes"] for e in entries) > 0
+
+
+def test_a_stopped_job_without_a_billed_figure_is_booked_at_its_estimate(
+    fake_bq_client,
+):
+    """BigQuery can report no bytes billed for a cancelled job even though it
+    may still incur costs, so an unknown bill is booked at the dry-run estimate
+    floored at BigQuery's per-table billing minimum rather than as zero."""
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    sql = "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`"
+    adapter.cost_gate.preflight_command(adapter.query_estimate(sql))
+    fake_bq_client.result_error = TimeoutError("deadline")
+    fake_bq_client.result_billed_bytes = 0
+    with pytest.raises(TimeoutError):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    adapter.cost_gate.settle()
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 10 * MB
+    assert settlements[0]["job_id"] == fake_bq_client.cancelled_jobs[0]
+    assert sum(e["billed_bytes"] for e in entries) > 0
+
+
+def test_a_stopped_multi_table_job_books_the_per_table_floor(fake_bq_client):
+    """The fallback floor is per referenced table: a two-table join that stops
+    being waited for books twice BigQuery's 10 MB minimum, not one floor."""
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    sql = (
+        "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers` c "
+        "JOIN `test-proj`.`shop`.`events` e ON c.id = e.id"
+    )
+    adapter.cost_gate.preflight_command(adapter.query_estimate(sql))
+    fake_bq_client.result_error = TimeoutError("deadline")
+    fake_bq_client.result_billed_bytes = 0
+    with pytest.raises(TimeoutError):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    adapter.cost_gate.settle()
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 2 * 10 * MB
+
+
+def test_a_stopped_job_books_its_dry_run_when_above_the_floor():
+    """When the dry-run estimate exceeds the billing floor, a stopped job with
+    no reported bytes books the estimate rather than the floor."""
+
+    from fakes.bigquery import FakeBigQueryClient, FakeTable
+
+    big = FakeTable(
+        project="test-proj",
+        dataset_id="shop",
+        table_id="huge",
+        schema=[bigquery.SchemaField("id", "INTEGER")],
+        num_rows=1,
+        num_bytes=20 * MB,
+    )
+    client = FakeBigQueryClient(project="test-proj", tables=[big])
+    entries: list[dict] = []
+    adapter = make_adapter(
+        client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    sql = "SELECT COUNT(*) FROM `test-proj`.`shop`.`huge`"
+    adapter.cost_gate.preflight_command(adapter.query_estimate(sql))
+    client.result_error = TimeoutError("deadline")
+    client.result_billed_bytes = 0
+    with pytest.raises(TimeoutError):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    adapter.cost_gate.settle()
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 20 * MB
+
+
+def test_a_cancelled_stopped_job_is_booked_before_cancel_can_be_interrupted(
+    fake_bq_client,
+):
+    """Booking runs before the cancel call, so an interrupt during that network
+    request cannot leave the stopped job unbooked and read as free."""
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_error = TimeoutError("deadline")
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.cancel_error = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        adapter.run_query(
+            "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`",
+            max_rows=10,
+            timeout_seconds=1,
+        )
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 7_000
+    assert fake_bq_client.cancelled_jobs
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError("deadline"), KeyboardInterrupt(), ConnectionError("reset")],
+    ids=["timeout", "interrupt", "connection"],
+)
+def test_a_stopped_job_is_cancelled_even_when_booking_fails(fake_bq_client, error):
+    """A ledger append that raises must not leave the stopped job running and
+    must not replace the failure that stopped it: the cancel request is still
+    attempted, the original error is raised with the ledger failure attached as
+    a note, and the reservation stands because its settlement never reached the
+    ledger."""
+
+    entries: list[dict] = []
+
+    def broken_ledger(entry: dict) -> None:
+        if entry["entry"] == "settlement":
+            raise OSError("ledger disk full")
+        entries.append(entry)
+
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=broken_ledger,
+    )
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.result_error = error
+    with pytest.raises(type(error)) as exc_info:
+        adapter.run_query(
+            "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`",
+            max_rows=10,
+            timeout_seconds=1,
+        )
+    assert any(
+        "ledger disk full" in note for note in getattr(exc_info.value, "__notes__", [])
+    )
+    assert len(fake_bq_client.cancelled_jobs) == 1
+    assert [e for e in entries if e["entry"] == "settlement"] == []
+    adapter.cost_gate.settle()
+    assert [e for e in entries if e["entry"] == "release"] == []
+    assert adapter.cost_gate.spend_summary()["reserved"] == 50 * MB
+
+
+def test_a_refused_job_keeps_the_refusal_when_booking_fails(fake_bq_client):
+    """A booking failure on the run-stage refusal path must not replace the
+    typed warehouse refusal with a ledger error, and its hold must stand."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.errors import WarehouseQueryError
+
+    entries: list[dict] = []
+
+    def broken_ledger(entry: dict) -> None:
+        if entry["entry"] == "settlement":
+            raise OSError("ledger disk full")
+        entries.append(entry)
+
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=broken_ledger,
+    )
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.result_error = api_exceptions.BadRequest(
+        "Query error: division by zero: 1 / 0 at [1:8]"
+    )
+    with pytest.raises(WarehouseQueryError) as exc_info:
+        adapter.run_query(
+            "SELECT 1 / id AS r FROM `test-proj`.`shop`.`customers`",
+            max_rows=10,
+            timeout_seconds=1,
+        )
+    assert "division by zero" in str(exc_info.value)
+    assert any(
+        "ledger disk full" in note for note in getattr(exc_info.value, "__notes__", [])
+    )
+    assert fake_bq_client.cancelled_jobs == []
+    assert [e for e in entries if e["entry"] == "settlement"] == []
+    adapter.cost_gate.settle()
+    assert [e for e in entries if e["entry"] == "release"] == []
+    assert adapter.cost_gate.spend_summary()["reserved"] == 50 * MB
+
+
+def test_a_job_bigquery_failed_at_run_records_what_it_billed(fake_bq_client):
+    """A job that existed when BigQuery refused the statement may have billed;
+    unlike a refusal before the insert, it cannot read as free."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.errors import WarehouseQueryError
+
+    entries: list[dict] = []
+    adapter = make_adapter(fake_bq_client, ceiling=1_000 * MB, record=entries.append)
+    sql = "SELECT 1 / id AS r FROM `test-proj`.`shop`.`customers`"
+    fake_bq_client.result_billed_bytes = 7_000
+    fake_bq_client.result_error = api_exceptions.BadRequest(
+        "Query error: division by zero: 1 / 0 at [1:8]"
+    )
+    with pytest.raises(WarehouseQueryError):
+        adapter.run_query(sql, max_rows=10, timeout_seconds=1)
+    settlements = [e for e in entries if e["entry"] == "settlement"]
+    assert len(settlements) == 1
+    assert settlements[0]["billed_bytes"] == 7_000
+    assert (
+        settlements[0]["statement_sha256"]
+        == hashlib.sha256(sql.encode("utf-8")).hexdigest()[:16]
+    )
+    assert fake_bq_client.cancelled_jobs == []
+
+
+def test_a_query_refused_before_a_job_exists_records_nothing(fake_bq_client):
+    """The free dry run refuses the statement before any job is inserted, so
+    nothing ran, nothing is cancelled and no settlement is written."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.errors import WarehouseQueryError
+
+    entries: list[dict] = []
+    adapter = make_adapter(
+        fake_bq_client,
+        ceiling=1_000 * MB,
+        session_ceiling=2_000 * MB,
+        record=entries.append,
+    )
+    adapter.cost_gate.preflight_command(50 * MB)
+    fake_bq_client.dry_run_error = lambda _sql: api_exceptions.BadRequest(
+        "Unrecognized name: n at [1:12]"
+    )
+    with pytest.raises(WarehouseQueryError):
+        adapter.run_query(
+            "SELECT COUNT(*) FROM `test-proj`.`shop`.`customers`",
+            max_rows=10,
+            timeout_seconds=1,
+        )
+    adapter.cost_gate.settle()
+    assert [e for e in entries if e["entry"] == "settlement"] == []
+    assert sum(e["billed_bytes"] for e in entries) == 0
+    assert fake_bq_client.cancelled_jobs == []
+
+
 def test_run_query_truncates_and_shapes_columnar(fake_bq_client):
     fake_bq_client.row_resolver = lambda sql: [{"id": i} for i in range(5)]
     adapter = make_adapter(fake_bq_client)
@@ -1028,6 +1675,7 @@ def test_shape_stats_ride_the_aggregate_batch(fake_bq_client):
             "su_1": 0.8,
             "sp_1": 0.1,
             "st_1": 2.5,
+            "so_1": 0.25,
         }
     ]
     adapter = make_adapter(fake_bq_client)
@@ -1040,12 +1688,13 @@ def test_shape_stats_ride_the_aggregate_batch(fake_bq_client):
     }
     sql = next(c.sql for c in fake_bq_client.query_calls if not c.dry_run)
     assert "REGEXP_CONTAINS(`email`, r'" in sql
-    for alias in ("su_1", "sp_1", "st_1"):
+    for alias in ("su_1", "sp_1", "st_1", "so_1"):
         assert f" AS {alias}" in sql
     assert assert_select_only(sql, dialect="bigquery") == sql
     assert aggs["email"].upper_vocab_fraction == pytest.approx(0.8)
     assert aggs["email"].person_shape_fraction == pytest.approx(0.1)
     assert aggs["email"].avg_token_count == pytest.approx(2.5)
+    assert aggs["email"].org_suffix_fraction == pytest.approx(0.25)
     # id was not requested: its shape fields stay None.
     assert aggs["id"].upper_vocab_fraction is None
     assert aggs["id"].person_shape_fraction is None
@@ -1831,6 +2480,84 @@ def test_a_valid_scope_still_bounds_the_inventory(fake_bq_client):
     assert fake_bq_client.query_calls == []
 
 
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("test-proj.shop.customers", "test-proj.shop.customers"),
+        ("shop.customers", "test-proj.shop.customers"),
+        ("events", "test-proj.shop.events"),
+        ("requests", None),
+        ("nope", None),
+    ],
+)
+def test_resolving_a_name_reads_the_table_listing_only(
+    fake_bq_client, monkeypatch, name, expected
+):
+    """A name resolves from ``tables.list``; ``tables.get`` runs for no table
+    (#2136). ``requests`` lives outside the configured dataset and is refused
+    like an unknown name."""
+
+    from exmergo_dex_core.errors import RequestError
+    from exmergo_dex_core.explore.commands import _resolve_identifiers
+
+    fetched: list[str] = []
+    get_table = fake_bq_client.get_table
+
+    def counting_get_table(ref):
+        fetched.append(str(ref))
+        return get_table(ref)
+
+    monkeypatch.setattr(fake_bq_client, "get_table", counting_get_table)
+    adapter = make_adapter(fake_bq_client, target=BigQueryTarget(datasets=["shop"]))
+    if expected is None:
+        with pytest.raises(
+            RequestError, match=f"no object named '{name}' in this connection"
+        ):
+            _resolve_identifiers(adapter, [name])
+    else:
+        assert _resolve_identifiers(adapter, [name]) == [expected]
+    assert fetched == []
+
+
+def test_an_ambiguous_bare_name_is_refused_with_both_identifiers(fake_bq_client):
+    from fakes.bigquery import FakeTable
+
+    from exmergo_dex_core.errors import RequestError
+    from exmergo_dex_core.explore.commands import _resolve_identifiers
+
+    twin = FakeTable(
+        project="test-proj",
+        dataset_id="logs",
+        table_id="customers",
+        schema=[bigquery.SchemaField("id", "INTEGER")],
+        num_rows=1,
+        num_bytes=1,
+    )
+    fake_bq_client.tables[twin.identifier] = twin
+    adapter = make_adapter(fake_bq_client)
+    with pytest.raises(
+        RequestError,
+        match=re.escape(
+            "'customers' is ambiguous: test-proj.logs.customers, "
+            "test-proj.shop.customers; qualify it"
+        ),
+    ):
+        _resolve_identifiers(adapter, ["customers"])
+
+
+def test_an_adapter_without_a_names_listing_resolves_from_list_objects(fake_bq_client):
+    """``list_identifiers`` is optional: an adapter a host supplies may lack it."""
+
+    from exmergo_dex_core.explore.commands import _resolve_identifiers
+
+    class HostAdapter:
+        def __init__(self, inner: BigQueryAdapter) -> None:
+            self.list_objects = inner.list_objects
+
+    adapter = HostAdapter(make_adapter(fake_bq_client))
+    assert _resolve_identifiers(adapter, ["requests"]) == ["test-proj.logs.requests"]
+
+
 # --- the dev-target preflight (free) --------------------------------------------------
 
 
@@ -1959,8 +2686,13 @@ def test_an_external_table_with_a_composite_grain_scaffolds_the_right_tests(
     yaml_text = _model_yaml(dataset)
     # A composite key means not_null on each member and no column-level unique,
     # which is the test suite a lakehouse staging model should ship with.
-    assert "tests: [unique, not_null]" not in yaml_text
-    assert yaml_text.count("tests: [not_null]") == 3
+    assert "unique" not in yaml_text
+    assert (
+        yaml_text.count(
+            "data_tests: [{not_null: {config: {meta: {disable_test_samples: true}}}}]"
+        )
+        == 3
+    )
 
 
 # --- a warehouse that changes mid-command, and the dev target ----------------------
@@ -2080,3 +2812,87 @@ def test_bigquery_in_scope_respects_datasets_and_project(fake_bq_client):
     scoped = make_adapter(fake_bq_client, target=BigQueryTarget(datasets=["shop"]))
     assert scoped.in_scope("test-proj.shop") is True
     assert scoped.in_scope("test-proj.legacy") is False
+
+
+def test_bigquery_in_scope_with_a_domain_scoped_project(fake_bq_client):
+    """#2229: a domain-scoped project name holds a dot
+    (``example.com:shop``), so with no datasets set the whole project name
+    is matched, not just up to the first dot."""
+
+    adapter = make_adapter(fake_bq_client)
+    adapter.project = "example.com:shop"
+    assert adapter.in_scope("example.com:shop.raw") is True
+    assert adapter.in_scope("example.com:shop2.raw") is False
+
+
+def test_bigquery_listing_covered_is_the_read_dataset_set(fake_bq_client):
+    """#1661: coverage names the datasets the listing read, in warehouse
+    spelling — a dataset the caller can no longer see is not covered, and
+    neither is one that differs only in case."""
+
+    adapter = make_adapter(fake_bq_client)
+    assert adapter.listing_covered("test-proj.shop") is True
+    assert adapter.listing_covered("shop") is True
+    assert adapter.listing_covered("test-proj.logs") is True
+    assert adapter.listing_covered("test-proj.hidden") is False
+    assert adapter.listing_covered("test-proj.Shop") is False
+
+
+def test_the_snapshot_listing_reads_names_and_not_each_table(fake_bq_client):
+    """Deciding what is gone needs only names (#2136): the snapshot's listing
+    asks BigQuery for the table names, so a 300-table dataset costs one
+    ``tables.list`` and no ``tables.get`` at all. The old path called
+    ``tables.get`` once per table, one after another, and a single table that
+    could not be read took the whole listing with it."""
+
+    from fakes.bigquery import FakeTable
+
+    from exmergo_dex_core.maintain import stale_profiles
+
+    wide = list(fake_bq_client.tables.values()) + [
+        FakeTable(
+            project="test-proj",
+            dataset_id="shop",
+            table_id=f"filler_{index:03d}",
+            schema=[],
+            num_rows=1,
+            num_bytes=1,
+        )
+        for index in range(297)
+    ]
+    fake_bq_client.tables = {table.identifier: table for table in wide}
+    fake_bq_client.empty_datasets = set()
+
+    adapter = make_adapter(fake_bq_client)
+    listing, reason = stale_profiles.scope_listing(adapter)
+    assert reason is None
+    assert listing is not None and len(listing) == 300
+    assert "test-proj.shop.customers" in listing
+    assert fake_bq_client.get_table_calls == []
+
+    # The path it replaces: one ``tables.get`` per table.
+    adapter.list_objects()
+    assert len(fake_bq_client.get_table_calls) == 300
+
+
+def test_the_snapshot_listing_survives_one_unreadable_table(fake_bq_client):
+    """One table that cannot be read does not take the listing with it: the
+    names are enough, so the other relations are still decidable. Where the
+    listing read each table's metadata, that one failure settled nothing."""
+
+    from google.api_core import exceptions as api_exceptions
+
+    from exmergo_dex_core.maintain import stale_profiles
+
+    def unreadable(ref: str):
+        fake_bq_client.get_table_calls.append(str(ref))
+        raise api_exceptions.NotFound(f"table not found: {ref}")
+
+    fake_bq_client.get_table = unreadable
+
+    adapter = make_adapter(fake_bq_client)
+    listing, reason = stale_profiles.scope_listing(adapter)
+    assert reason is None
+    assert listing is not None
+    assert "test-proj.shop.customers" in listing
+    assert fake_bq_client.get_table_calls == []

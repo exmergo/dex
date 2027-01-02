@@ -7,6 +7,22 @@ name = "exmergo-dex-core"
 dynamic = ["version"]
 description = "Analytics engineering for Claude Code and any agent: data warehouse exploration, dbt transformation and semantic modeling, and schema-drift maintenance on dbt."
 readme = "README.md"
+# Supported and tested: Python 3.11 to 3.14, the classifiers below and the CI
+# matrix. 3.15 is not yet: the stack dex installs ships no 3.15 wheels for
+# several of its compiled dependencies (pyyaml, duckdb and the pydantic-core the
+# dbt adapters pin, as of November 2026), so an install there builds them from
+# source and fails (#1134).
+#
+# The ceiling is deliberately not written here. Under a `<3.15` in published
+# metadata, pip on 3.15 does not refuse: it falls back to the newest older dex
+# release without one and fails on the same builds, now with a stale engine.
+# The bound lives where an interpreter is chosen instead: each skill wrapper's
+# `requires-python` (uv picks or downloads a supported Python there) and the
+# `.python-version` beside this file (what `uv sync` uses for contributors; uv
+# reads it only inside the project, never from the repository root). A test
+# holds the wrappers, the classifiers and the CI matrices to one range, and the
+# `python-next` job in upstream-deps-canaries.yml reports when the next
+# Python's wheels exist.
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -31,6 +47,7 @@ keywords = [
   "ossie",
   "cube",
   "metric-views",
+  "semantic-views",
   "agent-skills",
   "schema-drift",
   "pii",
@@ -66,10 +83,14 @@ classifiers = [
 # CI and nothing else; only a floor here constrains a fresh install from PyPI or
 # a skill wrapper. See
 # https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576
+# tzdata on Windows only: a declared freshness deadline names an IANA time zone,
+# read through the standard library's zoneinfo, which finds no zone database on
+# Windows unless this package supplies one. Linux and macOS ship it.
 dependencies = [
   "certifi>=2026.10.19",
   "pydantic>=2",
   "pyyaml>=6",
+  "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.scripts]
@@ -131,8 +152,21 @@ sql = ["sqlglot>=28.6,<31"]
 # through dbt-core's requests and each warehouse client, so the floor sits where
 # it arrives and protects an install that resolves its own versions, which the
 # lockfile cannot.
+#
+# Add [dagster] explicitly for orchestration, including the full demo.
 duckdb = [
   "duckdb>=1.5,<3",
+  "dbt-duckdb>=1.11",
+  "urllib3>=2.8.0",
+  "exmergo-dex-core[sql]",
+]
+# MotherDuck (#822): the duckdb client and its MotherDuck extension, which the
+# client downloads on the first `md:` open. Capped below 2.1 because MotherDuck
+# supports a bounded window of client releases (1.4.0 to 2.0.1 when this was
+# written), and an unsupported client fails at connect. dbt-duckdb builds into
+# the local mirror `dex mirror` writes (#1793), never on MotherDuck.
+motherduck = [
+  "duckdb>=1.5,<2.1",
   "dbt-duckdb>=1.11",
   "urllib3>=2.8.0",
   "exmergo-dex-core[sql]",
@@ -212,12 +246,13 @@ trino = [
 # connector and cost guard. Just the metricflow library (not dbt-metricflow, whose
 # CLI bundle pulls a dbt adapter the active connector extra already provides).
 # One minor line, because MetricFlow's renderer and manifest-parser modules are
-# internal API that moves between minors: 0.213 is the line dbt Core 1.12 requires,
-# and it ships its schemas only as `metricflow_semantic_interfaces` (no
+# internal API that moves between minors: 0.214 is the line this was last moved
+# to, on the suite passing against it under dbt Core 1.12, and like 0.213 it
+# ships its schemas only as `metricflow_semantic_interfaces` (no
 # `dbt_semantic_interfaces` at all), which `transform/semantic.py` imports first.
 # `explore semantic list --local` is a pure manifest read-view and needs none of
 # this.
-semantic = ["metricflow>=0.213,<0.214", "exmergo-dex-core[sql]"]
+semantic = ["metricflow>=0.214,<0.215", "exmergo-dex-core[sql]"]
 # The hosted dbt Cloud Semantic Layer backend (`explore semantic --api`): a thin
 # GraphQL client over httpx, nothing else. No warehouse client and no dbt-core:
 # dbt Cloud owns the warehouse connection and executes server-side, so a
@@ -235,7 +270,7 @@ semantic-api = ["httpx>=0.27"]
 ossie = ["jsonschema>=4.26"]
 # SLayer semantic models (`semantic.vendor: slayer`). Pinned to ONE exact release,
 # never a range: SLayer moves fast (eleven releases between Oct 12 and Nov 9, 2026) and
-# its stored model format is versioned (15 at 1.8.2), so a range would let the
+# its stored model format is versioned (15 at 1.8.4), so a range would let the
 # format dex reads and writes move under it on an ordinary reinstall. Moving the
 # pin is a deliberate act, and `exmergo_dex_core.slayer.dependency.SLAYER_VERSION`
 # has to move with it (a test holds the two equal).
@@ -255,7 +290,7 @@ ossie = ["jsonschema>=4.26"]
 # FastAPI, uvicorn, mcp, duckdb, jafgen and tantivy. Nothing outside
 # `exmergo_dex_core.slayer` may import `slayer`, and that module imports it only
 # behind `ensure_available`; a packaging test holds both true.
-slayer = ["motley-slayer==1.8.2", "exmergo-dex-core[sql]"]
+slayer = ["motley-slayer==1.8.4", "exmergo-dex-core[sql]"]
 # Cube YAML model files (`semantic.vendor: cube`). Read statically, validated by
 # dex's own port of Cube's model rules, so there is no Cube package to install:
 # no Node, no Cube server, no `cube_dbt`. The one thing the reader needs is the
@@ -273,6 +308,56 @@ cube = ["exmergo-dex-core[sql]"]
 # `exmergo_dex_core.metric_views.lineage` imports sqlglot for Metric Views, and a
 # base install refuses `vendor: databricks` by name; a packaging test holds both.
 metric-views = ["exmergo-dex-core[sql]"]
+# Snowflake Semantic View YAML files (`semantic.vendor: snowflake`). Read
+# statically, validated by dex's own port of Snowflake's specification and
+# validation rules, so there is no Snowflake package to install and no account to
+# reach: the connector is the separate [snowflake] extra, which only a governed
+# query, a values read and `list --deployed` (#1290) need. The reader needs the
+# dialect engine, to trace each member's `expr` to what it reads, which [sql]
+# carries. Nothing outside
+# `exmergo_dex_core.semantic_views.lineage` imports sqlglot for Semantic Views,
+# and a base install refuses `vendor: snowflake` by name; a packaging test holds
+# both.
+semantic-views = ["exmergo-dex-core[sql]"]
+# The Airflow DAG renderer reads a dbt manifest. The dbt executable can
+# live in a separate environment from the Airflow scheduler.
+airflow = ["apache-airflow>=3.4.1,<4", "astronomer-cosmos>=1.16.1,<2"]
+# The Dagster runtime (`orchestration.vendor: dagster`, #1716), importable as
+# `exmergo_dex_core.dagster`. Kept separate from connectors because Dagster brings
+# gRPC and SQLAlchemy, dagster-graphql a GraphQL stack, dagster-dbt its own
+# dbt-core, and dagster-webserver (which serves an instance's GraphQL API, to
+# `dg dev` and to the run-history reader's fixture, #1731) starlette and
+# uvicorn. dex's run-history reader itself (`maintain/dagster_runs.py`) imports
+# none of them: it speaks HTTP with the standard library. Nothing outside that one
+# package may import `dagster`, `dagster_dbt`, `dagster_graphql` or `dagster_dg*`,
+# and the package checks `exmergo_dex_core.dagster_dependency.ensure_available`
+# before it imports any of them, so an install without the extra is refused by
+# name rather than with an ImportError; a packaging test holds both true.
+#
+# The floors are the releases this was tested on, not the first releases that
+# ship Components and the `[dbt-core]` packaging. The integration declares asset
+# automation with `AutomationCondition.any_downstream_conditions()`, which Dagster
+# still marks beta, so its behaviour can move inside a minor; a floor below the
+# tested release would let an install take one nobody ran. Raise these on
+# evidence, with the four moving together (the 0.x dagster-dbt line tracks the
+# 1.x one release for release).
+#
+# Two caps come in with it, both from the Dagster side and both narrower than
+# the rest of `[all]` would pick on its own. `dagster-dbt[dbt-core]` caps dbt-core
+# below 1.13, so an install with this extra stays on dbt 1.12, which every
+# adapter floor below already targets. And dagster-dg-cli (through
+# dagster-dg-core) caps typer below 0.26, which moved the lock's typer from 0.27
+# down to 0.25; dex never imports typer (it arrives through dbt and
+# dagster-dg-cli), so the cap costs nothing.
+# `[all]` resolves the extra beside every other one on each pull request, so a
+# cap that tightens past what the rest needs fails CI rather than an install.
+dagster = [
+  "dagster>=1.13.32",
+  "dagster-dbt[dbt-core]>=0.29.32",
+  "dagster-dg-cli>=1.13.32",
+  "dagster-graphql>=1.13.32",
+  "dagster-webserver>=1.13.32",
+]
 # k-means clustering (`explore cluster`). scikit-learn pulls numpy and scipy, so
 # it is deliberately NOT a base dependency: the light default and the [duckdb]
 # on-ramp stay lean, and this extra is installed only when clustering is actually
@@ -338,17 +423,19 @@ values-free-conformance = ["pytest>=8", "exmergo-dex-core[duckdb]"]
 # every extra. Excludes dev and storage-conformance, both contributor tooling rather
 # than a capability: nobody installing "everything dex can do" wants a test runner.
 # This is the heaviest install there is (eight dbt adapters, MetricFlow, and
-# scikit-learn); the light default and the [duckdb] on-ramp are unchanged.
+# scikit-learn); the light default is unchanged.
 all = [
-  "exmergo-dex-core[bigquery,clickhouse,cluster,cube,databricks,duckdb,metric-views,ossie,postgres,redshift,semantic,semantic-api,slayer,snowflake,sql,trino]",
+  "exmergo-dex-core[bigquery,clickhouse,airflow,cluster,cube,dagster,databricks,duckdb,metric-views,motherduck,ossie,postgres,redshift,semantic,semantic-api,semantic-views,slayer,snowflake,sql,trino]",
 ]
 # Contributor tooling, plus the optional libraries the suite exercises directly
 # (the clustering tests need scikit-learn, the firewall tests need the dialect
 # engine, the Ossie tests need the schema validator), so `uv sync --extra dev`
 # runs the whole suite without also picking a connector. towncrier is the version
 # scripts/prepare_release.sh runs, so the changelog tests exercise it offline;
-# tests/test_changelog.py fails if the two pins part.
-dev = ["ruff==0.17.2", "towncrier==26.9.0", "scikit-learn>=1.4", "exmergo-dex-core[ossie,sql,storage-conformance]"]
+# tests/test_changelog.py fails if the two pins part. mypy and types-PyYAML are
+# pinned for the Lint workflow, which runs them, with the pydantic this lock holds,
+# through scripts/uvx_locked.py.
+dev = ["ruff==0.17.8", "towncrier==26.9.0", "mypy==2.5.0", "types-PyYAML==6.0.12.20261217", "scikit-learn>=1.4", "exmergo-dex-core[ossie,sql,storage-conformance]"]
 
 [project.urls]
 Homepage = "https://www.exmergo.com/dex"
@@ -383,7 +470,7 @@ source = "vcs"
 [tool.hatch.version.raw-options]
 # This package lives in a subdirectory; the repository .git is two levels up.
 root = "../.."
-fallback_version = "1.17.7"
+fallback_version = "1.20.5"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -403,10 +490,13 @@ markers = [
   "postgres: PostgreSQL-specific integration tests",
   "redshift: Redshift-specific integration tests",
   "clickhouse: ClickHouse-specific integration tests",
+  "motherduck: MotherDuck-specific integration tests",
   "clickhouse_cloud: narrow ClickHouse Cloud integration tests (protected credentials required)",
   "trino: Trino-specific integration tests (the keyless local container)",
   "trino_iceberg: narrow Trino integration tests against the Glue and S3 Iceberg catalog (protected credentials required)",
-  "cube: governed Cube queries against a live render-only Cube Core (scripts/setup_cube_dev.sh)",
+  "cube: Cube queries against a live Cube Core (scripts/setup_cube_dev.sh)",
+  "cube_execute: Cube --api queries against a live executing Cube Core (scripts/setup_cube_dev.sh --execute)",
+  "cube_cloud: narrow Cube Cloud integration tests (protected credentials required)",
   "packaging: builds a wheel and runs against it in an isolated environment; slow, needs uv",
 ]
 
@@ -415,7 +505,10 @@ python_version = "3.11"
 plugins = ["pydantic.mypy"]
 files = [
   "src/exmergo_dex_core/maintain",
+  "src/exmergo_dex_core/readings.py",
   "src/exmergo_dex_core/storage",
+  "src/exmergo_dex_core/node_ids.py",
+  "src/exmergo_dex_core/graph_check.py",
 ]
 ignore_missing_imports = true
 follow_imports = "silent"

@@ -21,21 +21,29 @@ import difflib
 import functools
 import itertools
 import re
-import shutil
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Union, get_args, get_origin
 
 import yaml
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
-from .config import CONFIG_FILE, SEMANTIC_ENVIRONMENT, DexConfig
+from .config import (
+    _ORCHESTRATION_PATHS_REFUSED,
+    CONFIG_FILE,
+    DEV_ALIASES,
+    SEMANTIC_ENVIRONMENT_BY_VENDOR,
+    DexConfig,
+    OrchestrationConfig,
+    is_env_name,
+)
 from .diffs import file_diff
 from .envelope import redact, secret_like
 from .errors import ConfigurationError, RequestError
+from .file_writes import link_refusal, replace_file
 from .storage import DEX_DIR
 from .values_free import caller_only_message
 from .yaml_spans import (
@@ -64,7 +72,8 @@ class ConfigProblem:
     """One thing wrong with the file, located by setting and line.
 
     ``kind`` is ``syntax``, ``invalid``, ``unknown_key``, ``caller_only_key``,
-    ``duplicate_key``, ``secret_like_key`` or ``project_not_found``.
+    ``duplicate_key``, ``secret_like_key``, ``project_not_found`` or
+    ``unknown_test_kind``.
     ``(kind, key, message)`` identifies a problem across edits, because an edit
     shifts every line below it.
     """
@@ -293,6 +302,20 @@ def parse_value(key: str, text: str) -> Any:
     return parsed
 
 
+def refuse_linked_config(path: Path) -> None:
+    """Refuse to write ``path``, the config, where it is a symbolic link.
+
+    A linked config may be shared on purpose. Writing at its target would change
+    a file other repositories read, and replacing the link would quietly stop
+    sharing it, so which of the two is meant is the person's to say. Reading
+    through the link is unaffected.
+    """
+
+    refusal = link_refusal(path, CONFIG_RELPATH)
+    if refusal is not None:
+        raise ConfigurationError(refusal)
+
+
 class ConfigDocument:
     """The text of ``.dex/config.yml``, with what it says and what is wrong with it.
 
@@ -349,14 +372,14 @@ class ConfigDocument:
         """Replace the file atomically, keeping its permissions.
 
         A config half-written by a crash would fail every command in the repo,
-        so the new text goes to a sibling file first and is moved into place.
+        so the new text goes to a sibling file first and is moved into place. A
+        write that fails before the move removes that sibling, so the file is
+        left as it was and nothing else is left beside it. A config that is a
+        symbolic link is refused, with the link and its target unchanged.
         """
 
-        temporary = path.with_name(f".{path.name}.dex-edit")
-        temporary.write_bytes(self.text.encode("utf-8"))
-        if path.exists():
-            shutil.copymode(path, temporary)
-        temporary.replace(path)
+        refuse_linked_config(path)
+        replace_file(path, self.text, newline="")
 
     # --- what the file says ---------------------------------------------------
 
@@ -407,7 +430,8 @@ class ConfigDocument:
         self._collect(
             DexConfig, config.model_dump(mode="json"), self._mapping(), "", rows
         )
-        for name, variable in SEMANTIC_ENVIRONMENT.items():
+        vendor = getattr(getattr(config, "semantic", None), "vendor", None) or "dbt"
+        for name, variable in SEMANTIC_ENVIRONMENT_BY_VENDOR.get(vendor, {}).items():
             found = environ.get(variable)
             if not found:
                 continue
@@ -427,10 +451,18 @@ class ConfigDocument:
             ]
         if target is None:
             return rows
+        target_key = target.key
+        parts = target_key.split(".")
+        if (
+            len(parts) == 2
+            and parts[0] in DEV_ALIASES
+            and parts[1] in DEV_ALIASES[parts[0]]
+        ):
+            target_key = f"{parts[0]}.dev"
         selected = [
             row
             for row in rows
-            if row.key == target.key or row.key.startswith(target.key + ".")
+            if row.key == target_key or row.key.startswith(target_key + ".")
         ]
         if selected:
             return selected
@@ -511,7 +543,9 @@ class ConfigDocument:
 
     # --- edits ----------------------------------------------------------------
 
-    def with_value(self, key: str, value: Any) -> ConfigDocument:
+    def with_value(
+        self, key: str, value: Any, *, comment: str | None = None
+    ) -> ConfigDocument:
         """A new document with ``key`` set to ``value``, every other byte kept.
 
         A value already in the file is replaced in place, so its trailing comment
@@ -519,15 +553,128 @@ class ConfigDocument:
         there, and missing parent blocks are created. The result is loaded and
         compared with what was intended before it is returned, and anything that
         does not match is refused rather than written.
+
+        A list written in block style that ``value`` extends keeps every line it
+        has, comments inside it included, and gains the new items after its last
+        one. ``comment`` (#1473) is written as ``#`` lines saying why the value
+        is there: directly above the first item appended to a list (a list
+        written on one line in flow style becomes a block list to hold it), and
+        otherwise directly above the key's own line. A comment already written
+        there is not written twice.
         """
 
         self._require_editable()
         parts = key.split(".")
         warnings: list[str] = []
-        edits = self._set_edits(parts, value, warnings)
+        appended = self._append_edits(parts, value, comment)
+        edits = (
+            appended
+            if appended is not None
+            else self._set_edits(parts, value, warnings)
+        )
         expected = copy.deepcopy(self._mapping())
         _assign(expected, parts, value)
-        return self._verified(_splice(self.text, edits), expected, key, warnings)
+        if len(parts) == 2 and parts[1] == "dev" and parts[0] in DEV_ALIASES:
+            for alias in DEV_ALIASES[parts[0]]:
+                if isinstance(expected.get(parts[0]), dict):
+                    expected[parts[0]].pop(alias, None)
+        document = self._verified(_splice(self.text, edits), expected, key, warnings)
+        if comment and appended is None:
+            document = document._comment_above_key(parts, comment, expected, key)
+        return document
+
+    def _comment_lines(self, comment: str, pad: int) -> list[str]:
+        import textwrap
+
+        width = max(40, 80 - pad - 2)
+        return [
+            " " * pad + "# " + line
+            for line in textwrap.wrap(" ".join(comment.split()), width=width)
+        ]
+
+    def _written_above(self, at: int, lines: list[str]) -> bool:
+        """Whether ``lines`` already sit directly above offset ``at``."""
+
+        above = self.text[:at].splitlines()
+        return len(above) >= len(lines) and [
+            line.rstrip() for line in above[-len(lines) :]
+        ] == [line.rstrip() for line in lines]
+
+    def _append_edits(
+        self, parts: list[str], value: Any, comment: str | None
+    ) -> list[tuple[int, int, str]] | None:
+        """Edits that append ``value``'s new items to the list ``parts`` writes,
+        keeping every line already there, or None where ``value`` is not that
+        list extended (the ordinary replacement then applies)."""
+
+        if not isinstance(value, list):
+            return None
+        current = self.written(".".join(parts))
+        if not (
+            isinstance(current, list)
+            and len(value) > len(current)
+            and all(
+                type(old) is type(new) and old == new
+                for old, new in zip(current, value, strict=False)
+            )
+        ):
+            return None
+        chain = self._locate(parts)
+        if chain is None:
+            return None
+        mapping, index = chain[-1]
+        key_node, node = mapping.value[index]
+        if not isinstance(node, yaml.SequenceNode):
+            return None
+        added = value[len(current) :]
+        if not all(_flow_ok(item) and not isinstance(item, list) for item in added):
+            return None
+        if node.flow_style is not True and node.value:
+            first = self._line_start(node.value[0].start_mark.index)
+            pad = indent_of(self.text, first)
+            at = before_trailing_blanks(self.text, self._collection_end(node))
+            lines = self._comment_lines(comment, pad) if comment else []
+            if lines and self._written_above(at, lines):
+                lines = []
+            lines += [" " * pad + "- " + _inline(item) for item in added]
+            text = self._newline.join(lines) + self._newline
+            if at == len(self.text) and self.text and not self.text.endswith("\n"):
+                text = self._newline + text.rstrip("\r\n")
+            return [(at, at, text)]
+        if not comment:
+            return None
+        if node.start_mark.line != node.end_mark.line:
+            raise ConfigEditError(
+                f"{key_node.value} is a flow list across several lines in "
+                f"{CONFIG_RELPATH}, so a comment has no line of its own to go on; "
+                "edit it by hand"
+            )
+        pad = key_node.start_mark.column + self._unit
+        lines = [" " * pad + "- " + _inline(item) for item in current]
+        lines += self._comment_lines(comment, pad)
+        lines += [" " * pad + "- " + _inline(item) for item in added]
+        return [
+            (
+                self._colon_after(key_node),
+                node.end_mark.index,
+                self._newline + self._newline.join(lines),
+            )
+        ]
+
+    def _comment_above_key(
+        self, parts: list[str], comment: str, expected: dict[str, Any], key: str
+    ) -> ConfigDocument:
+        chain = self._locate(parts)
+        if chain is None:  # pragma: no cover - the value was just written
+            return self
+        mapping, index = chain[-1]
+        key_node = mapping.value[index][0]
+        at = self._line_start(key_node.start_mark.index)
+        lines = self._comment_lines(comment, key_node.start_mark.column)
+        if self._written_above(at, lines):
+            return self
+        text = self._newline.join(lines) + self._newline
+        return self._verified(_splice(self.text, [(at, at, text)]), expected, key, [])
 
     def without(self, key: str, *, duplicate_only: bool = False) -> ConfigDocument:
         """A new document with ``key`` removed, or this one when it is absent.
@@ -560,6 +707,12 @@ class ConfigDocument:
 
         chain = self._locate(parts)
         if chain is None:
+            if len(parts) == 2 and parts[1] == "dev" and parts[0] in DEV_ALIASES:
+                aliases = DEV_ALIASES[parts[0]]
+                doc = self
+                for a in aliases:
+                    doc = doc.without(f"{parts[0]}.{a}")
+                return doc
             return self
         # Climb while the block would be left empty: removing its only key removes
         # the block. The loaded mapping is pruned by the same rule below, so the
@@ -638,20 +791,25 @@ class ConfigDocument:
             return self.text
         spans: set[tuple[int, int]] = set()
 
-        def walk(node: yaml.Node, hidden: bool) -> None:
+        def walk(node: yaml.Node, hidden: bool, at: str) -> None:
             if isinstance(node, yaml.MappingNode):
                 for key_node, value_node in node.value:
                     name = (
                         key_node.value if isinstance(key_node, yaml.ScalarNode) else ""
                     )
-                    walk(value_node, hidden or secret_like(str(name)))
+                    path = f"{at}.{name}" if at else str(name)
+                    shown = isinstance(value_node, yaml.ScalarNode) and _env_name_at(
+                        path, value_node.value
+                    )
+                    named = secret_like(str(name)) and not shown
+                    walk(value_node, hidden or named, path)
             elif isinstance(node, yaml.SequenceNode):
                 for item in node.value:
-                    walk(item, hidden)
+                    walk(item, hidden, at)
             elif hidden and node.end_mark.index > node.start_mark.index:
                 spans.add((node.start_mark.index, node.end_mark.index))
 
-        walk(self._root, False)
+        walk(self._root, False, "")
         shown = self.text
         for start, end in sorted(spans, reverse=True):
             breaks = "".join(char for char in shown[start:end] if char in "\r\n")
@@ -675,11 +833,45 @@ class ConfigDocument:
         self._unknown_keys(self._mapping(), DexConfig, "", found)
         self._credential_keys(self._mapping(), "", found)
         self._project_pin(self._mapping(), found)
+        self._orchestration_path(self._mapping(), found)
+        self._render_test_kinds(self._mapping(), found)
+        self._check_dev_aliases(self._mapping(), found)
         try:
             DexConfig.model_validate(self._mapping())
         except ValidationError as exc:
-            found.extend(self._invalid(error) for error in exc.errors())
+            for error in exc.errors():
+                problem = self._invalid(error)
+                if "cannot both be set" in problem.message:
+                    continue
+                if not any(
+                    p.key == problem.key and p.kind == problem.kind for p in found
+                ):
+                    found.append(problem)
         return sorted(found, key=lambda p: (p.line is None, p.line or 0, p.key, p.kind))
+
+    def _check_dev_aliases(
+        self, mapping: dict[str, Any], found: list[ConfigProblem]
+    ) -> None:
+        for connector, aliases in DEV_ALIASES.items():
+            block = mapping.get(connector)
+            if not isinstance(block, dict) or "dev" not in block:
+                continue
+            written = [a for a in aliases if a in block]
+            if not written:
+                continue
+            dev_line = self._lines.get(f"{connector}.dev")
+            alias_line = self._lines.get(f"{connector}.{written[0]}")
+            alias_names = ", ".join(f"{connector}.{a}" for a in written)
+            found.append(
+                ConfigProblem(
+                    "invalid",
+                    f"{connector}.dev",
+                    f"cannot be set when {alias_names} is also set on line "
+                    f"{alias_line}; they are two spellings of one setting, "
+                    "keep whichever you prefer and remove the other",
+                    line=dev_line,
+                )
+            )
 
     def _unknown_keys(
         self,
@@ -732,7 +924,7 @@ class ConfigDocument:
         if isinstance(value, dict):
             for name, sub in value.items():
                 path = f"{prefix}{name}"
-                if secret_like(str(name)):
+                if secret_like(str(name)) and not _env_name_at(path, sub):
                     found.append(
                         ConfigProblem(
                             "secret_like_key",
@@ -765,6 +957,98 @@ class ConfigDocument:
                 )
             )
 
+    def _orchestration_path(
+        self, mapping: dict[str, Any], found: list[ConfigProblem]
+    ) -> None:
+        # The schema refuses a path written outside the repository; only the
+        # disk can say one written inside it leads outside through a link. Fatal,
+        # as the schema's refusal is: what is written there is the orchestration
+        # project's, and a link out of the repository would put it in nobody's
+        # review.
+        block = mapping.get("orchestration")
+        if self.repo_root is None or not isinstance(block, dict):
+            return
+        # The path the schema keeps: its default where the block writes none,
+        # and the written one as it normalizes it, so a padded spelling or an
+        # omitted key is held to the disk exactly as the folder used will be.
+        written = block.get("path", OrchestrationConfig.model_fields["path"].default)
+        if not isinstance(written, str):
+            return
+        written = written.strip().rstrip("/")
+        if not written:
+            return
+        lexical = PurePosixPath(written)
+        if lexical.is_absolute() or ".." in lexical.parts or "\\" in written:
+            return  # the schema refuses it, naming why
+        try:
+            root = self.repo_root.resolve()
+            resolved = (root / written).resolve()
+        except (OSError, RuntimeError):
+            return
+        if resolved != root and root not in resolved.parents:
+            reason = (
+                "leads outside the repository through a symbolic link; name a "
+                "folder inside it"
+            )
+        elif resolved == root:
+            reason = (
+                "leads to the repository root through a symbolic link; name the "
+                "folder the orchestration project lives in"
+            )
+        else:
+            # The schema refuses `.git` and `.dex` by name, in any case; a link
+            # inside the repository can still lead into either.
+            inside = resolved.relative_to(root).parts[0].casefold()
+            refused = next(
+                (
+                    name
+                    for name in _ORCHESTRATION_PATHS_REFUSED
+                    if inside == name.casefold()
+                ),
+                None,
+            )
+            if refused is None:
+                return
+            reason = (
+                f"leads inside {refused}/ through a symbolic link, which holds "
+                "dex's or git's own state; name a folder of the repository's own"
+            )
+        found.append(
+            ConfigProblem(
+                "invalid",
+                "orchestration.path",
+                reason,
+                line=self._line_of("orchestration.path"),
+            )
+        )
+
+    def _render_test_kinds(
+        self, mapping: dict[str, Any], found: list[ConfigProblem]
+    ) -> None:
+        # Not fatal, like an unknown key: a list written for a later release,
+        # which renders a kind this one does not, still loads here and turns
+        # nothing on for that name (#1449).
+        from .generated_tests import CADENCES, SETTING, kinds, unknown_entries
+
+        section = mapping.get("declarations")
+        setting = section.get("render_tests") if isinstance(section, dict) else None
+        unknown = unknown_entries(setting)
+        if not unknown:
+            return
+        known = [kind.name for kind in kinds()]
+        names = ", ".join(known) if known else "none yet"
+        found.extend(
+            ConfigProblem(
+                "unknown_test_kind",
+                SETTING,
+                f"names '{entry}', which this release renders no generated test "
+                f"for, so it turns nothing on (generated tests: {names}; "
+                f"cadences: {', '.join(CADENCES)})",
+                line=self._line_of(SETTING),
+            )
+            for entry in unknown
+        )
+
     def _invalid(self, error: Any) -> ConfigProblem:
         key = _dotted(error["loc"])
         message = str(error["msg"]).removeprefix("Value error, ")
@@ -785,7 +1069,11 @@ class ConfigDocument:
         prefix: str,
         rows: list[ConfigSetting],
     ) -> None:
+        connector_name = prefix.rstrip(".")
+        aliases = DEV_ALIASES.get(connector_name, ())
         for name, info in model.model_fields.items():
+            if name in aliases:
+                continue
             key = f"{prefix}{name}"
             value = dumped.get(name)
             in_file = isinstance(raw, dict) and name in raw
@@ -803,21 +1091,42 @@ class ConfigDocument:
             if _is_free_form(info.annotation) and isinstance(value, dict) and value:
                 self._flatten(key, value, rows)
                 continue
-            if in_file:
+            if name == "dev" and connector_name in DEV_ALIASES:
+                written_aliases = [
+                    a for a in aliases if isinstance(raw, dict) and a in raw
+                ]
+                if in_file:
+                    source = "file"
+                    as_written = written if written != value else ABSENT
+                    line = self._lines.get(key)
+                elif written_aliases:
+                    source = "file"
+                    as_written = ", ".join(written_aliases)
+                    line = self._lines.get(f"{prefix}{written_aliases[0]}")
+                else:
+                    default = to_jsonable_python(
+                        info.get_default(call_default_factory=True)
+                    )
+                    source = "derived" if value != default else "default"
+                    as_written = ABSENT
+                    line = None
+            elif in_file:
                 source = "file"
                 as_written = written if written != value else ABSENT
+                line = self._lines.get(key)
             else:
                 default = to_jsonable_python(
                     info.get_default(call_default_factory=True)
                 )
                 source = "derived" if value != default else "default"
                 as_written = ABSENT
+                line = None
             rows.append(
                 ConfigSetting(
                     key=key,
                     value=value,
                     source=source,
-                    line=self._lines.get(key),
+                    line=line,
                     as_written=as_written,
                     withheld=_withheld(key, value),
                 )
@@ -979,6 +1288,35 @@ class ConfigDocument:
                     f"{CONFIG_RELPATH}; remove one by hand first"
                 )
             if not pairs:
+                if index == len(parts) - 1 and part == "dev" and len(parts) == 2:
+                    connector = parts[0]
+                    if connector in DEV_ALIASES:
+                        alias_keys = set(DEV_ALIASES[connector])
+                        alias_pairs = [
+                            (k, v)
+                            for k, v in node.value
+                            if isinstance(k, yaml.ScalarNode) and k.value in alias_keys
+                        ]
+                        if alias_pairs:
+                            first_k, first_v = alias_pairs[0]
+                            edits: list[tuple[int, int, str]] = [
+                                (
+                                    first_k.start_mark.index,
+                                    first_k.end_mark.index,
+                                    "dev",
+                                )
+                            ]
+                            edits.extend(
+                                self._replace(first_k, first_v, value, warnings)
+                            )
+                            for extra_k, _ in alias_pairs[1:]:
+                                idx = next(
+                                    i
+                                    for i, (k, _) in enumerate(node.value)
+                                    if k is extra_k
+                                )
+                                edits.extend(self._removal(node, idx))
+                            return edits
                 return self._insert(node, rest, value)
             key_node, value_node = pairs[0]
             if index == len(parts) - 1:
@@ -1343,30 +1681,55 @@ def _dotted(location: tuple[Any, ...]) -> str:
     return key
 
 
+#: Settings whose value is the name of an environment variable, such as
+#: ``DAGSTER_CLOUD_API_TOKEN``. The key reads as a credential (it says which
+#: variable holds one), but its value is a name the schema checks is a name and
+#: refuses where it reads as a token, so the key is written, read and shown like
+#: any other setting. Anything credential-like beneath one is still refused.
+ENV_NAME_KEYS = frozenset({"orchestration.instance.token_env"})
+
+
+def _env_name_at(path: str, value: Any) -> bool:
+    """Whether ``value`` at ``path`` is exempt from the credential-name rule:
+    the path is an :data:`ENV_NAME_KEYS` setting and the value is absent or a
+    variable's name. A value that reads as a token stays withheld, so a diff
+    that replaces or removes one never shows it."""
+
+    return path in ENV_NAME_KEYS and (
+        value is None or value is ABSENT or is_env_name(value)
+    )
+
+
 def _credential_in(key: str, value: Any) -> str | None:
     """The first credential-like name on ``key``'s path or anywhere inside
     ``value``, or None. The one rule for what the editor will not write and
-    what a reader must not be shown."""
+    what a reader must not be shown. A setting in :data:`ENV_NAME_KEYS` holding
+    a variable's name is not one by its own name."""
 
+    path = ""
     for part in re.split(r"[.\[\]]", key):
-        if part and secret_like(part):
+        if not part:
+            continue
+        path = f"{path}.{part}" if path else part
+        if secret_like(part) and not (path == key and _env_name_at(path, value)):
             return part
 
-    def inside(found: Any) -> str | None:
-        children: list[Any] = []
+    def inside(found: Any, at: str) -> str | None:
+        children: list[tuple[Any, str]] = []
         if isinstance(found, dict):
             for name, sub in found.items():
-                if secret_like(str(name)):
+                child = f"{at}.{name}" if at else str(name)
+                if secret_like(str(name)) and not _env_name_at(child, sub):
                     return str(name)
-                children.append(sub)
+                children.append((sub, child))
         elif isinstance(found, list):
-            children = found
-        for child in children:
-            if (hit := inside(child)) is not None:
+            children = [(item, at) for item in found]
+        for child, child_at in children:
+            if (hit := inside(child, child_at)) is not None:
                 return hit
         return None
 
-    return inside(value)
+    return inside(value, path)
 
 
 def _withheld(key: str, value: Any) -> bool:
@@ -1456,6 +1819,7 @@ def _is_free_form(annotation: Any) -> bool:
 __all__ = [
     "ABSENT",
     "CONFIG_RELPATH",
+    "ENV_NAME_KEYS",
     "ConfigDocument",
     "ConfigEditError",
     "ConfigProblem",
