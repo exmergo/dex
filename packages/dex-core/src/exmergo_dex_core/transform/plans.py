@@ -1520,7 +1520,7 @@ def column_contract_warnings(
             parsed = yaml.safe_load(content)
         except yaml.YAMLError:
             continue
-        if not isinstance(parsed, dict):
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("models"), list):
             continue
         # A version is held to its own columns, the shared ones its
         # include/exclude admits plus its own (#859).

@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import sqlglot
 import yaml
@@ -905,7 +905,14 @@ def assert_no_doubled_keys(path: str, parsed: dict) -> None:
     """
 
     for section in _NODE_SECTIONS:
-        for entry in parsed.get(section) or []:
+        entries = parsed.get(section)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            raise EditValidationError(
+                f"{path}: '{section}' must be a list, got {type(entries).__name__}"
+            )
+        for entry in entries:
             if not isinstance(entry, dict):
                 continue
             name = entry.get("name", "?")
@@ -929,6 +936,15 @@ def assert_no_doubled_keys(path: str, parsed: dict) -> None:
                         "which dbt refuses to parse. Keep one list: move the "
                         "entries of one into the other and delete the empty key"
                     )
+
+
+def parse_edit_yaml(edit: PlanEdit) -> Any:
+    """Name the file even when a command reads the edit before validation."""
+
+    try:
+        return yaml.safe_load(edit.new_content or "")
+    except yaml.YAMLError as exc:
+        raise EditValidationError(f"{edit.path}: invalid YAML: {exc}") from exc
 
 
 def validate_edit(
@@ -1028,10 +1044,7 @@ def validate_edit(
         else:
             warnings.extend(_assert_query_only(edit.path, edit.new_content, "model"))
     else:
-        try:
-            parsed = yaml.safe_load(edit.new_content)
-        except yaml.YAMLError as exc:
-            raise EditValidationError(f"{edit.path}: invalid YAML: {exc}") from exc
+        parsed = parse_edit_yaml(edit)
         if not isinstance(parsed, dict):
             raise EditValidationError(
                 f"{edit.path}: expected a YAML mapping, got "

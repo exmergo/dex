@@ -257,6 +257,36 @@ def test_validate_model_sql_warns_when_model_is_entirely_jinja():
     ]
 
 
+@pytest.mark.parametrize(
+    ("key", "written", "got"),
+    [
+        ("models", "3", "int"),
+        ("models", "{stg_orders: {}}", "dict"),
+        ("seeds", "3", "int"),
+        ("snapshots", "{snap: {}}", "dict"),
+    ],
+)
+def test_validate_schema_yml_refuses_non_list_node_sections(key, written, got):
+    edit = PlanEdit(
+        path="models/schema.yml",
+        new_content=f"version: 2\n{key}: {written}\n",
+        kind=EditKind.SCHEMA_YML,
+    )
+    with pytest.raises(EditValidationError) as exc:
+        validate_edit(edit)
+
+    assert str(exc.value) == f"models/schema.yml: '{key}' must be a list, got {got}"
+
+
+def test_validate_schema_yml_accepts_list_node_sections():
+    edit = PlanEdit(
+        path="models/schema.yml",
+        new_content=("version: 2\nmodels: []\nseeds: []\nsnapshots: []\n"),
+        kind=EditKind.SCHEMA_YML,
+    )
+    assert validate_edit(edit) == []
+
+
 def test_invalid_yaml_preserves_path_line_and_column():
     edit = PlanEdit(
         path="models/staging/schema.yml",

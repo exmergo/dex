@@ -129,7 +129,9 @@ def default_version(entry: Mapping[str, Any]) -> str | None:
 # --- reading the files ------------------------------------------------------------
 
 
-def _yaml_documents(files: Mapping[str, str]) -> Iterable[tuple[str, dict[str, Any]]]:
+def model_documents(files: Mapping[str, str]) -> Iterable[tuple[str, dict[str, Any]]]:
+    """Yield only documents with a readable list of model entries."""
+
     for path in sorted(files):
         if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
             continue
@@ -137,7 +139,7 @@ def _yaml_documents(files: Mapping[str, str]) -> Iterable[tuple[str, dict[str, A
             parsed = yaml.safe_load(files[path])
         except yaml.YAMLError:
             continue
-        if isinstance(parsed, dict):
+        if isinstance(parsed, dict) and isinstance(parsed.get("models"), list):
             yield path, parsed
 
 
@@ -175,8 +177,8 @@ def version_map(
 
     stems = model_files(files, model_paths)
     out: dict[str, VersionedModel] = {}
-    for path, parsed in _yaml_documents(files):
-        for entry in parsed.get("models") or []:
+    for path, parsed in model_documents(files):
+        for entry in parsed["models"]:
             if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
                 continue
             items = entry.get("versions")
@@ -766,8 +768,8 @@ def structural_problems(
 
 def _plain_entries(files: Mapping[str, str]) -> dict[str, str]:
     out: dict[str, str] = {}
-    for path, parsed in _yaml_documents(files):
-        for entry in parsed.get("models") or []:
+    for path, parsed in model_documents(files):
+        for entry in parsed["models"]:
             if (
                 isinstance(entry, dict)
                 and isinstance(entry.get("name"), str)

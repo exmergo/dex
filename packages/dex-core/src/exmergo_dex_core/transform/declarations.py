@@ -2155,16 +2155,8 @@ def _project_references(
 
     out: list[tuple[str, str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
-    for path in sorted(files):
-        if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
-            continue
-        try:
-            parsed = yaml.safe_load(files[path])
-        except yaml.YAMLError:
-            continue
-        if not isinstance(parsed, dict):
-            continue
-        for entry in parsed.get("models") or []:
+    for _, parsed in mv.model_documents(files):
+        for entry in parsed["models"]:
             if not isinstance(entry, dict):
                 continue
             for label, variant in mv.entry_variants(entry):
@@ -4714,16 +4706,8 @@ def _entries(
     """
 
     wanted = mv.expand(models, mv.cached_version_map(files))
-    for path in sorted(files):
-        if not path.endswith((".yml", ".yaml")) or path == "dbt_project.yml":
-            continue
-        try:
-            parsed = yaml.safe_load(files[path])
-        except yaml.YAMLError:
-            continue
-        if not isinstance(parsed, dict):
-            continue
-        for entry in parsed.get("models") or []:
+    for _, parsed in mv.model_documents(files):
+        for entry in parsed["models"]:
             if not isinstance(entry, dict):
                 continue
             for label, variant in mv.entry_variants(entry):

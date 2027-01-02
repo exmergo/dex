@@ -137,7 +137,7 @@ def test_semantic_define_rejects_invalid_metricflow_yaml(
 
 
 def _plan_file(
-    tmp_path: Path, capsys, content: str, verb: str = "semantic"
+    tmp_path: Path, capsys, content: str, verb: str = "semantic", command: str = "plan"
 ) -> tuple[int, dict]:
     """One whole semantic file through ``<verb> plan``, without dbt's parse."""
 
@@ -161,7 +161,7 @@ def _plan_file(
             "--repo-root",
             str(tmp_path),
             verb,
-            "plan",
+            command,
             "x",
             "--no-parse",
             "--edits-file",
@@ -182,6 +182,7 @@ def _plan_file(
         ("semantic", "metrics", "{}", "dict"),
         # The same file through the verb that takes any kind.
         ("transform", "metrics", "3", "int"),
+        ("transform", "models", "3", "int"),
     ],
 )
 def test_a_section_that_is_not_a_list_is_refused_by_file_and_key(
@@ -275,7 +276,43 @@ def test_an_empty_section_is_an_absent_one(
     assert envelope["data"]["defined"] == ["customers"]
 
 
-@pytest.mark.parametrize("key", ["metrics", "semantic_models"])
+@pytest.mark.parametrize("command", ["define", "update", "plan"])
+def test_invalid_yaml_by_file_and_line(
+    command: str, dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    rc, envelope = _plan_file(tmp_path, capsys, "metrics: [\n", command=command)
+    assert rc == 1
+    assert envelope["reason"] == "request"
+    assert "models/semantic/customers.yml: invalid YAML" in envelope["errors"][0]
+    assert "line 2" in envelope["errors"][0]
+
+
+def test_non_text_name_in_project_warns_without_blocking_another_file(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    (dbt_project_dir / "models" / "old.yml").write_text(
+        "metrics: [{name: [a]}]\n", encoding="utf-8"
+    )
+    rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)
+    assert rc == 0, envelope
+    assert any("models/old.yml" in w and "name" in w for w in envelope["warnings"])
+
+
+@pytest.mark.parametrize("name", ["[]", "[bad]"])
+def test_update_repairs_bad_name_beside_valid_definitions(
+    name: str, dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    path = dbt_project_dir / "models/semantic/customers.yml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(_VALID_SEMANTIC_YAML + f"  - name: {name}\n", encoding="utf-8")
+    edited = _VALID_SEMANTIC_YAML.replace("Customer count", "Count of customers")
+    rc, envelope = _plan_file(tmp_path, capsys, edited, command="update")
+    assert rc == 0, envelope
+    assert envelope["data"]["updated"] == ["customer_count"]
+    assert envelope["data"]["unchanged"] == ["customers"]
+
+
+@pytest.mark.parametrize("key", ["metrics", "semantic_models", "models"])
 def test_a_bad_section_already_in_the_project_is_named_not_raised(
     key: str, dbt_project_dir: Path, tmp_path: Path, capsys
 ):
@@ -2291,6 +2328,74 @@ def _changed(text: str, old: str, new: str) -> str:
     return text.replace(old, new)
 
 
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("name: revenue", "name: [bad]"),
+        ("name: revenue", "name: []"),
+        ("name: orders", "name: [bad]"),
+        ("name: orders", "name: []"),
+        ("  - name: stg_orders", "  - name: [bad]"),
+        ("  - name: stg_orders", "  - name: []"),
+        ("      name: orders", "      name: [bad]"),
+        ("      name: orders", "      name: []"),
+    ],
+)
+def test_invalid_nested_name_warns_when_editing_another_file(
+    field: str,
+    replacement: str,
+    dbt_project_dir: Path,
+    tmp_path: Path,
+    capsys,
+):
+    _write_latest(dbt_project_dir, _changed(_LATEST_YAML, field, replacement))
+    rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)
+    assert rc == 0, envelope
+    assert any(_LATEST_PATH in w and "name" in w for w in envelope["warnings"])
+
+
+@pytest.mark.parametrize("semantic", ["{}", "{enabled: true}"])
+def test_invalid_model_name_warns_for_every_enabled_semantic_form(
+    semantic: str, dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    content = _changed(
+        _LATEST_YAML,
+        "    semantic_model:\n      enabled: true\n      name: orders\n",
+        f"    semantic_model: {semantic}\n",
+    )
+    content = _changed(content, "  - name: stg_orders", "  - name: [bad]")
+    _write_latest(dbt_project_dir, content)
+    rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)
+    assert rc == 0, envelope
+    assert any(_LATEST_PATH in w and "name" in w for w in envelope["warnings"])
+
+
+def test_disabled_semantic_model_does_not_warn_about_model_name(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    content = _changed(
+        _LATEST_YAML,
+        "    semantic_model:\n      enabled: true\n      name: orders\n",
+        "    semantic_model: {enabled: false}\n",
+    )
+    content = _changed(content, "  - name: stg_orders", "  - name: [bad]")
+    _write_latest(dbt_project_dir, content)
+    rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)
+    assert rc == 0, envelope
+    assert not any(_LATEST_PATH in w and "name" in w for w in envelope["warnings"])
+
+
+def test_repair_preserves_valid_nested_metrics(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    _write_latest(dbt_project_dir, _LATEST_YAML + "      - name: [bad]\n")
+    edited = _changed(_LATEST_YAML, "agg: sum", "agg: max")
+    rc, envelope = _plan_latest(tmp_path, capsys, edited, mode="update")
+    assert rc == 0, envelope
+    assert envelope["data"]["updated"] == ["revenue"]
+    assert envelope["data"]["defined"] == []
+
+
 @pytest.mark.parametrize("metricflow", [True, False])
 def test_a_whole_file_in_the_latest_spec_is_planned(
     dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch, metricflow: bool
@@ -2386,6 +2491,10 @@ def test_a_metric_moved_to_another_model_reads_as_updated(
             "a model with a semantic_model needs a name",
         ),
         (
+            "models:\n  - name: [bad]\n    semantic_model: {}\n",
+            "a model with a semantic_model needs a name",
+        ),
+        (
             _LATEST_YAML + "  - {name: a, metrics: {name: b, agg: count}}\n",
             "metrics under model 'a' must be a list of metric entries",
         ),
@@ -2402,6 +2511,7 @@ def test_a_metric_moved_to_another_model_reads_as_updated(
         "text input",
         "number input",
         "nameless model",
+        "empty semantic mapping",
         "metrics mapping",
         "metric text",
     ],

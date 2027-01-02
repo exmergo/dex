@@ -186,14 +186,74 @@ def _check_sections(path: str, parsed: dict[str, Any]) -> None:
         raise EditValidationError(
             f"{path}: '{key}' must be a list, got {type(parsed[key]).__name__}"
         )
+    if problem := _invalid_name(parsed):
+        raise EditValidationError(f"{path}: {problem}")
+
+
+def _invalid_name(parsed: dict[str, Any]) -> str | None:
     for key in ("semantic_models", "metrics"):
         for entry in parsed.get(key) or []:
             name = entry.get("name") if isinstance(entry, dict) else None
             if name is not None and not isinstance(name, str):
-                raise EditValidationError(
-                    f"{path}: an entry of '{key}' needs a name that is text, "
-                    f"got {name!r}"
-                )
+                return f"an entry of '{key}' needs a name that is text, got {name!r}"
+    return None
+
+
+def _readable_entries(parsed: Any) -> tuple[Any, str | None]:
+    """Keep valid siblings visible when a whole-file edit repairs a bad name."""
+
+    if not isinstance(parsed, dict) or not (problem := _invalid_name(parsed)):
+        return parsed, None
+    clean = parsed.copy()
+    for key in ("semantic_models", "metrics"):
+        if key in parsed:
+            clean[key] = [
+                entry
+                for entry in parsed[key] or []
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+            ]
+    return clean, problem
+
+
+def _latest_semantic_enabled(model: dict[str, Any]) -> bool:
+    """Whether the latest-spec reader takes a model's nested semantics."""
+
+    semantic = model.get("semantic_model")
+    if isinstance(semantic, dict):
+        semantic = semantic.get("enabled", True)
+    return semantic is True
+
+
+def _nested_invalid_name(parsed: Any) -> str | None:
+    """Find malformed nested names the reader filters out before callers see them."""
+
+    models = parsed.get("models") if isinstance(parsed, dict) else None
+    if not isinstance(models, list):
+        return None
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        semantic = model.get("semantic_model")
+        metrics = model.get("metrics")
+        if _latest_semantic_enabled(model) and (
+            not isinstance(model.get("name"), str) or not model.get("name")
+        ):
+            return (
+                "a model with semantic definitions needs a name that is text, "
+                f"got {model.get('name')!r}"
+            )
+        if isinstance(semantic, dict):
+            name = semantic.get("name")
+            if name is not None and not isinstance(name, str):
+                return f"nested semantic_model needs a name that is text, got {name!r}"
+        if isinstance(metrics, list):
+            for metric in metrics:
+                if not isinstance(metric, dict):
+                    continue
+                name = metric.get("name")
+                if not isinstance(name, str) or not name:
+                    return f"nested metric needs a name that is text, got {name!r}"
+    return None
 
 
 def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
@@ -215,7 +275,7 @@ def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
             )
         # The reader passes over what it cannot read, so an entry of any other
         # shape would leave the plan with nothing said.
-        if semantic and not isinstance(model.get("name"), str):
+        if _latest_semantic_enabled(model) and not isinstance(model.get("name"), str):
             raise EditValidationError(
                 f"{path}: a model with a semantic_model needs a name that is text, "
                 f"got {model.get('name')!r}"
@@ -346,6 +406,8 @@ def collect_namespace(documents: Iterable[Any]) -> SemanticNamespace:
         for kind, entry in latest_spec_entries(parsed):
             # A latest-spec semantic model's measures stand for its simple
             # metrics, so only its name and the metrics' names are declared.
+            if not isinstance(entry["name"], str):
+                continue
             (metrics if kind == "metric" else semantic_models).add(entry["name"])
         if not isinstance(parsed, dict):
             continue
@@ -378,8 +440,10 @@ def project_namespace(view: DbtProjectView) -> SemanticNamespace:
             parsed = yaml.safe_load(source.content)
         except yaml.YAMLError:
             continue  # a broken hand-written file is not this command's problem
-        if not _not_lists(source.path, parsed):  # nor is one dbt refuses
-            documents.append(parsed)
+        if source.path not in _ALLOWED_ROOT_FILES and not _not_lists(
+            source.path, parsed
+        ):
+            documents.append(_readable_entries(parsed)[0])
     return collect_namespace(documents)
 
 
@@ -434,6 +498,7 @@ class SemanticDefinitions(NamedTuple):
     skipped: list[SkippedSemanticFile]
     nested: Mapping[DefinitionKey, Sequence[NestedDefinition]] = MappingProxyType({})
     top_level: frozenset[DefinitionKey] = frozenset()
+    invalid_names: Mapping[str, str] = MappingProxyType({})
 
 
 def _definition_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
@@ -467,6 +532,7 @@ def _nested_names(parsed: Any) -> list[tuple[str, str, str]]:
         (model["name"], kind, entry["name"])
         for model in (models if isinstance(models, list) else [])
         for kind, entry in latest_spec_entries({"models": [model]})
+        if isinstance(entry["name"], str)
     ]
 
 
@@ -493,6 +559,7 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
     skipped: list[SkippedSemanticFile] = []
     nested: dict[DefinitionKey, list[NestedDefinition]] = {}
     top_level: set[DefinitionKey] = set()
+    invalid_names: dict[str, str] = {}
     for source in view.files.values():
         if not source.path.endswith((".yml", ".yaml")):
             continue
@@ -505,11 +572,22 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
                 SkippedSemanticFile(source.path, f"does not parse as YAML{where}")
             )
             continue
+        if source.path in _ALLOWED_ROOT_FILES:
+            continue
         if wrong := _not_lists(source.path, parsed):
             reason = f"not a list: {', '.join(wrong)}"
             skipped.append(SkippedSemanticFile(source.path, reason))
             continue
+        parsed, problem = _readable_entries(parsed)
+        problem = problem or _nested_invalid_name(parsed)
+        if problem:
+            invalid_names[source.path] = problem
         for kind, entry in _definition_entries(parsed):
+            if not isinstance(entry["name"], str):
+                invalid_names[source.path] = (
+                    f"nested {kind} needs a name that is text, got {entry['name']!r}"
+                )
+                continue
             definitions[(kind, entry["name"])] = (source.path, entry)
         latest = latest_spec_entries(parsed)
         written = document_semantic_entries(parsed)
@@ -522,7 +600,11 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
                 NestedDefinition(source.path, model)
             )
     return SemanticDefinitions(
-        definitions, skipped, MappingProxyType(nested), frozenset(top_level)
+        definitions,
+        skipped,
+        MappingProxyType(nested),
+        frozenset(top_level),
+        invalid_names,
     )
 
 
@@ -546,11 +628,16 @@ def unread_file_warnings(view: DbtProjectView, edited: set[str]) -> list[str]:
     dbt's parse would otherwise say nothing of it. A file the payload rewrites is
     left out: what it held is what the plan replaces."""
 
+    project = project_definitions(view)
     return [
         f"{skipped.path} could not be read ({skipped.reason}), so this plan was "
         "not checked against what it declares"
-        for skipped in project_definitions(view).skipped
+        for skipped in project.skipped
         if skipped.path not in edited
+    ] + [
+        f"{path}: skipped entries with invalid names ({reason})"
+        for path, reason in project.invalid_names.items()
+        if path not in edited
     ]
 
 
@@ -570,7 +657,7 @@ def time_spine_warning(
             return False
         return any(
             isinstance(entry, dict) and "time_spine" in entry
-            for entry in parsed.get("models") or []
+            for entry in _list(parsed.get("models"))
         )
 
     if any(declares_spine(parsed) for parsed in parsed_edits):
