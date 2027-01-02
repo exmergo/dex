@@ -1332,9 +1332,14 @@ give each one rule:
   a `downstream` model does. A snapshot that no scheduled model reads never
   runs.
 - **A project that also runs its snapshots in a job of its own runs them
-  twice**, so drop that job. Do not leave the snapshots out of the component
-  (`exclude`) instead: a model that reads one then waits until something else
-  materializes the snapshot's asset after the model's tick.
+  twice.** The simple answer is to drop that job. To keep it, leave the
+  snapshots out of the component (`exclude`), and have the job materialize the
+  same snapshot assets in the same Dagster after the models that read them are
+  due. Each model is then built right after its snapshot. Where the job runs
+  before the tick, the model is built right after the snapshot too, from the
+  second day on, and not at its tick. A job outside Dagster (dbt's own
+  scheduler, a plain cron) reports nothing to Dagster, so with the snapshots
+  excluded those models are never built.
 - A snapshot whose own `meta.dagster` gives it a condition
   (`auto_materialize_policy`) keeps that one, and does not run with its readers.
   A model on a cron that reads it waits until that condition updates the
