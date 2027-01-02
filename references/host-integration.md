@@ -351,8 +351,12 @@ change never touched. `evidence.outcome` is what tells them apart.
 | `not_run` | dbt never reached node execution |
 
 `coverage` is how a semantic or schema change becomes checkable at all: a model
-edit requires its own node, a `schema.yml` requires the nodes it documents, and a
-semantic YAML requires the dbt model its semantic model sits on. It is absent
+edit requires its own node, a `schema.yml` edit requires only the root-project
+nodes whose entries changed (including a removed entry where the node still
+exists; comment-only or key-order edits require no node, while plans stored
+without changed-entry metadata fall back to the whole file and state the
+fallback in `coverage.basis`), and a semantic YAML requires the dbt model its
+semantic model sits on. It is absent
 rather than empty when no plan was named, because an empty coverage block reads
 as "nothing required was built", which is the opposite of "nobody asked".
 

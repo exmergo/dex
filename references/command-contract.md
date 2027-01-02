@@ -2485,8 +2485,11 @@ default, or a filter or operator after it is refused. A key naming a location
   (a stored plan id) or `--for-plan-file` (an exported plan document, which is
   what a build sandbox holds instead of a store). It reports the nodes the change
   required, which of them ran, and how each requirement was derived: a model edit
-  requires its own node, a `schema.yml` the nodes it documents, and a semantic
-  YAML the dbt model its semantic model sits on. An empty `--for-plan` or
+  requires its own node, a `schema.yml` edit requires only the root-project nodes
+  whose entries changed (including a removed entry where the node still exists;
+  comment-only or key-order changes require no node, and plans stored before
+  entry tracking fall back to the whole file and state that fallback in
+  `coverage.basis`), and a semantic YAML the dbt model its semantic model sits on. An empty `--for-plan` or
   `--for-plan-file` is refused rather than read as absent. Without either flag
   there is no coverage and the key is absent rather than empty, because an empty coverage
   block reads as "nothing required was built", which is the opposite of "nobody

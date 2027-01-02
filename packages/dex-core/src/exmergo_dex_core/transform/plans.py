@@ -102,8 +102,259 @@ class EditKind(str, Enum):
     ORCHESTRATION_YML = "orchestration_yml"
 
 
+class SchemaEntryChanges(BaseModel):
+    """Which entries in a ``schema_yml`` edit differ before and after the plan.
+
+    Recorded when the plan is made, while the file's preimage is still on disk:
+    once applied, ``required_nodes`` sees only the post-apply project. ``None``
+    on plans stored or exported by an earlier release, which fall back to the
+    whole file.
+    """
+
+    models: list[str] = Field(default_factory=list)
+    removed_models: list[str] = Field(default_factory=list)
+    unit_tests: list[str] = Field(default_factory=list)
+    removed_unit_tests: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+    semantic_models: list[str] = Field(default_factory=list)
+    metrics: list[str] = Field(default_factory=list)
+    other: bool = False
+
+    def __getitem__(self, key: str) -> Any:
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        return key in type(self).model_fields
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        return default
+
+    def is_empty(self) -> bool:
+        return not (
+            self.models
+            or self.removed_models
+            or self.unit_tests
+            or self.removed_unit_tests
+            or self.sources
+            or self.semantic_models
+            or self.metrics
+            or self.other
+        )
+
+
+_SCHEMA_DIFF_SECTIONS = frozenset(
+    {
+        "version",
+        "models",
+        "seeds",
+        "snapshots",
+        "unit_tests",
+        "sources",
+        "semantic_models",
+        "metrics",
+    }
+)
+
+
+def _yaml_equal(a: Any, b: Any) -> bool:
+    """Type-preserving structural equality for parsed YAML values (True != 1)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return False
+        return all(_yaml_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(
+            _yaml_equal(x, y) for x, y in zip(a, b, strict=True)
+        )
+    return bool(a == b)
+
+
+def diff_schema_entries(
+    before: str | None, after: str | None
+) -> SchemaEntryChanges | None:
+    """Compare ``before`` and ``after`` YAML documents entry by entry.
+
+    Returns ``None`` only when either side fails to parse as YAML mappings.
+    """
+
+    def _load_docs(raw: str | None) -> list[dict[str, Any]] | None:
+        if raw is None:
+            return []
+        try:
+            loaded = list(yaml.safe_load_all(raw))
+        except yaml.YAMLError:
+            return None
+        docs: list[dict[str, Any]] = []
+        for item in loaded:
+            if item is None:
+                continue
+            if not isinstance(item, dict):
+                return None
+            docs.append(item)
+        return docs
+
+    old_docs = _load_docs(before)
+    new_docs = _load_docs(after)
+    if old_docs is None or new_docs is None or not new_docs:
+        return None
+
+    models: set[str] = set()
+    removed_models: set[str] = set()
+    unit_tests: set[str] = set()
+    removed_unit_tests: set[str] = set()
+    sources: set[str] = set()
+    semantic_models: set[str] = set()
+    metrics: set[str] = set()
+    other = False
+
+    def _named_map(
+        docs: list[dict[str, Any]], key: str
+    ) -> tuple[dict[str, list[dict[str, Any]]], list[Any]]:
+        by_name: dict[str, list[dict[str, Any]]] = {}
+        unnamed: list[Any] = []
+        for doc in docs:
+            val = doc.get(key)
+            if val is None:
+                continue
+            if not isinstance(val, list):
+                unnamed.append(val)
+                continue
+            for entry in val:
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                    by_name.setdefault(entry["name"], []).append(entry)
+                else:
+                    unnamed.append(entry)
+        return by_name, unnamed
+
+    for section in ("models", "seeds", "snapshots"):
+        old_map, old_un = _named_map(old_docs, section)
+        new_map, new_un = _named_map(new_docs, section)
+        if not _yaml_equal(old_un, new_un):
+            other = True
+        for name, entries in new_map.items():
+            if not _yaml_equal(old_map.get(name), entries):
+                models.add(name)
+        for name in old_map:
+            if name not in new_map:
+                removed_models.add(name)
+
+    def _ut_map(
+        docs: list[dict[str, Any]],
+    ) -> tuple[dict[tuple[str, str], list[dict[str, Any]]], list[Any]]:
+        by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        unnamed: list[Any] = []
+        for doc in docs:
+            val = doc.get("unit_tests")
+            if val is None:
+                continue
+            if not isinstance(val, list):
+                unnamed.append(val)
+                continue
+            for entry in val:
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                    model = entry.get("model")
+                    m_key = model if isinstance(model, str) else ""
+                    by_key.setdefault((m_key, entry["name"]), []).append(entry)
+                else:
+                    unnamed.append(entry)
+        return by_key, unnamed
+
+    old_ut, old_ut_un = _ut_map(old_docs)
+    new_ut, new_ut_un = _ut_map(new_docs)
+    if not _yaml_equal(old_ut_un, new_ut_un):
+        other = True
+    for (m_key, t_name), entries in new_ut.items():
+        if not _yaml_equal(old_ut.get((m_key, t_name)), entries):
+            unit_tests.add(f"{m_key}::{t_name}" if m_key else t_name)
+    for m_key, t_name in old_ut:
+        if (m_key, t_name) not in new_ut:
+            removed_unit_tests.add(f"{m_key}.{t_name}" if m_key else t_name)
+
+    old_src, old_src_un = _named_map(old_docs, "sources")
+    new_src, new_src_un = _named_map(new_docs, "sources")
+    if not _yaml_equal(old_src_un, new_src_un):
+        other = True
+    for src_name in set(old_src) | set(new_src):
+        old_entries = old_src.get(src_name, [])
+        new_entries = new_src.get(src_name, [])
+        if len(old_entries) != 1 or len(new_entries) != 1:
+            if not _yaml_equal(old_entries, new_entries):
+                for entries in (old_entries, new_entries):
+                    for s_entry in entries:
+                        tbls = s_entry.get("tables")
+                        if isinstance(tbls, list):
+                            for t in tbls:
+                                if isinstance(t, dict) and isinstance(
+                                    t.get("name"), str
+                                ):
+                                    sources.add(f"{src_name}.{t['name']}")
+                if not any(s.startswith(f"{src_name}.") for s in sources):
+                    sources.add(src_name)
+            continue
+        o_s, n_s = old_entries[0], new_entries[0]
+        o_meta = {k: v for k, v in o_s.items() if k != "tables"}
+        n_meta = {k: v for k, v in n_s.items() if k != "tables"}
+        o_tbls, o_t_un = _named_map([{"tables": o_s.get("tables")}], "tables")
+        n_tbls, n_t_un = _named_map([{"tables": n_s.get("tables")}], "tables")
+        if o_t_un != n_t_un:
+            other = True
+        if o_meta != n_meta:
+            for t_name in set(o_tbls) | set(n_tbls):
+                sources.add(f"{src_name}.{t_name}")
+            if not o_tbls and not n_tbls:
+                sources.add(src_name)
+        else:
+            for t_name in set(o_tbls) | set(n_tbls):
+                if o_tbls.get(t_name) != n_tbls.get(t_name):
+                    sources.add(f"{src_name}.{t_name}")
+
+    for section, target_set in (
+        ("semantic_models", semantic_models),
+        ("metrics", metrics),
+    ):
+        old_m, old_m_un = _named_map(old_docs, section)
+        new_m, new_m_un = _named_map(new_docs, section)
+        if not _yaml_equal(old_m_un, new_m_un):
+            other = True
+        for name, entries in new_m.items():
+            if not _yaml_equal(old_m.get(name), entries):
+                target_set.add(name)
+        for name in old_m:
+            if name not in new_m:
+                other = True
+
+    def _rest(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out = []
+        for doc in docs:
+            extra = {k: v for k, v in doc.items() if k not in _SCHEMA_DIFF_SECTIONS}
+            if extra:
+                out.append(extra)
+        return out
+
+    if _rest(old_docs) != _rest(new_docs):
+        other = True
+
+    return SchemaEntryChanges(
+        models=sorted(models),
+        removed_models=sorted(removed_models - models),
+        unit_tests=sorted(unit_tests),
+        removed_unit_tests=sorted(removed_unit_tests),
+        sources=sorted(sources),
+        semantic_models=sorted(semantic_models),
+        metrics=sorted(metrics),
+        other=other,
+    )
+
+
 class PlanEdit(Edit):
     kind: EditKind
+    changed_entries: SchemaEntryChanges | None = None
 
 
 class TransformPlan(BaseModel):
@@ -900,11 +1151,14 @@ def plan(
                         f"{edit.path}: {key} drops {sorted(dropped)}; files under "
                         "those paths would no longer be part of the project"
                     )
-        pinned.append(
-            edit.model_copy(
-                update={"old_content_hash": current.sha256 if current else None}
+        pin_update: dict[str, Any] = {
+            "old_content_hash": current.sha256 if current else None
+        }
+        if edit.kind is EditKind.SCHEMA_YML and edit.op is EditOp.UPSERT:
+            pin_update["changed_entries"] = diff_schema_entries(
+                current.content if current else None, edit.new_content
             )
-        )
+        pinned.append(edit.model_copy(update=pin_update))
         diffs.append(
             file_diff(edit.path, current.content if current else None, edit.new_content)
         )
@@ -1829,7 +2083,9 @@ def _plan_id(
 ) -> str:
     payload: dict[str, Any] = {
         "intent": intent,
-        "edits": [e.model_dump(mode="json") for e in edits],
+        "edits": [
+            e.model_dump(mode="json", exclude={"changed_entries"}) for e in edits
+        ],
     }
     if project_dir is not None:
         norm = str(project_dir).replace("\\", "/")

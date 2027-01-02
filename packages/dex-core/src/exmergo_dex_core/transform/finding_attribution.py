@@ -375,13 +375,41 @@ def _op(edit: Any) -> str:
     return str(getattr(op, "value", op) or "upsert")
 
 
+def _node_package(unique_id: str, node: Mapping[str, Any]) -> str:
+    pkg = node.get("package_name")
+    if isinstance(pkg, str) and pkg:
+        return pkg
+    parts = str(unique_id).split(".")
+    return parts[1] if len(parts) >= 3 else ""
+
+
+def _changed_entries(edit: Any) -> Any:
+    from .plans import SchemaEntryChanges
+
+    raw = (
+        edit.get("changed_entries")
+        if isinstance(edit, Mapping)
+        else getattr(edit, "changed_entries", None)
+    )
+    if raw is None or isinstance(raw, SchemaEntryChanges):
+        return raw
+    if isinstance(raw, Mapping):
+        try:
+            return SchemaEntryChanges.model_validate(raw)
+        except Exception:
+            return None
+    return None
+
+
 def plan_reach(edits: Iterable[Any], manifest: Mapping[str, Any] | None) -> Reach:
     """The nodes the plan edits and everything downstream of them.
 
     A model, snapshot, seed or singular test is matched on the file it is
-    defined in; a ``schema.yml`` on the nodes it documents (dbt's
-    ``patch_path``). An edit the lineage cannot bound (a macro, the project
-    config, packages, a semantic YAML, a delete) leaves ``reached`` ``None``.
+    defined in; a ``schema.yml`` on the changed entries recorded on the edit
+    (or, on plans stored before entry tracking, the root project's nodes it
+    documents via ``patch_path``). Only root-project nodes match as edited. An
+    edit the lineage cannot bound (a macro, the project config, packages, a
+    semantic YAML, a delete) leaves ``reached`` ``None``.
     """
 
     from ..dbt_project import manifest_node_label
@@ -390,28 +418,61 @@ def plan_reach(edits: Iterable[Any], manifest: Mapping[str, Any] | None) -> Reac
     nodes = (manifest or {}).get("nodes") or {}
     if not isinstance(nodes, Mapping):
         return reach
-    label_of: dict[str, str] = {}
-    by_file: dict[str, list[str]] = {}
-    by_patch: dict[str, list[str]] = {}
-    # Sources too: a `schema.yml` that declares one is that source's file, and
-    # its consumers are what an edit to it reaches.
+    meta = (manifest or {}).get("metadata")
+    root_project = (
+        str(meta.get("project_name") or "") if isinstance(meta, Mapping) else ""
+    )
     sources = (manifest or {}).get("sources") or {}
     defined = [
         *nodes.items(),
         *(sources.items() if isinstance(sources, Mapping) else ()),
     ]
+    if not root_project:
+        seen_pkgs = {
+            _node_package(str(uid), node)
+            for uid, node in defined
+            if isinstance(node, Mapping) and _node_package(str(uid), node)
+        }
+        if len(seen_pkgs) == 1:
+            root_project = next(iter(seen_pkgs))
+
+    label_of: dict[str, str] = {}
+    by_file: dict[str, list[str]] = {}
+    by_patch: dict[str, list[str]] = {}
+    by_name: dict[str, list[str]] = {}
+    by_source: dict[str, list[str]] = {}
     for unique_id, node in defined:
         if not isinstance(node, Mapping):
             continue
-        label = manifest_node_label(str(unique_id), dict(node))
-        label_of[str(unique_id)] = label
+        uid_str = str(unique_id)
+        label = manifest_node_label(uid_str, dict(node))
+        label_of[uid_str] = label
+        pkg = _node_package(uid_str, node)
+        if root_project and pkg and pkg != root_project:
+            continue
         path = node.get("original_file_path")
         if isinstance(path, str):
-            by_file.setdefault(posix(path), []).append(unique_id)
+            by_file.setdefault(posix(path), []).append(uid_str)
         patch = node.get("patch_path")
         if isinstance(patch, str):
-            # `p://models/schema.yml`: the package, then the file.
-            by_patch.setdefault(patch_file(patch), []).append(unique_id)
+            patch_pkg = patch.split("://", 1)[0] if "://" in patch else ""
+            if not (root_project and patch_pkg and patch_pkg != root_project):
+                by_patch.setdefault(patch_file(patch), []).append(uid_str)
+        if uid_str.startswith("source."):
+            src_name = node.get("source_name")
+            tbl_name = node.get("name")
+            if isinstance(src_name, str) and isinstance(tbl_name, str):
+                by_source.setdefault(f"{src_name}.{tbl_name}", []).append(uid_str)
+                by_source.setdefault(src_name, []).append(uid_str)
+        else:
+            rtype = node.get("resource_type") or uid_str.split(".", 1)[0]
+            if rtype in {"model", "seed", "snapshot"}:
+                base_name = node.get("name")
+                if not isinstance(base_name, str) or not base_name:
+                    parts = uid_str.split(".")
+                    base_name = parts[2] if len(parts) >= 3 else ""
+                if base_name:
+                    by_name.setdefault(base_name, []).append(uid_str)
     reach.labels = set(label_of.values())
 
     roots: set[str] = set()
@@ -434,17 +495,35 @@ def plan_reach(edits: Iterable[Any], manifest: Mapping[str, Any] | None) -> Reac
             if not matched and kind != "test_sql":
                 bounded = False
         elif kind == "schema_yml":
-            documented = by_patch.get(path, [])
-            # A source is defined in the YAML itself, so its file is the path.
-            declared = [
-                uid for uid in by_file.get(path, []) if uid.startswith("source.")
-            ]
-            roots.update(documented)
-            roots.update(declared)
-            # A YAML that matches no node (an older manifest with no patch_path)
-            # changes something the lineage cannot name.
-            if not documented and not declared:
+            changed = _changed_entries(edit)
+            if changed is None:
+                documented = by_patch.get(path, [])
+                declared = [
+                    uid for uid in by_file.get(path, []) if uid.startswith("source.")
+                ]
+                roots.update(documented)
+                roots.update(declared)
+                if not documented and not declared:
+                    bounded = False
+            elif changed.is_empty():
+                continue
+            elif changed.other or changed.semantic_models or changed.metrics:
                 bounded = False
+            else:
+                for name in changed.models:
+                    matched_nodes = by_name.get(name, [])
+                    if matched_nodes:
+                        roots.update(matched_nodes)
+                    else:
+                        bounded = False
+                for name in changed.removed_models:
+                    roots.update(by_name.get(name, []))
+                for src_key in changed.sources:
+                    matched_srcs = by_source.get(src_key, [])
+                    if matched_srcs:
+                        roots.update(matched_srcs)
+                    else:
+                        bounded = False
     reach.edited = {label_of[uid] for uid in roots if uid in label_of}
     reach.roots = set(roots)
     if not bounded:

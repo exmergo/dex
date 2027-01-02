@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field, model_validator
 from ..edits import EditOp
 from ..model_versions import expand, label_for_file, version_map
 from ..value_mask import mask_values
-from .plans import EditKind, PlanEdit, PlanError
+from .plans import EditKind, PlanEdit, PlanError, SchemaEntryChanges
 
 #: dbt node statuses that mean the node did not produce a good relation. `fail`
 #: is a test that returned rows; `error` and `runtime error` are a node that
@@ -404,6 +404,7 @@ def required_nodes(
     # A version is required by its label (`dim_teams.v1`), whichever file
     # builds it, so one version building never answers for another (#859).
     versions = _version_map(edits, project)
+    existing_nodes = _existing_project_nodes(edits, project, versions)
 
     for edit in edits:
         if edit.op is EditOp.DELETE:
@@ -444,6 +445,15 @@ def required_nodes(
             basis.append(f"{edit.path}: an orchestration file, building no node")
             continue
         if edit.kind in {EditKind.SCHEMA_YML, EditKind.SEMANTIC_YML}:
+            changed = edit.changed_entries if edit.kind is EditKind.SCHEMA_YML else None
+            is_legacy_schema = edit.kind is EditKind.SCHEMA_YML and changed is None
+            if changed is not None and changed.is_empty():
+                basis.append(
+                    f"{edit.path}: changes only comments or key order, "
+                    "requiring no node"
+                )
+                continue
+
             (
                 model_names,
                 unit_test_reqs,
@@ -454,6 +464,8 @@ def required_nodes(
                 measure_owners=measure_owners,
                 metric_defs=metric_defs,
                 versions=versions,
+                changed_entries=changed,
+                existing_nodes=existing_nodes,
             )
             # Model requirements are expanded before unit-test requirements are added;
             # unit-test names must not be passed to expand(named, versions).
@@ -465,14 +477,29 @@ def required_nodes(
                 required.add(u)
                 kinds[u] = "unit_test"
 
+            fallback_suffix = (
+                " (whole-file fallback: plan stored without changed entries)"
+                if is_legacy_schema
+                else ""
+            )
             if expanded_models or unit_test_reqs:
-                basis.append(f"{edit.path}: {detail}")
+                basis.append(f"{edit.path}: {detail}{fallback_suffix}")
             elif unresolved:
                 undetermined_edits = True
-                basis.append(f"{edit.path}: {detail}")
+                basis.append(f"{edit.path}: {detail}{fallback_suffix}")
+            elif (
+                changed is not None
+                and (changed.removed_models or changed.removed_unit_tests)
+                and not changed.sources
+                and not changed.other
+            ):
+                basis.append(
+                    f"{edit.path}: removes entries for nodes no longer in the project, "
+                    "requiring no node"
+                )
             else:
                 undetermined_edits = True
-                basis.append(f"{edit.path}: names no buildable node")
+                basis.append(f"{edit.path}: names no buildable node{fallback_suffix}")
             continue
         undetermined_edits = True
         basis.append(
@@ -481,6 +508,93 @@ def required_nodes(
         )
     undetermined = undetermined_edits and not required
     return RequiredNodes(sorted(required), kinds=kinds), basis, undetermined
+
+
+def _package_install_dirs(project: Path) -> set[tuple[str, ...]]:
+    dirs: set[tuple[str, ...]] = {("dbt_packages",), ("dbt_modules",)}
+    cfg = project / "dbt_project.yml"
+    if cfg.is_file():
+        try:
+            raw = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            raw = None
+        if isinstance(raw, dict):
+            custom = raw.get("packages-install-path")
+            if isinstance(custom, str) and custom.strip():
+                parts = tuple(
+                    p
+                    for p in Path(custom.strip().replace("\\", "/")).parts
+                    if p not in {"", ".", "/"}
+                )
+                if parts:
+                    dirs.add(parts)
+    return dirs
+
+
+def _iter_project_yaml_files(project: Path) -> list[Path]:
+    if not project.is_dir():
+        return []
+    skip_paths = _package_install_dirs(project)
+    found: list[Path] = []
+    for path in project.rglob("*"):
+        if path.suffix not in {".yml", ".yaml"} or not path.is_file():
+            continue
+        try:
+            rel = path.relative_to(project)
+        except ValueError:
+            continue
+        if any(rel.parts[: len(skip)] == skip for skip in skip_paths):
+            continue
+        found.append(path)
+    return found
+
+
+def _existing_project_nodes(
+    edits: list[PlanEdit], project: Path, versions: Mapping[str, Any]
+) -> set[str]:
+    """Buildable node names present in the root project after ``edits``."""
+
+    import re as _re
+    from pathlib import PurePosixPath as _PurePosixPath
+
+    from ..dbt_project import DbtProjectError, load
+
+    try:
+        view = load(project, read_manifest=False)
+    except (DbtProjectError, OSError):
+        return set()
+
+    files = {path: source.content for path, source in view.files.items()}
+    for edit in edits:
+        if edit.kind is EditKind.ORCHESTRATION_YML:
+            continue
+        if edit.op is EditOp.DELETE:
+            files.pop(edit.path, None)
+        elif edit.new_content is not None:
+            files[edit.path] = edit.new_content
+
+    def _under(rel_path: str, prefixes: list[str]) -> bool:
+        p = _PurePosixPath(rel_path)
+        for pref in prefixes:
+            b = _PurePosixPath(pref)
+            if p == b or b in p.parents:
+                return True
+        return False
+
+    snap_re = _re.compile(r"\{%-?\s*snapshot\s+([A-Za-z0-9_]+)\s*-?%\}")
+    names: set[str] = set(versions.keys())
+    for rel_path, content in files.items():
+        p = _PurePosixPath(rel_path)
+        ext = p.suffix.lower()
+        if (_under(rel_path, view.model_paths) and ext in {".sql", ".py"}) or (
+            _under(rel_path, view.seed_paths) and ext == ".csv"
+        ):
+            names.add(p.stem)
+        elif _under(rel_path, view.snapshot_paths) and ext == ".sql":
+            names.add(p.stem)
+            for match in snap_re.finditer(content or ""):
+                names.add(match.group(1))
+    return names
 
 
 def _version_map(edits: list[PlanEdit], project: Path) -> dict[str, Any]:
@@ -549,14 +663,11 @@ def _measure_owners(edits: list[PlanEdit], project: Path) -> dict[str, str]:
         except yaml.YAMLError:
             continue
 
-    if project.is_dir():
-        for path in project.rglob("*"):
-            if path.suffix not in {".yml", ".yaml"} or not path.is_file():
-                continue
-            try:
-                absorb(yaml.safe_load(path.read_text(encoding="utf-8")))
-            except (yaml.YAMLError, OSError, UnicodeDecodeError):
-                continue
+    for path in _iter_project_yaml_files(project):
+        try:
+            absorb(yaml.safe_load(path.read_text(encoding="utf-8")))
+        except (yaml.YAMLError, OSError, UnicodeDecodeError):
+            continue
     return owners
 
 
@@ -592,14 +703,11 @@ def _metric_definitions(
                         },
                     )
 
-    if project.is_dir():
-        for path in project.rglob("*"):
-            if path.suffix not in {".yml", ".yaml"} or not path.is_file():
-                continue
-            try:
-                absorb(yaml.safe_load(path.read_text(encoding="utf-8")))
-            except (yaml.YAMLError, OSError, UnicodeDecodeError):
-                continue
+    for path in _iter_project_yaml_files(project):
+        try:
+            absorb(yaml.safe_load(path.read_text(encoding="utf-8")))
+        except (yaml.YAMLError, OSError, UnicodeDecodeError):
+            continue
     for edit in edits:
         if edit.kind is not EditKind.SEMANTIC_YML or not edit.new_content:
             continue
@@ -638,6 +746,8 @@ def _requirements_from_yaml(
     measure_owners: dict[str, str],
     metric_defs: dict[str, dict[str, Any]],
     versions: Mapping[str, Any] | None = None,
+    changed_entries: SchemaEntryChanges | None = None,
+    existing_nodes: set[str] | None = None,
 ) -> tuple[set[str], set[str], str, bool]:
     """Buildable node names a schema or semantic YAML requires.
 
@@ -655,26 +765,51 @@ def _requirements_from_yaml(
     if not documents:
         return set(), set(), "names no buildable node", True
 
+    allowed_models = (
+        set(changed_entries.models) if changed_entries is not None else None
+    )
+    allowed_sem = (
+        set(changed_entries.semantic_models) if changed_entries is not None else None
+    )
+    allowed_metrics = (
+        set(changed_entries.metrics) if changed_entries is not None else None
+    )
+    allowed_ut = (
+        set(changed_entries.unit_tests) if changed_entries is not None else None
+    )
+
     model_names: set[str] = set()
-    raw_unit_tests: list[dict[str, Any]] = []
+    all_unit_tests: list[dict[str, Any]] = []
     for document in documents:
         for key in ("models", "seeds", "snapshots"):
             for entry in document.get(key) or []:
                 if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-                    model_names.add(entry["name"])
+                    name = entry["name"]
+                    if allowed_models is None or name in allowed_models:
+                        model_names.add(name)
         for entry in document.get("semantic_models") or []:
             if not isinstance(entry, dict):
+                continue
+            sm_name = entry.get("name")
+            if allowed_sem is not None and (
+                not isinstance(sm_name, str) or sm_name not in allowed_sem
+            ):
                 continue
             model = entry.get("model")
             if isinstance(model, str):
                 match = REF_PATTERN.search(model)
                 if match:
                     model_names.add(match.group(1))
-        raw_unit_tests.extend(
+        all_unit_tests.extend(
             entry
             for entry in document.get("unit_tests") or []
             if isinstance(entry, dict) and isinstance(entry.get("name"), str)
         )
+
+    if changed_entries is not None and existing_nodes is not None:
+        for removed in changed_entries.removed_models:
+            if removed in existing_nodes:
+                model_names.add(removed)
 
     unresolved_metrics: list[str] = []
     metric_models: set[str] = set()
@@ -683,6 +818,8 @@ def _requirements_from_yaml(
             if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
                 continue
             metric_name = entry["name"]
+            if allowed_metrics is not None and metric_name not in allowed_metrics:
+                continue
             # Prefer the edit's own body for this metric's inputs.
             local_defs = dict(metric_defs)
             local_defs[metric_name] = entry
@@ -704,9 +841,22 @@ def _requirements_from_yaml(
     # Process unit tests while preserving model and version identity
     unit_test_reqs: set[str] = set()
     name_counts: dict[str, int] = {}
-    for entry in raw_unit_tests:
+    for entry in all_unit_tests:
         t_name = entry["name"]
         name_counts[t_name] = name_counts.get(t_name, 0) + 1
+
+    raw_unit_tests = all_unit_tests
+    if allowed_ut is not None:
+        raw_unit_tests = [
+            entry
+            for entry in all_unit_tests
+            if (
+                f"{entry['model']}::{entry['name']}"
+                if isinstance(entry.get("model"), str) and entry.get("model")
+                else entry["name"]
+            )
+            in allowed_ut
+        ]
 
     for entry in raw_unit_tests:
         test_name = entry["name"]
@@ -758,6 +908,18 @@ def _requirements_from_yaml(
             unresolved_metrics
         )
         return set(), set(), detail, True
+    if (
+        changed_entries is not None
+        and (changed_entries.removed_models or changed_entries.removed_unit_tests)
+        and not changed_entries.sources
+        and not changed_entries.other
+    ):
+        return (
+            set(),
+            set(),
+            "removes entries for nodes no longer in the project, requiring no node",
+            False,
+        )
     return set(), set(), "names no buildable node", True
 
 
