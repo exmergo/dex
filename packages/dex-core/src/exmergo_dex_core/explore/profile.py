@@ -522,10 +522,10 @@ def _is_derived_statistic(name: str, data_type: str) -> bool:
 def _is_numeric_card_or_phone_measure(
     name: str, data_type: str, category: PIICategory
 ) -> bool:
-    """A non-string column carrying a measure token or unit/rate suffix whose
+    """A numeric column carrying a measure token or unit/rate suffix whose
     match to FINANCIAL or PHONE rests solely on `card` or `phone`."""
 
-    if _is_string_type(data_type):
+    if not is_numeric_type(data_type):
         return False
     if category not in (PIICategory.FINANCIAL, PIICategory.PHONE):
         return False

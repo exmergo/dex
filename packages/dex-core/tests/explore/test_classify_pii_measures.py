@@ -51,6 +51,10 @@ class TestClassifyPiiNumericMeasures(unittest.TestCase):
             ("card_fee_cents", "VARCHAR", PIICategory.FINANCIAL),
             ("phone_completion_bps", "TEXT", PIICategory.PHONE),
             ("card_fee_cents", "ARRAY<VARCHAR>", PIICategory.FINANCIAL),
+            ("card_amount", "JSON", PIICategory.FINANCIAL),
+            ("card_amount", "VARIANT", PIICategory.FINANCIAL),
+            ("card_amount", "", PIICategory.FINANCIAL),
+            ("phone_spend", "", PIICategory.PHONE),
         ]
         for col, dtype, expected_category in cases:
             with self.subTest(col=col, dtype=dtype):
