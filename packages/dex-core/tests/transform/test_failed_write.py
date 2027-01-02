@@ -11,7 +11,9 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.mark.parametrize("package", ["metric_views", "semantic_views", "slayer"])
+@pytest.mark.parametrize(
+    "package", ["cube", "metric_views", "semantic_views", "slayer"]
+)
 @pytest.mark.parametrize("failing", [1, 2], ids=["first-file", "second-file"])
 def test_a_failed_write_leaves_no_temp_file(tmp_path, monkeypatch, package, failing):
     authoring = importlib.import_module(f"exmergo_dex_core.{package}.authoring")
@@ -41,7 +43,9 @@ def test_a_failed_write_leaves_no_temp_file(tmp_path, monkeypatch, package, fail
     }
 
 
-@pytest.mark.parametrize("package", ["metric_views", "semantic_views", "slayer"])
+@pytest.mark.parametrize(
+    "package", ["cube", "metric_views", "semantic_views", "slayer"]
+)
 @pytest.mark.parametrize("held", ["a.yaml", "b.yaml"])
 def test_a_failed_move_leaves_no_temp_file(tmp_path, monkeypatch, package, held):
     """On Windows a move fails while another program has the target open."""
