@@ -226,12 +226,11 @@ class ScheduleTranslator(DagsterDbtTranslator):
 
     - `on_cron`: `on_cron(cron, cron_timezone=tz) &
       all_deps_blocking_checks_passed()`, ignoring every dbt source no
-      `observation` entry names (nothing materializes such a source, so it is
-      never newly updated). An observed source, and a parent on another cron
-      that waits on one, are read against the model's own last build, so a load
-      that lands before the tick is built at the tick; a parent on another cron
-      that waits on none has to be built since its own latest tick
-      (:func:`cron_inputs`, #1957).
+      `observation` entry names and every seed (:func:`never_updated`). An
+      observed source, and a parent on another cron that waits on one, are read
+      against the model's own last build, so a load that lands before the tick
+      is built at the tick; a parent on another cron that waits on none has to
+      be built since its own latest tick (:func:`cron_inputs`, #1957).
     - `downstream`: `any_downstream_conditions()`. `none`: no condition.
     - `freshness`: `FreshnessPolicy.cron` for `materialized_by`, in the entry's
       zone, and `FreshnessPolicy.time_window` for `materialized_within`.
@@ -246,7 +245,8 @@ class ScheduleTranslator(DagsterDbtTranslator):
       `meta.dagster.asset_key` is refused.
 
     A model no entry names keeps dagster-dbt's own spec, with its owners and
-    group.
+    group, and so does a seed. A snapshot runs with the models that read it
+    (:func:`snapshot_condition`, #2257).
     """
 
     def __init__(
@@ -308,6 +308,8 @@ class ScheduleTranslator(DagsterDbtTranslator):
         if unique_id in manifest.get("sources", {}):
             key = self.mapped(manifest).get(unique_id)
             return spec if key is None else spec.replace_attributes(key=key)
+        if props is not None and props.get("resource_type") != "model":
+            return snapshot_condition(spec, props)
         found = self.applied(manifest, project).get(unique_id)
         if found is None:
             return spec
@@ -351,15 +353,10 @@ class ScheduleTranslator(DagsterDbtTranslator):
             unique_id = _source_id(sources, entry)
             if entry.trigger == "observation":
                 observed.add(unique_id)
-        mapped = self.mapped(manifest)
         unobserved = sorted(
             (
-                mapped.get(unique_id)
-                or super(ScheduleTranslator, self)
-                .get_asset_spec(manifest, unique_id, project)
-                .key
-                for unique_id in manifest.get("sources", {})
-                if unique_id not in observed
+                self.get_asset_spec(manifest, unique_id, project).key
+                for unique_id in never_updated(manifest, observed)
             ),
             key=lambda key: key.to_user_string(),
         )
@@ -457,6 +454,35 @@ def _source_id(
     return found[0]
 
 
+def never_updated(manifest: Mapping[str, Any], observed: "set[str]") -> list[str]:
+    """What an `on_cron` model never waits for, by `unique_id`: each source no
+    `observation` entry names, and each seed (#2257). No schedule materializes
+    or observes either, so neither is newly updated. Every one in the project,
+    not only a model's own parents: a `downstream` parent evaluates the model's
+    condition against its own parents."""
+
+    nodes = manifest.get("nodes") or {}
+    return [
+        *(s for s in manifest.get("sources") or {} if s not in observed),
+        *(n for n, node in nodes.items() if node.get("resource_type") == "seed"),
+    ]
+
+
+def snapshot_condition(spec: dg.AssetSpec, props: Mapping[str, Any]) -> dg.AssetSpec:
+    """A snapshot runs with the models that read it, as a `downstream` model
+    does: no entry can name one, and without a condition nothing updates it, so
+    an `on_cron` model below it waits for ever (#2257). A condition the
+    snapshot's own `meta` gives it stands."""
+
+    if props.get("resource_type") != "snapshot":
+        return spec
+    if spec.automation_condition is not None:
+        return spec
+    return spec.replace_attributes(
+        automation_condition=dg.AutomationCondition.any_downstream_conditions()
+    )
+
+
 @dataclass(frozen=True)
 class CronParent:
     """A model on a cron of its own that another `on_cron` model reads.
@@ -488,12 +514,13 @@ def cron_inputs(
     key: Callable[[str], dg.AssetKey],
 ) -> dict[str, CronInputs]:
     """The observed sources and the parents on another cron each `on_cron` model
-    reads, directly or through `downstream` models, by the model's `unique_id`.
+    reads, directly or through `downstream` models and snapshots, by the model's
+    `unique_id`.
 
     `entries` is each model entry by the node it names. An ephemeral model is
     no asset, so it is read through. The walk stops at an `on_cron` model, whose
-    own condition answers for what it reads, and at a model no trigger runs or
-    the component leaves out (`selected`), which has no condition here. A
+    own condition answers for what it reads, and at a model no trigger runs or a
+    node the component leaves out (`selected`), which has no condition here. A
     model with neither has no item, and keeps Dagster's own `on_cron`."""
 
     nodes = manifest.get("nodes") or {}
@@ -518,17 +545,19 @@ def cron_inputs(
                     sources.add(parent)
                     continue
                 node = nodes.get(parent) or {}
-                if node.get("resource_type") != "model":
+                kind = node.get("resource_type")
+                if kind not in ("model", "snapshot"):
                     continue
                 if (node.get("config") or {}).get("materialized") == "ephemeral":
                     stack.append(parent)
                     continue
-                entry = entries.get(parent)
-                if entry is None or (selected is not None and parent not in selected):
+                if selected is not None and parent not in selected:
                     continue
-                if entry.trigger == "downstream":
+                entry = entries.get(parent)
+                trigger = None if entry is None else entry.trigger
+                if kind == "snapshot" or trigger == "downstream":
                     stack.append(parent)
-                elif entry.trigger == "on_cron":
+                elif trigger == "on_cron":
                     parents.add(parent)
         direct[unique_id] = sources, parents
         return direct[unique_id]

@@ -1657,6 +1657,90 @@ entries:
     assert report["credits"] == {"materializations_per_month": total}
 
 
+_SNAPSHOT = (
+    "{{% snapshot {name} %}}\nselect * from {{{{ ref('{parent}') }}}}\n"
+    "{{% endsnapshot %}}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("second", "total", "written"),
+    [
+        # Meets the other mart's schedule every 12 hours: the staging model and
+        # the snapshot 180 times each, and the marts 60 and 180.
+        ("0 */4 * * *", 600, "sql"),
+        # Never meets it: 90 each, and the marts 60 and 30.
+        ("30 5 * * *", 270, "yaml"),
+    ],
+)
+def test_a_snapshot_counts_once_at_each_moment_a_model_below_it_runs(
+    tmp_path, monkeypatch, second, total, written
+):
+    pin_clock(monkeypatch)
+    models = {
+        "stg": "select 1 as id\n",
+        "a": "select * from {{ ref('snap') }}\n",
+        "b": "select * from {{ ref('snap') }}\n",
+    }
+    root = repo(tmp_path, models)
+    snapshots = root / "analytics/snapshots"
+    snapshots.mkdir()
+    # No model reads `unread`, so Dagster never runs it.
+    for name in ("snap", "unread"):
+        text = _SNAPSHOT.format(name=name, parent="stg")
+        if written == "yaml":
+            text = f"snapshots:\n  - name: {name}\n    relation: ref('stg')\n"
+        suffix = "yml" if written == "yaml" else "sql"
+        (snapshots / f"{name}.{suffix}").write_text(text, encoding="utf-8")
+    schedule = f"""version: 1
+entries:
+  - model: stg
+    trigger: downstream
+  - model: a
+    trigger: on_cron
+    cron: "0 */12 * * *"
+    tz: UTC
+  - model: b
+    trigger: on_cron
+    cron: "{second}"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": total}
+    # The plan that derives the schedule counts it too.
+    (root / SCHEDULE).write_text(schedule, encoding="utf-8")
+    report = plan(root, sql("stg", "select 2 as id\n")).data()["orchestration"]
+    assert report["derived"] is True
+    assert report["credits"] == {"materializations_per_month": total}
+
+
+def test_a_packages_snapshot_behind_another_one_counts_too(tmp_path, monkeypatch):
+    """The project reads only the second; Dagster runs both with the mart."""
+
+    pin_clock(monkeypatch)
+    root = repo(tmp_path, {"mart": "select * from {{ ref('second') }}\n"})
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "snapshots").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nsnapshot-paths: [snapshots]\n", encoding="utf-8"
+    )
+    (package / "snapshots/first.sql").write_text(
+        "{% snapshot first %}\nselect 1 as id\n{% endsnapshot %}\n", encoding="utf-8"
+    )
+    (package / "snapshots/second.sql").write_text(
+        _SNAPSHOT.format(name="second", parent="first"), encoding="utf-8"
+    )
+    schedule = """version: 1
+entries:
+  - model: mart
+    trigger: on_cron
+    cron: "0 5 * * *"
+    tz: UTC
+"""
+    report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
+    assert report["credits"] == {"materializations_per_month": 90}
+
+
 def test_a_derived_plan_counts_a_shared_model_once_where_two_lags_meet(
     tmp_path, monkeypatch
 ):
@@ -1844,7 +1928,8 @@ entries:
     tz: UTC
 """
     report = plan(root, _schedule_edit(schedule)).data()["orchestration"]
-    assert report["credits"] == {"materializations_per_month": 60}
+    # The snapshot runs with the mart too (#2257).
+    assert report["credits"] == {"materializations_per_month": 90}
     assert report["orphans"] == []
 
 

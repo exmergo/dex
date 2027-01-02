@@ -1123,16 +1123,30 @@ def test_a_component_file_named_defs_yml_with_its_attributes_alone_loads(
     assert "stg_orders" in _specs(load_definitions(fixture))
 
 
-def test_a_key_prefix_reaches_the_sources_the_trigger_ignores(built, tmp_path):
+def test_a_key_prefix_reaches_the_sources_and_seeds_the_trigger_ignores(
+    built, tmp_path
+):
     fixture = _copy(built("scheduled"), tmp_path)
+    (fixture.dbt_dir / "seeds").mkdir(exist_ok=True)
+    (fixture.dbt_dir / "seeds/codes.csv").write_text("id\n1\n", encoding="utf-8")
+    (fixture.dbt_dir / "models/marts/seed_mart.sql").write_text(
+        "select id from {{ ref('codes') }}\n", encoding="utf-8"
+    )
+    _set_schedule(
+        fixture,
+        SCHEDULE_TEXT
+        + "  - model: seed_mart\n    trigger: on_cron\n"
+        + f'    cron: "0 5 * * *"\n    tz: {ROME}\n',
+    )
     _set_attributes(fixture, translation={"key_prefix": "pre"})
     definitions = load_definitions(fixture)
     graph = _graph(fixture)
     assert graph["ignored_sources"] == [f"pre/{key}" for key in UNOBSERVED]
     for asset in graph["assets"]:
         assert set(asset["ignored_deps"]) <= set(asset["deps"]), asset["key"]
-    with _ticks(definitions, select="pre/stg_orders") as (_, run):
-        assert run() == [1, 1, 1]
+    for model in ("pre/stg_orders", "pre/seed_mart"):
+        with _ticks(definitions, select=model) as (_, run):
+            assert run() == [1, 1, 1], model
 
 
 @pytest.mark.parametrize("user", ["admin", "dagster"])
