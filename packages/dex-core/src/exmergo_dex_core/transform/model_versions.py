@@ -117,8 +117,8 @@ def _plain_entries(files: Mapping[str, str]) -> dict[str, dict[str, Any]]:
     """Each model entry by name, read once (the first path in sorted order)."""
 
     out: dict[str, dict[str, Any]] = {}
-    for _path, parsed in mv._yaml_documents(files):
-        for entry in parsed.get("models") or []:
+    for _path, parsed in mv.model_documents(files):
+        for entry in parsed["models"]:
             if isinstance(entry, dict) and isinstance(entry.get("name"), str):
                 out.setdefault(entry["name"], entry)
     return out

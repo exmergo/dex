@@ -298,6 +298,20 @@ def test_non_text_name_in_project_warns_without_blocking_another_file(
     assert any("models/old.yml" in w and "name" in w for w in envelope["warnings"])
 
 
+@pytest.mark.parametrize("name", ["[]", "[bad]"])
+def test_update_repairs_bad_name_beside_valid_definitions(
+    name: str, dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    path = dbt_project_dir / "models/semantic/customers.yml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(_VALID_SEMANTIC_YAML + f"  - name: {name}\n", encoding="utf-8")
+    edited = _VALID_SEMANTIC_YAML.replace("Customer count", "Count of customers")
+    rc, envelope = _plan_file(tmp_path, capsys, edited, command="update")
+    assert rc == 0, envelope
+    assert envelope["data"]["updated"] == ["customer_count"]
+    assert envelope["data"]["unchanged"] == ["customers"]
+
+
 @pytest.mark.parametrize("key", ["metrics", "semantic_models", "models"])
 def test_a_bad_section_already_in_the_project_is_named_not_raised(
     key: str, dbt_project_dir: Path, tmp_path: Path, capsys

@@ -199,12 +199,20 @@ def _invalid_name(parsed: dict[str, Any]) -> str | None:
     return None
 
 
-def _unreadable_sections(path: str, parsed: Any) -> str | None:
-    if not isinstance(parsed, dict) or path in _ALLOWED_ROOT_FILES:
-        return None
-    if wrong := _not_lists(path, parsed):
-        return f"not a list: {', '.join(wrong)}"
-    return _invalid_name(parsed)
+def _readable_entries(parsed: Any) -> tuple[Any, str | None]:
+    """Keep valid siblings visible when a whole-file edit repairs a bad name."""
+
+    if not isinstance(parsed, dict) or not (problem := _invalid_name(parsed)):
+        return parsed, None
+    clean = parsed.copy()
+    for key in ("semantic_models", "metrics"):
+        if key in parsed:
+            clean[key] = [
+                entry
+                for entry in parsed[key] or []
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+            ]
+    return clean, problem
 
 
 def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
@@ -389,8 +397,10 @@ def project_namespace(view: DbtProjectView) -> SemanticNamespace:
             parsed = yaml.safe_load(source.content)
         except yaml.YAMLError:
             continue  # a broken hand-written file is not this command's problem
-        if not _unreadable_sections(source.path, parsed):
-            documents.append(parsed)
+        if source.path not in _ALLOWED_ROOT_FILES and not _not_lists(
+            source.path, parsed
+        ):
+            documents.append(_readable_entries(parsed)[0])
     return collect_namespace(documents)
 
 
@@ -445,6 +455,7 @@ class SemanticDefinitions(NamedTuple):
     skipped: list[SkippedSemanticFile]
     nested: Mapping[DefinitionKey, Sequence[NestedDefinition]] = MappingProxyType({})
     top_level: frozenset[DefinitionKey] = frozenset()
+    invalid_names: Mapping[str, str] = MappingProxyType({})
 
 
 def _definition_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
@@ -504,6 +515,7 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
     skipped: list[SkippedSemanticFile] = []
     nested: dict[DefinitionKey, list[NestedDefinition]] = {}
     top_level: set[DefinitionKey] = set()
+    invalid_names: dict[str, str] = {}
     for source in view.files.values():
         if not source.path.endswith((".yml", ".yaml")):
             continue
@@ -516,9 +528,15 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
                 SkippedSemanticFile(source.path, f"does not parse as YAML{where}")
             )
             continue
-        if reason := _unreadable_sections(source.path, parsed):
+        if source.path in _ALLOWED_ROOT_FILES:
+            continue
+        if wrong := _not_lists(source.path, parsed):
+            reason = f"not a list: {', '.join(wrong)}"
             skipped.append(SkippedSemanticFile(source.path, reason))
             continue
+        parsed, problem = _readable_entries(parsed)
+        if problem:
+            invalid_names[source.path] = problem
         for kind, entry in _definition_entries(parsed):
             definitions[(kind, entry["name"])] = (source.path, entry)
         latest = latest_spec_entries(parsed)
@@ -532,7 +550,11 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
                 NestedDefinition(source.path, model)
             )
     return SemanticDefinitions(
-        definitions, skipped, MappingProxyType(nested), frozenset(top_level)
+        definitions,
+        skipped,
+        MappingProxyType(nested),
+        frozenset(top_level),
+        invalid_names,
     )
 
 
@@ -556,11 +578,16 @@ def unread_file_warnings(view: DbtProjectView, edited: set[str]) -> list[str]:
     dbt's parse would otherwise say nothing of it. A file the payload rewrites is
     left out: what it held is what the plan replaces."""
 
+    project = project_definitions(view)
     return [
         f"{skipped.path} could not be read ({skipped.reason}), so this plan was "
         "not checked against what it declares"
-        for skipped in project_definitions(view).skipped
+        for skipped in project.skipped
         if skipped.path not in edited
+    ] + [
+        f"{path}: skipped entries with invalid names ({reason})"
+        for path, reason in project.invalid_names.items()
+        if path not in edited
     ]
 
 
