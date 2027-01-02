@@ -549,3 +549,137 @@ def test_a_latest_spec_layer_is_fingerprinted_from_its_semantic_parts(tmp_path):
     )
     assert summed.semantic_models[0].content_sha256 != model.content_sha256
     assert summed.metrics[0].content_sha256 != metric.content_sha256
+
+
+def _metric_with_limit(content, definition, limit):
+    return MetricDef(
+        name="refund_rate",
+        content_sha256=content,
+        definition_sha256=definition,
+        annotations=(
+            None
+            if limit is None
+            else {
+                "source": {"kind": "native_metadata"},
+                "limit": {"max": limit, "max_inclusive": True, "period": "all"},
+            }
+        ),
+    )
+
+
+def _limit_findings(before, after):
+    snap = Snapshot(
+        created_at="2024-01-01T00:00:00",
+        semantic_layer=SemanticLayer(metrics=[before]),
+    )
+    return semantic_free_drift(None, SemanticLayer(metrics=[after]), [], snap)
+
+
+def test_a_changed_metric_limit_is_a_high_declaration_changed():
+    """#2216: raising a limit alone is named as the limit, with both bounds,
+    and no generic definition_changed beside it."""
+
+    findings = _limit_findings(
+        _metric_with_limit("before", "definition", 0.05),
+        _metric_with_limit("after", "definition", 0.50),
+    )
+
+    assert [f.code for f in findings] == ["declaration_changed"]
+    finding = findings[0]
+    assert finding.severity == "high"
+    assert finding.identifier == "refund_rate"
+    assert finding.data["field"] == "limit"
+    assert finding.data["change"] == "changed"
+    assert finding.data["limit_before"]["max"] == 0.05
+    assert finding.data["limit_after"]["max"] == 0.50
+    assert finding.impacted_metrics == ["refund_rate"]
+
+
+def test_a_removed_metric_limit_is_medium_and_a_new_one_low():
+    removed = _limit_findings(
+        _metric_with_limit("before", "definition", 0.05),
+        _metric_with_limit("after", "definition", None),
+    )
+    assert [(f.code, f.severity, f.data["change"]) for f in removed] == [
+        ("declaration_changed", "medium", "removed")
+    ]
+    assert removed[0].data["limit_after"] is None
+
+    added = _limit_findings(
+        _metric_with_limit("before", "definition", None),
+        _metric_with_limit("after", "definition", 0.05),
+    )
+    assert [(f.code, f.severity, f.data["change"]) for f in added] == [
+        ("declaration_changed", "low", "added")
+    ]
+    assert added[0].data["limit_before"] is None
+
+
+def test_a_limit_and_definition_change_give_both_findings():
+    findings = _limit_findings(
+        _metric_with_limit("before", "definition-before", 0.05),
+        _metric_with_limit("after", "definition-after", 0.50),
+    )
+
+    assert [f.code for f in findings] == [
+        "declaration_changed",
+        "definition_changed",
+    ]
+
+
+def test_a_definition_change_alone_stays_definition_changed():
+    findings = _limit_findings(
+        _metric_with_limit("before", "definition-before", 0.05),
+        _metric_with_limit("after", "definition-after", 0.05),
+    )
+
+    assert [f.code for f in findings] == ["definition_changed"]
+
+
+def test_a_limit_that_differs_without_the_hash_moving_is_no_finding():
+    """Whichever version took the baseline, a standing content hash is the
+    state it pinned (#2216)."""
+
+    findings = _limit_findings(
+        _metric_with_limit("same", "definition", 0.05),
+        _metric_with_limit("same", "definition", 0.50),
+    )
+
+    assert findings == []
+
+
+def test_an_old_baseline_without_a_definition_hash_names_the_limit():
+    """A baseline pinned before definition hashes existed still gets the
+    limit finding, and no generic one beside it."""
+
+    findings = _limit_findings(
+        _metric_with_limit("before", None, 0.05),
+        _metric_with_limit("after", None, 0.50),
+    )
+
+    assert [f.code for f in findings] == ["declaration_changed"]
+
+
+def test_accepting_a_limit_finding_leaves_the_definition_finding():
+    """Advancing the limit alone pins the limit and its content hash, and
+    keeps the baseline's definition hash, so a definition that moved with it
+    is still reported (#2216)."""
+
+    from exmergo_dex_core.maintain.advance import advance_definitions, part_of
+
+    before = SemanticLayer(
+        metrics=[_metric_with_limit("before", "definition-before", 0.05)]
+    )
+    current = SemanticLayer(
+        metrics=[_metric_with_limit("after", "definition-after", 0.50)]
+    )
+    snap = Snapshot(created_at="2024-01-01T00:00:00", semantic_layer=before)
+    findings = semantic_free_drift(None, current, [], snap)
+    limit_finding = next(f for f in findings if f.code == "declaration_changed")
+    assert part_of(limit_finding) == ("metric_limit", "refund_rate")
+
+    advanced = advance_definitions(before, current, set(), {"refund_rate"})
+    assert advanced is not None
+    snap = Snapshot(created_at="2024-01-01T00:00:00", semantic_layer=advanced)
+    remaining = semantic_free_drift(None, current, [], snap)
+    assert [f.code for f in remaining] == ["definition_changed"]

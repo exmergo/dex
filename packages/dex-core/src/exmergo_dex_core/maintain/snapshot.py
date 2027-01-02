@@ -410,18 +410,45 @@ class MetricDef(BaseModel):
     #: What Dex adds to the metric and where it was written (a declared limit,
     #: #2055), as :meth:`~..metric_annotations.AnnotatedMetric.data` spells it.
     annotations: dict[str, Any] | None = None
+    #: The definition's hash with any declared limit left out (#2216), so drift
+    #: can tell a limit that alone moved from a definition that moved with it.
+    #: ``None`` where the reader that pinned this baseline did not record it:
+    #: an older baseline, whose limit is still compared beside its content
+    #: hash, or a native annotation hashed without its entry being handed over.
+    definition_sha256: str | None = None
 
     def annotate(
-        self, found: AnnotatedMetric | None, *, hashed: bool = True
+        self,
+        found: AnnotatedMetric | None,
+        *,
+        hashed: bool = True,
+        definition: Any = None,
     ) -> MetricDef:
         """Record ``found`` on this metric, and return it.
 
         An annotation in the metric's own metadata is already in its content
         hash, unless the layer leaves metadata out of it (``hashed=False``,
         Cube). That one, and one in a companion file, is folded in here, so a
-        changed limit is ``definition_changed`` in every layer; a metric with none
-        keeps the hash an existing baseline pinned."""
+        changed limit moves the content hash in every layer; a metric with none
+        keeps the hash an existing baseline pinned.
 
+        ``definition`` is the entry the content hash was taken over, where the
+        reader has it: hashing it again with the limit left out records what
+        the definition alone hashes to. Without it, a companion or unhashed
+        annotation's pre-fold hash already is that, and a metric with no
+        annotation at all hashes as its definition."""
+
+        if (
+            found is None
+            or not hashed
+            or found.source.kind is AnnotationKind.COMPANION_FILE
+        ):
+            # The content hash already leaves the annotation out: a companion
+            # file is not part of the entry, and an unhashed layer (Cube)
+            # leaves its metadata out of the fingerprint altogether.
+            self.definition_sha256 = self.content_sha256
+        elif definition is not None:
+            self.definition_sha256 = _definition_hash(_without_limit(definition))
         if found is None:
             return self
         self.annotations = found.data()
@@ -1033,8 +1060,31 @@ semantic_layer = semantic_layer_snapshot
 # --- helpers -----------------------------------------------------------------
 
 
-def _definition_hash(entry: dict[str, Any]) -> str:
+def _definition_hash(entry: Any) -> str:
     return content_hash(json.dumps(entry, sort_keys=True, default=str))
+
+
+def _without_limit(value: Any) -> Any:
+    """``value`` with every ``limit`` under a ``dex`` block left out (#2216).
+
+    The limit is Dex's addition to a metric, wherever the layer lets it sit
+    (``config.meta.dex``, ``meta.dex``, ``ai_context.dex``), so the definition
+    hash that excludes it drops that one key and keeps the rest of the block:
+    another declared fact moving is still a definition change.
+    """
+
+    if isinstance(value, dict):
+        return {
+            key: (
+                {k: _without_limit(v) for k, v in item.items() if k != "limit"}
+                if key == "dex" and isinstance(item, dict)
+                else _without_limit(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_without_limit(item) for item in value]
+    return value
 
 
 def _declared_fields(entry: dict[str, Any]) -> dict[str, str]:
@@ -1146,4 +1196,4 @@ def _metric_def(entry: dict[str, Any], path: str) -> MetricDef:
         content_sha256=_definition_hash(entry),
         input_measures=measures,
         input_metrics=metrics,
-    ).annotate(native_annotations(entry_meta(entry)))
+    ).annotate(native_annotations(entry_meta(entry)), definition=entry)

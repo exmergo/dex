@@ -50,6 +50,7 @@ PartKind = Literal[
     "relation",
     "model",
     "definition",
+    "metric_limit",
     "orchestration_definition",
     "source",
     "payload_path",
@@ -181,6 +182,8 @@ class Parts:
     relations: set[str] = field(default_factory=set)
     models: set[str] = field(default_factory=set)
     definitions: set[tuple[str, str]] = field(default_factory=set)
+    #: Metrics whose declared limit alone advances (#2216), by metric name.
+    metric_limits: set[str] = field(default_factory=set)
     files: set[str] = field(default_factory=set)
     #: Sources whose raw log declaration advances (#2112), by ``source.table``.
     sources: set[str] = field(default_factory=set)
@@ -199,6 +202,7 @@ class Parts:
             "relation": self.relations,
             "model": self.models,
             "definition": self.definitions,
+            "metric_limit": self.metric_limits,
             "orchestration_definition": self.files,
             "source": self.sources,
             "payload_path": self.paths,
@@ -214,6 +218,8 @@ class Parts:
         kind, name = part
         if kind == "definition":
             self.definitions.add(name)
+        elif kind == "metric_limit":
+            self.metric_limits.add(name)
         elif kind == "relation":
             self.relations.add(name)
         elif kind == "model":
@@ -237,6 +243,11 @@ def part_of(finding: DriftFinding) -> tuple[PartKind, Any] | None:
     if code in _MODEL_CODES and finding.identifier:
         return "model", finding.identifier
     if code in _DECLARATION_CODES and finding.identifier:
+        if (
+            finding.data.get("kind") == "metric"
+            and finding.data.get("field") == "limit"
+        ):
+            return "metric_limit", finding.identifier
         if finding.data.get("layer") == "semantic":
             return "definition", ("semantic_model", finding.identifier)
         if finding.data.get("layer") == "source":
@@ -539,11 +550,22 @@ def advance_definitions(
     before: SemanticLayer | None,
     current: SemanticLayer | None,
     names: Collection[tuple[str, str]],
+    metric_limits: Collection[str] = (),
 ) -> SemanticLayer | None:
     """``before`` with each named definition, and its declaration, as ``current``
-    has it."""
+    has it.
 
-    if current is None or not names or not layers_comparable(before, current):
+    A metric named in ``metric_limits`` advances its declared limit alone
+    (#2216): the baseline takes the current annotations and the content hash
+    they move, and keeps its own definition hash, so a definition that moved
+    with the limit is still reported and every other finding on the metric
+    stands."""
+
+    if (
+        current is None
+        or not (names or metric_limits)
+        or not layers_comparable(before, current)
+    ):
         return before
     empty: dict[str, Any] = {name: [] for name in _DEFINITION_LISTS.values()}
     if current.declarations is not None:
@@ -564,6 +586,13 @@ def advance_definitions(
             layer.declarations = _with_key(
                 layer.declarations, current.declarations, name
             )
+    for name in sorted(metric_limits):
+        fresh = next((m for m in current.metrics if m.name == name), None)
+        held = next((m for m in layer.metrics if m.name == name), None)
+        if fresh is None or held is None:
+            continue
+        held.annotations = fresh.model_copy(deep=True).annotations
+        held.content_sha256 = fresh.content_sha256
     return layer
 
 

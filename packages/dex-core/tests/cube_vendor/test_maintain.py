@@ -1395,4 +1395,13 @@ def test_a_changed_limit_on_a_measure_is_drift(repo: Path, capsys):
     assert changed() == set()
     with_meta({"dex": {"limit": {"max": 1, "period": "all"}}})
     measures = {f"orders.{m['name']}" for m in _orders()["measures"]}
-    assert measures <= changed()
+    # The limit alone moved, so it is named as a declaration (#2216), not as
+    # a generic definition change.
+    payload = _cli(repo, capsys, "maintain", "semantic")
+    limited = {
+        f["data"]["name"]
+        for f in payload["data"]["findings"]
+        if f["code"] == "declaration_changed" and f["data"].get("field") == "limit"
+    }
+    assert measures <= limited
+    assert not measures & changed()
