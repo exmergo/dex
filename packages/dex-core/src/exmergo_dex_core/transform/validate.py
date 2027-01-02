@@ -905,7 +905,14 @@ def assert_no_doubled_keys(path: str, parsed: dict) -> None:
     """
 
     for section in _NODE_SECTIONS:
-        for entry in parsed.get(section) or []:
+        entries = parsed.get(section)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            raise EditValidationError(
+                f"{path}: '{section}' must be a list, got {type(entries).__name__}"
+            )
+        for entry in entries:
             if not isinstance(entry, dict):
                 continue
             name = entry.get("name", "?")

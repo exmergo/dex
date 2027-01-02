@@ -215,6 +215,38 @@ def _readable_entries(parsed: Any) -> tuple[Any, str | None]:
     return clean, problem
 
 
+def _nested_invalid_name(parsed: Any) -> str | None:
+    """Find malformed nested names the reader filters out before callers see them."""
+
+    models = parsed.get("models") if isinstance(parsed, dict) else None
+    if not isinstance(models, list):
+        return None
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        semantic = model.get("semantic_model")
+        metrics = model.get("metrics")
+        if (semantic or metrics) and (
+            not isinstance(model.get("name"), str) or not model.get("name")
+        ):
+            return (
+                "a model with semantic definitions needs a name that is text, "
+                f"got {model.get('name')!r}"
+            )
+        if isinstance(semantic, dict):
+            name = semantic.get("name")
+            if name is not None and not isinstance(name, str):
+                return f"nested semantic_model needs a name that is text, got {name!r}"
+        if isinstance(metrics, list):
+            for metric in metrics:
+                if not isinstance(metric, dict):
+                    continue
+                name = metric.get("name")
+                if not isinstance(name, str) or not name:
+                    return f"nested metric needs a name that is text, got {name!r}"
+    return None
+
+
 def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
     """What dex reads out of the latest spec has to be there to read: names, a
     list of inputs, and each metric's parts where dbt takes them. dbt's parse
@@ -538,6 +570,7 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
             skipped.append(SkippedSemanticFile(source.path, reason))
             continue
         parsed, problem = _readable_entries(parsed)
+        problem = problem or _nested_invalid_name(parsed)
         if problem:
             invalid_names[source.path] = problem
         for kind, entry in _definition_entries(parsed):

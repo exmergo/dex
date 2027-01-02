@@ -2328,11 +2328,27 @@ def _changed(text: str, old: str, new: str) -> str:
     return text.replace(old, new)
 
 
-@pytest.mark.parametrize("field", ["name: revenue", "name: orders"])
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("name: revenue", "name: [bad]"),
+        ("name: revenue", "name: []"),
+        ("name: orders", "name: [bad]"),
+        ("name: orders", "name: []"),
+        ("  - name: stg_orders", "  - name: [bad]"),
+        ("  - name: stg_orders", "  - name: []"),
+        ("      name: orders", "      name: [bad]"),
+        ("      name: orders", "      name: []"),
+    ],
+)
 def test_invalid_nested_name_warns_when_editing_another_file(
-    field: str, dbt_project_dir: Path, tmp_path: Path, capsys
+    field: str,
+    replacement: str,
+    dbt_project_dir: Path,
+    tmp_path: Path,
+    capsys,
 ):
-    _write_latest(dbt_project_dir, _changed(_LATEST_YAML, field, "name: [bad]"))
+    _write_latest(dbt_project_dir, _changed(_LATEST_YAML, field, replacement))
     rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)
     assert rc == 0, envelope
     assert any(_LATEST_PATH in w and "name" in w for w in envelope["warnings"])
