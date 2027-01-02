@@ -8,8 +8,9 @@ Airbnb-style raw export with bare `NAME`, `REVIEWER_NAME`, and free-text
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -1011,6 +1012,150 @@ def test_temporal_granularity_decisions(agg_kwargs: dict, expected: str):
             },
             ("hour", 25, 20, 5, 3),
         ),
+        # Hour grain with non-aligned sub-hour offsets where max's minute is
+        # earlier than min's: buckets 08..13 span 6 hours, not 5.
+        (
+            {
+                "min_value": "2024-01-01T08:50:00",
+                "max_value": "2024-01-01T13:10:00",
+                "day_aligned_fraction": 0.0,
+                "month_aligned_fraction": 0.0,
+                "hour_distinct_periods": 5,
+                "hour_largest_gap": 1,
+            },
+            ("hour", 6, 5, 1, 1),
+        ),
+        # Adjacent hours less than 60 minutes apart still span two hour buckets.
+        (
+            {
+                "min_value": "2024-01-01T08:50:00",
+                "max_value": "2024-01-01T09:10:00",
+                "day_aligned_fraction": 0.0,
+                "month_aligned_fraction": 0.0,
+                "hour_distinct_periods": 2,
+                "hour_largest_gap": 0,
+            },
+            ("hour", 2, 2, 0, 0),
+        ),
+        # Two timestamps within the same hour stay a single-hour span.
+        (
+            {
+                "min_value": "2024-01-01T08:05:00",
+                "max_value": "2024-01-01T08:55:00",
+                "day_aligned_fraction": 0.0,
+                "month_aligned_fraction": 0.0,
+                "hour_distinct_periods": 1,
+                "hour_largest_gap": 0,
+            },
+            ("hour", 1, 1, 0, 0),
+        ),
+        # Sub-minute seconds and microseconds alone must not shrink the hourly span.
+        (
+            {
+                "min_value": "2024-01-01T08:00:01",
+                "max_value": "2024-01-01T13:00:00",
+                "day_aligned_fraction": 0.0,
+                "month_aligned_fraction": 0.0,
+                "hour_distinct_periods": 6,
+                "hour_largest_gap": 0,
+            },
+            ("hour", 6, 6, 0, 0),
+        ),
+        (
+            {
+                "min_value": "2024-01-01T08:00:00.500000",
+                "max_value": "2024-01-01T13:00:00",
+                "day_aligned_fraction": 0.0,
+                "month_aligned_fraction": 0.0,
+                "hour_distinct_periods": 6,
+                "hour_largest_gap": 0,
+            },
+            ("hour", 6, 6, 0, 0),
+        ),
+        # Fixed half-hour offset timestamps truncate in their own timezone
+        # before subtracting elapsed hours.
+        (
+            {
+                "min_value": "2024-01-01T08:50:00+05:30",
+                "max_value": "2024-01-01T13:10:00+05:30",
+                "day_aligned_fraction": 0.0,
+                "month_aligned_fraction": 0.0,
+                "hour_distinct_periods": 5,
+                "hour_largest_gap": 1,
+            },
+            ("hour", 6, 5, 1, 1),
+        ),
+        # Native ZoneInfo timestamps across a spring-forward DST jump count
+        # elapsed hours (00:00 EST, 01:00 EST, 03:00 EDT = 3), not wall-clock 4.
+        (
+            {
+                "min_value": datetime(
+                    2024, 3, 10, 0, 50, tzinfo=ZoneInfo("America/New_York")
+                ),
+                "max_value": datetime(
+                    2024, 3, 10, 3, 55, tzinfo=ZoneInfo("America/New_York")
+                ),
+                "day_aligned_fraction": 0.0,
+                "month_aligned_fraction": 0.0,
+                "hour_distinct_periods": 3,
+                "hour_largest_gap": 0,
+            },
+            ("hour", 3, 3, 0, 0),
+        ),
+        # Native ZoneInfo timestamps across a fall-back DST repeat count all 4
+        # elapsed hours (00:00 EDT, 01:00 EDT, 01:00 EST, 02:00 EST).
+        (
+            {
+                "min_value": datetime(
+                    2024, 11, 3, 0, 50, tzinfo=ZoneInfo("America/New_York")
+                ),
+                "max_value": datetime(
+                    2024, 11, 3, 2, 10, tzinfo=ZoneInfo("America/New_York")
+                ),
+                "day_aligned_fraction": 0.0,
+                "month_aligned_fraction": 0.0,
+                "hour_distinct_periods": 4,
+                "hour_largest_gap": 0,
+            },
+            ("hour", 4, 4, 0, 0),
+        ),
+        # Bare date bounds reaching the hour branch promote cleanly to midnight.
+        (
+            {
+                "min_value": date(2024, 1, 1),
+                "max_value": date(2024, 1, 2),
+                "day_aligned_fraction": 0.0,
+                "month_aligned_fraction": 0.0,
+                "hour_distinct_periods": 25,
+                "hour_largest_gap": 0,
+            },
+            ("hour", 25, 25, 0, 0),
+        ),
+        # Day grain when a minority (<5%) of timestamps carry a non-midnight
+        # time: truncating to calendar dates keeps the full inclusive span.
+        (
+            {
+                "min_value": "2024-01-01T12:00:00",
+                "max_value": "2024-01-21T00:00:00",
+                "day_aligned_fraction": 0.95,
+                "month_aligned_fraction": 0.0,
+                "day_distinct_periods": 20,
+                "day_largest_gap": 1,
+            },
+            ("day", 21, 20, 1, 1),
+        ),
+        # Day grain across a 23-hour spring-forward DST day still spans 2 days.
+        (
+            {
+                "min_value": "2024-03-10T00:00:00-05:00",
+                "max_value": "2024-03-11T00:00:00-04:00",
+                "day_aligned_fraction": 1.0,
+                "month_aligned_fraction": 0.0,
+                "day_distinct_periods": 2,
+                "day_largest_gap": 0,
+            },
+            ("day", 2, 2, 0, 0),
+        ),
         # Genuinely sparse by nature (a rare event's timestamp): the
         # statistic is neutral, just numbers, not a "broken" verdict.
         (
@@ -1101,6 +1246,85 @@ def test_temporal_continuity_end_to_end_real_duckdb(tmp_path: Path):
     assert complete_d.temporal_span == 10
     assert complete_d.temporal_missing_periods == 0
     assert complete_d.temporal_largest_gap == 0
+
+
+def test_temporal_continuity_truncates_sub_period_offsets_real_duckdb(tmp_path: Path):
+    """Sub-period offsets on min/max must not drop a period from temporal_span:
+    SQL counts distinct periods after date_trunc, so span must truncate min and
+    max to the same hour or day boundary before subtracting."""
+
+    import duckdb
+
+    from exmergo_dex_core.adapters.duckdb import DuckDBAdapter
+    from exmergo_dex_core.explore.profile import profile as profile_fn
+
+    db_path = tmp_path / "offsets.duckdb"
+    conn = duckdb.connect(str(db_path))
+    conn.execute("CREATE TABLE hourly_gap (ts TIMESTAMP)")
+    conn.execute("CREATE TABLE hourly_complete (ts TIMESTAMP)")
+    conn.execute("CREATE TABLE daily_with_offset (ts TIMESTAMP)")
+    conn.executemany(
+        "INSERT INTO hourly_gap VALUES (?)",
+        [
+            ("2024-01-01 08:50:00",),
+            ("2024-01-01 09:15:00",),
+            ("2024-01-01 11:20:00",),
+            ("2024-01-01 12:30:00",),
+            ("2024-01-01 13:10:00",),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO hourly_complete VALUES (?)",
+        [
+            ("2024-01-01 08:50:00",),
+            ("2024-01-01 09:15:00",),
+            ("2024-01-01 10:05:00",),
+            ("2024-01-01 11:20:00",),
+            ("2024-01-01 12:30:00",),
+            ("2024-01-01 13:10:00",),
+        ],
+    )
+    daily_rows = [("2024-01-01 12:00:00",)] + [
+        (f"2024-01-{day:02d} 00:00:00",) for day in range(2, 22) if day != 10
+    ]
+    conn.executemany("INSERT INTO daily_with_offset VALUES (?)", daily_rows)
+    conn.close()
+
+    adapter = DuckDBAdapter(path=db_path)
+    try:
+        datasets = profile_fn(
+            adapter,
+            [
+                "offsets.main.hourly_gap",
+                "offsets.main.hourly_complete",
+                "offsets.main.daily_with_offset",
+            ],
+        )
+    finally:
+        adapter.close()
+
+    by_name = {d.identifier.rsplit(".", 1)[-1]: d.columns[0] for d in datasets}
+
+    gap = by_name["hourly_gap"]
+    assert gap.temporal_granularity == "hour"
+    assert gap.temporal_span == 6
+    assert gap.temporal_distinct_periods == 5
+    assert gap.temporal_missing_periods == 1
+    assert gap.temporal_largest_gap == 1
+
+    complete = by_name["hourly_complete"]
+    assert complete.temporal_granularity == "hour"
+    assert complete.temporal_span == 6
+    assert complete.temporal_distinct_periods == 6
+    assert complete.temporal_missing_periods == 0
+    assert complete.temporal_largest_gap == 0
+
+    daily = by_name["daily_with_offset"]
+    assert daily.temporal_granularity == "day"
+    assert daily.temporal_span == 21
+    assert daily.temporal_distinct_periods == 20
+    assert daily.temporal_missing_periods == 1
+    assert daily.temporal_largest_gap == 1
 
 
 def test_temporal_continuity_never_reported_for_pii_flagged_column(tmp_path: Path):
