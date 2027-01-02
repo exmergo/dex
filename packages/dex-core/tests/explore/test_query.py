@@ -1394,3 +1394,33 @@ def test_no_cache_behind_an_unopenable_connection_names_the_connection(
     message = payload["errors"][0]
     assert "no exploration cache yet" in message
     assert "connector extra is not installed" in message
+
+
+# --- non-finite numbers ----------------------------------------------------------
+
+
+def test_query_spells_non_finite_numbers_apart_from_null(tmp_path: Path, capsys):
+    """JSON has no NaN or infinity, and written as null each one reads as a
+    missing value: these four groups came back as three nulls and a number."""
+
+    duckdb = pytest.importorskip("duckdb")
+    path = tmp_path / "ratios.duckdb"
+    conn = duckdb.connect(str(path))
+    conn.execute(
+        "CREATE TABLE ratios AS SELECT * FROM (VALUES (1, 'nan'::DOUBLE), "
+        "(2, 'inf'::DOUBLE), (3, '-inf'::DOUBLE), (4, NULL), (5, 1.5)) t(id, ratio)"
+    )
+    conn.close()
+    repo = _profiled_repo(["ratios"], path, tmp_path, capsys)
+    ratios = "SELECT ratio FROM ratios ORDER BY id"
+    nested = "SELECT [ratio], {'r': ratio} FROM ratios WHERE id = 1"
+    spelled = [["NaN"], ["Infinity"], ["-Infinity"], [None], [1.5]]
+
+    alone = _query(ratios, path, repo, capsys)
+    assert alone["data"]["cells"] == spelled
+
+    batch = _query([ratios, nested], path, repo, capsys)
+    assert [r["cells"] for r in batch["data"]["results"]] == [
+        spelled,
+        [[["NaN"], {"r": "NaN"}]],
+    ]

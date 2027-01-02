@@ -4390,7 +4390,10 @@ The gate, in order:
 
 Results are row-major (`columns`, `cells` as a list of lists, `row_count`,
 `truncated`, `notes`), which is cheaper in tokens than records and keeps the
-envelope sanitizer's list-of-dicts raw-row rule intact as a backstop.
+envelope sanitizer's list-of-dicts raw-row rule intact as a backstop. JSON has no
+number for NaN or infinity, so such a cell is the text `"NaN"`, `"Infinity"` or
+`"-Infinity"`, and `null` is only ever a NULL; a profile's `min_value`, `max_value`
+and `value_domain` are spelled the same way.
 
 A call carrying one statement puts that shape directly in `data`. A call carrying
 several puts one entry per statement under `data.results`, each with the same

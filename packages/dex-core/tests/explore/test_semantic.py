@@ -33,7 +33,11 @@ from exmergo_dex_core.config import DexConfig, QueryLimits
 from exmergo_dex_core.dbt_project import ResolvedPath
 from exmergo_dex_core.engine import DexEngine
 from exmergo_dex_core.explore import semantic as sem
-from exmergo_dex_core.explore.results import SemanticQueryResult
+from exmergo_dex_core.explore.results import (
+    QueryResult,
+    SemanticQueryResult,
+    SemanticValuesResult,
+)
 from exmergo_dex_core.explore.semantic import (
     SemanticQuery,
     SemanticQueryRefusedError,
@@ -3043,3 +3047,17 @@ def test_the_hosted_surface_needs_nothing_on_the_filesystem(
     assert result.catalog is not None
     assert {p.name for p in tmp_path.rglob("*")} == before
     assert not (tmp_path / ".dex").exists()
+
+
+@pytest.mark.parametrize(
+    "kind", [QueryResult, SemanticQueryResult, SemanticValuesResult]
+)
+def test_a_result_spells_non_finite_numbers_apart_from_null(kind):
+    cells = [[float("inf"), None, 1.5]]
+    result = kind(cells=cells)
+
+    assert result.data()["cells"] == [["Infinity", None, 1.5]]
+    assert result.model_dump(mode="json")["cells"] == [["Infinity", None, 1.5]]
+    # Only the JSON is spelled: a caller in Python still reads a number.
+    assert result.cells == cells
+    assert result.model_dump()["cells"] == cells

@@ -13,11 +13,18 @@ lives behind the storage contract (see storage/base.py). Secrets never live here
 
 from __future__ import annotations
 
+import math
 import re
 from enum import Enum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PlainSerializer,
+    model_serializer,
+    model_validator,
+)
 
 from .project_definitions import DeclaredHistory
 from .recognized_log import RecognizedLog
@@ -102,10 +109,33 @@ class PIIFlag(BaseModel):
         return data
 
 
+def spell_non_finite(value: Any) -> Any:
+    """Spell NaN and the infinities as text, at any depth of a collection.
+
+    JSON has no number for them, and pydantic writes each as ``null``, which
+    reads as a missing value.
+    """
+
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, dict):
+        return {key: spell_non_finite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [spell_non_finite(item) for item in value]
+    return value
+
+
+#: A value read from the warehouse: a number in Python, spelled by
+#: :func:`spell_non_finite` only where it is written as JSON.
+WarehouseValue = Annotated[Any, PlainSerializer(spell_non_finite, when_used="json")]
+
+
 class ValueCount(BaseModel):
     """One distinct value's frequency, part of a reported value domain."""
 
-    value: object
+    value: WarehouseValue
     count: int
 
 
@@ -174,8 +204,8 @@ class ColumnProfile(BaseModel):
     distinct_count: int | None = None
     distinct_count_exact: bool = False
     is_unique: bool | None = None
-    min_value: object | None = None
-    max_value: object | None = None
+    min_value: WarehouseValue = None
+    max_value: WarehouseValue = None
     pii: PIIFlag | None = None
     #: The category the name detector matched before a `pii_overrides` entry in
     #: `.dex/config.yml` suppressed it: the audit trail that a human, not the
