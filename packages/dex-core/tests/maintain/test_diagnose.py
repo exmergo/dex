@@ -343,6 +343,37 @@ def test_with_a_series_the_cause_comes_with_the_snapshots_that_bound_it(
     assert window["to_at"] is None
 
 
+def test_a_relation_advanced_after_the_break_is_held_to_the_baseline_before_it(
+    tmp_path: Path,
+):
+    """The duplicates were accepted for this relation alone (#2049): the part carried
+    forward is as old as before, and the relation's own state is not."""
+
+    root, warehouse, runs = _project(
+        tmp_path,
+        duplicated=True,
+        snapshot_before=_runs()[0].started + timedelta(minutes=30),
+    )
+    path = root / ".dex" / "snapshot.json"
+    first = Snapshot.model_validate_json(path.read_text())
+    accepted = first.model_copy(deep=True)
+    [dataset] = accepted.warehouse.datasets
+    dataset.candidate_keys, dataset.columns[0].is_unique = [], False
+    later = (runs[-1].started + timedelta(hours=1)).replace(tzinfo=UTC).isoformat()
+    accepted.created_at = later
+    accepted.warehouse_pinned_at = first.created_at
+    accepted.advanced = {RELATION: later}
+    path.write_text(accepted.model_dump_json(indent=2))
+    _git(root, "add", ".dex/snapshot.json")
+    _git(root, "commit", "-q", "-m", "accept one relation")
+
+    cause = _cause(_diagnose(root, warehouse))
+    assert cause["finding"] == "key_lost_uniqueness"
+    assert cause["evidence"]["measured_against"]["snapshot_created_at"] == (
+        first.created_at
+    )
+
+
 def test_with_a_series_and_no_defect_the_snapshot_bounds_a_no_cause_answer(
     tmp_path: Path,
 ):

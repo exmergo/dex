@@ -53,6 +53,7 @@ from .catalog import SemanticCatalog
 from .cube import CUBE_CATALOG_GAPS
 from .governed import GovernedSql
 from .model import SemanticQuery
+from .period import PeriodRequest, cube_period_query
 from .policy import (
     cap_columnar,
     name_only_note,
@@ -85,6 +86,7 @@ class CubeVendorLayer:
         allowed_hosts: tuple[str, ...] = (),
     ) -> None:
         from ...cube.hosted import (
+            CUBE_CLOUD_FILLED_LABELS,
             CUBE_HOSTED_CATALOG_GAPS,
             CUBE_VENDOR_COST_WARNING,
         )
@@ -110,6 +112,7 @@ class CubeVendorLayer:
             execution=self.execution,
             catalog_gaps=self.catalog_gaps,
             cost_guard_warning=self.cost_guard_warning,
+            filled_labels=CUBE_CLOUD_FILLED_LABELS if self._cloud else (),
         )
         self._meta_body: dict[str, Any] | None = None
         self._files_view: Any = None
@@ -420,6 +423,9 @@ class CubeVendorLayer:
             return time_axis_tokens(self._catalog_view(), metrics)
         except SemanticBackendError:
             return None
+
+    def period_query(self, metric: Any, request: PeriodRequest) -> SemanticQuery:
+        return cube_period_query(metric, request)
 
     def query(self, q: SemanticQuery) -> SemanticQueryResult:
         from ...cube.query import CubeQueryError, split_time, to_cube_query

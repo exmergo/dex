@@ -113,8 +113,8 @@ def _orchestration_steps(
             {
                 "command": INSTALL_COMMAND,
                 "shows": (
-                    "installs Dagster, which dg dev runs with and every connector "
-                    f"extra carries: this environment lacks {', '.join(missing)}. "
+                    "installs Dagster for dg dev. "
+                    f"This environment lacks {', '.join(missing)}. "
                     "Where Dex is not a uv tool, run "
                     f"{PIP_INSTALL_COMMAND} in its environment instead. The "
                     "orchestration project is written either way"
@@ -507,6 +507,7 @@ def cmd_demo(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
                 dg_dev_command(
                     base / ORCHESTRATION_DIR,
                     (base / DAGSTER_HOME_DIR).resolve(),
+                    install_pending=bool(missing),
                 ),
                 missing,
                 next(

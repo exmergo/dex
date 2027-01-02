@@ -45,9 +45,14 @@ reviewed what it returns:
 - `explore inventory`, `explore profile`, `explore relationships`, `explore map`,
   `explore diagram`, `explore lineage` (manifest identifiers, codes and counts:
   a population as its shape, never its rule or filter values, and a test by its
-  name and column, never its arguments. Semantic model entities, dimensions
-  and measures expose only names and type or aggregation codes)
+  name, column, severity and threshold setting names. Test arguments and
+  threshold expressions stay out. Semantic model entities, dimensions
+  and measures expose only names and type or aggregation codes. `--columns` and
+  `--column` read compiled SQL and return column names, the paths read of a JSON
+  column and reason codes: no literal, expression or parser message, and a key that
+  reads as an identifier is `.*`)
 - `explore query`, including several statements, `--sql-file` and `--across`
+- `explore shape` (path names, types and counts; [What `shape` returns](#what-shape-returns))
 - `explore semantic list` (it reads repository metadata, not the warehouse)
 - `maintain coverage` (it reads a parsed dbt manifest and the configured native semantic layer's files: names and counts, a
   generic test named by the test it applies rather than by its node name, which
@@ -57,13 +62,18 @@ reviewed what it returns:
   prose; the columns singular tests read are named with their roles and test
   names, never an expression or a literal). `maintain coverage --mutate`
   refuses in the mode, since it runs `transform test --mutate`
+- `maintain snapshot`, `maintain schema` and `maintain volume`: the drift
+  baseline and the two free axes (names, types, nullability, counts and hashes;
+  [Drift without values](#drift-without-values))
+- `maintain shape` (path names, types and counts, as `explore shape`)
 
 Everything else refuses before it opens a connection, with `reason: guard` and
 `data.code: command_not_values_free`. That includes `explore cluster` (a small
 cluster's centroid is one row's values), `explore semantic values` and
 `explore semantic query` (their output is dimension values or group keys), every
-`transform` and `semantic` command, every `maintain` command but `coverage`, `config set` and `config unset`,
-and `demo`. On the library, every `DexEngine` method outside the reviewed set
+`transform` and `semantic` command, every other `maintain` command (`check`,
+`grain`, `semantic`, `reconcile`, `verify`, `incidents`, `diagnose`), `config set`
+and `config unset`, and `demo`. On the library, every `DexEngine` method outside the reviewed set
 raises `ValuesFreeError` with that code.
 
 One library entry observes in the mode: `DexEngine.observe_codes`, which the
@@ -113,6 +123,34 @@ cached and copied into `explore map`.
 mode they are stamped, and any profile they scan on the way is cached without
 values. `MapResult.cache`, the cache handed back to a library caller, is a copy
 with every value withheld.
+
+Under `--use-project`, `profile` and `map` report a source declared a raw log
+(`raw_log`) as they do outside the mode, without the sentence saying why one could not
+be read. It names columns, never the literals the declaration compares them with, and
+gives the latest complete load as an age in seconds and a count.
+
+A raw log [recognized by its column names](command-contract.md#recognized-raw-logs) is
+reported in the mode too. What comes from a closed list is kept: its delete rule, kind,
+payload format and order type. The stream's name, the paths of its record key and the
+path it is ordered by are text of the ledger's rows, so they are left out and named in
+`withheld_fields`, and a profile or a map in the mode caches the log without them.
+
+## What `shape` returns
+
+The same payload as outside the mode, because no field of it can carry a value: no
+example, no minimum or maximum, no list of what a path holds. A path name is
+structure, as a column name is.
+
+A key is a value when the object holding it is a map, so those keys are withheld in
+both modes and `data.withheld_fields` names them (`map_keys`). Two rules find a map: a
+key that reads as an identifier is withheld wherever it appears, and an object with
+more than `--map-keys` other distinct keys lists none of them.
+
+What the rules do not claim: a small map keyed by words (usernames, product slugs) with
+no more keys than the cap reads as an object with that many fields, and its keys are
+listed. A host that knows its payloads hold such maps lowers `--map-keys`. To count the
+keys of an object, the engine reads a bounded number of them into memory and drops them;
+they reach no result, note, cache or ledger.
 
 ## What `query` accepts
 
@@ -199,6 +237,69 @@ left exactly as it was for the next full caller. Relationship inference runs
 before values are withheld, so the confidences it reports are the same in either
 mode; only a later run that reuses a withheld entry infers without its ranges.
 
+## Drift without values
+
+`maintain shape` runs in the mode with the payload it has outside it: paths, JSON type
+names and counts, as [`explore shape`](#what-shape-returns) returns, and the names of
+the models and columns that read each path. The pinned shape and
+the reading kept in the drift report hold nothing else.
+
+`maintain snapshot`, `maintain schema` and `maintain volume` run in the mode on
+the CLI and as `DexEngine.snapshot`, `DexEngine.schema_drift` and
+`DexEngine.volume_drift`, with the same payload. On an engine built for full
+results, `result_mode="values_free"` opts one call in, as `--values-free` does for
+one command.
+
+**The baseline.** One pinned in the mode holds no value read from a table,
+whatever the explore cache or the baseline it replaces held. It keeps an allowlist
+of each profile: names, types, nullability, row, byte and distinct counts, null
+fractions, keys, grain, temporal counts and joins. Minimums, maximums, value
+domains, PII flags and the profile's notes are left out, and the project layers
+are names, paths and hashes. It is an ordinary baseline: outside the mode every
+axis reads it, `maintain grain` included.
+
+**One pinned outside the mode.** It is read with its values left out, never as it
+is and never silently: `data.baseline.values` is `withheld` (`none` where the
+stored baseline holds no value) and a warning says so. The stored baseline is not
+rewritten. `maintain snapshot --project-only --values-free` rewrites it without
+its values and keeps the warehouse side drift is measured against; it re-pins the
+project's own files as they are now, so check `maintain schema` first for model
+changes you have not reviewed.
+
+**Advancing part of it.** `--finding` and `--relation` work in the mode. The parts
+carried forward are stored without their values too, as with `--project-only`.
+
+**What it was taken at.** `data.baseline.revision` and `data.baseline.configuration`
+are reported in the mode as outside it: a commit, the paths of project files, a
+digest of settings, and codes. None is read from a table.
+
+**Types that spell values out.** An enum's type is its value domain: DuckDB
+reports `ENUM('gold', 'silver')`, ClickHouse `Enum8('gold' = 1)`. In a value-free
+baseline, and in every finding the mode reports, a type that quotes anything keeps
+its leading name and becomes a digest, `ENUM(sha256:<16 hex>)`. A changed label is
+still reported as `column_retyped`, and a run outside the mode compares the digest
+too, so it reports no false change. The same rule digests a quoted time zone
+(`DateTime('UTC')`). `explore profile` reports a column's type as the warehouse
+spells it, in the mode as well.
+
+**The findings.** Codes, relations, columns, severities, counts and types, as
+outside the mode. A field that was not reviewed is left out of a finding's `data`
+and named in `data.withheld_fields`: a semantic layer's own findings lose the
+removal block and the remedy, which quote the layer's filters, and state the
+published meaning of their code as `detail`. Notes and errors from a project
+reader are replaced by a sentence saying they were withheld. A finding's
+[`finding_id`](command-contract.md#finding-identity) is the same in the mode and
+out of it; it is a digest of names, never of a value.
+`data.acknowledged` is always empty in the mode: no finding of the schema or volume
+axis can be [acknowledged](command-contract.md#acknowledged-findings), so the reason
+a person wrote for one is never returned.
+
+The findings are written to `.dex/drift.json` like any others, one axis at a time:
+an axis an earlier run recorded and this one did not run is kept as it was.
+`maintain reconcile`, outside the mode, reads them, and answers a finding with
+`withheld_fields` with an advisory to run the axis again outside the mode rather
+than with an edit.
+
 ## The conformance suite
 
 The guarantee ships with an executable check, so a host can run it against the
@@ -217,8 +318,10 @@ builds a small DuckDB warehouse whose every text, date, timestamp and numeric
 value carries a distinctive sentinel, then asserts that no sentinel appears in
 any result, envelope, refusal, warehouse error, cache entry the mode wrote, or
 ledger row; that every accepted statement returns numbers and every refused one
-its code and no cell; that neither mode's cache entries leak into the other; and
-that no result carries a field it has not reviewed (`KNOWN_FIELDS`), so a field a
+its code and no cell; that neither mode's cache entries leak into the other; that
+schema and volume drift is found against a baseline pinned in the mode and one
+pinned outside it, with no sentinel in the baseline, the results or the drift
+report; and that no result carries a field it has not reviewed (`KNOWN_FIELDS`), so a field a
 later release adds fails the suite until someone decides it is safe. Override
 `make_engine` to build the engine the way your host does.
 
@@ -232,6 +335,8 @@ query count per run.
 - **Membership probing.** `select count(*) from t where email = 'a@b.c'` returns a
   number, and enough such probes test guesses about values.
 - **Small counts.** A count of one identifies a row.
+- **A short list of guessable enum labels.** A type's digest can be tested against
+  a guess at the whole list.
 - **An aggregate over one row is that row's value.** `select avg(salary) from t
   where id = 42` is accepted and returns a salary.
 
@@ -249,3 +354,21 @@ drift fingerprints are unchanged. Use `explore profile|map --use-project` for th
 structured population, screened by the declaration withholding policy. A
 description with no `dex.population` metadata is never edited, even when it says
 `Population:`. The hosted dbt Cloud catalog is not covered.
+
+### Metric limits
+
+A metric's value is a value read from a table, so `maintain verify`, which holds a
+metric to its declared limit, stays refused in this mode, and `verify_codes`
+carries no metric claim. `explore semantic list` shows the declared limit itself,
+which is repository text.
+
+### Production verification
+
+The reduced `DexEngine.verify_codes` API returns a constrained warehouse
+identifier in `relation` for measured claims. Free text is withheld
+(`invalid_identifier`). Unchecked and inapplicable claims carry null.
+See [checking production](host-integration.md#check-production-from-a-host-application).
+
+`verify_codes` also judges a declared raw log in the mode, with the claims
+`raw_log_claims` lists: see
+[checking raw log freshness](host-integration.md#check-raw-log-freshness-on-every-run).

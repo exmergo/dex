@@ -24,7 +24,7 @@ import bisect
 import json
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,8 +46,16 @@ from .dbt_semantic import (
 from .diffs import file_diff
 from .edits import ApplyResult, Conflict, Edit, EditOp, content_hash
 from .errors import ProjectError, RequestError
+from .file_writes import link_refusal, replace_file
+from .metric_annotations import native_annotations
 from .metricflow_dialect import METRIC_TIME
 from .node_ids import NodeIds, label_of, manifest_node_label, strip_relation_quoting
+from .payload_columns import (
+    DeclaredPayload,
+    document_payloads,
+    node_payloads,
+    with_raw_logs,
+)
 from .project_definitions import (
     DeclaredColumnMeaning,
     DeclaredCompositeKey,
@@ -70,6 +78,8 @@ from .project_definitions import (
 from .project_definitions import (
     DeclaredHistoryTime as DeclaredHistoryTime,
 )
+from .raw_log import DeclaredRawLog, document_raw_logs
+from .raw_log import declare as declare_raw_log
 from .semantic_catalog import (
     DIMENSIONS_PER_DECLARATION,
     DIMENSIONS_PER_QUERYABLE_PATH,
@@ -123,8 +133,9 @@ def stale_semantic_files(project: Path | str) -> list[str]:
     ``transform apply`` writes the YAML and leaves the compiled manifest alone, so
     until ``dbt parse`` runs, a local read answers from the old layer (#1269,
     #1417). Only files newer than the manifest are parsed, to see whether their
-    top level declares ``semantic_models`` or ``metrics``. Empty with no manifest,
-    which has its own message.
+    top level declares ``semantic_models`` or ``metrics``, or one of their
+    ``models:`` carries a ``semantic_model`` or ``metrics`` (dbt's latest spec).
+    Empty with no manifest, which has its own message.
     """
 
     root = Path(project)
@@ -147,9 +158,13 @@ def stale_semantic_files(project: Path | str) -> list[str]:
                 parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, yaml.YAMLError):
                 continue
-            if (
-                isinstance(parsed, dict)
-                and {"semantic_models", "metrics"} & parsed.keys()
+            if isinstance(parsed, dict) and (
+                {"semantic_models", "metrics"} & parsed.keys()
+                or any(
+                    isinstance(model, dict)
+                    and {"semantic_model", "metrics"} & model.keys()
+                    for model in _list_of(parsed.get("models"))
+                )
             ):
                 stale.append(path.relative_to(root).as_posix())
     return stale
@@ -309,6 +324,36 @@ def find_project(repo_root: Path | str = ".") -> Path:
     )
 
 
+def family_paths(raw: dict[str, Any]) -> dict[str, list[str]]:
+    """Each authored path family's configured folders, from ``dbt_project.yml``.
+
+    dbt's own defaults when a key is absent, so a skeleton project's first
+    scaffolded macro, snapshot, or seed lands where dbt will look for it."""
+
+    return {
+        "model": list(raw.get("model-paths", ["models"])),
+        "macro": list(raw.get("macro-paths", ["macros"])),
+        "snapshot": list(raw.get("snapshot-paths", ["snapshots"])),
+        "seed": list(raw.get("seed-paths", ["seeds"])),
+        "test": list(raw.get("test-paths", ["tests"])),
+        "analysis": list(raw.get("analysis-paths", ["analyses"])),
+    }
+
+
+def scanned_paths(paths: dict[str, list[str]]) -> dict[str, set[str]]:
+    """The suffixes read in each folder of :func:`family_paths`.
+
+    Unioned per directory rather than per family, so a project that points two
+    families at one directory gets both sets scanned instead of whichever
+    happened to be visited last."""
+
+    scan: dict[str, set[str]] = {}
+    for family, folders in paths.items():
+        for configured in folders:
+            scan.setdefault(configured, set()).update(_FAMILY_SUFFIXES[family])
+    return scan
+
+
 def load(
     project_dir: Path | str = ".", *, read_manifest: bool = True
 ) -> DbtProjectView:
@@ -336,29 +381,8 @@ def load(
     project_name = raw.get("name")
     if not project_name:
         raise DbtProjectError(f"{project_file} has no 'name'")
-    model_paths = list(raw.get("model-paths", ["models"]))
-    # dbt's own defaults when a key is absent, so a skeleton project's first
-    # scaffolded macro, snapshot, or seed lands where dbt will look for it.
-    macro_paths = list(raw.get("macro-paths", ["macros"]))
-    snapshot_paths = list(raw.get("snapshot-paths", ["snapshots"]))
-    seed_paths = list(raw.get("seed-paths", ["seeds"]))
-    test_paths = list(raw.get("test-paths", ["tests"]))
-    analysis_paths = list(raw.get("analysis-paths", ["analyses"]))
-
-    # Suffixes unioned per directory rather than per family, so a project that
-    # points two families at one directory gets both sets scanned instead of
-    # whichever happened to be visited last.
-    scan: dict[str, set[str]] = {}
-    for family, paths in (
-        ("model", model_paths),
-        ("macro", macro_paths),
-        ("snapshot", snapshot_paths),
-        ("seed", seed_paths),
-        ("test", test_paths),
-        ("analysis", analysis_paths),
-    ):
-        for configured in paths:
-            scan.setdefault(configured, set()).update(_FAMILY_SUFFIXES[family])
+    paths = family_paths(raw)
+    scan = scanned_paths(paths)
 
     files: dict[str, SourceFile] = {}
     for configured, suffixes in scan.items():
@@ -410,12 +434,12 @@ def load(
         project_name=project_name,
         # dbt defaults the profile name to the project name when unset.
         profile_name=raw.get("profile", project_name),
-        model_paths=model_paths,
-        macro_paths=macro_paths,
-        snapshot_paths=snapshot_paths,
-        seed_paths=seed_paths,
-        test_paths=test_paths,
-        analysis_paths=analysis_paths,
+        model_paths=paths["model"],
+        macro_paths=paths["macro"],
+        snapshot_paths=paths["snapshot"],
+        seed_paths=paths["seed"],
+        test_paths=paths["test"],
+        analysis_paths=paths["analysis"],
         files=files,
         manifest=manifest,
         vars=_project_vars(raw, str(project_name)),
@@ -701,6 +725,10 @@ def write_project_file(path: Path, content: str, *, newline: str | None = None) 
 
     ``newline`` is :func:`open`'s: ``""`` writes ``content``'s line endings as
     they are, for a caller that read the file as bytes and splices into it.
+
+    A symbolic link at ``path`` is written through and stays a link, which is
+    what onboarding needs where ``CLAUDE.md`` links to ``AGENTS.md``. A caller
+    that must not follow one checks first, as :func:`write_edits` does.
     """
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -730,6 +758,9 @@ def write_edits(
     divergence as diffs of current content against the plan's proposal. With
     ``confirmed=True`` the conflicts are overridden explicitly.
 
+    An edit whose own path is a symbolic link is refused before anything is
+    written, confirmed or not (:func:`refuse_linked_edit`).
+
     A create and a delete whose paths differ only by case (#981) are one rename
     on a case-insensitive filesystem: the create would otherwise read as already
     applied against the file the delete then removes. Those two edits are kept
@@ -746,6 +777,7 @@ def write_edits(
     diffs: list[dict[str, Any]] = []
     for edit in edits:
         target_path = contained_path(root, edit.path, view)
+        refuse_linked_edit(root, edit)
         current = (
             target_path.read_text(encoding="utf-8") if target_path.is_file() else None
         )
@@ -870,22 +902,29 @@ def _case_only_renames(edits: list[Edit]) -> dict[str, tuple[Edit, Edit]]:
 def _apply_case_only_rename(
     delete_path: Path, create_path: Path, new_content: str
 ) -> None:
-    """Rename through a temporary sibling so a case-only change sticks (#981)."""
+    """Rename through a temporary sibling so a case-only change sticks (#981).
 
-    parent = delete_path.parent
-    tmp_path = parent / (delete_path.name + ".__dex_case_rename__")
-    if tmp_path.exists():
-        tmp_path.unlink()
-    # Move the existing inode aside first. On a case-insensitive filesystem
-    # delete_path and create_path name the same file; replace through a temp so
-    # the final spelling is the create's.
-    source = delete_path if delete_path.exists() else create_path
-    if source.exists():
-        source.replace(tmp_path)
-    write_project_file(tmp_path, new_content)
-    if create_path.exists() and create_path.resolve() != tmp_path.resolve():
-        create_path.unlink()
-    tmp_path.replace(create_path)
+    On a case-insensitive filesystem both paths name the same file, so the old
+    spelling is removed before the new content is moved in under the new one."""
+
+    replace_file(create_path, new_content, supersedes=delete_path)
+
+
+def refuse_linked_edit(root: Path, edit: Edit) -> None:
+    """Refuse an edit that writes to a path that is itself a symbolic link.
+
+    Written through, the file that changes is another one than the edit, its
+    diff and its result name. A delete is admitted: it removes the link and
+    leaves the file it points to, and one that points at nothing reads as
+    deleted already. A folder on the way that is a link is
+    :func:`contained_path`'s to judge.
+    """
+
+    if edit.op is EditOp.DELETE:
+        return
+    refusal = link_refusal(root / edit.path, edit.path)
+    if refusal is not None:
+        raise DbtProjectError(refusal)
 
 
 def contained_path(root: Path, rel_path: str, view: DbtProjectView) -> Path:
@@ -1383,22 +1422,179 @@ def semantic_yaml_entries(
     path)`` triples, kind being ``"semantic_model"`` or ``"metric"``.
 
     Sourced from the YAML files only, never a compiled artifact, so consumers
-    that fingerprint definitions hash exactly what the author wrote.
+    that fingerprint definitions hash exactly what the author wrote. Both of
+    dbt's spellings are read: the top-level lists, then what
+    :func:`latest_spec_entries` finds under ``models:``.
     """
 
     entries: list[tuple[str, dict[str, Any], str]] = []
     for parsed, path in yaml_documents(view):
         entries.extend(
-            ("semantic_model", entry, path)
-            for entry in parsed.get("semantic_models") or []
-            if isinstance(entry, dict) and entry.get("name")
-        )
-        entries.extend(
-            ("metric", entry, path)
-            for entry in parsed.get("metrics") or []
-            if isinstance(entry, dict) and entry.get("name")
+            (kind, entry, path) for kind, entry in document_semantic_entries(parsed)
         )
     return entries
+
+
+def document_semantic_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
+    """The semantic models and metrics one parsed YAML document declares, as
+    ``(kind, entry)`` pairs: the top-level ``semantic_models`` and ``metrics``
+    first, in that order, then :func:`latest_spec_entries`."""
+
+    if not isinstance(parsed, dict):
+        return []
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for kind, key in (("semantic_model", "semantic_models"), ("metric", "metrics")):
+        entries.extend(
+            (kind, entry)
+            for entry in parsed.get(key) or []
+            if isinstance(entry, dict) and entry.get("name")
+        )
+    entries.extend(latest_spec_entries(parsed))
+    return entries
+
+
+def latest_spec_entries(parsed: Any) -> list[tuple[str, dict[str, Any]]]:
+    """The semantic models and metrics dbt's latest YAML spec (dbt 1.12 and
+    later) nests under ``models:``, in the shape of the top-level spelling.
+
+    A model with ``semantic_model: true``, or a ``semantic_model`` mapping that
+    does not say ``enabled: false``, is one semantic model, named by the
+    mapping's ``name`` or else the model's. The entry is built, not copied:
+    ``model`` is ``ref('<model>')``; ``entities`` and ``dimensions`` come from
+    the columns' ``entity`` / ``dimension`` (named by their own ``name`` or the
+    column's, with the column as ``expr`` where the two differ, and a column's
+    ``granularity`` as ``type_params.time_granularity``) and then from
+    ``derived_semantics``; ``defaults.agg_time_dimension`` and
+    ``primary_entity`` come from the model.
+
+    A simple metric in this spec names no measure: ``agg`` and ``expr`` sit on
+    the metric, under its model. Each one is also listed as a measure of the
+    same name on that semantic model, and :func:`metric_inputs` reads such a
+    metric as drawing from that measure, so lineage and column tracing reach
+    the model the metric aggregates. The metrics under a model are returned as
+    written, after its semantic model.
+    """
+
+    if not isinstance(parsed, dict):
+        return []
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for model in _list_of(parsed.get("models")):
+        if not isinstance(model, dict) or not isinstance(model.get("name"), str):
+            continue
+        semantic = model.get("semantic_model")
+        if isinstance(semantic, dict):
+            semantic = semantic.get("enabled", True)
+        if semantic is not True:
+            continue
+        metrics = [
+            metric
+            for metric in _list_of(model.get("metrics"))
+            if isinstance(metric, dict) and metric.get("name")
+        ]
+        entries.append(("semantic_model", _latest_semantic_model(model, metrics)))
+        entries.extend(("metric", metric) for metric in metrics)
+    return entries
+
+
+def _list_of(value: Any) -> list[Any]:
+    """``value`` if the YAML wrote a list there, else nothing: a hand-written
+    file with ``models: 1`` must not stop the reader."""
+
+    return value if isinstance(value, list) else []
+
+
+def _latest_semantic_model(
+    model: dict[str, Any], metrics: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """One :func:`latest_spec_entries` semantic model, from its dbt model."""
+
+    semantic = model["semantic_model"]
+    semantic = semantic if isinstance(semantic, dict) else {}
+    entry: dict[str, Any] = {
+        "name": semantic.get("name") or model["name"],
+        "model": f"ref('{model['name']}')",
+    }
+    for key in ("description", "label", "group", "config"):
+        if key in semantic:
+            entry[key] = semantic[key]
+    if model.get("agg_time_dimension") is not None:
+        entry["defaults"] = {"agg_time_dimension": model["agg_time_dimension"]}
+    if model.get("primary_entity") is not None:
+        entry["primary_entity"] = model["primary_entity"]
+    entities: list[dict[str, Any]] = []
+    dimensions: list[dict[str, Any]] = []
+    for column in _list_of(model.get("columns")):
+        if not isinstance(column, dict) or not isinstance(column.get("name"), str):
+            continue
+        entity = _column_element(column, "entity")
+        if entity is not None:
+            entities.append(entity)
+        dimension = _column_element(column, "dimension")
+        if dimension is not None:
+            dimensions.append(dimension)
+    derived = model.get("derived_semantics")
+    derived = derived if isinstance(derived, dict) else {}
+    for bucket, key in ((entities, "entities"), (dimensions, "dimensions")):
+        for item in _list_of(derived.get(key)):
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                bucket.append(_with_granularity(dict(item), item.get("granularity")))
+    measures = [
+        _simple_metric_measure(metric)
+        for metric in metrics
+        if _metric_type(metric) == "simple"
+    ]
+    elements = {"entities": entities, "dimensions": dimensions, "measures": measures}
+    entry.update({key: items for key, items in elements.items() if items})
+    return entry
+
+
+def _column_element(column: dict[str, Any], key: str) -> dict[str, Any] | None:
+    """A column's ``entity`` or ``dimension``, written as a type alone
+    (``entity: primary``) or as a mapping, in the top-level spelling."""
+
+    written = column.get(key)
+    if isinstance(written, str):
+        written = {"type": written}
+    elif not isinstance(written, dict):
+        return None
+    name = written.get("name")
+    element = {"name": name if isinstance(name, str) and name else column["name"]}
+    element.update((k, v) for k, v in written.items() if k != "name")
+    if element["name"] != column["name"]:
+        element.setdefault("expr", column["name"])
+    if key == "dimension":
+        element = _with_granularity(element, column.get("granularity"))
+    return element
+
+
+def _with_granularity(element: dict[str, Any], granularity: Any) -> dict[str, Any]:
+    """A time dimension's ``granularity`` where the top-level spelling keeps
+    it, in ``type_params`` (with ``validity_params``)."""
+
+    element.pop("granularity", None)
+    params: dict[str, Any] = {}
+    if granularity is not None:
+        params["time_granularity"] = granularity
+    if "validity_params" in element:
+        params["validity_params"] = element.pop("validity_params")
+    if params:
+        element["type_params"] = params
+    return element
+
+
+def _simple_metric_measure(metric: dict[str, Any]) -> dict[str, Any]:
+    """The measure a latest-spec simple metric stands for, named after it."""
+
+    measure: dict[str, Any] = {"name": metric["name"]}
+    for key in ("agg", "expr", "agg_time_dimension", "non_additive_dimension"):
+        if metric.get(key) is not None:
+            measure[key] = metric[key]
+    if metric.get("percentile") is not None:
+        measure["agg_params"] = {
+            "percentile": metric["percentile"],
+            "use_discrete_percentile": metric.get("percentile_type") == "discrete",
+        }
+    return measure
 
 
 def physical_column(entry: Any) -> str | None:
@@ -1417,17 +1613,35 @@ def physical_column(entry: Any) -> str | None:
     return column_reference(entry.get("expr"), entry.get("name"))
 
 
+def _metric_type(entry: dict[str, Any]) -> str:
+    """A metric's ``type``, lowercased. dbt's latest spec, which has no
+    ``type_params``, defaults it to ``simple``."""
+
+    if entry.get("type") is None and not isinstance(entry.get("type_params"), dict):
+        return "simple"
+    return str(entry.get("type", "")).lower()
+
+
 def metric_inputs(entry: dict[str, Any]) -> tuple[list[str], list[str]]:
     """The measures and metrics one metric definition draws from, by type.
 
     Simple/cumulative metrics ground in one measure; ratio and derived metrics
     reference other metrics; conversion metrics ground in two measures. Unknown
     types yield nothing rather than guessing.
+
+    dbt's latest spec drops ``type_params`` and writes its keys on the metric,
+    so those are read where ``type_params`` is absent. There a cumulative
+    metric reads an ``input_metric``, a derived one ``input_metrics``, a
+    conversion one a ``base_metric`` and a ``conversion_metric``, all metrics;
+    and a simple metric (the default type there) with an ``agg`` draws from the
+    measure of its own name that :func:`latest_spec_entries` lists on its
+    semantic model.
     """
 
-    metric_type = str(entry.get("type", "")).lower()
+    metric_type = _metric_type(entry)
     params = entry.get("type_params")
-    params = params if isinstance(params, dict) else {}
+    latest = not isinstance(params, dict)
+    params = entry if latest else params
     measures: list[str] = []
     metrics: list[str] = []
 
@@ -1437,14 +1651,23 @@ def metric_inputs(entry: dict[str, Any]) -> tuple[list[str], list[str]]:
         elif isinstance(value, dict) and isinstance(value.get("name"), str):
             bucket.append(value["name"])
 
-    if metric_type in {"simple", "cumulative"}:
+    if metric_type == "simple" and latest:
+        if entry.get("agg") is not None:
+            add(measures, entry.get("name"))
+    elif metric_type == "cumulative" and latest:
+        add(metrics, entry.get("input_metric"))
+    elif metric_type in {"simple", "cumulative"}:
         add(measures, params.get("measure"))
     elif metric_type == "ratio":
         add(metrics, params.get("numerator"))
         add(metrics, params.get("denominator"))
     elif metric_type == "derived":
-        for input_metric in params.get("metrics") or []:
+        inputs = params.get("input_metrics") if latest else None
+        for input_metric in inputs or params.get("metrics") or []:
             add(metrics, input_metric)
+    elif metric_type == "conversion" and latest:
+        add(metrics, entry.get("base_metric"))
+        add(metrics, entry.get("conversion_metric"))
     elif metric_type == "conversion":
         conversion = params.get("conversion_type_params")
         if isinstance(conversion, dict):
@@ -1519,7 +1742,163 @@ def definitions(
         _flag_stale_manifest(view, defs)
     if not defs.manifest_loaded or defs.manifest_stale:
         _declarations_from_yaml(view, defs)
+        defs.raw_logs = raw_logs_from_yaml(view, defs)
+        payloads = payloads_from_yaml(view, defs)
+    else:
+        defs.raw_logs = raw_logs_from_manifest(view.manifest or {})
+        payloads = payloads_from_manifest(view.manifest or {})
+    defs.payload_columns = with_raw_logs(payloads, defs.raw_logs)
     return defs
+
+
+def payloads_from_yaml(
+    view: DbtProjectView, defs: ProjectDefinitions
+) -> list[DeclaredPayload]:
+    """The columns the schema YAML declares as JSON payloads (#2111). A model no
+    manifest resolves is known by its alias or its name."""
+
+    documents = [p for p, _path in sorted(yaml_documents(view), key=lambda d: d[1])]
+    sources = {**yaml_source_relations(documents), **defs.source_relations}
+    return [
+        found
+        for parsed in documents
+        for found in document_payloads(parsed, sources, defs.model_relations)
+    ]
+
+
+def payloads_from_manifest(manifest: Mapping[str, Any]) -> list[DeclaredPayload]:
+    """The columns a compiled manifest's sources and models declare as JSON
+    payloads."""
+
+    from .node_ids import manifest_node_label
+
+    found: list[DeclaredPayload] = []
+    for uid, node in (
+        *(manifest.get("sources") or {}).items(),
+        *(manifest.get("nodes") or {}).items(),
+    ):
+        if not isinstance(node, dict):
+            continue
+        if node.get("resource_type") == "model":
+            label, kind = manifest_node_label(uid, node), "model"
+        elif isinstance(node.get("source_name"), str):
+            kind = "source"
+            label = f"{node['source_name']}.{node.get('name')}"
+        else:
+            continue
+        relation = node.get("relation_name")
+        found.extend(
+            node_payloads(
+                node,
+                label,
+                strip_relation_quoting(relation)
+                if isinstance(relation, str) and relation
+                else None,
+                kind,
+            )
+        )
+    return found
+
+
+def yaml_source_relations(documents: Iterable[dict[str, Any]]) -> dict[str, str]:
+    """``source.table`` to the relation the YAML spells, one Jinja decides left
+    out: its schema is not known before dbt renders it."""
+
+    out: dict[str, str] = {}
+    for parsed in documents:
+        for source in _list_of(parsed.get("sources")):
+            if not isinstance(source, dict) or not isinstance(source.get("name"), str):
+                continue
+            for table in _list_of(source.get("tables")):
+                if not isinstance(table, dict) or not isinstance(
+                    table.get("name"), str
+                ):
+                    continue
+                parts = [
+                    source.get("database"),
+                    source.get("schema") or source["name"],
+                    table.get("identifier") or table["name"],
+                ]
+                relation = ".".join(str(part) for part in parts if part)
+                if "{" not in relation:
+                    out.setdefault(f"{source['name']}.{table['name']}", relation)
+    return out
+
+
+def raw_logs_from_yaml(
+    view: DbtProjectView, defs: ProjectDefinitions
+) -> list[DeclaredRawLog]:
+    """The raw logs the schema YAML declares, the repository's current word. A
+    relation is the manifest's where it resolved one."""
+
+    documents = sorted(yaml_documents(view), key=lambda d: d[1])
+    written = yaml_source_relations(parsed for parsed, _path in documents)
+    relations = {**written, **defs.source_relations}
+    found: dict[str, DeclaredRawLog] = {}
+    for parsed, path in documents:
+        for log, _source, _table in document_raw_logs(parsed, path):
+            log.relation = relations.get(log.label)
+            if log.raw_log is not None and log.raw_log.loads is not None:
+                loads = log.raw_log.loads
+                log.loads_relation = (
+                    defs.model_relations.get(
+                        defs.version_defaults.get(loads.name, loads.name)
+                    )
+                    if loads.names_a_model
+                    else relations.get(loads.name)
+                )
+            found.setdefault(log.label, log)
+    return [found[label] for label in sorted(found)]
+
+
+def raw_logs_from_manifest(manifest: Mapping[str, Any]) -> list[DeclaredRawLog]:
+    """The raw logs a compiled manifest's sources declare, with every relation they
+    name resolved from it, so a reader holding the manifest alone needs nothing
+    else."""
+
+    relations: dict[str, str] = {}
+    models: dict[str, str] = {}
+    for node in (manifest.get("nodes") or {}).values():
+        if not isinstance(node, dict) or node.get("resource_type") != "model":
+            continue
+        # An unversioned ref() reads the latest version.
+        current = node.get("version") in (None, node.get("latest_version"))
+        name, relation = node.get("name"), node.get("relation_name")
+        if current and isinstance(name, str) and isinstance(relation, str):
+            models[name] = strip_relation_quoting(relation)
+    found: dict[str, DeclaredRawLog] = {}
+    for node in (manifest.get("sources") or {}).values():
+        if not isinstance(node, dict):
+            continue
+        source_name, table = node.get("source_name"), node.get("name")
+        if not (isinstance(source_name, str) and isinstance(table, str)):
+            continue
+        relation = node.get("relation_name")
+        relation = (
+            strip_relation_quoting(relation)
+            if isinstance(relation, str) and relation
+            else None
+        )
+        if relation is not None:
+            relations[f"{source_name}.{table}"] = relation
+        log = declare_raw_log(
+            node,
+            source_name,
+            table,
+            relation=relation,
+            path=node.get("original_file_path")
+            if isinstance(node.get("original_file_path"), str)
+            else None,
+            source="manifest",
+        )
+        if log is not None:
+            found.setdefault(log.label, log)
+    for log in found.values():
+        if log.raw_log is not None and log.raw_log.loads is not None:
+            loads = log.raw_log.loads
+            named = models if loads.names_a_model else relations
+            log.loads_relation = named.get(loads.name)
+    return [found[label] for label in sorted(found)]
 
 
 def _declarations_from_yaml(view: DbtProjectView, defs: ProjectDefinitions) -> None:
@@ -2501,9 +2880,12 @@ def semantic_catalog(
 
     read = _read_semantic_manifest(project)
     if read is None:
+        from .transform.artifact_runtime import artifact_search_description
+
         raise DbtProjectError(
-            "no compiled semantic manifest at target/semantic_manifest.json; run "
-            "`dbt parse` in the project so the semantic layer can be read"
+            "no compiled semantic manifest; looked in "
+            f"{artifact_search_description(project, 'semantic_manifest.json')}; "
+            "run `dbt parse` in the project so the semantic layer can be read"
         )
     manifest, manifest_text = read
     resolved = (resolve_paths or resolve_group_by_paths)(manifest_text)
@@ -2865,6 +3247,8 @@ def _metric_info(entry: dict[str, Any], index: _LayerIndex) -> MetricInfo:
         for owner in owners:
             groupable.update(index.model_dimensions.get(owner, []))
 
+    from .guards.pii_meta import entry_meta
+
     time_axis: list[str] = []
     axis_grains: list[list[str] | None] = []
     for measure in input_measures:
@@ -2918,7 +3302,8 @@ def _metric_info(entry: dict[str, Any], index: _LayerIndex) -> MetricInfo:
         filter=_where_template(entry.get("filter")),
         time_axis=sorted(time_axis) or None,
         queryable_granularities=granularities,
-        vendor_params=_metricflow_params(params, str(entry.get("type") or "").lower()),
+        vendor_params=_metricflow_params(entry, params),
+        annotations=native_annotations(entry_meta(entry)),
     )
 
 
@@ -2947,15 +3332,16 @@ def _where_template(value: Any) -> str | None:
 
 
 def _metricflow_params(
-    params: dict[str, Any], metric_type: str
+    entry: dict[str, Any], params: dict[str, Any]
 ) -> dict[str, Any] | None:
     """The parts of a metric's definition that only mean something under
     MetricFlow, under one key rather than promoted into the neutral core.
 
-    A cumulative window, a grain-to-date, a derived metric's per-input offset
-    window and whether the metric can be queried at all without a time dimension
-    are real and worth carrying; they are also this vendor's semantics, and a
-    consumer needs to be able to tell that without a lookup table.
+    A cumulative window, a grain-to-date, the value a cumulative metric reports for
+    a coarser period (``period_agg``), a derived metric's per-input offset window and
+    whether the metric can be queried at all without a time dimension are real and
+    worth carrying; they are also this vendor's semantics, and a consumer needs to be
+    able to tell that without a lookup table.
 
     ``requires_metric_time`` is derived rather than read, because the compiled
     artifact does not carry it: a metric that accumulates or offsets its window
@@ -2977,6 +3363,7 @@ def _metricflow_params(
     # silently vanish on a newer project.
     cumulative_params = params.get("cumulative_type_params")
     cumulative_params = cumulative_params if isinstance(cumulative_params, dict) else {}
+    metric_type = str(entry.get("type") or "").lower()
 
     vendor: dict[str, Any] = {}
     cumulative = window(params.get("window")) or window(cumulative_params.get("window"))
@@ -2987,6 +3374,11 @@ def _metricflow_params(
     )
     if grain_to_date:
         vendor["grain_to_date"] = grain_to_date
+    if metric_type == "cumulative":
+        # dbt's latest spec writes it on the metric itself.
+        period_agg = cumulative_params.get("period_agg") or entry.get("period_agg")
+        if isinstance(period_agg, str) and period_agg.strip():
+            vendor["period_agg"] = period_agg.strip().lower()
     offsets = {}
     for input_metric in params.get("metrics") or []:
         if not isinstance(input_metric, dict):
@@ -2996,10 +3388,13 @@ def _metricflow_params(
             offsets[input_metric["name"]] = offset
     if offsets:
         vendor["offset_windows"] = offsets
-    offset_to_grain = any(
-        isinstance(x, dict) and x.get("offset_to_grain")
+    offset_to_grain = {
+        x["name"]: x["offset_to_grain"]
         for x in params.get("metrics") or []
-    )
+        if isinstance(x, dict) and x.get("offset_to_grain") and x.get("name")
+    }
+    if offset_to_grain:
+        vendor["offset_to_grain"] = offset_to_grain
     if metric_type == "cumulative" or offsets or offset_to_grain:
         vendor["requires_metric_time"] = True
     return vendor or None
@@ -3045,7 +3440,9 @@ def _semantic_from_manifest(payload: dict[str, Any], defs: ProjectDefinitions) -
         if isinstance(relation, str) and relation:
             physical = strip_relation_quoting(relation)
             owner = owner_of.get(physical, model)
-            defs.model_relations.setdefault(owner, physical)
+            if owner not in defs.model_relations:
+                defs.model_relations[owner] = physical
+                defs.relation_aliases.add(owner)
         grain = _primary_entity_column(entry.get("entities"))
         if grain:
             defs.primary_entities[owner] = grain

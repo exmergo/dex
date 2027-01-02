@@ -35,9 +35,15 @@ are the ones dbt's ``depends_on.nodes`` states: each ``ref()`` and ``source()`` 
 model, seed or snapshot makes (a YAML snapshot's ``relation:`` included), a
 semantic model's ``model:``, a simple, cumulative or conversion metric's input
 measures (an edge from the semantic model that owns each), and a ratio or
-derived metric's input metrics. :meth:`ReferenceIndex.ancestors_of` and
-:meth:`ReferenceIndex.descendants_of` walk all of them, and ``kinds=`` narrows
-what they return.
+derived metric's input metrics.
+
+**One walk, both ways** (#1712). :meth:`ReferenceIndex.above` and
+:meth:`ReferenceIndex.below` walk every edge, over adjacency built once, so a
+walk is linear in nodes plus edges. Both are version-aware: a ``ref()`` to a
+versioned model is an edge to the version it resolves to (the latest, or the one
+``v=`` pins), a version is named by its label, and the bare base name is no node.
+Each answer is a :class:`Lineage`, which says whether a reference dex could not
+read could change it.
 
 Read-only and repo-only. Nothing here opens a connection, and it stays inside the
 zero-extra install: ``sqlglot`` is reached lazily for column resolution and its
@@ -76,10 +82,18 @@ from .dbt_project import (
 from .dbt_project import load as load_project
 from .errors import RequestError
 from .node_ids import semantic_id
+from .project_graph import (
+    BUILT_KINDS,
+    GraphEdge,
+    Lineage,
+    ProjectGraph,
+    UnreadEdge,
+)
 from .results import Result, to_envelope
 
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Iterable
 
     from . import envelope as env
     from .engine import DexEngine
@@ -102,17 +116,6 @@ KINDS = (
     "measure",
 )
 
-#: The kinds of node the project graph holds (#1711), in the order dbt builds and
-#: reads them: a source is read by models, which semantic models read, which
-#: metrics read.
-GRAPH_KINDS = ("source", "seed", "snapshot", "model", "semantic_model", "metric")
-
-#: The kinds dbt builds into the warehouse. A caller asking about the models a
-#: change reaches (a plan's downstream, a placement, a lineage of SQL) walks with
-#: these, since a source is never built and a semantic model or metric builds no
-#: relation.
-BUILT_KINDS = ("model", "seed", "snapshot")
-
 #: What an edge is, named as ``explore lineage`` names a manifest's: a ``ref()``,
 #: a ``source()``, a semantic model's ``model:``, a metric's input.
 EDGE_KINDS = ("ref", "source", "semantic_model", "metric_input")
@@ -129,6 +132,21 @@ _DEFINING_KEYWORDS = ("macro", "test", "snapshot", "materialization")
 
 RESOLVED = "resolved"
 INDETERMINATE = "indeterminate"
+
+#: The forms of a reference that is an edge of the graph: a ``ref()`` or
+#: ``source()`` in SQL, Python or a YAML snapshot's ``relation:``, and a
+#: metric's input. One of these dex could not read is an edge it cannot place,
+#: which is what can make a walk :data:`INCOMPLETE`.
+_EDGE_FORMS = frozenset(
+    {
+        "ref_call",
+        "python_ref",
+        "source_call",
+        "python_source",
+        "yaml_snapshot_relation",
+        "metric_input_metric",
+    }
+)
 
 
 class Reference(BaseModel):
@@ -196,6 +214,12 @@ class ReferenceIndex:
         self._by_name: dict[tuple[str, str], list[Reference]] = defaultdict(list)
         self._indeterminate: list[Reference] = []
         self._model_refs: dict[str, set[str]] = defaultdict(set)
+        #: The same for a file that builds no node (a singular test, an analysis,
+        #: a macro), by path, since one may share a model's stem. Never edges of
+        #: the graph; :meth:`files_reading` answers them.
+        self._file_refs: dict[str, set[str]] = defaultdict(set)
+        #: The version labels each of those files reaches, by path.
+        self._file_version_refs: dict[str, set[str]] = defaultdict(set)
         #: The graph's other edges (#1711), child -> parents: each ``source()``,
         #: each semantic model's ``model:``, each metric's inputs. Kept apart
         #: from ``_model_refs``, which every ``ref()`` question reads as is.
@@ -215,8 +239,10 @@ class ReferenceIndex:
         #: Node files (model, seed, snapshot), as the scan names their paths: a
         #: `source()` in a macro, a test or an analysis is no edge of the graph.
         self._node_paths: set[str] = set()
-        #: Child -> its children, every edge kind, built on first use.
-        self._children: dict[str, set[str]] | None = None
+        #: Node -> its parents and node -> its children, every edge kind, by
+        #: node id (a version by its label), built on first walk (#1712).
+        #: The graph the walks read (#1713), built on first use from the scan.
+        self._project_graph: ProjectGraph | None = None
         self._sqlglot_missing = False
         self._macro_args: list[tuple[str, int, str, str]] = []
         #: What each node in *this* project is, by node name. Packages are left
@@ -246,6 +272,9 @@ class ReferenceIndex:
         self.versions: dict[str, mv.VersionedModel] = {}
         #: Version label -> the node (file stem) that builds it.
         self._version_stems: dict[str, str] = {}
+        #: Version file stem -> its label, as written and lowercased.
+        self._version_labels: dict[str, str] = {}
+        self._version_labels_lower: dict[str, str] = {}
         #: Version file -> its label.
         self._version_files: dict[str, str] = {}
         #: Node -> the version labels its `ref()` calls resolve to.
@@ -253,6 +282,14 @@ class ReferenceIndex:
         #: Versioned base name -> each `path:line` whose `ref()` pins a version
         #: with an expression dex cannot read (`v=var('x')`).
         self._unread_pins: dict[str, list[str]] = defaultdict(list)
+        #: Each of those ``path:line`` sites -> the node that reads through it,
+        #: where the file does not name it (a semantic model in a YAML file, a
+        #: YAML snapshot). A walk places an unread pin by this node.
+        self._unread_pin_owners: dict[str, str] = {}
+        #: Versions an unshadowed package model pins with an expression, as
+        #: ``(base, site, reader)``: a limit of the walk only, never one of the
+        #: project's own pins :meth:`unread_version_pins` reports (#2024).
+        self._package_unread_pins: list[tuple[str, str, str]] = []
 
         self._scan(view, package=None)
         if scan_packages:
@@ -340,6 +377,16 @@ class ReferenceIndex:
         attributed, reached = self._attribute(hits, roots)
         return attributed, [*query_limits, *self.version_pin_limits(reached)]
 
+    def spelled(self, name: str, kind: str) -> set[str]:
+        """Every case the project writes ``name`` in, as ``kind``."""
+
+        wanted = name.casefold()
+        return {
+            written
+            for held, written in self._by_name
+            if held == kind and written.casefold() == wanted
+        }
+
     def _version_label_hits(
         self, name: str
     ) -> tuple[list[Reference], list[str]] | None:
@@ -391,9 +438,9 @@ class ReferenceIndex:
         version in the lineage whose own lineage reaches that node.
         """
 
-        lineage = self.column_lineage(roots)
+        lineage = self._files_below(roots)
         reached = {
-            label: self.column_lineage({stem})
+            label: self._files_below({stem})
             for label, stem in self._version_stems.items()
             if stem in lineage
         }
@@ -403,7 +450,11 @@ class ReferenceIndex:
                 attributed = [label for label in hit.versions if label in reached]
                 inside = bool(attributed)
             else:
-                owner = hit.owner or node_name(hit.path)
+                owner = (
+                    self.reader_of(hit.path)
+                    if hit.form in ("select_column", "macro_arg_column")
+                    else hit.owner or node_name(hit.path)
+                )
                 inside = owner in lineage
                 attributed = sorted(
                     label for label, nodes in reached.items() if owner in nodes
@@ -415,6 +466,15 @@ class ReferenceIndex:
                 update["versions"] = attributed
             out.append(hit.model_copy(update=update))
         return out, set(reached)
+
+    def _files_below(self, roots: set[str]) -> set[str]:
+        """``roots``, every node below them and the files that read one, a version
+        by the file stem that builds it, each as :meth:`reader_of` names it."""
+
+        found = set(roots)
+        for root in roots:
+            found.update(self.stem_of(node) for node in self.below(root).nodes)
+        return found | self.files_reading(found)
 
     def split_column(self, name: str) -> tuple[str, str]:
         """``model.column`` as ``(model, column)``, reading ``dim_teams.v2.x`` as
@@ -466,40 +526,6 @@ class ReferenceIndex:
             for label in labels
             if label in self._version_stems
         }
-
-    def column_lineage(
-        self, nodes: set[str], *, kinds: tuple[str, ...] | None = None
-    ) -> set[str]:
-        """``nodes`` and everything that reads them, transitively, across versions.
-
-        :meth:`descendants_of`, with each version joined to the models whose
-        ``ref()`` resolves to it (#1126): ``ref('dim_teams')`` reads the latest
-        version and ``ref('dim_teams', v=1)`` the first, while the base name
-        itself is no node. Without versioned models the two are the same walk.
-        ``kinds`` narrows what is returned, as on :meth:`descendants_of`.
-        """
-
-        consumers: dict[str, set[str]] = defaultdict(set)
-        for consumer, labels in self._version_refs.items():
-            for label in labels:
-                consumers[label].add(consumer)
-        labels_of: dict[str, set[str]] = defaultdict(set)
-        for label, stem in self._version_stems.items():
-            labels_of[stem].add(label)
-
-        reached = set(nodes)
-        pending = deque(reached)
-        while pending:
-            current = pending.popleft()
-            found: set[str] = set()
-            if current not in self.versions:
-                found.update(self._children_of(current))
-            for label in labels_of.get(current, ()):
-                found.update(consumers.get(label, ()))
-            for candidate in found - reached:
-                reached.add(candidate)
-                pending.append(candidate)
-        return self._of_kinds(reached, kinds, keep=nodes)
 
     def versions_named(self, name: str, kind: str) -> list[str] | None:
         """The versions a ``model`` or qualified ``column`` query selects, or
@@ -591,64 +617,273 @@ class ReferenceIndex:
             )
         return sorted(paths)
 
-    def parents_of(
-        self, node: str, *, kinds: tuple[str, ...] | None = None
-    ) -> set[str]:
-        """What ``node`` reads directly: its ``ref()`` targets, the sources it
-        reads, the model a semantic model sits on, a metric's inputs. ``kinds``
-        narrows the answer to nodes of those kinds (:meth:`graph_kind`)."""
+    # --- the walk (#1712) -----------------------------------------------------
 
-        return self._of_kinds(self._parents_of(node), kinds)
+    def above(
+        self,
+        node: str,
+        *,
+        depth: int | None = None,
+        kinds: tuple[str, ...] | None = None,
+    ) -> Lineage:
+        """Everything ``node`` reads, transitively: the models, seeds and
+        snapshots it ``ref()``s, the sources they read, and a semantic model's
+        model or a metric's inputs.
 
-    def descendants_of(
-        self, node: str, *, kinds: tuple[str, ...] | None = None
-    ) -> set[str]:
-        """``node`` and everything that reads it, transitively: the models that
-        ``ref()`` it, and the semantic models and metrics on those (#1711).
-
-        Includes ``node`` itself, because the questions asked of this are about a
-        *lineage*: a column renamed in its defining model is renamed there as well
-        as downstream, and a caller filtering the defining model back out would
-        have to know to. ``kinds`` narrows the rest of the answer to nodes of
-        those kinds; the walk itself still crosses every edge, so a kind is
-        reached through another.
+        Version-aware: ``ref('dim_customers')`` reaches the latest version and
+        ``ref('dim_customers', v=1)`` the first, each by its label. ``node`` may
+        be a node id, a version's file stem, or a versioned model's bare name,
+        which starts from every version, as ``--select`` reads it. ``depth``
+        stops after that many edges (``1`` is what ``node`` reads directly);
+        ``kinds`` narrows what is returned, never what the walk crosses.
         """
 
-        reached = {node}
-        pending = deque([node])
-        while pending:
-            current = pending.popleft()
-            for candidate in self._children_of(current):
-                if candidate not in reached:
-                    reached.add(candidate)
-                    pending.append(candidate)
-        return self._of_kinds(reached, kinds, keep={node})
+        return self.graph().above(node, depth=depth, kinds=kinds)
 
-    def ancestors_of(
-        self, node: str, *, kinds: tuple[str, ...] | None = None
-    ) -> set[str]:
-        """``node`` and everything it reads, transitively: the models it
-        ``ref()``s and the sources they read (#1711).
+    def below(
+        self,
+        node: str,
+        *,
+        depth: int | None = None,
+        kinds: tuple[str, ...] | None = None,
+    ) -> Lineage:
+        """Everything that reads ``node``, transitively: the models that
+        ``ref()`` it, and the semantic models and metrics on those. The other
+        direction from :meth:`above`, read the same way."""
 
-        The other direction from :meth:`descendants_of`, and the one a placement
-        question needs: "which models do all of these targets descend from" is an
-        intersection of these sets.
+        return self.graph().below(node, depth=depth, kinds=kinds)
 
-        ``node`` is a member of its own ancestor set, so a target that is already
-        upstream of the others can host a shared definition. Excluding it would
-        rule out the answer that needs no new model at all. ``kinds`` narrows
-        the rest of the answer, as on :meth:`descendants_of`.
+    def node_id(self, name: str) -> str:
+        """``name`` as a node of the walk: a version's file stem as its label,
+        anything else as written. A versioned model's bare name is returned as
+        written, and is no node."""
+
+        label = self._version_labels.get(name)
+        if label is None:
+            label = self._version_labels_lower.get(name.lower())
+        return label or name
+
+    def stem_of(self, node: str) -> str:
+        """The file stem that builds node ``node``: a version label's file, or
+        ``node`` itself where it names no version."""
+
+        return self._version_stems.get(node, node)
+
+    def spellings(self, node: str) -> set[str]:
+        """Every name node ``node`` answers to: itself, the file stem that
+        builds it, and for a versioned model's default version its bare name,
+        which a ``ref()`` without ``v=`` reaches."""
+
+        names = {node, self.stem_of(node)}
+        base, version = mv.split_label(node)
+        model = mv.lookup(self.versions, base) if version is not None else None
+        if model is not None and model.default_label == node:
+            names.add(model.base)
+        return names
+
+    def read_by(self, reader: str, name: str) -> str | None:
+        """The node ``reader``'s ``ref()`` to ``name`` reaches, read from the
+        reader's own calls: for a versioned model, the one version they reach
+        (a ``v=`` pin included). ``None`` where they reach none, more than one,
+        or pin one dex cannot read, since no version can then be named."""
+
+        model = mv.lookup(self.versions, name)
+        if model is None:
+            return self.node_id(name)
+        stem = self.stem_of(self.node_id(reader))
+        if any(
+            self._unread_pin_owners.get(site, self.reader_of(site.rpartition(":")[0]))
+            == stem
+            for site in self._unread_pins.get(model.base, ())
+        ):
+            return None
+        labels = [
+            label for label in self._version_refs.get(stem, ()) if label in model.labels
+        ]
+        return labels[0] if len(labels) == 1 else None
+
+    def edge_node(self, name: str) -> str:
+        """The node a ``ref()`` to ``name`` reaches: a versioned model's bare
+        name as its default version, a version's stem as its label, anything
+        else as written."""
+
+        model = mv.lookup(self.versions, name)
+        if model is not None and model.default_label is not None:
+            return model.default_label
+        return self.node_id(name)
+
+    def reader_of(self, path: str) -> str:
+        """What the file at ``path`` is called among those that read a column:
+        its stem where it builds a node, else the path itself, so a test, an
+        analysis or a macro is never taken for a model of the same name."""
+
+        if path in self._node_paths or path.endswith(".py"):
+            return node_name(path)
+        return path
+
+    def files_reading(self, stems: set[str]) -> set[str]:
+        """The files that ``ref()`` one of the nodes ``stems`` name and build no
+        node themselves: singular tests, analyses and macros, by path.
+
+        They are not in :meth:`below`, since nothing dbt builds reads through
+        them, but a change to a column they read breaks them all the same.
         """
 
-        reached = {node}
-        pending = deque([node])
-        while pending:
-            current = pending.popleft()
-            for parent in self._parents_of(current):
-                if parent not in reached:
-                    reached.add(parent)
-                    pending.append(parent)
-        return self._of_kinds(reached, kinds, keep={node})
+        return {
+            path
+            for path, reads in self._file_refs.items()
+            for parent in reads
+            for target in self._edge_targets(
+                self._file_version_refs.get(path, ()),
+                parent,
+                mv.lookup(self.versions, parent),
+            )
+            if self.stem_of(target) in stems
+        }
+
+    def graph(self) -> ProjectGraph:
+        """This project's graph (#1713), read from the scan and built once: the
+        nodes every walk crosses, by node id, and the edges dex could not read.
+
+        A ``ref()`` to a versioned model's bare name is an edge to the versions
+        the reading node's ``ref()`` calls resolve to (#1126), so the bare name
+        is never a node; a version's file stem and the bare name are aliases a
+        walk starts from. A version pinned by an expression is no edge to any
+        version, and is an unread edge bounded by that model's versions.
+        """
+
+        if self._project_graph is None:
+            self._project_graph = self._build_graph()
+        return self._project_graph
+
+    def _build_graph(self) -> ProjectGraph:
+        versioned = {base.lower(): model for base, model in self.versions.items()}
+        edges: list[GraphEdge] = []
+        for store in (self._model_refs, self._graph_parents):
+            for child, reads in store.items():
+                node = self.node_id(child)
+                if node.lower() in versioned:
+                    # A versioned model's unsuffixed file no version builds:
+                    # dbt reads it as no model, so it reads nothing.
+                    continue
+                for parent in reads:
+                    model = versioned.get(parent.lower()) if versioned else None
+                    kind = self._graph_edge_kinds.get((parent, child), "ref")
+                    edges.extend(
+                        GraphEdge(target, node, kind)
+                        for target in self._edge_targets(
+                            self._version_refs.get(child, ()), parent, model
+                        )
+                        if target != node
+                    )
+        names = (
+            {
+                node
+                for node in map(self.node_id, self._node_kinds)
+                # The bare name of a versioned model is an alias, never a node,
+                # even where an unsuffixed file no version builds is on disk.
+                if node.lower() not in versioned
+            }
+            | set(self._graph_kinds)
+            | {self.node_id(stem) for stem in self.python_models()}
+            | {e.parent for e in edges}
+            | {e.child for e in edges}
+        )
+        aliases: dict[str, list[str]] = {
+            stem: [label] for stem, label in self._version_labels.items()
+        }
+        for model in self.versions.values():
+            aliases[model.base] = list(model.labels)
+            # A label is a node; as an alias it is also found in any case, as
+            # a versioned model's base is.
+            aliases.update((label, [label]) for label in model.labels)
+        return ProjectGraph(
+            {name: self.graph_kind(name) for name in names},
+            edges,
+            # A versioned model's unsuffixed file no version builds is no node,
+            # so nothing it writes is unread lineage of one.
+            unread=[
+                edge
+                for edge in self._unread_edges()
+                if edge.node.lower() not in versioned
+            ],
+            aliases=aliases,
+        )
+
+    def _unread_edges(self) -> list[UnreadEdge]:
+        """Every edge dex could not read, placed in the node it is written in:
+        each unresolved ``ref()``, ``source()`` or metric input (a ``source()``
+        only in a node's own file, where a resolved one is an edge), each
+        version pinned by an expression, and each Python model not read."""
+
+        out = [
+            UnreadEdge(
+                node=self.node_id(reference.owner or node_name(reference.path)),
+                path=reference.path,
+                line=reference.line,
+                form=reference.form,
+                kind=reference.kind,
+            )
+            for reference in self._indeterminate
+            if reference.form in _EDGE_FORMS
+            and (reference.form != "source_call" or reference.path in self._node_paths)
+        ]
+        # A pin is a node's only where that node's own file writes it, or where
+        # the scan placed it (a YAML snapshot's, a semantic model's): one in a
+        # macro, a test or an analysis is read by whoever calls it (#2024).
+        built = self._node_paths | set(self.python_models().values())
+        pins = [
+            (base, site, self._unread_pin_owners.get(site))
+            for base, where in sorted(self._unread_pins.items())
+            for site in where
+        ]
+        # Recorded only for a file that builds a node, so its reader is one.
+        pins.extend(
+            (base, site, self.node_id(reader))
+            for base, site, reader in self._package_unread_pins
+        )
+        for base, site, owner in pins:
+            model = mv.lookup(self.versions, base)
+            among = frozenset(model.labels) if model is not None else frozenset()
+            path, _, line = site.rpartition(":")
+            if owner is None and path not in built:
+                continue
+            out.append(
+                UnreadEdge(
+                    node=owner or self.node_id(node_name(path)),
+                    path=path,
+                    line=int(line) if line.isdigit() else 1,
+                    form="version_pin",
+                    among=among,
+                    note=f"{site} pins a version of '{base}' with an "
+                    "expression dex cannot read",
+                )
+            )
+        out.extend(
+            UnreadEdge(
+                node=self.node_id(node_name(path)),
+                path=path,
+                form="python_model",
+                note=f"{path} is a Python model whose ref() and source() calls "
+                "dex did not read",
+            )
+            for path in self._python_unread
+        )
+        return out
+
+    def _edge_targets(
+        self,
+        reached: Iterable[str],
+        parent: str,
+        model: mv.VersionedModel | None,
+    ) -> list[str]:
+        """The nodes a ``ref()`` to ``parent`` reaches, for a reader whose own
+        calls reach the version labels ``reached``."""
+
+        if model is None:
+            return [self.node_id(parent)]
+        labels = set(model.labels)
+        return sorted(label for label in reached if label in labels)
 
     def graph_kind(self, node: str) -> str | None:
         """The kind of graph node ``node`` is, one of :data:`GRAPH_KINDS`, or
@@ -656,7 +891,11 @@ class ReferenceIndex:
         reaches that nothing in the project or its packages defines, or a
         versioned model's bare base name, which is no node)."""
 
-        kind = self._graph_kinds.get(node) or self._node_kinds.get(node)
+        kind = (
+            self._graph_kinds.get(node)
+            or self._node_kinds.get(node)
+            or self._node_kinds.get(self.stem_of(node))
+        )
         if kind is not None:
             return kind
         for candidate in BUILT_KINDS:
@@ -701,49 +940,6 @@ class ReferenceIndex:
             package = self._graph_packages.get(child)
             rows.extend((name, child, kind, package) for name in labels or [parent])
         return sorted(rows, key=lambda row: (row[1], row[0]))
-
-    def _parents_of(self, node: str) -> set[str]:
-        return set(self._model_refs.get(node, ())) | self._graph_parents.get(
-            node, set()
-        )
-
-    def _children_of(self, node: str) -> set[str]:
-        if self._children is None:
-            children: dict[str, set[str]] = defaultdict(set)
-            for store in (self._model_refs, self._graph_parents):
-                for child, parents in store.items():
-                    for parent in parents:
-                        children[parent].add(child)
-            self._children = children
-        return self._children.get(node, set())
-
-    def _of_kinds(
-        self,
-        nodes: set[str],
-        kinds: tuple[str, ...] | None,
-        *,
-        keep: set[str] | frozenset[str] = frozenset(),
-    ) -> set[str]:
-        """``nodes`` narrowed to those of ``kinds``, with ``keep`` always in.
-
-        Each node is judged by :meth:`graph_kind`, so a snapshot declared only
-        in YAML is a snapshot. A node the index read no definition of (a
-        package's model the scan could not see, a versioned model's base name)
-        counts as one dbt builds,
-        so asking for :data:`BUILT_KINDS` drops only sources, semantic models and
-        metrics, and answers exactly as the walk did before they were nodes.
-        """
-
-        if kinds is None:
-            return nodes
-        wanted = set(kinds)
-        built = bool(wanted & set(BUILT_KINDS))
-        out = set()
-        for node in nodes:
-            kind = self.graph_kind(node)
-            if node in keep or (kind in wanted if kind is not None else built):
-                out.add(node)
-        return out
 
     def node_reads(self) -> list[Reference]:
         """Every resolved ``ref()`` and ``source()`` call in this project's own
@@ -807,10 +1003,11 @@ class ReferenceIndex:
 
         ``None`` covers both a name the project never defines and one only an
         installed package defines, which are the same answer to the only question
-        asked of this: whether dex may propose an edit to it.
+        asked of this: whether dex may propose an edit to it. A version label
+        is the version's file (#1712).
         """
 
-        return self._node_kinds.get(node)
+        return self._node_kinds.get(node) or self._node_kinds.get(self.stem_of(node))
 
     def _add_edge(self, path: str, target: str, *, package: str | None) -> None:
         """Record that the node ``path`` defines reads ``target`` through ``ref()``.
@@ -828,7 +1025,7 @@ class ReferenceIndex:
         if package is not None and self._project_defines(source):
             return
         self._model_refs[source].add(target)
-        self._children = None
+        self._project_graph = None
 
     def _add_source_edge(self, source: str, child: str, package: str | None) -> None:
         """Record that node ``child`` reads source ``source`` (#1711), with the
@@ -844,7 +1041,7 @@ class ReferenceIndex:
             return
         self._graph_parents[child].add(parent)
         self._graph_edge_kinds.setdefault((parent, child), kind)
-        self._children = None
+        self._project_graph = None
 
     def _project_defines(self, name: str) -> bool:
         """Whether this project, rather than an installed package, defines the
@@ -973,6 +1170,8 @@ class ReferenceIndex:
                 for item in model.versions:
                     if item.file is not None and item.stem is not None:
                         self._version_stems[item.label] = item.stem
+                        self._version_labels[item.stem] = item.label
+                        self._version_labels_lower[item.stem.lower()] = item.label
                         self._version_files[item.file] = item.label
         documents = yaml_documents(view)
         node_kinds = {
@@ -1250,8 +1449,13 @@ class ReferenceIndex:
                     ),
                 )
             )
-            if target:
+            # Only a node's own file is an edge: a ref() in a macro, a test or
+            # an analysis is read by whichever node calls it, never by a node
+            # named after that file, as a source() is not (#2024).
+            if target and path in self._node_paths:
                 self._add_edge(path, target, package=package)
+            elif target:
+                self._file_refs[path].add(target)
             return
         if call.callee == "source":
             resolved = len(call.args) >= 2 and None not in call.args[-2:]
@@ -1320,10 +1524,37 @@ class ReferenceIndex:
 
         A version pinned by an expression is no edge to any version, and it is
         not the latest either: it is recorded so every question about that
-        model's versions names it as a limit.
+        model's versions names it as a limit. A file that builds no node keeps
+        its versions apart, by path: they are no edge of a model it is named
+        after (#2024).
         """
 
-        if package is not None or not target:
+        if not target:
+            return None
+        if self.reader_of(path) == path and version != mv.UNREAD_VERSION:
+            label = mv.ref_target(target, version, self.versions)
+            if label is None:
+                return None
+            self._file_version_refs[path].add(label)
+            return [label] if package is None else None
+        if package is not None:
+            # A package model reading this project's versioned model reaches a
+            # version too (#1712): the edge, never the reported occurrence, and
+            # never for a package model the project shadows (its edges are not
+            # the project's lineage, as on :meth:`_add_edge`).
+            reader = node_name(path)
+            if self._project_defines(reader):
+                return None
+            if version == mv.UNREAD_VERSION:
+                model = mv.lookup(self.versions, target)
+                if model is not None and self.reader_of(path) == reader:
+                    self._package_unread_pins.append(
+                        (model.base, f"{path}:{line}", reader)
+                    )
+                return None
+            label = mv.ref_target(target, version, self.versions)
+            if label is not None:
+                self._version_refs[reader].add(label)
             return None
         if version == mv.UNREAD_VERSION:
             model = mv.lookup(self.versions, target)
@@ -1583,6 +1814,8 @@ class ReferenceIndex:
         # document order rather than at its first occurrence every time.
         trackers: dict[str, _ScalarLines] = {}
         ordinals: dict[tuple[str, str], int] = defaultdict(int)
+        nested_under: tuple[str, str] | None = None
+        scope: int | None = None
         for kind, entry, raw_path in semantic_yaml_entries(view):
             path = f"{prefix}{raw_path}"
             lines = trackers.get(raw_path)
@@ -1594,8 +1827,33 @@ class ReferenceIndex:
             at = lines.entry(section, ordinals[(raw_path, section)])
             ordinals[(raw_path, section)] += 1
             if kind == "semantic_model":
+                nested_under, scope = None, None
+            if at is None and kind == "semantic_model":
+                # One of dbt's latest spec, under `models:` (#1790), writes no
+                # `model:`: anchored at its own entry, and so are the metrics
+                # nested with it, which follow it in the reader's order.
+                # Only these come after every top-level entry, so a missing
+                # entry line is what marks one; the file can still write the
+                # same ref() elsewhere, in a test's `to:`.
+                owner = _relation_from(entry.get("model"))
+                at = lines.model_entry(owner) if owner else None
+                scope = lines.model_line(owner) if at is not None and owner else None
+                nested_under = (raw_path, owner) if scope is not None else None
+                if at is None and isinstance(entry["name"], str):
+                    at = lines.take(entry["name"])
+            elif (
+                at is None and nested_under is not None and nested_under[0] == raw_path
+            ):
+                at = lines.model_entry(nested_under[1], str(entry["name"]))
+            if kind == "semantic_model":
                 self._scan_semantic_model(
-                    entry, path, lines, node_kinds, package=package, at=at
+                    entry,
+                    path,
+                    lines,
+                    node_kinds,
+                    package=package,
+                    at=at,
+                    scope=scope,
                 )
             else:
                 self._scan_metric(entry, path, lines, package=package, at=at)
@@ -1638,11 +1896,14 @@ class ReferenceIndex:
                         )
                     )
             return
-        versions = self._snapshot_relation_versions(relation, target, package)
+        line = lines.peek(relation if isinstance(relation, str) else None)
+        versions = self._snapshot_relation_versions(
+            relation, target, package, site=f"{path}:{line}", owner=owner
+        )
         self._record(
             Reference(
                 path=path,
-                line=lines.peek(relation if isinstance(relation, str) else None),
+                line=line,
                 form="yaml_snapshot_relation",
                 kind="source" if "." in target else node_kinds.get(target, "model"),
                 name=target,
@@ -1659,25 +1920,37 @@ class ReferenceIndex:
             self._add_source_edge(target, owner, package)
         elif owner != target:
             self._model_refs[owner].add(target)
-            self._children = None
+            self._project_graph = None
             for label in versions or ():
                 self._version_refs[owner].add(label)
 
     def _snapshot_relation_versions(
-        self, relation: Any, target: str, package: str | None
+        self,
+        relation: Any,
+        target: str,
+        package: str | None,
+        *,
+        site: str,
+        owner: str | None,
     ) -> list[str] | None:
         """The version a YAML snapshot's ``relation: ref(...)`` reads: the one
         its ``v=`` pins, else the latest. ``None`` where the target is not a
-        versioned model of this project, or the pin names no version it has."""
+        versioned model of this project, or the pin names no version it has.
+        A pin dex cannot read is recorded at ``site`` like a SQL one, so a walk
+        through the snapshot names it."""
 
         if package is not None or not isinstance(relation, str):
             return None
-        if mv.lookup(self.versions, target) is None:
+        model = mv.lookup(self.versions, target)
+        if model is None:
             return None
         expression = relation if "{{" in relation else "{{ " + relation + " }}"
         call = next((c for c in jinja_calls(expression) if c.callee == "ref"), None)
         version = _written_version(expression, call) if call is not None else None
         if version == mv.UNREAD_VERSION:
+            self._unread_pins[model.base].append(site)
+            if owner is not None:
+                self._unread_pin_owners[site] = owner
             return None
         label = mv.ref_target(target, version, self.versions)
         # An empty list: the pin names a version the model does not have.
@@ -1753,7 +2026,9 @@ class ReferenceIndex:
                 )
             )
 
-        def columns(block: list[dict[str, Any]], versions: Any) -> None:
+        def columns(
+            block: list[dict[str, Any]], versions: Any, test_versions: Any = None
+        ) -> None:
             for column in block:
                 column_name = column.get("name")
                 if not isinstance(column_name, str):
@@ -1768,10 +2043,16 @@ class ReferenceIndex:
                         node_kinds,
                         package=package,
                         owner=name,
-                        versions=reached,
+                        versions=test_versions(column_name)
+                        if test_versions is not None
+                        else reached,
                     )
 
-        columns(_dicts(entry.get("columns")), lambda c: mv.column_versions(entry, c))
+        columns(
+            _dicts(entry.get("columns")),
+            lambda c: mv.column_versions(entry, c),
+            lambda c: mv.column_versions(entry, c, tests=True),
+        )
         shared = mv.versions_inheriting_tests(entry)
         for test in _tests_of(entry):
             self._scan_test(
@@ -1961,7 +2242,11 @@ class ReferenceIndex:
         *,
         package: str | None,
         at: int | None = None,
+        scope: int | None = None,
     ) -> None:
+        """``scope`` is the line of the model a latest-spec semantic model sits
+        under (#1790): its elements and columns are found below that line."""
+
         target = _relation_from(entry.get("model"))
         name = entry.get("name")
         node = (
@@ -1969,6 +2254,15 @@ class ReferenceIndex:
             if isinstance(name, str) and name and _enabled(entry)
             else None
         )
+        # dbt's latest spec writes no `model:` (the entry is built from the
+        # model it sits under), so its line is the entry's own.
+        written_model = str(entry.get("model"))
+        if scope is not None:
+            model_line = at or scope
+        elif lines.has(written_model):
+            model_line = lines.peek(written_model)
+        else:
+            model_line = at or lines.peek(name if isinstance(name, str) else None)
         versions = None
         if target is not None and "." not in target and package is None:
             version = mv.written_ref_version(str(entry.get("model")))
@@ -1978,9 +2272,10 @@ class ReferenceIndex:
             if version == mv.UNREAD_VERSION and model is not None:
                 # An unread pin reads some version: every version question
                 # names it, and the semantic model's edge lands on none.
-                self._unread_pins[model.base].append(
-                    f"{path}:{lines.peek(str(entry.get('model')))}"
-                )
+                site = f"{path}:{model_line}"
+                self._unread_pins[model.base].append(site)
+                if node is not None:
+                    self._unread_pin_owners[site] = node
         if node is not None:
             self._record(
                 Reference(
@@ -2015,7 +2310,7 @@ class ReferenceIndex:
             self._record(
                 Reference(
                     path=path,
-                    line=lines.peek(str(entry.get("model"))),
+                    line=model_line,
                     form="semantic_model_ref",
                     kind="source" if "." in target else node_kinds.get(target, "model"),
                     name=target,
@@ -2035,10 +2330,21 @@ class ReferenceIndex:
                 name = item.get("name")
                 if not isinstance(name, str):
                     continue
+                # Searched from the entry that writes the element, since the
+                # model can name it earlier (`agg_time_dimension: ordered_at`).
+                bound = scope
+                if scope is not None and target is not None:
+                    bound = lines.element_entry(target, role, name) or scope
+                if bound is not None:
+                    element_line = lines.after(name, bound)
+                elif at:
+                    element_line = lines.after(name, at + 1)
+                else:
+                    element_line = lines.take(name)
                 self._record(
                     Reference(
                         path=path,
-                        line=lines.after(name, at + 1) if at else lines.take(name),
+                        line=element_line,
                         form=form,
                         kind=kind,
                         name=name,
@@ -2053,7 +2359,13 @@ class ReferenceIndex:
                 self._record(
                     Reference(
                         path=path,
-                        line=lines.peek(column) if column else lines.peek(name),
+                        line=(
+                            lines.after(column or name, bound)
+                            if bound is not None
+                            else lines.peek(column)
+                            if column
+                            else lines.peek(name)
+                        ),
                         form="semantic_expr",
                         kind="column",
                         name=column,
@@ -2257,6 +2569,13 @@ class _ScalarLines:
         #: Section key (``metrics``) -> the line of each named entry's ``name``,
         #: in list order: where an entry sits, whatever order the sections are.
         self._entries: dict[str, list[int]] = defaultdict(list)
+        #: Model name -> where dbt's latest spec writes its semantics: the
+        #: model's own ``name``, the semantic model's ``name`` (or the model's)
+        #: and each nested metric's.
+        self._models: dict[str, tuple[int, int, dict[str, int]]] = {}
+        #: (model name, role, element name) -> the first line of the entry that
+        #: writes that element: a column, a derived element or a metric.
+        self._elements: dict[tuple[str, str, str], int] = {}
         try:
             root = yaml.compose(content)
         except yaml.YAMLError:
@@ -2271,6 +2590,60 @@ class _ScalarLines:
                         for item in value.value
                         if (line := _entry_line(item)) is not None
                     ]
+                    if key.value == "models":
+                        for item in value.value:
+                            self._read_model(item)
+
+    def _read_model(self, item: Any) -> None:
+        """One ``models:`` entry's semantic lines, as :attr:`_models` keeps them."""
+
+        if not isinstance(item, yaml.MappingNode):
+            return
+        fields = {k.value: v for k, v in item.value if isinstance(k, yaml.ScalarNode)}
+        name = fields.get("name")
+        if not isinstance(name, yaml.ScalarNode) or not name.value:
+            return
+        # The entry's first line, not its `name:`: a `semantic_model:` block
+        # written above the name is still inside the model.
+        own = item.start_mark.line + 1
+        anchor = name.start_mark.line + 1
+        semantic = fields.get("semantic_model")
+        if isinstance(semantic, yaml.MappingNode):
+            anchor = _entry_line(semantic) or anchor
+        metrics = fields.get("metrics")
+        nested = {}
+        if isinstance(metrics, yaml.SequenceNode):
+            for metric in metrics.value:
+                line = _entry_line(metric)
+                metric_name = _mapping_name(metric)
+                if line is not None and metric_name is not None:
+                    nested.setdefault(metric_name, line)
+        if name.value in self._models:
+            return
+        self._models[name.value] = (own, anchor, nested)
+        for role, element, line in _model_elements(fields):
+            self._elements.setdefault((name.value, role, element), line)
+
+    def element_entry(self, model: str, role: str, name: str) -> int | None:
+        """The first line of the entry under ``model`` that writes ``name`` as
+        one of its ``role`` (``entities``, ``dimensions`` or ``measures``)."""
+
+        return self._elements.get((model, role, name))
+
+    def model_entry(self, model: str, metric: str | None = None) -> int | None:
+        """The line of the semantic model dbt's latest spec writes on ``model``,
+        or of its nested ``metric``; ``None`` where the file has neither."""
+
+        found = self._models.get(model)
+        if found is None:
+            return None
+        return found[1] if metric is None else found[2].get(metric)
+
+    def model_line(self, model: str) -> int | None:
+        """The first line of ``model``'s entry under ``models:``."""
+
+        found = self._models.get(model)
+        return found[0] if found is not None else None
 
     def _walk(self, node: Any, *, is_key: bool) -> None:
         if node is None:
@@ -2320,6 +2693,11 @@ class _ScalarLines:
             return 1
         found = self._all.get(value)
         return found[0] if found else 1
+
+    def has(self, value: str) -> bool:
+        """Whether ``value`` is written in the file at all."""
+
+        return value in self._all
 
     def peek_key(self, value: str) -> int:
         return self._keys.get(value, self.peek(value))
@@ -2376,6 +2754,55 @@ def _tests_of(entry: dict[str, Any]) -> list[Any]:
     """
 
     return [test for key in ("tests", "data_tests") for test in (entry.get(key) or [])]
+
+
+def _model_elements(fields: dict[str, Any]) -> list[tuple[str, str, int]]:
+    """Each semantic element a latest-spec ``models:`` entry writes, as its role,
+    its name and the first line of the list item that writes it."""
+
+    def items(node: Any) -> list[yaml.MappingNode]:
+        if not isinstance(node, yaml.SequenceNode):
+            return []
+        return [item for item in node.value if isinstance(item, yaml.MappingNode)]
+
+    def keys(node: Any) -> dict[str, Any]:
+        if not isinstance(node, yaml.MappingNode):
+            return {}
+        return {k.value: v for k, v in node.value if isinstance(k, yaml.ScalarNode)}
+
+    found: list[tuple[str, str | None, int]] = []
+    for column in items(fields.get("columns")):
+        written = keys(column)
+        for key, role in (("entity", "entities"), ("dimension", "dimensions")):
+            if key in written:
+                name = _mapping_name(written[key]) or _mapping_name(column)
+                found.append((role, name, column.start_mark.line + 1))
+    derived = keys(fields.get("derived_semantics"))
+    for role, node in (
+        ("entities", derived.get("entities")),
+        ("dimensions", derived.get("dimensions")),
+        ("measures", fields.get("metrics")),
+    ):
+        found.extend(
+            (role, _mapping_name(item), item.start_mark.line + 1)
+            for item in items(node)
+        )
+    return [(role, name, line) for role, name, line in found if name is not None]
+
+
+def _mapping_name(item: Any) -> str | None:
+    """A mapping node's literal ``name``, if it writes one."""
+
+    if not isinstance(item, yaml.MappingNode):
+        return None
+    for key, value in item.value:
+        if (
+            isinstance(key, yaml.ScalarNode)
+            and key.value == "name"
+            and isinstance(value, yaml.ScalarNode)
+        ):
+            return value.value or None
+    return None
 
 
 def _entry_line(item: Any) -> int | None:

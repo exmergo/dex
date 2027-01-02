@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from ..maintain.advisory_codes import AdvisoryCode
 from ..yaml_spans import sequence_item_span
 
 if TYPE_CHECKING:
@@ -75,7 +76,7 @@ def proposals_and_edits(
             proposals.append(
                 _proposal(
                     finding,
-                    "advisory",
+                    AdvisoryCode.SEMANTIC_TYPE_UNDECIDED,
                     f"SLayer model '{finding.data.get('semantic_model')}' "
                     f"({finding.data.get('model_file')}), column "
                     f"'{finding.data.get('declared_column')}' is now a list "
@@ -108,7 +109,7 @@ def proposals_and_edits(
             proposals.append(
                 _proposal(
                     finding,
-                    "advisory",
+                    AdvisoryCode.SEMANTIC_TYPE_UNDECIDED,
                     f"SLayer model '{finding.data.get('semantic_model')}' "
                     f"({finding.data.get('model_file')}), column "
                     f"'{finding.data.get('declared_column')}': "
@@ -130,7 +131,7 @@ def proposals_and_edits(
             proposals.extend(
                 _proposal(
                     finding,
-                    "advisory",
+                    AdvisoryCode.RELATION_GONE,
                     f"SLayer would drop model '{model}' ({path}) whole. Remove "
                     "the file and its entry in semantic.slayer.models, or point "
                     "sql_table at wherever the table went; dex authors neither, "
@@ -153,7 +154,7 @@ def proposals_and_edits(
             proposals.extend(
                 _proposal(
                     finding,
-                    "advisory",
+                    AdvisoryCode.SEMANTIC_EDIT_NOT_PLACED,
                     f"remove {described} from SLayer model '{model}' ({path}) with "
                     "`semantic slayer update`",
                 )
@@ -170,7 +171,7 @@ def proposals_and_edits(
         proposals.extend(
             _proposal(
                 finding,
-                "mechanical",
+                None,
                 f"remove {described} from SLayer model '{model}', the minimal "
                 "removal SLayer's own validate-models rules compute for this "
                 "schema; review the diff before applying it",
@@ -304,17 +305,26 @@ def _locate(
 
 
 def _proposal(
-    finding: DriftFinding, kind: str, action: str, *, paths: list[str] | None = None
+    finding: DriftFinding,
+    code: AdvisoryCode | None,
+    action: str,
+    *,
+    paths: list[str] | None = None,
 ) -> Proposal:
+    """A proposal for one finding: advisory for the reason ``code`` gives, and
+    mechanical where there is none."""
+
     from ..maintain.reconcile import Proposal
 
-    return Proposal(
-        axis=finding.axis,
-        kind=kind,
-        finding_code=finding.code,
-        identifier=finding.identifier,
-        column=finding.column,
-        action=action,
-        paths=paths or [],
-        finding=finding,
-    )
+    fields = {
+        "axis": finding.axis,
+        "finding_code": finding.code,
+        "identifier": finding.identifier,
+        "column": finding.column,
+        "action": action,
+        "paths": paths or [],
+        "finding": finding,
+    }
+    if code is None:
+        return Proposal(kind="mechanical", **fields)
+    return Proposal.advisory(code=code, **fields)

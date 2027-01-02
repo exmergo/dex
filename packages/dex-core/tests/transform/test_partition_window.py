@@ -26,7 +26,7 @@ import sqlglot
 from exmergo_dex_core.dbt_tests import IncrementalUnitTest, window_kind
 from exmergo_dex_core.semantic_declarations import DeclarationError
 from exmergo_dex_core.transform import partition_window as pw
-from exmergo_dex_core.transform.plans import EditKind, PlanEdit
+from exmergo_dex_core.transform.plans import EditKind, EditOp, PlanEdit
 from exmergo_dex_core.transform.row_attribution import (
     naming_resolver,
     render_model_sql,
@@ -1354,6 +1354,245 @@ def test_the_time_columns_type_is_read_by_a_sources_identifier():
     assert found == "TIMESTAMP" and "raw_events" in evidence
 
 
+def test_a_declared_identifier_never_profiled_does_not_fall_back_to_the_table_name():
+    # Only an unrelated `main.events` is cached: the declared relation is
+    # `main.raw_events`, so the type could not be read rather than read from
+    # another table that shares the name the model writes (#2017).
+    files = {
+        "models/fct_events.sql": MODEL,
+        "models/_sources.yml": (
+            "version: 2\nsources:\n  - name: wh\n    schema: main\n"
+            "    tables:\n      - name: events\n        identifier: raw_events\n"
+        ),
+    }
+    cache = _cache(**{"main.events": {"loaded_at": "DATE"}})
+
+    assert pw.time_column_type(
+        files, "fct_events", "models/fct_events.sql", "loaded_at", cache
+    ) == (None, "")
+
+
+def test_a_cast_through_a_cte_is_the_type_the_model_outputs():
+    # The raw column is a DATE, but the CTE casts it before the outer SELECT
+    # passes it through bare: the cast, not the raw profile, is the type.
+    files = {
+        "models/fct_events.sql": (
+            "with src as (select event_id, cast(loaded_at as timestamp) as "
+            "loaded_at from {{ source('wh', 'events') }}) "
+            "select event_id, loaded_at from src\n"
+        )
+    }
+    cache = _cache(**{"main.events": {"loaded_at": "DATE"}})
+
+    found, evidence = pw.time_column_type(
+        files, "fct_events", "models/fct_events.sql", "loaded_at", cache
+    )
+    assert found == "TIMESTAMP" and "cast" in evidence
+
+    # And a CTE casting the other way is refused on the cast, not the raw.
+    files["models/fct_events.sql"] = (
+        "with src as (select event_id, cast(loaded_at as date) as loaded_at "
+        "from {{ source('wh', 'events') }}) select event_id, loaded_at from src\n"
+    )
+    stamped = _cache(**{"main.events": {"loaded_at": "TIMESTAMP"}})
+    assert (
+        pw.time_column_type(
+            files, "fct_events", "models/fct_events.sql", "loaded_at", stamped
+        )[0]
+        == "DATE"
+    )
+
+
+def test_an_outer_cast_is_read_over_a_from_that_cannot_be_placed():
+    # The cast names its type whatever the FROM holds, so a table function
+    # beside the input does not hide it.
+    files = {
+        "models/fct_events.sql": (
+            "select event_id, cast(loaded_at as timestamp) as loaded_at "
+            "from {{ source('wh', 'events') }}, unnest([1, 2])\n"
+        )
+    }
+    cache = _cache(**{"main.events": {"loaded_at": "DATE"}})
+
+    found, evidence = pw.time_column_type(
+        files, "fct_events", "models/fct_events.sql", "loaded_at", cache
+    )
+    assert found == "TIMESTAMP" and "cast" in evidence
+
+
+def test_an_aliased_model_reads_its_alias_profile():
+    files = {
+        "models/fct_events.sql": MODEL.replace(
+            "{{ config(materialized='incremental', unique_key='event_id', "
+            "incremental_strategy='delete+insert') }}",
+            "{{ config(materialized='incremental', unique_key='event_id', "
+            "incremental_strategy='delete+insert', alias='fct_events_alias') }}",
+        )
+    }
+    cache = _cache(
+        **{
+            "main.fct_events_alias": {"loaded_at": "DATE"},
+            "main.fct_events": {"loaded_at": "TIMESTAMP"},
+        }
+    )
+
+    found, evidence = pw.time_column_type(
+        files, "fct_events", "models/fct_events.sql", "loaded_at", cache
+    )
+    assert found == "DATE" and "the model" in evidence
+
+
+def test_a_ref_to_an_aliased_model_reads_the_alias_profile():
+    files = {
+        "models/fct_events.sql": (
+            "select event_id, loaded_at from {{ ref('stg_events') }}\n"
+        ),
+        "models/stg_events.sql": (
+            "{{ config(alias='stg_events_alias') }}\n"
+            "select event_id, loaded_at from {{ source('wh', 'events') }}\n"
+        ),
+    }
+    cache = _cache(
+        **{
+            "main.stg_events_alias": {"loaded_at": "DATE"},
+            "main.stg_events": {"loaded_at": "TIMESTAMP"},
+        }
+    )
+
+    found, evidence = pw.time_column_type(
+        files, "fct_events", "models/fct_events.sql", "loaded_at", cache
+    )
+    assert found == "DATE" and "stg_events_alias" in evidence
+
+
+def test_two_sources_with_the_same_table_name_read_no_type():
+    sources_yml = (
+        "version: 2\nsources:\n"
+        "  - name: a\n    schema: a\n    tables:\n      - name: events\n"
+        "  - name: b\n    schema: b\n    tables:\n      - name: events\n"
+    )
+    cache = _cache(
+        **{
+            "a.events": {"ts": "DATE"},
+            "b.events": {"ts": "TIMESTAMP"},
+        }
+    )
+    for sql in (
+        "select b.* from {{ source('a', 'events') }} a\n"
+        "join {{ source('b', 'events') }} b on a.id = b.id\n",
+        "select b.ts from {{ source('a', 'events') }} a\n"
+        "join {{ source('b', 'events') }} b on a.id = b.id\n",
+    ):
+        files = {
+            "models/fct_events.sql": sql,
+            "models/_sources.yml": sources_yml,
+        }
+        assert pw.time_column_type(
+            files, "fct_events", "models/fct_events.sql", "ts", cache
+        ) == (None, "")
+
+
+def test_an_alias_outside_model_paths_is_ignored():
+    files = {
+        "dbt_project.yml": "name: demo\nmodel-paths: [models]\n",
+        "models/fct_events.sql": (
+            "select event_id, loaded_at from {{ ref('stg_events') }}\n"
+        ),
+        "models/stg_events.sql": (
+            "select event_id, loaded_at from {{ source('wh', 'events') }}\n"
+        ),
+        "analyses/fct_events.sql": "{{ config(alias='old_fct') }}\nselect 1\n",
+        "analyses/stg_events.sql": "{{ config(alias='old_stg') }}\nselect 1\n",
+    }
+    cache = _cache(
+        **{
+            "main.old_fct": {"loaded_at": "DATE"},
+            "main.old_stg": {"loaded_at": "DATE"},
+            "main.stg_events": {"loaded_at": "TIMESTAMP"},
+        }
+    )
+
+    found, evidence = pw.time_column_type(
+        files, "fct_events", "models/fct_events.sql", "loaded_at", cache
+    )
+    assert found == "TIMESTAMP" and "stg_events" in evidence
+
+    # Custom model-paths in dbt_project.yml are honoured.
+    custom = {
+        "dbt_project.yml": "name: demo\nmodel-paths: [custom_models]\n",
+        "custom_models/fct_events.sql": (
+            "{{ config(alias='fct_custom') }}\n"
+            "select event_id, loaded_at from {{ source('wh', 'events') }}\n"
+        ),
+    }
+    custom_cache = _cache(**{"main.fct_custom": {"loaded_at": "DATE"}})
+    assert (
+        pw.time_column_type(
+            custom,
+            "fct_events",
+            "custom_models/fct_events.sql",
+            "loaded_at",
+            custom_cache,
+        )[0]
+        == "DATE"
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "column", "expected"),
+    [
+        (
+            "select * from {{ source('wh', 'events') }}\n",
+            "loaded_at",
+            "DATE",
+        ),
+        (
+            "with r(id, ts) as (\n"
+            "  select event_id, loaded_at from {{ source('wh', 'events') }}\n"
+            ")\n"
+            "select id, ts from r\n",
+            "ts",
+            "DATE",
+        ),
+        (
+            "with r as (\n"
+            "  select event_id, loaded_at + interval '1 hour' as loaded_at\n"
+            "  from {{ source('wh', 'events') }}\n"
+            ")\n"
+            "select event_id, loaded_at from r\n",
+            "loaded_at",
+            None,
+        ),
+        (
+            "select event_id, loaded_at\n"
+            "from {{ source('wh', 'events') }} a\n"
+            "join {{ source('wh', 'users') }} b on a.event_id = b.event_id\n",
+            "loaded_at",
+            None,
+        ),
+    ],
+    ids=[
+        "select_star",
+        "cte_column_list",
+        "computed_in_cte",
+        "unqualified_over_join",
+    ],
+)
+def test_time_column_type_tracing_paths(sql: str, column: str, expected: str | None):
+    files = {"models/fct_events.sql": sql}
+    cache = _cache(
+        **{
+            "main.events": {"loaded_at": "DATE"},
+            "main.users": {"loaded_at": "TIMESTAMP"},
+        }
+    )
+
+    found, _ = pw.time_column_type(
+        files, "fct_events", "models/fct_events.sql", column, cache
+    )
+    assert found == expected
+
+
 def test_an_hour_grain_over_a_source_identifier_refuses_a_date_and_plans_a_timestamp(
     tmp_path: Path,
 ):
@@ -1516,6 +1755,35 @@ def test_whitespace_control_on_the_windows_own_tags_is_refused(trimmed):
     reason = pw.check_rewrite(MODEL, changed)
     assert reason is not None and "whitespace control" in reason
     assert pw.check_rewrite(MODEL, rewritten) is None
+
+
+def test_a_trim_that_lets_a_line_comment_swallow_the_next_predicate_is_refused():
+    sql = MODEL.replace(
+        "{% if is_incremental() %}\nwhere", "where true\n{% if is_incremental() %}\nand"
+    ).replace("\n{% endif %}", " -- watermark\n{% endif %} and kind = 'x'")
+    trimmed = sql.replace("{% endif %}", "{%- endif %}")
+
+    with pytest.raises(DeclarationError, match=r"'fct_events'.*trim"):
+        _rewrite(trimmed)
+
+    rewritten = _rewrite(sql)
+    assert pw.check_rewrite(sql, rewritten) is None
+    assert _arms(rewritten)[1].endswith(" -- watermark\n")
+
+
+def test_only_trims_that_reach_the_original_branch_are_refused():
+    sql = MODEL.replace("{% endif %}", "{% else %}\nwhere true\n{%- endif %}")
+    with pytest.raises(DeclarationError, match="trim"):
+        _rewrite(sql.replace("{% else %}", "{%- else %}"))
+    with pytest.raises(DeclarationError, match="trim"):
+        _rewrite(sql.replace("is_incremental() %}", "is_incremental() -%}"))
+
+    outward = sql.replace("{% if", "{%- if").replace("{% else %}", "{% else -%}")
+    assert pw.check_rewrite(outward, _rewrite(outward)) is None
+    compact = MODEL.replace("\n{% endif %}", "{%- endif %}")
+    assert pw.check_rewrite(compact, _rewrite(compact)) is None
+    compact_open = MODEL.replace("is_incremental() %}\n", "is_incremental() -%}")
+    assert pw.check_rewrite(compact_open, _rewrite(compact_open)) is None
 
 
 def test_an_explicit_default_strategy_reads_the_adapters_default():
@@ -2179,3 +2447,369 @@ def test_a_quoted_cte_name_holding_a_dot_is_still_the_cte():
         "events",
         "loaded_at",
     )
+
+
+# --- a partitions written in YAML alone owes the replay (#1903) -------------------
+
+_SCHEMA = (
+    "version: 2\nmodels:\n  - name: fct_events\n{extra}    columns:\n"
+    "      - name: loaded_at\n        config:\n"
+    "          meta: {{dex: {{role: time}}}}\n"
+)
+_DECLARED_YAML = (
+    "    config:\n      meta:\n        dex:\n"
+    "          partitions: {grain: day, start: '2024-01-01'}\n"
+)
+
+
+def _schema(extra: str = "") -> str:
+    return _SCHEMA.format(extra=extra)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "changed"),
+    [
+        (_schema(), _schema(_DECLARED_YAML), ["fct_events"]),  # added
+        (
+            _schema(_DECLARED_YAML),
+            _schema(_DECLARED_YAML.replace("day", "hour")),
+            ["fct_events"],
+        ),  # changed
+        (_schema(_DECLARED_YAML), _schema(), ["fct_events"]),  # removed
+        (
+            _schema(_DECLARED_YAML),
+            _schema(
+                "    description: One row per event.\n"
+                + _DECLARED_YAML.replace(
+                    "{grain: day, start: '2024-01-01'}",
+                    "\n            start: '2024-01-01'\n            grain: day",
+                )
+            ),
+            [],
+        ),  # reflowed and described, partitions as they were
+        (_schema(), _schema("    description: One row per event.\n"), []),
+        (_schema(), "models: [unclosed", []),
+    ],
+)
+def test_partitions_changes_reads_added_changed_and_removed(before, after, changed):
+    path = "models/schema.yml"
+
+    assert pw.partitions_changes({path: before}, {path: after}, [path]) == changed
+
+
+def test_partitions_changes_names_a_version_by_its_label():
+    path = "models/schema.yml"
+    base = (
+        "version: 2\nmodels:\n  - name: fct_events\n    latest_version: 1\n"
+        "    versions:\n      - v: 1\n"
+    )
+    declared = base + _DECLARED_YAML.replace("    ", "        ", 1).replace(
+        "\n      ", "\n          "
+    ).replace("\n        dex", "\n            dex")
+
+    changed = pw.partitions_changes({path: base}, {path: declared}, [path])
+
+    assert changed == ["fct_events.v1"]
+
+
+def test_moving_shared_partitions_onto_each_version_changes_no_version():
+    path = "models/schema.yml"
+    shared = (
+        "version: 2\nmodels:\n  - name: fct_events\n    latest_version: 1\n"
+        "    config:\n      meta:\n        dex:\n"
+        "          partitions: {grain: day, start: '2024-01-01'}\n"
+        "    versions:\n      - v: 1\n      - v: 2\n"
+    )
+    item = (
+        "        config:\n          meta:\n            dex:\n"
+        "              partitions: {grain: day, start: '2024-01-01'}\n"
+    )
+    moved = (
+        "version: 2\nmodels:\n  - name: fct_events\n    latest_version: 1\n"
+        f"    versions:\n      - v: 1\n{item}      - v: 2\n{item}"
+    )
+
+    assert pw.partitions_changes({path: shared}, {path: moved}, [path]) == []
+
+
+def test_partitions_changes_with_no_before_counts_every_declared_model():
+    path = "models/schema.yml"
+    after = {path: _schema(_DECLARED_YAML)}
+
+    assert pw.partitions_changes(None, after, [path]) == ["fct_events"]
+    # A removal reads as no partitions after, so an unknown before counts it.
+    assert pw.partitions_changes(None, {path: _schema()}, [path]) == ["fct_events"]
+
+
+def _stored(root: Path, plan_id: str) -> dict[str, Any]:
+    return json.loads((root / ".dex" / "plans" / f"{plan_id}.json").read_text())
+
+
+def test_a_yaml_only_partitions_plan_records_the_model(events_repo: Path):
+    # The model already reads both vars, so the declaration writes YAML alone.
+    _write_model(events_repo, _rewrite(MODEL))
+
+    result = _plan(events_repo, declarations=[_declaration()])
+
+    assert _stored_sql(events_repo, result.plan_id) is None
+    assert _stored(events_repo, result.plan_id)["partitions_changed"] == ["fct_events"]
+
+
+def test_a_yaml_edit_that_keeps_the_partitions_records_none(events_repo: Path):
+    _write_model(events_repo, _rewrite(MODEL))
+    (events_repo / "proj" / "models" / "schema.yml").write_text(
+        _schema(_DECLARED_YAML), encoding="utf-8"
+    )
+
+    result = _plan(
+        events_repo,
+        declarations=[{"model": "fct_events", "description": "One row per event."}],
+    )
+
+    assert _stored(events_repo, result.plan_id)["partitions_changed"] == []
+
+
+def _yaml_manifest(partitioned: bool = True) -> dict[str, Any]:
+    meta = {"dex": {"partitions": DAILY}} if partitioned else {}
+    node = {
+        "unique_id": "model.ev.fct_events",
+        "name": "fct_events",
+        "resource_type": "model",
+        "original_file_path": "models/fct_events.sql",
+        "config": {"materialized": "incremental", "meta": meta},
+    }
+    return {"nodes": {node["unique_id"]: node}, "unit_tests": {}}
+
+
+def _yaml_edit(content: str, preimage: str | None) -> PlanEdit:
+    from exmergo_dex_core.dbt_project import content_hash
+
+    return PlanEdit(
+        path="models/schema.yml",
+        kind=EditKind.SCHEMA_YML,
+        new_content=content,
+        old_content_hash=content_hash(preimage) if preimage is not None else None,
+    )
+
+
+def _replay_inputs(inputs: dict[str, Any]) -> Any:
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.transform.commands import _incremental_replay_inputs
+
+    return _incremental_replay_inputs(SimpleNamespace(summary={}), inputs)
+
+
+def _yaml_project(tmp_path: Path, schema: str) -> Path:
+    (tmp_path / "models").mkdir(exist_ok=True)
+    (tmp_path / "dbt_project.yml").write_text(
+        'name: ev\nversion: "1.0.0"\nprofile: ev\nmodel-paths: ["models"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "models" / "fct_events.sql").write_text(
+        _rewrite(MODEL), encoding="utf-8"
+    )
+    (tmp_path / "models" / "schema.yml").write_text(schema, encoding="utf-8")
+    return tmp_path
+
+
+def test_replay_inputs_cover_a_recorded_yaml_only_partitions(tmp_path: Path):
+    edit = _yaml_edit(_schema(_DECLARED_YAML), _schema())
+    inputs = {
+        "edits": [edit],
+        "manifest": _yaml_manifest(),
+        "project": tmp_path,
+        "partitions_changed": ["fct_events"],
+    }
+
+    found = _replay_inputs(inputs)
+    assert found["fct_events"]["partitioned"] is True
+    # An installed package's model of the same name is not the one declared.
+    manifest = _yaml_manifest()
+    node = manifest["nodes"].pop("model.ev.fct_events")
+    manifest["nodes"]["model.pkg.fct_events"] = {
+        **node,
+        "unique_id": "model.pkg.fct_events",
+        "package_name": "pkg",
+        "original_file_path": "models/pkg_fct_events.sql",
+    }
+    manifest["metadata"] = {"project_name": "ev"}
+    assert _replay_inputs({**inputs, "manifest": manifest}) is None
+    assert found["fct_events"]["tests"] == []
+    assert _replay_inputs({**inputs, "partitions_changed": []}) is None
+
+
+def test_a_removed_partitions_reads_as_a_plain_incremental_model(tmp_path: Path):
+    inputs = {
+        "edits": [_yaml_edit(_schema(), _schema(_DECLARED_YAML))],
+        "manifest": _yaml_manifest(partitioned=False),
+        "project": tmp_path,
+        "partitions_changed": ["fct_events"],
+    }
+
+    found = _replay_inputs(inputs)
+    assert "partitioned" not in found["fct_events"]
+
+
+def test_a_partitions_change_owes_the_replay_beside_other_required_models():
+    from types import SimpleNamespace
+
+    from exmergo_dex_core.transform.completion import _replay_obligations
+
+    evidence = SimpleNamespace(
+        coverage=SimpleNamespace(required=["dim_other"]), nodes=[]
+    )
+    declared = {"tests": [], "answers": ["fct_events"], "declared": True}
+    edited = {"tests": [], "answers": ["fct_events"]}
+
+    (owed,) = _replay_obligations({"fct_events": declared}, evidence)
+    assert owed.reason_code == "no_incremental_test"
+    assert _replay_obligations({"fct_events": edited}, evidence) == []
+
+
+def test_an_unrecorded_plan_reads_the_change_from_git(tmp_path: Path):
+    import subprocess
+
+    project = _yaml_project(tmp_path, _schema(_DECLARED_YAML))
+    git = ["git", "-C", str(tmp_path), "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*git, "init", "-q"], check=True)  # noqa: S603
+    subprocess.run([*git, "add", "-A"], check=True)  # noqa: S603
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)  # noqa: S603
+    described = _schema("    description: One row per event.\n" + _DECLARED_YAML)
+    (project / "models" / "schema.yml").write_text(described, encoding="utf-8")
+    base = {
+        "manifest": _yaml_manifest(),
+        "project": project,
+        "repo_root": tmp_path,
+        "project_dir": ".",
+    }
+
+    # HEAD is the preimage: the partitions were already there, so nothing owes.
+    kept = _yaml_edit(described, _schema(_DECLARED_YAML))
+    assert _replay_inputs({**base, "edits": [kept]}) is None
+    # HEAD is not the preimage: the change cannot be read, so the model counts.
+    unread = _yaml_edit(described, _schema())
+    assert "fct_events" in _replay_inputs({**base, "edits": [unread]})
+    # A file the plan creates had no partitions before it.
+    created = _yaml_edit(described, None)
+    assert "fct_events" in _replay_inputs({**base, "edits": [created]})
+
+
+@pytest.mark.parametrize("unread_first", [True, False])
+def test_a_removal_is_kept_beside_a_yaml_file_whose_earlier_state_is_unread(
+    tmp_path: Path, unread_first: bool
+):
+    import subprocess
+
+    from exmergo_dex_core.dbt_project import content_hash
+
+    project = _yaml_project(tmp_path, _schema(_DECLARED_YAML))
+    other = "version: 2\nmodels:\n  - name: dim_other\n"
+    (project / "models" / "other.yml").write_text(other, encoding="utf-8")
+    git = ["git", "-C", str(tmp_path), "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*git, "init", "-q"], check=True)  # noqa: S603
+    subprocess.run([*git, "add", "-A"], check=True)  # noqa: S603
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)  # noqa: S603
+    (project / "models" / "schema.yml").unlink()
+    removed = PlanEdit(
+        path="models/schema.yml",
+        kind=EditKind.SCHEMA_YML,
+        op=EditOp.DELETE,
+        old_content_hash=content_hash(_schema(_DECLARED_YAML)),
+    )
+
+    def found(other_preimage: str) -> Any:
+        edited = _yaml_edit(other, other_preimage).model_copy(
+            update={"path": "models/other.yml"}
+        )
+        edits = [edited, removed] if unread_first else [removed, edited]
+        return _replay_inputs(
+            {
+                "edits": edits,
+                "manifest": _yaml_manifest(partitioned=False),
+                "project": project,
+                "repo_root": tmp_path,
+                "project_dir": ".",
+            }
+        )
+
+    assert "fct_events" in found(other)  # both earlier states read
+    assert "fct_events" in found("version: 2\n")  # the other one is not HEAD's
+
+
+def test_the_first_save_of_a_plan_holds_its_partitions_record(
+    events_repo: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Never added by a later save: an apply in between would be read as the
+    # state before the plan, or have its own record written over.
+    from exmergo_dex_core.storage.filesystem import FilesystemStore
+
+    _write_model(events_repo, _rewrite(MODEL))
+    saved = []
+    save = FilesystemStore.save_plan
+
+    def keeping(self, plan):
+        saved.append(plan.partitions_changed)
+        return save(self, plan)
+
+    monkeypatch.setattr(FilesystemStore, "save_plan", keeping)
+    _plan(events_repo, declarations=[_declaration()])
+
+    assert saved[0] == ["fct_events"]
+
+
+def _deleted_schema(preimage: str) -> PlanEdit:
+    from exmergo_dex_core.dbt_project import content_hash
+
+    return PlanEdit(
+        path="models/schema.yml",
+        kind=EditKind.SCHEMA_YML,
+        op=EditOp.DELETE,
+        old_content_hash=content_hash(preimage),
+    )
+
+
+def test_an_unapplied_removal_is_read_from_the_file_not_from_head(tmp_path: Path):
+    import subprocess
+
+    other = "version: 2\nmodels:\n  - name: dim_other\n"
+    project = _yaml_project(tmp_path, other)
+    git = ["git", "-C", str(tmp_path), "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*git, "init", "-q"], check=True)  # noqa: S603
+    subprocess.run([*git, "add", "-A"], check=True)  # noqa: S603
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)  # noqa: S603
+
+    def found(on_disk: str) -> Any:
+        (project / "models" / "schema.yml").write_text(on_disk, encoding="utf-8")
+        return _replay_inputs(
+            {
+                "edits": [_deleted_schema(on_disk)],
+                "manifest": _yaml_manifest(),
+                "project": project,
+                "repo_root": tmp_path,
+                "project_dir": ".",
+            }
+        )
+
+    assert "fct_events" in found(_schema(_DECLARED_YAML))
+    # The file is the preimage and declares no partitions: nothing is removed.
+    assert found(_schema()) is None
+
+
+def test_a_removal_nothing_can_read_counts_the_models_left_with_no_entry(
+    tmp_path: Path,
+):
+    project = _yaml_project(tmp_path, _schema(_DECLARED_YAML))
+    (project / "models" / "schema.yml").unlink()
+    inputs = {
+        "edits": [_deleted_schema(_schema(_DECLARED_YAML))],
+        "manifest": _yaml_manifest(partitioned=False),
+        "project": project,
+        "repo_root": None,
+        "project_dir": ".",
+    }
+
+    assert "fct_events" in _replay_inputs(inputs)
+    # dbt takes one entry per model, so one declared elsewhere was not in it.
+    (project / "models" / "other.yml").write_text(_schema(), encoding="utf-8")
+    assert _replay_inputs(inputs) is None

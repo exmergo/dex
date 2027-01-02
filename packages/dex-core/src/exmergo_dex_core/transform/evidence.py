@@ -97,6 +97,30 @@ def _node_message(message: object) -> str | None:
     return mask_values(text)[:400] or None
 
 
+#: The keys dbt adapters report a statement's own identifier under: dbt-bigquery
+#: ``job_id``, and dbt-snowflake, dbt-databricks, dbt-trino and dbt-clickhouse
+#: ``query_id``.
+_OPERATION_ID_KEYS = ("job_id", "query_id")
+_OPERATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,199}")
+
+
+def provider_operation_id(response: object) -> str | None:
+    """The warehouse's identifier for one node's statement (#585), read from
+    dbt's ``adapter_response``, or ``None`` where the adapter reports none.
+
+    Only a value shaped like an identifier counts, which leaves out
+    dbt-databricks' ``N/A`` and anything longer than an id.
+    """
+
+    if not isinstance(response, Mapping):
+        return None
+    for key in _OPERATION_ID_KEYS:
+        found = response.get(key)
+        if isinstance(found, str) and _OPERATION_ID.fullmatch(found):
+            return found
+    return None
+
+
 class BuildOutcome(str, Enum):
     """What this build establishes about the change, in one word.
 
@@ -148,6 +172,9 @@ class BuildNode(BaseModel):
     materialization: str | None = None
     relation: str | None = None
     message: str | None = None
+    #: The warehouse's own identifier for the statement (a BigQuery job id, a
+    #: Snowflake query id), where the dbt adapter reports one (#585).
+    provider_operation_id: str | None = None
 
 
 class BuildSelection(BaseModel):
@@ -1037,6 +1064,7 @@ def build_evidence(
             # here for the same reason build messages are, since a traceback in a
             # payload is a payload nobody reads.
             message=_node_message(result.get("message")),
+            provider_operation_id=provider_operation_id(result.get("adapter_response")),
         )
         nodes.append(built)
         node_answers = {built.name}

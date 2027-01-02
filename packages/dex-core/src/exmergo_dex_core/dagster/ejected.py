@@ -226,12 +226,11 @@ class ScheduleTranslator(DagsterDbtTranslator):
 
     - `on_cron`: `on_cron(cron, cron_timezone=tz) &
       all_deps_blocking_checks_passed()`, ignoring every dbt source no
-      `observation` entry names (nothing materializes such a source, so it is
-      never newly updated). An observed source, and a parent on another cron
-      that waits on one, are read against the model's own last build, so a load
-      that lands before the tick is built at the tick; a parent on another cron
-      that waits on none has to be built since its own latest tick
-      (:func:`cron_inputs`, #1957).
+      `observation` entry names and every seed (:func:`never_updated`). An
+      observed source, and a parent on another cron that waits on one, are read
+      against the model's own last build, so a load that lands before the tick
+      is built at the tick; a parent on another cron that waits on none has to
+      be built since its own latest tick (:func:`cron_inputs`, #1957).
     - `downstream`: `any_downstream_conditions()`. `none`: no condition.
     - `freshness`: `FreshnessPolicy.cron` for `materialized_by`, in the entry's
       zone, and `FreshnessPolicy.time_window` for `materialized_within`.
@@ -246,7 +245,8 @@ class ScheduleTranslator(DagsterDbtTranslator):
       `meta.dagster.asset_key` is refused.
 
     A model no entry names keeps dagster-dbt's own spec, with its owners and
-    group.
+    group, and so does a seed. A snapshot runs with the models that read it
+    (:func:`snapshot_condition`, #2257).
     """
 
     def __init__(
@@ -308,6 +308,8 @@ class ScheduleTranslator(DagsterDbtTranslator):
         if unique_id in manifest.get("sources", {}):
             key = self.mapped(manifest).get(unique_id)
             return spec if key is None else spec.replace_attributes(key=key)
+        if props is not None and props.get("resource_type") != "model":
+            return snapshot_condition(spec, props)
         found = self.applied(manifest, project).get(unique_id)
         if found is None:
             return spec
@@ -351,15 +353,10 @@ class ScheduleTranslator(DagsterDbtTranslator):
             unique_id = _source_id(sources, entry)
             if entry.trigger == "observation":
                 observed.add(unique_id)
-        mapped = self.mapped(manifest)
         unobserved = sorted(
             (
-                mapped.get(unique_id)
-                or super(ScheduleTranslator, self)
-                .get_asset_spec(manifest, unique_id, project)
-                .key
-                for unique_id in manifest.get("sources", {})
-                if unique_id not in observed
+                self.get_asset_spec(manifest, unique_id, project).key
+                for unique_id in never_updated(manifest, observed)
             ),
             key=lambda key: key.to_user_string(),
         )
@@ -457,6 +454,35 @@ def _source_id(
     return found[0]
 
 
+def never_updated(manifest: Mapping[str, Any], observed: "set[str]") -> list[str]:
+    """What an `on_cron` model never waits for, by `unique_id`: each source no
+    `observation` entry names, and each seed (#2257). No schedule materializes
+    or observes either, so neither is newly updated. Every one in the project,
+    not only a model's own parents: a `downstream` parent evaluates the model's
+    condition against its own parents."""
+
+    nodes = manifest.get("nodes") or {}
+    return [
+        *(s for s in manifest.get("sources") or {} if s not in observed),
+        *(n for n, node in nodes.items() if node.get("resource_type") == "seed"),
+    ]
+
+
+def snapshot_condition(spec: dg.AssetSpec, props: Mapping[str, Any]) -> dg.AssetSpec:
+    """A snapshot runs with the models that read it, as a `downstream` model
+    does: no entry can name one, and without a condition nothing updates it, so
+    an `on_cron` model below it waits for ever (#2257). A condition the
+    snapshot's own `meta` gives it stands."""
+
+    if props.get("resource_type") != "snapshot":
+        return spec
+    if spec.automation_condition is not None:
+        return spec
+    return spec.replace_attributes(
+        automation_condition=dg.AutomationCondition.any_downstream_conditions()
+    )
+
+
 @dataclass(frozen=True)
 class CronParent:
     """A model on a cron of its own that another `on_cron` model reads.
@@ -488,12 +514,13 @@ def cron_inputs(
     key: Callable[[str], dg.AssetKey],
 ) -> dict[str, CronInputs]:
     """The observed sources and the parents on another cron each `on_cron` model
-    reads, directly or through `downstream` models, by the model's `unique_id`.
+    reads, directly or through `downstream` models and snapshots, by the model's
+    `unique_id`.
 
     `entries` is each model entry by the node it names. An ephemeral model is
     no asset, so it is read through. The walk stops at an `on_cron` model, whose
-    own condition answers for what it reads, and at a model no trigger runs or
-    the component leaves out (`selected`), which has no condition here. A
+    own condition answers for what it reads, and at a model no trigger runs or a
+    node the component leaves out (`selected`), which has no condition here. A
     model with neither has no item, and keeps Dagster's own `on_cron`."""
 
     nodes = manifest.get("nodes") or {}
@@ -518,17 +545,19 @@ def cron_inputs(
                     sources.add(parent)
                     continue
                 node = nodes.get(parent) or {}
-                if node.get("resource_type") != "model":
+                kind = node.get("resource_type")
+                if kind not in ("model", "snapshot"):
                     continue
                 if (node.get("config") or {}).get("materialized") == "ephemeral":
                     stack.append(parent)
                     continue
-                entry = entries.get(parent)
-                if entry is None or (selected is not None and parent not in selected):
+                if selected is not None and parent not in selected:
                     continue
-                if entry.trigger == "downstream":
+                entry = entries.get(parent)
+                trigger = None if entry is None else entry.trigger
+                if kind == "snapshot" or trigger == "downstream":
                     stack.append(parent)
-                elif entry.trigger == "on_cron":
+                elif trigger == "on_cron":
                     parents.add(parent)
         direct[unique_id] = sources, parents
         return direct[unique_id]
@@ -1245,9 +1274,10 @@ def relations_macro_defined(manifest: Mapping[str, Any]) -> bool:
 def read_relations(messages: Any, asked: list[str]) -> dict[str, bool | str | None]:
     """The macro's answer among dbt's log `messages`: exactly one line
     :data:`RELATIONS_MARKER` starts, holding for each unique id in `asked`
-    (and nothing else) either a v2 relation type (non-empty string or None) or
-    a v1 boolean. Any other answer or mixed shape refuses the run, and no line
-    is repeated, since it is the macro's text rather than Dex's."""
+    (and nothing else) either a v2 relation type (a lowercase plain type name
+    matching ``[a-z_]+``, or None) or a v1 boolean. Any other answer or mixed
+    shape refuses the run, and no line is repeated, since it is the macro's text
+    rather than Dex's."""
 
     found: list[str] = []
     for message in messages:
@@ -1270,7 +1300,9 @@ def read_relations(messages: Any, asked: list[str]) -> dict[str, bool | str | No
     values = list(answer.values()) if valid_keys else []
     is_v1 = bool(values) and all(isinstance(value, bool) for value in values)
     is_v2 = bool(values) and all(
-        value is None or (isinstance(value, str) and bool(value)) for value in values
+        value is None
+        or (isinstance(value, str) and re.fullmatch(r"[a-z_]+", value) is not None)
+        for value in values
     )
     if problem is None and not (valid_keys and (not values or is_v1 or is_v2)):
         problem = (
@@ -1325,6 +1357,84 @@ def model_label(manifest: Mapping[str, Any], unique_id: str) -> str:
     name = node.get("name") or unique_id.rsplit(".", 1)[-1]
     version = node.get("version")
     return f"{name}.v{version}" if version is not None else str(name)
+
+
+def full_refresh_disabled(manifest: Mapping[str, Any], unique_id: str) -> bool:
+    """Whether the model's effective dbt config sets ``full_refresh: false``,
+    which makes dbt ignore ``--full-refresh`` (#1913)."""
+
+    node = (manifest.get("nodes") or {}).get(unique_id)
+    if not isinstance(node, Mapping):
+        return False
+    config = node.get("config")
+    return isinstance(config, Mapping) and config.get("full_refresh") is False
+
+
+def _read_invocation(invocation: Any) -> tuple[list[str], bool]:
+    """Collect dbt's JSON log messages from ``invocation`` without writing them
+    to the step's stdout (#1913).
+
+    ``DbtCliInvocation.stream_raw_events()`` echoes every parsed event and
+    every unparsed line to ``sys.stdout`` before yielding, which carries the
+    macro's log lines and dbt's errors into Dagster's compute log. Reading
+    ``invocation.process.stdout`` directly keeps the pipe silent without
+    mutating process-global ``sys.stdout``, then ``invocation.is_successful()``
+    waits for the process and cleans up any temporary project copy. Stand-in
+    invocations with no subprocess pipe fall back to ``stream_raw_events()``.
+    """
+
+    process = getattr(invocation, "process", None)
+    stdout = getattr(process, "stdout", None)
+    if stdout is None:
+        messages = [
+            msg
+            for event in invocation.stream_raw_events()
+            if isinstance(
+                msg := (
+                    (getattr(event, "raw_event", None) or {}).get("info") or {}
+                ).get("msg"),
+                str,
+            )
+        ]
+        return messages, bool(invocation.is_successful())
+
+    messages = []
+    had_error = False
+    try:
+        with stdout:
+            for raw_line in stdout:
+                line = (
+                    raw_line.decode("utf-8", errors="replace")
+                    if isinstance(raw_line, (bytes, bytearray))
+                    else str(raw_line)
+                ).strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, Mapping):
+                    continue
+                info = event.get("info")
+                if not isinstance(info, Mapping):
+                    continue
+                if info.get("level") == "error":
+                    had_error = True
+                msg = info.get("msg")
+                if isinstance(msg, str):
+                    messages.append(msg)
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        invocation.is_successful()
+        raise
+    return messages, bool(invocation.is_successful()) and not had_error
 
 
 #: The flags of a build's arguments the relation read passes too, so it reads
@@ -1402,14 +1512,19 @@ def check_first_build(
       run-operation` runs over the selected models: it reads whether each
       model's relation exists (`adapter.get_relation`, metadata only), with
       the build's own `--vars`, `--profile`, `--target` and `--profiles-dir`
-      (`build_flags`, :func:`read_args`), so it reads where the build writes
-      and a var a project's `generate_schema_name` reads resolves as the
-      build's does, at info log level whatever the environment sets; a
-      failure inside it refuses the run;
-    - a model whose relation does not exist refuses a run without
-      `full_refresh`, naming the flag and the whole range: dbt's first run of
-      an incremental model loads its whole history, while Dagster would record
-      only the partitions selected.
+      (`build_flags`, :func:`read_args`) and under the build's job
+      environment (:func:`job_environment`, #1921), so it reads where the
+      build writes and a var or an `env_var()` a project's profile or
+      `generate_schema_name` reads resolves as the build's does, at info log
+      level whatever the environment sets, without echoing dbt's output to
+      stdout (#1913); a failure inside it refuses the run;
+    - a model whose relation does not exist or is not a table refuses a run
+      without `full_refresh`, naming the flag and the whole range: dbt's first
+      run of an incremental model loads its whole history, while Dagster would
+      record only the partitions selected;
+    - with `full_refresh`, any selected already-built model whose manifest
+      config sets `full_refresh: false` is logged as a warning, since dbt
+      ignores `--full-refresh` for it and runs it incrementally instead (#1913).
     """
 
     definition = getattr(context.assets_def, "partitions_def", None)
@@ -1432,28 +1547,30 @@ def check_first_build(
             f"writes it, and `dex transform macro {RELATIONS_MACRO}` writes it "
             "alone"
         )
-    invocation = dbt.cli(
-        [
-            "run-operation",
-            RELATIONS_MACRO,
-            "--args",
-            json.dumps({"unique_ids": models}),
-            *(build_flags or []),
-            # The answer is an info log line: read at info, whatever
-            # DBT_LOG_LEVEL or DBT_QUIET the deployment sets.
-            "--log-format",
-            "json",
-            "--log-level",
-            "info",
-            "--no-quiet",
-        ],
-        raise_on_error=False,
-    )
-    messages = [
-        ((getattr(event, "raw_event", None) or {}).get("info") or {}).get("msg")
-        for event in invocation.stream_raw_events()
-    ]
-    if not invocation.is_successful():
+    # The read runs under the build's job environment (#1921): a profile or
+    # `generate_schema_name` reading `env_var('ORCHESTRATOR')` resolves the
+    # schema the build writes to, not the one an unset variable names. The
+    # variables are restored after the read, as they are after the build.
+    with job_environment(context.run_id):
+        invocation = dbt.cli(
+            [
+                "run-operation",
+                RELATIONS_MACRO,
+                "--args",
+                json.dumps({"unique_ids": models}),
+                *(build_flags or []),
+                # The answer is an info log line: read at info, whatever
+                # DBT_LOG_LEVEL or DBT_QUIET the deployment sets.
+                "--log-format",
+                "json",
+                "--log-level",
+                "info",
+                "--no-quiet",
+            ],
+            raise_on_error=False,
+        )
+        messages, successful = _read_invocation(invocation)
+    if not successful:
         raise PartitionedRunRefusedError(
             f"dbt failed inside `dbt run-operation {RELATIONS_MACRO}`, so whether "
             "the partitioned models were ever built is unknown, and the run stops "
@@ -1501,6 +1618,20 @@ def check_first_build(
             f"{len(missing)} partitioned model(s) never built: full_refresh over "
             "the whole range builds them"
         )
+    if full_refresh:
+        not_refreshed = sorted(
+            model_label(manifest, m)
+            for m in models
+            if m not in missing and full_refresh_disabled(manifest, m)
+        )
+        if not_refreshed:
+            names = ", ".join(not_refreshed)
+            verb = "is" if len(not_refreshed) == 1 else "are"
+            context.log.warning(
+                f"{names} {verb} configured full_refresh: false and already "
+                "built: dbt ignores --full-refresh and will run incrementally "
+                "over the range rather than rebuilding from scratch"
+            )
 
 
 def partitioned_dbt_assets(

@@ -46,6 +46,7 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import ConnectorError
 from ..guards.cost_guard import CeilingRequiredError, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape
 from .base import (
     ColumnMeta,
     ObjectMeta,
@@ -230,6 +231,8 @@ class MotherDuckAdapter(DuckDBAdapter):
         scope_origin: Any = None,
         token: Any = None,
     ) -> None:
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self.target = target
         #: The discovered token (``motherduck_token.MotherDuckToken``), whose
         #: value never reaches a rendering.
@@ -531,7 +534,23 @@ class MotherDuckAdapter(DuckDBAdapter):
             self._scan_bytes(identifier), self.target.instance
         )
 
+    def json_shape_statement(
+        self, identifier: str, column: ColumnMeta, **options: Any
+    ) -> json_shape.JsonShapeStatement:
+        """DuckDB's own statement, at a price: the walk bills compute here."""
+
+        statement = super().json_shape_statement(identifier, column, **options)
+        meta = self._get_object(identifier)
+        self._walk_seconds[statement.sql] = json_shape.walk_seconds(
+            self.name,
+            None if meta is None else meta.row_count,
+            self._scan_bytes(identifier),
+        )
+        return statement
+
     def _statement_estimate(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         total = 0
         for identifier in self._referenced_objects(sql):
             total += self._scan_bytes(identifier) or 0
@@ -738,6 +757,27 @@ class MotherDuckAdapter(DuckDBAdapter):
         if len(parts) == 1:
             return parts[0] == database or not allowed or parts[0] in allowed
         if parts[0] != database:
+            return False
+        return not allowed or parts[1] in allowed
+
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether this command's listing enumerated ``namespace`` (#1661).
+
+        The catalog read filters to ``_schemas``' allowlist, so a cached
+        relation outside it is absent without being gone: the boundary the
+        listing read is ``in_scope``'s, spelled the same warehouse way. A
+        single-component namespace is a schema name — the parent a legacy
+        ``schema.relation`` cache spelling hands — never the database: a
+        schema that shares the database's name is still uncovered where the
+        allowlist excluded it."""
+
+        parts = [part.lower() for part in namespace.strip().split(".") if part]
+        if not parts:
+            return False
+        allowed = {schema.lower() for schema in self._schemas()}
+        if len(parts) == 1:
+            return not allowed or parts[0] in allowed
+        if parts[0] != self.target.database.lower():
             return False
         return not allowed or parts[1] in allowed
 

@@ -34,6 +34,7 @@ def semantic_list(
     metrics: list[str] | None = None,
     for_dimensions: list[str] | None = None,
     search: list[str] | None = None,
+    undocumented: bool = False,
     full: bool = False,
     api: bool = False,
     local: bool = False,
@@ -49,6 +50,9 @@ def semantic_list(
     is what a caller that already knows the metric wants. ``search`` is for the
     caller who knows a word rather than a name, and matches it against every
     element's name and the project's own words about it.
+
+    ``undocumented`` then keeps the elements of that scope with no label or no
+    description, and counts both per kind.
 
     None of them costs an extra round trip or a warehouse query: the reverse
     lookup is an inversion of the ``dimensions`` list each metric already carries,
@@ -188,17 +192,52 @@ def semantic_list(
                 f"{', '.join(unmatched)}"
                 + (f"; {', '.join(answered)} still answered" if answered else "")
             )
-        if not catalog.metrics:
+        if not total and (
+            catalog.semantic_models or catalog.measures or catalog.dimensions
+        ):
+            # "This read", because a role that cannot see the metrics gets the same
+            # empty list as a layer that has none.
+            notes.append(
+                "this read returned no metrics, so these are the elements that "
+                f"matched {', '.join(terms)} and the semantic models that declare them"
+            )
+        elif not catalog.metrics:
             notes.append(
                 f"no metric matched {', '.join(terms)}, so this catalog is empty. "
                 "A search resolves to the metrics it touches, so a term matching "
-                "only an element no metric reads answers nothing queryable; list "
+                "only an element no metric reads is left out; list "
                 "without --search for the whole layer"
             )
         elif len(catalog.metrics) < total:
             notes.append(
                 f"matched {len(catalog.metrics)} of {total} metrics and what they "
                 "reach; list without --search for the whole layer"
+            )
+
+    if undocumented:
+        catalog = catalog.undocumented()
+        listed = sum(len(getattr(catalog, kind)) for kind in catalog.documentation)
+        checked = 0
+        gaps: list[str] = []
+        for kind, counts in catalog.documentation.items():
+            unavailable = counts.get("unavailable", ())
+            gaps.extend(f"{kind} {name}" for name in unavailable)
+            if "label" in counts or "description" in counts:
+                checked += counts["total"]
+        notes.append(
+            f"{listed} of {checked} elements here have no label or no description, "
+            "and only those are listed; `documentation` counts what each kind has"
+        )
+        if gaps:
+            notes.append(
+                "not checked, because this backend cannot supply them or fills them "
+                "in itself: "
+                f"{', '.join(gaps)}"
+            )
+        if skipped := catalog.documentation["dimensions"].get("not_counted"):
+            notes.append(
+                f"{skipped} dimension row(s) name no single declaration, as "
+                "metric_time does not, so they are not counted"
             )
 
     catalog = catalog.capped(full=full)
@@ -334,11 +373,13 @@ def cmd_semantic(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
         flagged = list(getattr(args, "metric", None) or [])
         for_dimensions = list(getattr(args, "for_dimension", None) or [])
         search = list(getattr(args, "search", None) or [])
+        undocumented = bool(getattr(args, "undocumented", False))
         full = bool(getattr(args, "full", False))
         deployed = bool(getattr(args, "deployed", False))
         catalog_only = {
             "--for-dimension": bool(for_dimensions),
             "--search": bool(search),
+            "--undocumented": undocumented,
             "--full": full,
             "--deployed": deployed,
         }
@@ -359,6 +400,7 @@ def cmd_semantic(args: argparse.Namespace, engine: DexEngine) -> env.Envelope:
                     metrics=[*positional, *flagged],
                     for_dimensions=for_dimensions,
                     search=search,
+                    undocumented=undocumented,
                     full=full,
                     api=api,
                     local=local,

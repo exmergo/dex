@@ -17,6 +17,7 @@ from .conftest import (
     DBX_MAX_SECONDS,
     assert_generated_test_parity,
     assert_ok,
+    assert_raw_log_recipes,
     assert_unpivot_build,
     unpivot_fixture_edits,
 )
@@ -290,6 +291,32 @@ def test_generated_tests_agree_with_maintain_verify_live(
         tmp_path,
         connector="databricks",
         # The freshness rows (#1460) add six tests, the continuity rows (#1461)
-        # ten models and ten tests.
-        budget=DBX_MAX_SECONDS * 64,
+        # ten models and ten tests, the date format rows (#2052) four of each.
+        budget=DBX_MAX_SECONDS * 72,
+    )
+
+
+def test_the_raw_log_recipes_hold_their_rows_live(
+    tmp_path: Path, capsys, dbx_warehouse, dbx_scratch_catalog
+):
+    """Each staging recipe of a declared raw log (#2113) on Databricks: the rows owed on
+    DuckDB, through three rounds of loads."""
+    pytest.importorskip("dbt.adapters.databricks")
+    if not dbx_scratch_catalog:
+        pytest.skip("transform needs DEX_TEST_DATABRICKS_CATALOG (a writable scratch)")
+    if not os.environ.get("DATABRICKS_TOKEN") and os.environ.get("DATABRICKS_HOST"):
+        pytest.skip("DATABRICKS_HOST is set without DATABRICKS_TOKEN; dbt needs one")
+    seed_repo(tmp_path, dbx_warehouse, dbx_scratch_catalog)
+    rc, envelope = run_cli(
+        ["--repo-root", str(tmp_path), "transform", "init", "analytics"], capsys
+    )
+    assert_ok(rc, envelope)
+    assert_raw_log_recipes(
+        run_cli,
+        capsys,
+        tmp_path,
+        connector="databricks",
+        schema="dbt_dev",
+        database=dbx_scratch_catalog,
+        budget=DBX_MAX_SECONDS * 12,
     )

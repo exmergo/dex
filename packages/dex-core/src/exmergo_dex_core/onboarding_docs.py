@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from pathlib import Path
 
@@ -48,14 +49,21 @@ AUTH = {
 }
 
 
-def managed(document: str, body: str, begin: str, end: str) -> str:
-    """Replace exactly one owned section, or append it preserving every old byte."""
-    section = f"{begin}\n{body.rstrip()}\n{end}"
+def managed(document: str, body: str, begin: str, end: str, newline: str = "\n") -> str:
+    """Replace exactly one owned section, or append it preserving every old byte.
+
+    Only the section takes ``newline``; the lines around it keep whatever
+    endings they were written with, so a mixed file stays mixed.
+    """
+    body = body.replace("\r\n", "\n").rstrip().replace("\n", newline)
+    section = f"{begin}{newline}{body}{newline}{end}"
     if begin not in document and end not in document:
         separator = (
-            "" if not document else ("\n" if document.endswith("\n") else "\n\n")
+            ""
+            if not document
+            else (newline if document.endswith("\n") else newline + newline)
         )
-        return document + separator + section + "\n"
+        return document + separator + section + newline
     if (
         document.count(begin) != 1
         or document.count(end) != 1
@@ -69,36 +77,91 @@ def managed(document: str, body: str, begin: str, end: str) -> str:
     return document[:first] + section + document[last:]
 
 
-def agent_document(document: str) -> str:
-    return managed(document, procedure.text(), procedure.BEGIN, procedure.END)
+def agent_document(document: str, newline: str = "\n") -> str:
+    return managed(document, procedure.text(), procedure.BEGIN, procedure.END, newline)
+
+
+def _version_key(name: str) -> tuple:
+    """Sort release directory names by their numbers, not their text.
+
+    A plugin cache holds one directory per installed release, so `1.10.0` has to
+    beat `1.9.0` even though it sorts before it as a string. A prerelease suffix
+    (`1.10.0-beta`) sorts below its release, never above it.
+    """
+
+    core, _, prerelease = name.partition("-")
+    key: list[tuple[int, object]] = []
+    for part in re.split(r"[^0-9A-Za-z]+", core):
+        if not part:
+            continue
+        key.append((1, int(part)) if part.isdigit() else (0, part.lower()))
+    pre_key: list[tuple[int, object]] = []
+    if prerelease:
+        for part in re.split(r"[.-]", prerelease):
+            if not part:
+                continue
+            if part.isdigit():
+                pre_key.append((0, int(part)))
+            else:
+                pre_key.append((1, part.lower()))
+    return (tuple(key), 0 if prerelease else 1, tuple(pre_key))
+
+
+def _highest_plugin_skills(cache: Path) -> Path | None:
+    """The `skills/` directory of the newest release in a plugin cache."""
+
+    if not cache.is_dir():
+        return None
+    try:
+        children = list(cache.iterdir())
+    except OSError:
+        return None
+    releases = [
+        child for child in children if child.is_dir() and (child / "skills").is_dir()
+    ]
+    if not releases:
+        return None
+    return max(releases, key=lambda child: _version_key(child.name)) / "skills"
 
 
 def skills_status(root: Path) -> dict:
     """Only recognizable installed Dex skills count, never another explore skill."""
+    home = Path.home()
     roots = [
         root / ".agents/skills",
         root / ".claude/skills",
-        Path.home() / ".agents/skills",
-        Path.home() / ".claude/skills",
+        home / ".agents/skills",
+        home / ".claude/skills",
     ]
-    codex = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+    codex = Path(os.environ.get("CODEX_HOME", str(home / ".codex")))
     roots.append(codex / "skills")
     roots.extend(
         Path(os.environ[variable]) / "skills"
         for variable in ("CLAUDE_PLUGIN_ROOT", "CODEX_PLUGIN_ROOT")
         if os.environ.get(variable)
     )
-    if os.environ.get("CLAUDE_SKILL_DIR"):
-        roots.append(Path(os.environ["CLAUDE_SKILL_DIR"]).parent)
+    plugin_cache = _highest_plugin_skills(
+        home / ".claude" / "plugins" / "cache" / "exmergo" / "dex"
+    )
+    if plugin_cache is not None:
+        roots.append(plugin_cache)
+    roots.extend(
+        Path(os.environ[variable]).parent
+        for variable in ("CLAUDE_SKILL_DIR", "DEX_SKILL_DIR")
+        if os.environ.get(variable)
+    )
     found = []
+    locations = {}
     for skill in ("explore", "transform", "maintain"):
         for base in roots:
             file = base / skill / "SKILL.md"
             if file.is_file() and "exmergo" in file.read_text(encoding="utf-8").lower():
                 found.append(skill)
+                locations[skill] = str(file)
                 break
     return {
         "detected": found,
+        "locations": locations,
         "missing": sorted({"explore", "transform", "maintain"} - set(found)),
         "installation_command": "npx skills add exmergo/dex",
     }

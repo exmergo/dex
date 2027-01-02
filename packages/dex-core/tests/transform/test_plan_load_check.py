@@ -220,6 +220,16 @@ def test_with_orchestration_off_no_load_runs(tmp_path, monkeypatch, load):
     assert "load" not in (planned.orchestration or {})
 
 
+def test_airflow_derives_the_schedule_without_loading_dagster(
+    tmp_path, monkeypatch, load
+):
+    root = _repo(tmp_path, monkeypatch, orchestration={"vendor": "airflow"})
+    planned = _plan(root, MART_EDIT)
+    assert planned.orchestration["entries"]
+    assert load.calls == []
+    assert "load" not in planned.orchestration
+
+
 def test_with_it_on_a_dbt_edit_loads_the_location_once(tmp_path, monkeypatch, load):
     root = _repo(tmp_path, monkeypatch)
     planned = _plan(root, MART_EDIT)
@@ -269,6 +279,7 @@ def test_without_the_dagster_extra_the_plan_is_refused_naming_it_and_no_parse(
     with pytest.raises(DagsterDependencyError) as raised:
         _plan(root, MART_EDIT)
     assert "[dagster]" in str(raised.value)
+    assert "exmergo-dex-core[duckdb,dagster]" in str(raised.value)
     assert "--no-parse" in str(raised.value)
     with DexEngine.from_repo(str(root)) as engine:
         assert engine.plans().plans == []
@@ -2407,6 +2418,89 @@ def test_anything_else_is_left_as_it_is(tmp_path):
     assert {p: p.read_text("utf-8") for p in before} == before
 
 
+def test_an_unset_true_or_string_install_deps_is_set_to_false_and_false_is_left(
+    tmp_path,
+):
+    location = tmp_path / "loc"
+    paths = {
+        name: _defs(
+            location,
+            name,
+            [
+                {
+                    "type": DEX_COMPONENT_TYPE,
+                    "attributes": {"project": {"project_dir": "../dbt", **extra}},
+                }
+            ],
+        )
+        for name, extra in (
+            ("absent", {}),
+            ("null", {"install_deps": None}),
+            ("true", {"install_deps": True}),
+            ("template", {"install_deps": "{{ env.DBT_INSTALL_DEPS }}"}),
+            ("false", {"install_deps": False}),
+        )
+    }
+    before = paths["false"].read_text("utf-8")
+    assert olc.skip_package_install(location) == [
+        f"src/{ROOT_MODULE}/defs/absent/defs.yaml",
+        f"src/{ROOT_MODULE}/defs/null/defs.yaml",
+        f"src/{ROOT_MODULE}/defs/template/defs.yaml",
+        f"src/{ROOT_MODULE}/defs/true/defs.yaml",
+    ]
+    for name in ("absent", "null", "template", "true"):
+        (document,) = yaml.safe_load_all(paths[name].read_text("utf-8"))
+        assert document["attributes"]["project"]["install_deps"] is False
+    assert paths["false"].read_text("utf-8") == before
+
+
+def test_an_install_deps_that_is_not_a_boolean_is_left_for_the_load(tmp_path):
+    location = tmp_path / "loc"
+    invalid = _defs(
+        location,
+        "invalid",
+        [
+            {
+                "type": DEX_COMPONENT_TYPE,
+                "attributes": {
+                    "project": {"project_dir": "../dbt", "install_deps": 42}
+                },
+            }
+        ],
+    )
+    before = invalid.read_text("utf-8")
+    assert olc.skip_package_install(location) == []
+    assert invalid.read_text("utf-8") == before
+
+
+def test_an_invalid_install_deps_reaches_the_load_as_written(
+    tmp_path, monkeypatch, load
+):
+    """The real load refusing it is in tests/orchestration/test_plan_load_check.py."""
+
+    root = _repo(tmp_path, monkeypatch)
+    real = root / DEFS
+    document = yaml.safe_load(real.read_text("utf-8"))
+    document["attributes"]["project"] = {
+        "project_dir": "../../../../../analytics",
+        "install_deps": 42,
+    }
+    real.write_text(yaml.safe_dump(document), "utf-8")
+    before = real.read_text("utf-8")
+    seen: dict[str, str] = {}
+
+    def reading(location: Path, scratch: Path, *, timeout: float):
+        copied = location / "src" / ROOT_MODULE / "defs" / "analytics" / "defs.yaml"
+        seen["defs"] = copied.read_text("utf-8")
+        return load(location, scratch, timeout=timeout)
+
+    monkeypatch.setattr(olc, "run_load", reading)
+    _plan(root, MART_EDIT)
+    (copied,) = yaml.safe_load_all(seen["defs"])
+    assert copied["attributes"]["project"]["install_deps"] == 42
+    assert real.read_text("utf-8") == before
+
+
 def test_the_copys_component_installs_no_package_and_the_tree_keeps_its_own(
     tmp_path, monkeypatch, load
 ):
@@ -2525,3 +2619,120 @@ def test_a_component_in_defs_yaml_is_found_as_before(tmp_path):
         f"src/{ROOT_MODULE}/defs/analytics/defs.yaml"
     ]
     assert olc._holds_component(location, DEX_COMPONENT_TYPE)
+
+
+def _target_path_edit(root: Path, target_path: str) -> PlanEdit:
+    defs = root / DEFS
+    document = yaml.safe_load(defs.read_text("utf-8"))
+    document["attributes"]["project"] = {
+        "project_dir": "../../../../../analytics",
+        "target_path": target_path,
+    }
+    return PlanEdit(
+        path=DEFS,
+        new_content=yaml.safe_dump(document, sort_keys=False),
+        kind=EditKind.ORCHESTRATION_YML,
+    )
+
+
+def test_a_plan_moving_target_path_over_an_old_manifest_without_a_write_is_not_checked(
+    tmp_path, monkeypatch, load
+):
+    import os
+
+    root = _repo(tmp_path, monkeypatch)
+    _stale_manifest(root, "moved_target")
+    stale = root / "analytics" / "moved_target" / "manifest.json"
+    old_ns = stale.stat().st_mtime_ns - 5_000_000_000
+    os.utime(stale, ns=(old_ns, old_ns))
+    load.manifest = False
+    planned = _plan(root, MART_EDIT, _target_path_edit(root, "moved_target"))
+    assert planned.orchestration["graph_check"] == {
+        "status": "not_checked",
+        "reason_code": "manifest_not_written",
+    }
+
+
+def test_a_plan_moving_target_path_over_an_old_manifest_with_a_write_is_compared(
+    tmp_path, monkeypatch, load
+):
+    import os
+
+    root = _repo(tmp_path, monkeypatch)
+    _stale_manifest(root, "moved_target")
+    stale = root / "analytics" / "moved_target" / "manifest.json"
+    old_ns = stale.stat().st_mtime_ns - 5_000_000_000
+    os.utime(stale, ns=(old_ns, old_ns))
+    load.manifest_dir = "moved_target"
+    planned = _plan(root, MART_EDIT, _target_path_edit(root, "moved_target"))
+    assert planned.orchestration["graph_check"]["status"] == "agree"
+
+
+def test_component_files_uses_os_normcase(tmp_path, monkeypatch):
+    import os
+
+    location = tmp_path / "loc"
+    lower = location / "src" / "a" / "defs.yaml"
+    mixed = location / "src" / "b" / "Defs.yaml"
+    lower.parent.mkdir(parents=True)
+    mixed.parent.mkdir(parents=True)
+    lower.write_text("", encoding="utf-8")
+    mixed.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(os.path, "normcase", str.lower)
+    assert olc._component_files(location) == sorted([lower, mixed])
+
+    monkeypatch.setattr(os.path, "normcase", lambda p: p)
+    assert olc._component_files(location) == [lower]
+
+
+def test_copy_manifest_rejects_a_manifest_predating_the_load(tmp_path):
+    import os
+
+    dbt_dir = tmp_path / "analytics"
+    location = tmp_path / "orch"
+    target = dbt_dir / "target"
+    target.mkdir(parents=True)
+    location.mkdir(parents=True)
+    manifest_file = target / "manifest.json"
+    manifest_file.write_text(json.dumps(EMPTY_MANIFEST), encoding="utf-8")
+    old_ns = manifest_file.stat().st_mtime_ns
+    os.utime(manifest_file, ns=(old_ns - 5_000_000_000, old_ns - 5_000_000_000))
+    manifest, reason, _why = olc._copy_manifest(dbt_dir, location, not_before_ns=old_ns)
+    assert manifest is None
+    assert reason == "manifest_not_written"
+
+
+def test_component_discovery_skips_venv_and_local_defs_state(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    for skipped_dir in (".venv", olc.LOCAL_STATE_DIR):
+        decoy = root / ORCH / skipped_dir / "fake" / "defs.yaml"
+        decoy.parent.mkdir(parents=True, exist_ok=True)
+        decoy.write_text(
+            yaml.safe_dump(
+                {
+                    "type": DEX_COMPONENT_TYPE,
+                    "attributes": {
+                        "project": {
+                            "project_dir": "../../../../../analytics",
+                            "target_path": "models",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+    assert olc.manifest_folders(root / "analytics", root / ORCH) == ["target"]
+    with olc.post_plan_copy(root, root / "analytics", ORCH, [], []) as copy:
+        assert (copy.dbt_dir / "models").is_dir()
+
+
+def test_active_component_target_path_is_still_excluded_from_copy(
+    tmp_path, monkeypatch
+):
+    root = _repo(tmp_path, monkeypatch)
+    _component_target_path(root, "ctarget")
+    _stale_manifest(root, "ctarget")
+    assert olc.manifest_folders(root / "analytics", root / ORCH) == ["ctarget"]
+    with olc.post_plan_copy(root, root / "analytics", ORCH, [], []) as copy:
+        assert not (copy.dbt_dir / "ctarget").exists()

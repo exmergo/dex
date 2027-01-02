@@ -10,6 +10,7 @@ clock is pinned.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from exmergo_dex_core.transform import orchestration_load_check as olc
 from ..transform.schedule_helpers import (
     ROME,
     SCHEDULE,
+    airflow,
     apply,
     pin_clock,
     plan,
@@ -256,6 +258,20 @@ def test_a_load_without_the_dagster_extra_is_suppressed(
     assert "install [dagster]" in contract.suppressed["orchestration_load"]
 
 
+def test_an_airflow_project_never_loads_dagster_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch, schema({"fct_orders": {"loaded_at": SEVEN}}))
+    airflow(root)
+    _load_raises(monkeypatch, AssertionError("the Dagster loader ran"))
+    contract = _contract(root, load=True)
+
+    assert contract.findings == []
+    # The schedule itself is still held to the project.
+    assert "orchestration" not in contract.suppressed
+    assert "Airflow" in contract.suppressed["orchestration_load"]
+
+
 # --- through maintain verify --------------------------------------------------------
 
 
@@ -293,3 +309,224 @@ def test_verify_of_chosen_classes_does_not_select_the_contract(tmp_path: Path):
         result = verify(engine, classes=frozenset({"grain"}))
 
     assert result.suppressed["orchestration"] == "not_selected"
+
+
+# --- airflow_dependency_refused -----------------------------------------------------
+
+#: What a capture lag on the staging model derives: a cron of its own.
+LAGGED = schema({"stg_orders": {"loaded_at": {"max_lag": "6h", "basis": "capture"}}})
+
+
+def _refused(contract: oc.Contract) -> list[Any]:
+    return [f for f in contract.findings if f.code == "airflow_dependency_refused"]
+
+
+def _schedule(root: Path, text: str) -> None:
+    (root / SCHEDULE).write_text("version: 1\nentries:\n" + text, encoding="utf-8")
+
+
+def _on(model: str, cron: str = "0 5 * * *", tz: str = "UTC") -> str:
+    return (
+        f'  - model: {model}\n    trigger: on_cron\n    cron: "{cron}"\n    tz: {tz}\n'
+    )
+
+
+def _below(model: str) -> str:
+    return f"  - model: {model}\n    trigger: downstream\n"
+
+
+def _package(root: Path, models: dict[str, str]) -> None:
+    package = root / "analytics/dbt_packages/inbox"
+    (package / "models").mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        "name: inbox\nversion: '1.0'\nmodel-paths: [models]\n", encoding="utf-8"
+    )
+    for name, text in models.items():
+        (package / "models" / f"{name}.sql").write_text(text, encoding="utf-8")
+
+
+def _manifest(root: Path, *ephemeral: str) -> None:
+    """A manifest in the target path, naming the package's ephemeral models."""
+
+    target = root / "analytics/target"
+    target.mkdir()
+    nodes = {
+        f"model.inbox.{name}": {
+            "name": name,
+            "resource_type": "model",
+            "package_name": "inbox",
+            "config": {"materialized": "ephemeral"},
+            "depends_on": {"nodes": []},
+        }
+        for name in ephemeral
+    }
+    (target / "manifest.json").write_text(
+        json.dumps({"metadata": {}, "nodes": nodes, "sources": {}}), encoding="utf-8"
+    )
+
+
+def test_a_dependency_across_two_crons_names_both_models_on_airflow_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch, LAGGED)
+    entries = {
+        e.name: e
+        for e in load_schedule((root / SCHEDULE).read_text(encoding="utf-8")).models()
+    }
+    staging, fact = entries["stg_orders"], entries["fct_orders"]
+    assert staging.cron != fact.cron
+    assert not _refused(_contract(root))  # Dagster runs the two apart
+
+    airflow(root)
+    [finding] = _refused(_contract(root))
+    assert (finding.identifier, finding.severity) == ("fct_orders", "high")
+    assert finding.data["upstream"] == "stg_orders"
+    assert finding.data["reason"] == "other_schedule"
+    assert finding.data["clocks"] == [{"cron": fact.cron, "tz": fact.tz}]
+    assert finding.data["upstream_cron"] == staging.cron
+    for said in ("fct_orders", "stg_orders", fact.cron, staging.cron):
+        assert str(said) in finding.detail
+
+
+def test_every_refused_dependency_is_named_at_once(tmp_path: Path):
+    shape = "{{ config(materialized='ephemeral') }}\nselect * from {{ ref('base') }}"
+    root = repo(
+        tmp_path,
+        {
+            "base": "select 1 as id",
+            "shape": shape,
+            "mart": "select * from {{ ref('shape') }}",
+            "idle": "select 1 as id",
+            "reader": "select * from {{ ref('idle') }}",
+            "report": "select * from {{ ref('reader') }}",
+            "fine": "select 1 as id",
+        },
+    )
+    airflow(root)
+    # The same hour in another zone is another DAG, through an ephemeral model too.
+    _schedule(
+        root,
+        _on("base", tz=ROME)
+        + _on("mart")
+        + "  - model: idle\n    trigger: none\n"
+        + _below("reader")
+        + _on("report")
+        + _on("fine"),
+    )
+    found = {
+        (f.identifier, f.data["upstream"]): f.data["reason"]
+        for f in _refused(_contract(root))
+    }
+    assert found == {
+        ("mart", "base"): "other_schedule",
+        ("reader", "idle"): "unscheduled",
+    }
+
+
+def test_a_versioned_models_bare_name_is_its_latest_version(tmp_path: Path):
+    root = repo(
+        tmp_path,
+        {
+            "orders_v1": "select 1 as id",
+            "orders_v2": "select 1 as id",
+            "mart": "select * from {{ ref('orders') }}",
+        },
+    )
+    (root / "analytics/models/orders.yml").write_text(
+        "version: 2\nmodels:\n  - name: orders\n    latest_version: 2\n"
+        "    versions: [{v: 1}, {v: 2}]\n",
+        encoding="utf-8",
+    )
+    airflow(root)
+    # The entry schedules the version mart reads, and no other.
+    _schedule(root, _below("orders") + _on("mart"))
+    assert not _refused(_contract(root))
+
+    _schedule(root, _on("orders", "0 4 * * *") + _on("mart"))
+    [finding] = _refused(_contract(root))
+    assert finding.data["upstream"] == "orders.v2"
+    assert finding.data["upstream_cron"] == "0 4 * * *"
+
+    _schedule(root, _below("orders.v1") + _on("mart"))
+    [finding] = _refused(_contract(root))
+    assert finding.data["upstream"] == "orders.v2"
+    assert finding.data["reason"] == "unscheduled"
+
+
+def _partitioned(contract: oc.Contract) -> list[Any]:
+    return [f for f in contract.findings if f.code == "airflow_partitions_refused"]
+
+
+@pytest.mark.parametrize("trigger", ["on_cron", "downstream", "none"])
+def test_a_partitioned_model_is_named_on_airflow_whatever_its_trigger(
+    tmp_path: Path, trigger: str
+):
+    root = repo(tmp_path, {"events": "select 1 as id", "fine": "select 1 as id"})
+    entry = f"  - model: events\n    trigger: {trigger}\n"
+    if trigger == "on_cron":
+        entry = _on("events")
+    entry += "    partitions: {grain: day, start: '2026-01-01'}\n"
+    _schedule(root, entry + _on("fine"))
+    assert not _partitioned(_contract(root))  # Dagster builds the partitions
+
+    airflow(root)
+    [finding] = _partitioned(_contract(root))
+    assert (finding.identifier, finding.severity) == ("events", "high")
+    assert "no DAG loads" in finding.detail
+
+
+def test_the_partitions_a_plan_derives_are_named_on_airflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pin_clock(monkeypatch)
+    incremental = (
+        "{{ config(materialized='incremental') }}\n"
+        "select * from {{ source('shop', 'orders') }}"
+    )
+    root = repo(tmp_path, {"events": incremental})
+    airflow(root)
+    declared = (
+        "version: 2\nmodels:\n  - name: events\n    config:\n      meta:\n"
+        "        dex:\n          partitions: {grain: day, start: '2026-01-01'}\n"
+    )
+    result = plan(root, yml(declared))
+    assert result.plan_id, result
+    apply(root, result.plan_id)
+    assert "partitions:" in (root / SCHEDULE).read_text(encoding="utf-8")
+    [finding] = _partitioned(_contract(root))
+    assert finding.identifier == "events"
+
+
+def test_a_package_model_needs_an_entry_and_one_by_hand_is_enough(tmp_path: Path):
+    root = repo(tmp_path, {"orders": "select * from {{ ref('inbox', 'messages') }}"})
+    _package(
+        root,
+        {
+            "messages": "select * from {{ ref('shape') }}",
+            "shape": "select * from {{ ref('raw_messages') }}",
+            "raw_messages": "select 1 as id",
+        },
+    )
+    _manifest(root, "shape")
+    airflow(root)
+    _schedule(root, _on("orders"))
+    contract = _contract(root)
+    assert {(f.identifier, f.data["upstream"]) for f in _refused(contract)} == {
+        ("orders", "messages"),
+        ("messages", "raw_messages"),
+    }
+    assert all("installed package" in f.detail for f in _refused(contract))
+
+    _schedule(root, _on("orders") + _below("messages") + _below("raw_messages"))
+    assert _contract(root).findings == []
+
+
+def test_a_package_model_is_not_judged_without_a_manifest(tmp_path: Path):
+    root = repo(tmp_path, {"orders": "select * from {{ ref('inbox', 'messages') }}"})
+    _package(root, {"messages": "select 1 as id"})
+    airflow(root)
+    _schedule(root, _on("orders"))
+    contract = _contract(root)
+    assert not _refused(contract)
+    [warning] = [w for w in contract.warnings if "manifest" in w]
+    assert "messages" in warning

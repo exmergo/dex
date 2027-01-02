@@ -74,3 +74,12 @@ def test_locators_name_the_backend_rather_than_a_path():
     store = MemoryStore()
     assert store.locator(Document.CACHE) == "memory:cache"
     assert store.plan_locator("pabc") == "memory:plans/pabc"
+
+
+def test_a_ledger_row_shares_nothing_with_its_caller():
+    store = MemoryStore()
+    entry = {"connector": "bigquery", "operation_ids": ["job-1"]}
+    store.append_spend_log(entry)
+    entry["operation_ids"].append("after the append")
+    store.spend_entries()[0]["operation_ids"].append("on a returned row")
+    assert store.spend_entries()[0]["operation_ids"] == ["job-1"]

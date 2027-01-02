@@ -4,13 +4,16 @@ Also the CI eval groups (``eval_groups.py``): ``--eval-group NAME`` runs only
 the tests that file assigns to that group, and ``--eval-group-report PATH``
 writes what was collected, selected, run and skipped, for
 ``scripts/check_test_groups.py verify --suite evals`` to prove the groups ran
-every eval between them, once each, with none skipped.
+every eval between them, once each, with none skipped. The report also says how
+long the run took, which ``scripts/check_test_groups.py time`` holds to its
+limits.
 """
 
 from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -23,6 +26,7 @@ import eval_groups  # noqa: E402
 
 _COLLECTED = pytest.StashKey[list[str]]()
 _SELECTED = pytest.StashKey[list[str]]()
+_STARTED = pytest.StashKey[float]()
 _RAN: list[str] = []
 _SKIPPED: list[str] = []
 # pytest's node id (relative to its rootdir) to the repo-root-relative one.
@@ -44,6 +48,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "scripts/check_test_groups.py to prove the groups cover the evals"
         ),
     )
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    # Before collection, which a group's time counts.
+    session.config.stash[_STARTED] = time.monotonic()
 
 
 def _nodeid(item: pytest.Item) -> str:
@@ -104,6 +113,9 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
                 "selected": config.stash.get(_SELECTED, collected),
                 "ran": _RAN,
                 "skipped": sorted(set(_SKIPPED)),
+                # The group's time: this run, from before collection to here,
+                # after the last teardown.
+                "seconds": round(time.monotonic() - config.stash[_STARTED], 1),
             }
         ),
         encoding="utf-8",

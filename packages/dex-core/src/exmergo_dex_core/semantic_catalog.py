@@ -26,11 +26,11 @@ they mean rather than for what one vendor calls them.
 which measures a metric draws on, a ratio's two sides, a derived metric's
 expression. Every format worth supporting has all of that, so it lives in the
 shared shape. Detail that only means something under one vendor's semantics
-(MetricFlow's cumulative ``window``, its ``grain_to_date``, a derived metric's
-``offset_window``) goes under ``vendor_params``: one declared key, so a consumer
-can tell the portable half from the local dialect without a lookup table, and so
-promoting a vendor's vocabulary into the core is a visible decision rather than a
-drift.
+(MetricFlow's cumulative ``window``, its ``grain_to_date`` and ``period_agg``, a
+derived metric's ``offset_window``) goes under ``vendor_params``: one declared key,
+so a consumer can tell the portable half from the local dialect without a lookup
+table, and so promoting a vendor's vocabulary into the core is a visible decision
+rather than a drift.
 
 The flat lists are deliberate. Nesting each element inside its semantic model
 would read better and break the flat lookup the PII gate and every existing
@@ -52,6 +52,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any
+
+from .metric_annotations import AnnotatedMetric
 
 # What one row of `dimensions` is, which is the whole answer to why two backends
 # reading one identical layer report different dimension counts. `declarations`
@@ -267,6 +269,10 @@ class MetricInfo:
     to say nothing. The positive statement lives once, on the catalog's own
     ``elided`` block, which is unconditional and carries the layer-wide total; a
     reader that sees zero there knows no metric carries this field.
+
+    ``annotations`` is what **Dex** adds to the metric and the layer does not
+    define (a declared limit, #2055), with where it was written: absent where
+    nothing is declared, so it is never read as the vendor's own field.
     """
 
     name: str
@@ -282,6 +288,7 @@ class MetricInfo:
     time_axis: list[str] | None = None
     queryable_granularities: list[str] | None = None
     vendor_params: dict[str, Any] | None = None
+    annotations: AnnotatedMetric | None = None
 
 
 @dataclass(frozen=True)
@@ -448,6 +455,10 @@ class SemanticCatalogView:
         shape for every way of narrowing this catalog: whatever the caller asked
         by, what comes back is a catalog rather than a filtered list.
 
+        A catalog with no metrics has none to resolve to, and it is what a caller
+        writing the layer's first metric searches, so there the matched elements
+        come back themselves (see :meth:`_declaring`).
+
         The union across terms, not the intersection. Two terms are two searches,
         and a caller writing "revenue session" is widening rather than
         constraining, which is the opposite of ``--for-dimension``, where the
@@ -481,6 +492,8 @@ class SemanticCatalogView:
             return [str(s) for s in listed] if isinstance(listed, list) else []
 
         matched: set[str] = set()
+        matched_models: set[str] = set()
+        matched_elements: set[int] = set()
         unmatched: list[str] = []
         for term in wanted:
             found: set[str] = set()
@@ -513,13 +526,13 @@ class SemanticCatalogView:
                 if hits(term, entity.name, entity.label, entity.description)
                 for role in entity.roles
             )
-            measures = {
-                measure.name
+            measures = [
+                measure
                 for measure in self.measures
                 if hits(term, measure.name, measure.label, measure.description)
-            }
-            dimensions = {
-                dimension.name
+            ]
+            dimensions = [
+                dimension
                 for dimension in self.dimensions
                 if hits(
                     term,
@@ -529,23 +542,60 @@ class SemanticCatalogView:
                     dimension.description,
                     *synonyms(dimension),
                 )
-            }
+            ]
+            measure_names = {measure.name for measure in measures}
+            dimension_names = {dimension.name for dimension in dimensions}
             for metric in self.metrics:
                 if (
-                    dimensions.intersection(metric.dimensions)
-                    or measures.intersection(metric.input_measures or ())
+                    dimension_names.intersection(metric.dimensions)
+                    or measure_names.intersection(metric.input_measures or ())
                     or models.intersection(metric.semantic_models or ())
                 ):
                     found.add(metric.name)
             if found or models or measures or dimensions:
                 matched.update(found)
+                matched_models.update(models)
+                matched_elements.update(id(e) for e in (*measures, *dimensions))
             else:
                 unmatched.append(term)
 
+        if not self.metrics:
+            return self._declaring(matched_models, matched_elements), unmatched
         narrowed, _unknown = self.narrowed_to(
             [metric.name for metric in self.metrics if metric.name in matched]
         )
         return narrowed, unmatched
+
+    def _declaring(self, models: set[str], elements: set[int]) -> SemanticCatalogView:
+        """This catalog narrowed to ``models`` with all they declare, and to the
+        measures and dimensions in ``elements`` (by ``id``) with the models those
+        are declared in.
+
+        A matched measure or dimension brings its model and not that model's other
+        elements, entities included, for the reason a measure does not widen in
+        :meth:`matching`. An entity that is kept keeps all of its declarations, as
+        in :meth:`narrowed_to`.
+        """
+
+        def kept(element: MeasureInfo | DimensionInfo) -> bool:
+            return id(element) in elements or element.semantic_model in models
+
+        measures = [m for m in self.measures if kept(m)]
+        dimensions = [d for d in self.dimensions if kept(d)]
+        named = models | {
+            e.semantic_model for e in (*measures, *dimensions) if e.semantic_model
+        }
+        return replace(
+            self,
+            semantic_models=[m for m in self.semantic_models if m.name in named],
+            measures=measures,
+            dimensions=dimensions,
+            entities=[
+                e
+                for e in self.entities
+                if any(r.semantic_model in models for r in e.roles)
+            ],
+        )
 
     def metrics_for_dimensions(
         self, dimensions: list[str]

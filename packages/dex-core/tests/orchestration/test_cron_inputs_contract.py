@@ -20,6 +20,7 @@ on day 0, the evaluation at 05:00 requested both.
 # No `from __future__ import annotations`: Dagster reads the asset functions'
 # annotations to find their config class.
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -42,6 +43,10 @@ SEVEN = "0 7 * * *"
 SEVENTEEN = "0 17 * * *"
 DOWNSTREAM = "downstream"
 EPHEMERAL = "ephemeral"
+#: No entry names either (#2257). Their names start with the kind.
+SNAPSHOT = "snapshot"
+SEED = "seed"
+NO_ENTRY = (None, EPHEMERAL, SNAPSHOT, SEED)
 #: A source no ``observation`` entry names. Every other capital is observed.
 RAW = "RAW"
 
@@ -49,12 +54,15 @@ RAW = "RAW"
 @dataclass(frozen=True)
 class Project:
     """``models`` maps each name to what it reads and its trigger: a cron,
-    ``downstream``, ``ephemeral``, or None for no entry. A capital is a source."""
+    ``downstream``, ``ephemeral``, ``snapshot``, ``seed``, or None for no entry.
+    A capital is a source."""
 
     models: dict[str, tuple[tuple[str, ...], str | None]]
     partitioned: frozenset[str] = frozenset()
     #: The daily deadline each model declares, where it declares one.
     deadlines: dict[str, str] = field(default_factory=dict)
+    #: The assets with an error-severity test.
+    tested: frozenset[str] = frozenset()
 
     @property
     def sources(self) -> list[str]:
@@ -71,7 +79,7 @@ class Project:
     def schedule(self) -> Any:
         lines = ["version: 1", "entries:"]
         for name, (_, trigger) in self.models.items():
-            if trigger in (None, EPHEMERAL):
+            if trigger in NO_ENTRY:
                 continue
             lines.append(f"  - model: {name}")
             if trigger == DOWNSTREAM:
@@ -116,7 +124,8 @@ class Project:
             }
 
         nodes = {
-            _uid(m): node("model", m, deps) for m, (deps, _) in self.models.items()
+            _uid(m): node(_uid(m).split(".")[0], m, deps)
+            for m, (deps, _) in self.models.items()
         }
         for name, (_, trigger) in self.models.items():
             if trigger == EPHEMERAL:
@@ -147,7 +156,15 @@ class Project:
             if todays_rule and _uid(name) in entries:
                 condition = ejected_mod._condition(entries[_uid(name)], unobserved)
             assert condition is None or condition.is_serializable
-            assets.append(_asset(name, spec.deps, condition, name in self.partitioned))
+            assets.append(
+                _asset(
+                    name,
+                    spec.deps,
+                    condition,
+                    name in self.partitioned,
+                    name in self.tested,
+                )
+            )
         return dg.Definitions(assets)
 
 
@@ -156,7 +173,10 @@ def _is(name: str) -> bool:
 
 
 def _uid(name: str) -> str:
-    return f"source.t.shop.{name}" if _is(name) else f"model.t.{name}"
+    if _is(name):
+        return f"source.t.shop.{name}"
+    kind = next((k for k in (SNAPSHOT, SEED) if name.startswith(k)), "model")
+    return f"{kind}.t.{name}"
 
 
 def _key(name: str) -> Any:
@@ -175,6 +195,8 @@ class _Fails(dg.Config):
     """The models that fail in this run."""
 
     names: list[str] = []  # noqa: RUF012 (a Dagster config field)
+    #: Those that are built, and whose test then fails.
+    tests: list[str] = []  # noqa: RUF012
 
 
 #: What a model's build does while it runs, by model: set by :func:`play` for
@@ -182,20 +204,26 @@ class _Fails(dg.Config):
 MID_BUILD: dict[str, Any] = {}
 
 
-def _asset(name: str, deps: Any, condition: Any, partitioned: bool) -> Any:
+def _asset(
+    name: str, deps: Any, condition: Any, partitioned: bool, tested: bool
+) -> Any:
     partitions = dg.DailyPartitionsDefinition("2026-12-01") if partitioned else None
+    test = dg.AssetCheckSpec("not_null", asset=_key(name), blocking=True)
 
     @dg.asset(
         key=_key(name),
         deps=list(deps),
         automation_condition=condition,
         partitions_def=partitions,
+        check_specs=[test] if tested else [],
     )
-    def model(config: _Fails) -> None:
+    def model(config: _Fails) -> dg.MaterializeResult:
         if name in MID_BUILD:
             MID_BUILD[name]()
         if name in config.names:
             raise RuntimeError("the build failed")
+        result = dg.AssetCheckResult(passed=name not in config.tests)
+        return dg.MaterializeResult(check_results=[result] if tested else [])
 
     return model
 
@@ -220,6 +248,7 @@ class Days:
     lands_mid_build: list[datetime] = field(default_factory=list)
     lands_after_build: list[datetime] = field(default_factory=list)
     fails: dict[datetime, list[str]] = field(default_factory=dict)
+    fails_test: dict[datetime, list[str]] = field(default_factory=dict)
     clock: tuple[str, ...] = ("04:00", "04:30", "05:00", "05:30", "06:30", "17:00")
 
 
@@ -266,7 +295,12 @@ def play(project: Project, days: Days, *, todays_rule: bool = False) -> list[str
                 assert result.get_requested_partitions(_key(name)) == {latest}
             return names
 
-        def run(names: list[str], partition: str, fails: list[str]) -> None:
+        def run(
+            names: list[str],
+            partition: str,
+            fails: list[str],
+            fails_test: Iterable[str] = (),
+        ) -> None:
             # A partitioned model and an unpartitioned one never share a run.
             for partitioned in (False, True):
                 part = [n for n in names if (n in project.partitioned) is partitioned]
@@ -276,12 +310,16 @@ def play(project: Project, days: Days, *, todays_rule: bool = False) -> list[str
                         asset_selection=[_key(n) for n in part],
                         partition_key=partition if partitioned else None,
                         run_config={
-                            "ops": {n: {"config": {"names": fails}} for n in part}
+                            "ops": {
+                                n: {"config": {"names": fails, "tests": [*fails_test]}}
+                                for n in part
+                            }
                         },
                         raise_on_error=False,
                     )
                     # Only a build the case fails may fail.
-                    assert done.success is not bool(set(part) & set(fails)), part
+                    failed = set(part) & {*fails, *fails_test}
+                    assert done.success is not bool(failed), part
 
         # Every model is built before the first day.
         with freeze_time(MONDAY - timedelta(hours=3)):
@@ -332,7 +370,12 @@ def play(project: Project, days: Days, *, todays_rule: bool = False) -> list[str
                         MID_BUILD["mart"] = mid_build
                     with freeze_time(evaluated + timedelta(seconds=20)):
                         try:
-                            run(names, latest, days.fails.get(now, []))
+                            run(
+                                names,
+                                latest,
+                                days.fails.get(now, []),
+                                days.fails_test.get(now, []),
+                            )
                         finally:
                             MID_BUILD.clear()
     return log
@@ -738,6 +781,88 @@ def test_a_partitioned_parent_and_child_are_built_for_the_same_day(source: str):
     ]
 
 
+# --- a seed or a snapshot between them (#2257) ---------------------------------------
+
+#: The chain, with a snapshot of the staging model between it and the mart.
+HISTORY = {
+    "stg": (("S",), DOWNSTREAM),
+    "snapshot": (("stg",), SNAPSHOT),
+    "mart": (("snapshot",), FIVE),
+}
+
+
+def test_a_late_load_reaches_the_mart_through_a_snapshot():
+    """The snapshot is in both builds of the day: the tick's, and the one more
+    its mart's deadline asks for."""
+
+    project = Project(HISTORY, deadlines={"mart": SEVEN})
+    lands = {"S": [at(0, "04:30"), at(0, "05:30")]}
+    assert play(project, Days(2, lands=lands)) == [
+        "0 05:00 stg+snapshot+mart",
+        "0 05:30 stg+snapshot+mart",
+    ]
+
+
+def test_a_snapshot_of_a_snapshot_runs_at_each_cron_that_reads_it():
+    project = Project(
+        {
+            "snapshot_a": ((RAW,), SNAPSHOT),
+            "snapshot_b": (("snapshot_a",), SNAPSHOT),
+            "early": (("snapshot_b",), FIVE),
+            "late": (("snapshot_b",), SEVENTEEN),
+        }
+    )
+    assert play(project, Days(2)) == [
+        "0 05:00 snapshot_a+snapshot_b+early",
+        "0 17:00 snapshot_a+snapshot_b+late",
+        "1 05:00 snapshot_a+snapshot_b+early",
+        "1 17:00 snapshot_a+snapshot_b+late",
+    ]
+
+
+def test_a_partitioned_mart_is_built_at_the_tick_after_its_snapshot_or_over_a_seed():
+    """A partitioned model shares no run with the snapshot, so it follows it. A
+    seed asks for nothing."""
+
+    partitioned = frozenset({"mart"})
+    over_snapshot = {"snapshot": ((RAW,), SNAPSHOT), "mart": (("snapshot",), FIVE)}
+    assert play(Project(over_snapshot, partitioned), Days(2)) == [
+        "0 05:00 snapshot",
+        "0 05:00 mart",
+        "1 05:00 snapshot",
+        "1 05:00 mart",
+    ]
+    over_seed = {"seed": ((), SEED), "mart": (("seed",), FIVE)}
+    assert play(Project(over_seed, partitioned), Days(2)) == [
+        "0 05:00 mart",
+        "1 05:00 mart",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("parent", "trigger"), [("stg", DOWNSTREAM), ("snapshot", SNAPSHOT)]
+)
+def test_a_failed_test_on_either_holds_the_mart_for_that_tick_alone(
+    parent: str, trigger: str
+):
+    """A snapshot as a staging model. The partitioned mart has a run of its own,
+    so what the failed test of the day before held back is seen: it is not
+    requested that day, and is the next, when the test passes."""
+
+    project = Project(
+        {parent: ((RAW,), trigger), "mart": ((parent,), FIVE)},
+        partitioned=frozenset({"mart"}),
+        tested=frozenset({parent}),
+    )
+    assert play(project, Days(3, fails_test={at(1, "05:00"): [parent]})) == [
+        f"0 05:00 {parent}",
+        "0 05:00 mart",
+        f"1 05:00 {parent}",
+        f"2 05:00 {parent}",
+        "2 05:00 mart",
+    ]
+
+
 # --- what the conditions hold -------------------------------------------------------
 
 
@@ -789,6 +914,33 @@ def test_a_model_the_component_leaves_out_is_named_by_no_condition():
     assert everything != _plain(HALF_PAST_SIX)
     alone = _conditions(project, selected={_uid("mart")})["mart"]
     assert alone == _plain(HALF_PAST_SIX)
+
+
+def test_a_snapshot_the_component_leaves_out_is_not_read_through():
+    """Nothing here runs it, so the source above it says nothing of the mart."""
+
+    project = Project(HISTORY)
+    everything = _conditions(project)["mart"]
+    assert everything != _plain(FIVE)
+    alone = _conditions(project, selected={_uid("mart"), _uid("stg")})["mart"]
+    assert alone == _plain(FIVE)
+
+
+def test_a_condition_a_snapshots_own_meta_gives_it_stands():
+    def condition(meta: dict[str, Any]) -> Any:
+        manifest = Project(HISTORY).manifest()
+        manifest["nodes"][_uid("snapshot")]["meta"] = meta
+        translator = ejected_mod.ScheduleTranslator(
+            Project(HISTORY).schedule(), code_references=False
+        )
+        spec = translator.get_asset_spec(manifest, _uid("snapshot"), None)
+        return spec.automation_condition
+
+    eager = {"auto_materialize_policy": {"type": "eager"}}
+    assert condition({}) == dg.AutomationCondition.any_downstream_conditions()
+    assert condition({"dagster": eager}) == (
+        dg.AutoMaterializePolicy.eager().to_automation_condition()
+    )
 
 
 def _sinces(condition: Any) -> list[Any]:

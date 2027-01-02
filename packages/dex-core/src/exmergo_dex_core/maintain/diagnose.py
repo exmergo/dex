@@ -879,12 +879,6 @@ def _confirm_all(
     planned: list[tuple[_Work, _Planned]] = []
     for item in work:
         span = diag.bisect(item.incident.onset)  # type: ignore[arg-type]
-        bounds = diag.bound(series_read.series, span)
-        before = (
-            series_read.snapshots.get(bounds.before.commit)
-            if bounds.before is not None
-            else None
-        )
         carriers: dict[str, list[tuple[_Spec, str, tuple[str, ...]]]] = {}
         unlisted: list[_Spec] = []
         for spec in item.specs:
@@ -920,6 +914,14 @@ def _confirm_all(
                 )
                 continue
             for spec, identifier, spelled in held:
+                # The baseline of this relation: part of a snapshot can be newer
+                # than the rest of it (#2049).
+                bounds = diag.bound(series_read.series, span, identifier)
+                before = (
+                    series_read.snapshots.get(bounds.before.commit)
+                    if bounds.before is not None
+                    else None
+                )
                 plan = _plan(adapter, identifier, spelled, spec, before)
                 if plan.measured:
                     planned.append((item, plan))

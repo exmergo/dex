@@ -19,6 +19,7 @@ from .conftest import (
     assert_downstream_run,
     assert_generated_test_parity,
     assert_ok,
+    assert_raw_log_recipes,
     assert_unpivot_build,
     beside_parity,
     downstream_probe_edits,
@@ -646,5 +647,27 @@ def test_generated_tests_agree_with_maintain_verify_live(
     assert_ok(rc, envelope)
     # The scratch database is transient; its tables go with it.
     assert_generated_test_parity(
-        run_cli, capsys, tmp_path, connector="snowflake", budget=SF_MAX_SECONDS * 64
+        run_cli, capsys, tmp_path, connector="snowflake", budget=SF_MAX_SECONDS * 72
+    )
+
+
+def test_the_raw_log_recipes_hold_their_rows_live(
+    tmp_path: Path, capsys, sf_scratch_database, sf_warehouse, sf_connection_name
+):
+    """Each staging recipe of a declared raw log (#2113) on Snowflake: the rows owed on
+    DuckDB, through three rounds of loads."""
+    seed_repo(tmp_path, sf_scratch_database, sf_warehouse, sf_connection_name)
+    rc, envelope = run_cli(
+        ["--repo-root", str(tmp_path), "transform", "init", "analytics"], capsys
+    )
+    assert_ok(rc, envelope)
+    # The scratch database is transient; its tables go with it.
+    assert_raw_log_recipes(
+        run_cli,
+        capsys,
+        tmp_path,
+        connector="snowflake",
+        schema="dbt_dev",
+        database=sf_scratch_database,
+        budget=SF_MAX_SECONDS * 12,
     )

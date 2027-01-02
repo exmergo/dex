@@ -133,7 +133,8 @@ the project edits, migrations and dev builds described below.
    `data.orchestration` each changed entry and its `status` (a
    `hand_edit_stands` row shows what the declarations give, not the person's
    text the file keeps), the `orphans` no trigger reaches, the `divergences`
-   (`edited`, `removed`, `outside_window`), and always `probe_cost.per_day`:
+   (`edited`, `removed`, `outside_window`), and, on Dagster, always
+   `probe_cost.per_day`:
    the price production pays each day to observe sources, which the person
    approves with the plan (`unknown` where it is, never free). A plan whose
    code location does not load is refused with the reason: fix the declaration
@@ -184,9 +185,11 @@ the project edits, migrations and dev builds described below.
    column that came back all NULL, a parent that vanished, or rows that
    multiplied is a defect to fix, not a data issue to report. Each record in
    `join_coverage`, `parent_population` and `temporal_contracts` is `satisfied`,
-   `contradicted` (a finding to fix), `not_applicable` (nothing to judge, such as
-   an empty input, which is not full coverage) or `unchecked` (its `reason_code`
-   says why, and it is not clean). The same holds for
+   `contradicted` (a finding to fix), `acknowledged` (a join finding a person
+   accepted in `.dex/config.yml`; adding one is never your decision),
+   `not_applicable` (nothing to judge, such as an empty input, which is not full
+   coverage) or `unchecked` (its `reason_code` says why, and it is not clean). The
+   same holds for
    `data.completion.obligations`: a `comparison` entry that is not `satisfied`
    (a rewrite applied uncompared, or compared without an `as_expected` or
    `equivalent` verdict) and an `incremental_replay` entry that is not
@@ -225,7 +228,8 @@ the project edits, migrations and dev builds described below.
    `refused` is a history not read, never a clean one. With
    `orchestration.vendor` set, `maintain verify` holds the schedule to the
    project (`deadline_unreachable`, `root_untriggered`,
-   `schedule_entry_dangling`, `orchestration_unloadable`) and `maintain check`
+   `schedule_entry_dangling`, `airflow_dependency_refused`,
+   `airflow_partitions_refused`, `orchestration_unloadable`) and `maintain check`
    adds `orchestration_stale` and `deadline_at_risk`. Their repairs, like a
    diagnosis's schedule steps, are plans for the transform workflow
    (`maintain reconcile orchestration`); Dex never starts a production run.
@@ -439,7 +443,7 @@ single JSON envelope it prints to stdout, decide the next step. State persists i
 `.dex/`, so subcommands are stateless and you orchestrate multi-step flows.
 
 ```bash
-uv run python -m exmergo_dex_core <subcommand> [flags]
+uv run python -P -m exmergo_dex_core <subcommand> [flags]
 # or, with the pinned wrapper a skill ships:
 uv run --no-project --script scripts/run.py <subcommand> [flags]
 # and once, ahead of the first command, to pay the engine's install out of band:
@@ -495,15 +499,16 @@ meaning from its name.
 | `config unset <key> [<key>...]` | removes settings with the same in-place edit and the same handshake |
 | `procedure [--block] [--check <file>...]` | the agent procedure above, its digest, the block to paste, and a stale check on pasted copies |
 | `feedback [--command <subcommand>]` | what a bug report needs and prefilled issue links; nothing is sent |
-| `explore inventory [--rank] [--limit N] [--all] [--include-elementary]` | ranked object summary (counts, sizes; no rows) |
+| `explore inventory [--rank] [--limit N] [--all] [--include-elementary]` | ranked object summary (counts, sizes; no rows), and each table recognized as a raw log |
 | `explore profile <objects> [--columns all] [--target dev]` | column profiles, PII flags, ranked candidate keys, grain, key evidence, data-quality findings |
 | `explore relationships [--verify] [--use-project] [--use-hosted-semantic-layer] [--include-elementary]` | inferred and declared joins with confidences; `--verify` measures each with an overlap probe |
 | `explore map [--detail] [--verify] [--use-project] [--include-elementary]` | writes the `.dex/` map and returns it: top-ranked objects, their grain, keys, notable columns and join edges, budgeted |
 | `explore diagram [--full] [--include-elementary]` | the `.dex/` map as a Mermaid `erDiagram`; free, reads the cache only |
-| `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--for-plan <id>\|--for-plan-file <f>] [--full]` | the project graph from the dbt manifest on disk, with a plan's edited and reached nodes and their evidence; free |
+| `explore lineage [--select <selector>...] [--upstream [N]] [--downstream [N]] [--compare <selector> <selector> [--feeds]] [--for-plan <id>\|--for-plan-file <f>] [--columns] [--column <model>.<column> [--json-paths]] [--full]` | the project graph from the dbt manifest on disk, with a plan's edited and reached nodes and their evidence; `--columns` adds the columns each edge carries, `--column` follows one, and `--json-paths` lists what reads each path of a JSON one; free |
 | `explore query "<SELECT ...>" [more...] [--target dev]` | runs agent-authored SELECTs through the query firewall: columnar, capped, PII-gated results |
+| `explore shape <relation> --column <column> [--depth N] [--max-paths N] [--map-keys N] [--target dev]` | the structure of a text or JSON column that holds JSON: every path, its types and how many rows hold it, never a value or a map's key |
 | `explore cluster <object> [--features a,b] [-k N]` | k-means over a bounded sample of numeric columns: sizes, centroids, silhouette, never rows |
-| `explore semantic list [--local\|--api] [--metric <m>] [--for-dimension <d>] [--search <t>] [--full] [--deployed]` | the semantic layer's models, metrics, dimensions, entities and measures in one shape, from any vendor; no warehouse query |
+| `explore semantic list [--local\|--api] [--metric <m>] [--for-dimension <d>] [--search <t>] [--undocumented] [--full] [--deployed]` | the semantic layer's models, metrics, dimensions, entities and measures in one shape, from any vendor; no warehouse query |
 | `explore semantic values <dimension> [--metric <m>] [--local\|--api]` | one semantic dimension's value domain, the precondition for writing a filter; refuses a PII-flagged dimension |
 | `explore semantic query <m[,m]> [--metric <m[,m]>...] [--group-by <entity__dim[,dim]>...] [--where "<jinja>"] [--order-by <c[,c]>] [--grain <g>] [--limit N] [--local\|--api]` | a governed metric query; `execution: dex` runs under the cost guard, `execution: vendor` cannot be ceilinged and says so |
 | `transform init "<name>" --connector <c>` | a dbt project skeleton as create diffs; `--orchestrator dagster` adds a Dagster project |
@@ -535,14 +540,15 @@ meaning from its name.
 | `semantic cube define\|update\|plan ... --edits-file <f>` | Cube YAML model files authored natively, validated by Dex's port of Cube's rules |
 | `semantic databricks define\|update\|plan ... --edits-file <f>` | Databricks Metric View YAML files authored natively; nothing is deployed |
 | `semantic snowflake define\|update\|plan ... --edits-file <f>` | Snowflake Semantic View YAML files authored natively; nothing is deployed |
-| `maintain snapshot [--project-only]` | captures the known-good baseline in `.dex/snapshot.json` |
+| `maintain snapshot [--project-only] [--finding <id>...] [--relation <name>...]` | captures the known-good baseline in `.dex/snapshot.json`; `--finding` and `--relation` advance only what they name and carry the rest forward |
 | `maintain check [<objects>] [--include-elementary]` | sweeps every drift axis against the snapshot; the free axes return `ok`, the scanning ones are offered under `data.offer` |
 | `maintain schema [<objects>] [--include-elementary]` | structural drift: columns and tables added, dropped, retyped, renamed; free |
 | `maintain volume [<objects>] [--include-elementary]` | row counts that collapsed, emptied or spiked; free metadata |
 | `maintain grain [<objects>] [--include-elementary]` | lost key uniqueness, changed grain, join fanout and orphans; scans, gated on billed connectors |
+| `maintain shape [<objects>]` | paths added, dropped, retyped or fallen in each JSON column declared a payload, against the shape the snapshot pinned, each finding with the models that read its path, never a value; scans, gated on billed connectors |
 | `maintain semantic [<objects>]` | definition and declaration drift and dangling refs (free), plus dimension cardinality change (offered) |
-| `maintain reconcile [<class>]` | the edits that reconcile detected drift, as a stored plan of diffs tagged mechanical or advisory |
-| `maintain verify [<selector>]` | whether the project is correct right now, with no baseline: build status, column contract, row population, grain, joins, declared facts |
+| `maintain reconcile [<class>] [--finding <id>] [--relation <name>] [--rename <relation>.<old>=<new>]` | the edits that reconcile detected drift, or the selected findings of it, as a stored plan of diffs tagged mechanical or advisory, each advisory with the `reason_code` it holds no edit for; `--rename` hands back a rename a person confirmed |
+| `maintain verify [<selector>] [--local\|--api]` | whether the project is correct right now, with no baseline: build status, column contract, row population, grain, joins, declared facts, metric limits |
 | `maintain coverage [<selector>] [--full] [--mutate [--max-models <n>] [--target dev]]` | which resources the dbt tests reach, how each test last ran, how strong they are, and which declared facts nothing checks |
 | `maintain incidents [<selector>] [--invocations <n>]` | the incidents the test history holds, each `open`, `closed` or `no_longer_observed`, with the sources read |
 | `maintain diagnose [<selector>] [--invocations <n>]` | each open incident taken to a cause, with every candidate and the check that answered it |
@@ -550,7 +556,7 @@ meaning from its name.
 Skill-to-subcommand mapping: `explore` fronts `demo`/`mirror`/`connect`/`config`/`explore`;
 `transform` fronts `transform` and `semantic`; `maintain` fronts the whole
 `maintain` group. `config`, `procedure` and `feedback` are run by every skill.
-Within `maintain`, detection (`check`, `schema`, `volume`, `grain`, `semantic`)
+Within `maintain`, detection (`check`, `schema`, `volume`, `grain`, `shape`, `semantic`)
 and the `verify`, `coverage`, `incidents` and `diagnose` reports are read-only;
 only `reconcile` emits diffs, and applying them is `transform apply`. Read-only
 is not free: `grain` and the dimension-cardinality half of `semantic` scan and go

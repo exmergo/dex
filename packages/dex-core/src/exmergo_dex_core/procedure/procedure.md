@@ -107,7 +107,8 @@ the project edits, migrations and dev builds described below.
    `data.orchestration` each changed entry and its `status` (a
    `hand_edit_stands` row shows what the declarations give, not the person's
    text the file keeps), the `orphans` no trigger reaches, the `divergences`
-   (`edited`, `removed`, `outside_window`), and always `probe_cost.per_day`:
+   (`edited`, `removed`, `outside_window`), and, on Dagster, always
+   `probe_cost.per_day`:
    the price production pays each day to observe sources, which the person
    approves with the plan (`unknown` where it is, never free). A plan whose
    code location does not load is refused with the reason: fix the declaration
@@ -158,9 +159,11 @@ the project edits, migrations and dev builds described below.
    column that came back all NULL, a parent that vanished, or rows that
    multiplied is a defect to fix, not a data issue to report. Each record in
    `join_coverage`, `parent_population` and `temporal_contracts` is `satisfied`,
-   `contradicted` (a finding to fix), `not_applicable` (nothing to judge, such as
-   an empty input, which is not full coverage) or `unchecked` (its `reason_code`
-   says why, and it is not clean). The same holds for
+   `contradicted` (a finding to fix), `acknowledged` (a join finding a person
+   accepted in `.dex/config.yml`; adding one is never your decision),
+   `not_applicable` (nothing to judge, such as an empty input, which is not full
+   coverage) or `unchecked` (its `reason_code` says why, and it is not clean). The
+   same holds for
    `data.completion.obligations`: a `comparison` entry that is not `satisfied`
    (a rewrite applied uncompared, or compared without an `as_expected` or
    `equivalent` verdict) and an `incremental_replay` entry that is not
@@ -199,7 +202,8 @@ the project edits, migrations and dev builds described below.
    `refused` is a history not read, never a clean one. With
    `orchestration.vendor` set, `maintain verify` holds the schedule to the
    project (`deadline_unreachable`, `root_untriggered`,
-   `schedule_entry_dangling`, `orchestration_unloadable`) and `maintain check`
+   `schedule_entry_dangling`, `airflow_dependency_refused`,
+   `airflow_partitions_refused`, `orchestration_unloadable`) and `maintain check`
    adds `orchestration_stale` and `deadline_at_risk`. Their repairs, like a
    diagnosis's schedule steps, are plans for the transform workflow
    (`maintain reconcile orchestration`); Dex never starts a production run.

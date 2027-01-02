@@ -305,6 +305,7 @@ def ledger_row(
     job_id: str | None = None,
     statement_sha256: str | None = None,
     warehouse_claim: dict | None = None,
+    operation_ids: list[str] | None = None,
 ) -> dict:
     """One row of the spend ledger, in the one shape every row has.
 
@@ -332,6 +333,10 @@ def ledger_row(
     a zero-amount settlement row. The next command that finds the warehouse in
     the same cycle reads it back to charge only what it adds (issue #664).
 
+    ``operation_ids`` is what one row that settles many statements carries in
+    place of ``job_id``: the warehouse's identifier of each statement of a dbt
+    run whose adapter reported one (issue #585).
+
     Raises on a kind outside :data:`LEDGER_ENTRY_KINDS`. Every call site passes a
     literal, so this can only fire on a writer being added, which is the moment
     the vocabulary needs defending.
@@ -353,6 +358,7 @@ def ledger_row(
         "job_id": job_id,
         "statement_sha256": statement_sha256,
         "warehouse_claim": warehouse_claim,
+        "operation_ids": operation_ids,
     }
 
 
@@ -881,6 +887,9 @@ class CostGate:
         # its own estimate.
         self._ledger_written = 0.0
         self._reserved = 0.0
+        # A settlement row whose ledger append failed: the amount is not in
+        # the ledger, so `settle` must keep the hold rather than release it.
+        self._settlement_failed = False
         self._settled = False
         self._reservation_id = uuid.uuid4().hex[:16]
         self._read_session_spent: Callable[[], float] = (
@@ -1391,12 +1400,19 @@ class CostGate:
         cache), so no earlier handshake ran. Admitting the phase there only
         moved the ask to the first statement, whose bare refusal carried no
         hint and one statement's unfloored bytes (#892 dogfood).
+
+        What the command has used so far is what its statements billed where that
+        is more than they were charged. BigQuery bills 10 MB for a statement whose
+        dry run reads less, and a phase added to the smaller figure booked less
+        than its own statement can be capped at, and quoted a budget the re-run
+        could not finish on (#2109 dogfood).
         """
 
         self.session_ratio()  # the history read, outside the lock
         with self._admission():
             ceiling = self.admission_ceiling()
-            needed = self._estimated + estimate
+            used = max(self._estimated, self._billed + self._external)
+            needed = used + estimate
             cost = self._cost(needed)
             if self.paradigm is not Paradigm.FREE_LOCAL and (
                 not self.confirmed or (ceiling is not None and needed > ceiling)
@@ -1673,18 +1689,29 @@ class CostGate:
         without one recorded no estimate at all. Every statement of one command
         carries the same figure and the same ``reservation_id``, which is what
         :func:`settled_ratios` groups on so six statements read as one command.
+
+        The running total moves only after the row is written. If the append
+        raises, the amount is not counted as billed here and the failure is
+        remembered so :meth:`settle` keeps the reservation standing instead of
+        releasing a hold whose settlement never reached the ledger.
         """
 
+        try:
+            self._append(
+                "settlement",
+                billed,
+                estimate=self._command_estimate,
+                job_id=job_id,
+                statement_sha256=hashlib.sha256(statement.encode("utf-8")).hexdigest()[
+                    :16
+                ]
+                if statement
+                else None,
+            )
+        except Exception:
+            self._settlement_failed = True
+            raise
         self._billed += billed
-        self._append(
-            "settlement",
-            billed,
-            estimate=self._command_estimate,
-            job_id=job_id,
-            statement_sha256=hashlib.sha256(statement.encode("utf-8")).hexdigest()[:16]
-            if statement
-            else None,
-        )
 
     def record_claim(self, claim: dict) -> None:
         """Ledger what this command claimed of a warehouse's resume cycle, as a
@@ -1738,6 +1765,13 @@ class CostGate:
         because the overhead is only knowable once the last statement is done.
         It runs outside the admission section, since it may ask the warehouse a
         question, and the release runs even when it fails.
+
+        **A settlement row whose append failed keeps the hold.** Releasing it
+        would remove the reservation from the ledger while the command's failed
+        settlement was never written, so the day's total could read as though
+        the stopped job (or any unrecorded statement) cost nothing. Leaving the
+        reservation standing is the same safe direction as a killed process:
+        the estimate stays held until the UTC rollover.
         """
 
         if self._settled:
@@ -1756,7 +1790,7 @@ class CostGate:
             # same amount, so the difference between them, which is what
             # `session_spent` holds, does not move.
             with self._admission(strict=False):
-                if self._reserved:
+                if self._reserved and not self._settlement_failed:
                     self._append("release", -self._reserved)
                     self._reserved = 0.0
 

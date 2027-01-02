@@ -62,7 +62,9 @@ _EXPORTS = {
     "SetupResult": "onboarding",
     "BaselineUnreadableError": "maintain.commands",
     "BudgetExhaustedError": "results",
+    "GuardedBuildError": "guards.sql_guard",
     "BuildEvidenceError": "transform.evidence",
+    "BuildFailedError": "transform.commands",
     "CacheLock": "storage",
     "CacheRequiredError": "explore.commands",
     "CacheUnreadableError": "storage.base",
@@ -84,6 +86,9 @@ _EXPORTS = {
     "CredentialDiscoveryError": "connect",
     "DEMO_FILENAME": "demo",
     "DagsterDependencyError": "dagster_dependency",
+    "DbtParseError": "transform.commands",
+    "DbtProjectError": "dbt_project",
+    "DbtRunError": "transform.build",
     "DbtStoppedAtBudgetError": "transform.build",
     "DiagnoseCodesError": "maintain.diagnosis_codes",
     "Dataset": "cache",
@@ -92,12 +97,14 @@ _EXPORTS = {
     "DemoError": "demo",
     "DemoPathError": "demo",
     "DevBuildLoadError": "transform.orchestration_build",
+    "DevTargetError": "transform.dev_target",
     "DemoTargetExistsError": "demo",
     "DexCache": "cache",
     "DexConfig": "config",
     "DexEngine": "engine",
     "DexComponentError": "orchestration_templates",
     "DexError": "errors",
+    "EditValidationError": "transform.validate",
     "EjectError": "transform.orchestration_eject",
     "DialectDependencyError": "guards.dialect",
     "Document": "storage",
@@ -142,9 +149,13 @@ _EXPORTS = {
     "Relationship": "cache",
     "RepoRootRequiredError": "errors",
     "RequestError": "errors",
+    "PayloadDeclarationError": "payload_columns",
+    "RawLogError": "raw_log",
+    "ShapeRefusedError": "errors",
     "UndeclaredPopulationChangeError": "errors",
     "Result": "results",
     "ScaffoldError": "transform.scaffold",
+    "RawLogRecipeError": "transform.raw_log_recipes",
     "ScheduleFileError": "orchestration_schedule",
     "ScaffoldPrerequisiteError": "transform.scaffold",
     "ScopeError": "connect",
@@ -190,6 +201,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .cube.dependency import CubeDependencyError
     from .cube.transport import CubeTransportDependencyError
     from .dagster_dependency import DagsterDependencyError
+    from .dbt_project import DbtProjectError
     from .demo import (
         DEMO_FILENAME,
         DemoDependencyError,
@@ -209,6 +221,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
         ProjectError,
         RepoRootRequiredError,
         RequestError,
+        ShapeRefusedError,
         StatementStage,
         StoreRequiredError,
         UndeclaredPopulationChangeError,
@@ -235,6 +248,7 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     )
     from .guards.dialect import DialectDependencyError
     from .guards.query_firewall import QueryRefusedError
+    from .guards.sql_guard import GuardedBuildError
     from .maintain.commands import BaselineUnreadableError, NoBaselineError
     from .maintain.commit_history import HistoryUnreadableError
     from .maintain.dagster_runs import QueryNotAllowedError
@@ -256,6 +270,8 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .orchestration_schedule import ScheduleFileError
     from .orchestration_templates import DexComponentError
     from .ossie.loader import OssieDependencyError
+    from .payload_columns import PayloadDeclarationError
+    from .raw_log import RawLogError
     from .results import (
         BudgetExhaustedError,
         ConfirmationRequest,
@@ -281,10 +297,13 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     )
     from .transform.artifact_runtime import IncompatibleArtifactsError
     from .transform.build import (
+        DbtRunError,
         DbtStoppedAtBudgetError,
         MissingPackagesError,
         PlanDeclaresMissingPackagesError,
     )
+    from .transform.commands import BuildFailedError, DbtParseError
+    from .transform.dev_target import DevTargetError
     from .transform.evidence import BuildEvidenceError
     from .transform.expected_change import ExpectationError
     from .transform.model_versions import ModelVersionError
@@ -297,12 +316,14 @@ if TYPE_CHECKING:  # what a type checker and an IDE see; never run
     from .transform.package_repair import RepairRefusedError
     from .transform.plans import PlanError, PlanNotFoundError
     from .transform.portable import PlanDigestMismatchError, PlanDocumentError
+    from .transform.raw_log_recipes import RawLogRecipeError
     from .transform.scaffold import (
         ScaffoldError,
         ScaffoldPrerequisiteError,
         SourcesFileError,
     )
     from .transform.semantic_bridge import BridgeError
+    from .transform.validate import EditValidationError
     from .values_free import ResultMode, ValuesFreeCode, ValuesFreeError
 
 try:
@@ -320,6 +341,7 @@ __all__ = [
     "BridgeError",
     "BudgetExhaustedError",
     "BuildEvidenceError",
+    "BuildFailedError",
     "CacheLock",
     "CacheRequiredError",
     "CacheUnreadableError",
@@ -342,6 +364,9 @@ __all__ = [
     "CubeTransportDependencyError",
     "DagsterDependencyError",
     "Dataset",
+    "DbtParseError",
+    "DbtProjectError",
+    "DbtRunError",
     "DbtStoppedAtBudgetError",
     "DeclarationError",
     "DemoDependencyError",
@@ -349,6 +374,7 @@ __all__ = [
     "DemoPathError",
     "DemoTargetExistsError",
     "DevBuildLoadError",
+    "DevTargetError",
     "DexCache",
     "DexComponentError",
     "DexConfig",
@@ -357,6 +383,7 @@ __all__ = [
     "DiagnoseCodesError",
     "DialectDependencyError",
     "Document",
+    "EditValidationError",
     "EjectError",
     "ElementaryLayoutError",
     "ElementaryReadError",
@@ -365,6 +392,7 @@ __all__ = [
     "FilesystemStore",
     "FoldInputError",
     "GraphFileError",
+    "GuardedBuildError",
     "HistoryUnreadableError",
     "IncompatibleArtifactsError",
     "InvalidConfigError",
@@ -390,6 +418,7 @@ __all__ = [
     "OssieDependencyError",
     "OverCeilingError",
     "Paradigm",
+    "PayloadDeclarationError",
     "PlanDeclaresMissingPackagesError",
     "PlanDigestMismatchError",
     "PlanDocumentError",
@@ -399,6 +428,8 @@ __all__ = [
     "ProjectError",
     "QueryNotAllowedError",
     "QueryRefusedError",
+    "RawLogError",
+    "RawLogRecipeError",
     "Relationship",
     "RepairRefusedError",
     "RepoRootRequiredError",
@@ -416,6 +447,7 @@ __all__ = [
     "SemanticViewDependencyError",
     "SessionCeilingDecisionRequiredError",
     "SetupResult",
+    "ShapeRefusedError",
     "SlayerDependencyError",
     "Snapshot",
     "SourcesFileError",

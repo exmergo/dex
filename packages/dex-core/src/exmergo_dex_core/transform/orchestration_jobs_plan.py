@@ -314,7 +314,9 @@ def reference_jobs(engine: Any, path: str) -> dict[str, str] | None:
             with contextlib.suppress(ScheduleFileError):
                 return {
                     job.name: _normalized(job.text)
-                    for job in load_schedule(newest.orchestration["derived"]).jobs
+                    for job in load_schedule(
+                        newest.orchestration["derived"], recorded=True
+                    ).jobs
                 }
     return None
 
@@ -512,6 +514,9 @@ def _reference_values(text: str) -> tuple[str, str, str] | None:
         lines = [f"- {lines[0]}", *(f"  {line}" for line in lines[1:])]
     indented = "".join(f"  {line}\n" for line in lines)
     try:
+        # Strict, not recorded: these values only compare against a live
+        # file's job, which can never hold a cron this version refuses, so
+        # a refused recorded cron reads as no match either way.
         (job,) = load_schedule("version: 1\nentries: []\njobs:\n" + indented).jobs
     except (ScheduleFileError, ValueError):
         return None
@@ -814,10 +819,12 @@ def held_out_tests(files: Mapping[str, str]) -> list[dict[str, Any]]:
 
     A versioned model's tests are listed per version, as dbt attaches one test
     node to each version that has it, read through
-    :func:`~exmergo_dex_core.model_versions.entry_variants`: a version's own
+    :func:`~exmergo_dex_core.model_versions.effective_entry`,
+    :func:`~exmergo_dex_core.model_versions.inherited_columns` and
+    :func:`~exmergo_dex_core.model_versions.own_columns`: a version's own
     tests, else the model's shared ones, and the tests of the columns it
-    admits. ``model`` is the version's label, ``<name>.v<N>``, so each is
-    priced on its own version's relation."""
+    admits, each paired with its own column's tags. ``model`` is the version's
+    label, ``<name>.v<N>``, so each is priced on its own version's relation."""
 
     found: list[dict[str, Any]] = []
     project = _project_test_tags(files)
@@ -839,15 +846,25 @@ def held_out_tests(files: Mapping[str, str]) -> list[dict[str, Any]]:
                     continue
                 # A versioned model is one node per version, each holding the
                 # tests dbt gives it (its own, else the shared ones, and the
-                # columns it admits), under its label `<name>.v<N>`.
+                # columns it admits), under its label `<name>.v<N>`. Pair each
+                # column entry with its own tags so inherited tests keep the
+                # shared column's tags rather than the version's same-name tags.
+                version_items = mv.version_items(entry) if block == "models" else []
                 variants = (
-                    mv.entry_variants(entry)
-                    if block == "models"
-                    else [(entry["name"], entry)]
+                    [
+                        (
+                            label,
+                            mv.effective_entry(entry, item),
+                            mv.inherited_columns(entry, item) + mv.own_columns(item),
+                        )
+                        for label, item in version_items
+                    ]
+                    if version_items
+                    else [(entry["name"], entry, entry.get("columns") or [])]
                 )
-                for label, node in variants:
+                for label, node, columns in variants:
                     listed = [(test, folder) for test in _listed(node)]
-                    for column in node.get("columns") or []:
+                    for column in columns:
                         if isinstance(column, dict):
                             # dbt gives a column's tests the column's tags.
                             listed.extend(

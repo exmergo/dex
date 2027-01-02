@@ -293,28 +293,38 @@ def test_tests_are_attached_by_test_and_column_never_by_their_arguments():
         "test": "unique",
         "column": "order_id",
         "severity": "error",
+        "thresholds": [],
     } in items
     assert {
         "kind": "generic",
         "test": "accepted_values",
         "column": "status",
         "severity": "error",
+        "thresholds": [],
     } in items
     assert {
         "kind": "singular",
         "test": "assert_no_negatives",
         "column": None,
         "severity": "error",
+        "thresholds": [],
     } in items
     assert {
         "kind": "unit",
         "test": "test_fct",
         "column": None,
         "severity": None,
+        "thresholds": None,
     } in items
     assert "SENTINEL" not in json.dumps(items)
     assert graph.tests["source.shop.raw.orders"] == [
-        {"kind": "freshness", "test": "freshness", "column": None, "severity": "error"}
+        {
+            "kind": "freshness",
+            "test": "freshness",
+            "column": None,
+            "severity": "error",
+            "thresholds": None,
+        }
     ]
 
 
@@ -822,6 +832,9 @@ def test_a_stale_manifest_warns(demo, capsys):
     os.utime(model, (later, later))
     payload = _lineage(demo, capsys)
     assert payload["data"]["manifest"]["stale"] is True
+    assert payload["data"]["warning_codes"] == [
+        {"code": "manifest_stale", "count": 1, "leaves_out": True}
+    ]
     assert any("dbt parse" in warning for warning in payload["warnings"])
 
 
@@ -917,6 +930,7 @@ def test_a_model_level_test_shows_no_column_from_its_arguments():
         "test": "unique",
         "column": None,
         "severity": "error",
+        "thresholds": [],
     } in items
     assert "SENTINEL" not in json.dumps(items)
 
@@ -1551,6 +1565,11 @@ def test_an_unresolved_input_is_listed_with_its_reason_never_dropped():
     assert nodes["metric.shop.stray"]["metric"]["inputs"][0]["reason_code"] == (
         "not_a_parent"
     )
+    assert {
+        "code": "metric_inputs_unplaced",
+        "count": 4,
+        "leaves_out": False,
+    } in envelope["data"]["warning_codes"]
     assert any(
         w.startswith("4 metric input(s) name no node") for w in envelope["warnings"]
     )
@@ -2154,7 +2173,11 @@ def test_configured_severity_is_a_code_on_every_attachment(raw, expected):
         ("model.shop.fct_orders", "assert_no_negatives"),
         ("model.shop.stg_orders", "assert_no_negatives"),
     ]:
-        assert [t["severity"] for t in tests[uid] if t["test"] == name] == [expected]
+        [item] = [t for t in tests[uid] if t["test"] == name]
+        assert item["severity"] == expected
+        assert item["thresholds"] == (
+            ["warn_if"] if expected == "warn" else ["warn_if", "error_if"]
+        )
     assert all(t["test"] != "accepted_values" for t in tests["model.shop.fct_orders"])
 
 
@@ -2177,7 +2200,7 @@ def test_test_severity_survives_caps_and_extends_open_v2(demo, capsys):
     nodes = {uid: model}
     for i in range(14):
         key, test = _generic_test("unique", uid, f"c{i}")
-        test["config"]["severity"] = "warn"
+        test["config"].update(severity="warn", error_if=">4")
         nodes[key] = test
     for full in (False, True):
         result = lineage_mod.compose({"nodes": nodes}, full=full)
@@ -2186,6 +2209,7 @@ def test_test_severity_survives_caps_and_extends_open_v2(demo, capsys):
         assert [t["severity"] for t in tests["items"]] == ["warn"] * (
             14 if full else 12
         )
+        assert all(t["thresholds"] == [] for t in tests["items"])
         assert result.elided_test_count == (0 if full else 2)
     data = _lineage(demo, capsys)["data"]
     item = next(
@@ -2201,6 +2225,253 @@ def test_test_severity_survives_caps_and_extends_open_v2(demo, capsys):
     item["severity"] = "future"
     assert validator.is_valid(data) and not strict.is_valid(data)
     del item["severity"]
+    for bad in (None, "warn_if", [1], ["warn_if", "warn_if"]):
+        item["thresholds"] = bad
+        assert not validator.is_valid(data)
+    item["thresholds"] = ["future"]
+    assert validator.is_valid(data) and not strict.is_valid(data)
+    del item["thresholds"]
     assert validator.is_valid(data)
     item["future"] = 1
     assert validator.is_valid(data) and not strict.is_valid(data)
+
+
+def test_threshold_codes_only_in_both_lineage_modes(demo, capsys):
+    path = demo / "demo_project/dbt/target/manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    tests = [n for n in manifest["nodes"].values() if n["resource_type"] == "test"]
+    for test in tests:
+        test["config"].update(warn_if=" != 0 ", error_if="!=0")
+    tests[0]["config"].update(severity="error", error_if="> 87654321")
+    tests[1]["config"].update(
+        severity="warn", warn_if="> 76543210", error_if="> 98765432"
+    )
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    for args in ((), ("--values-free",)):
+        envelope = _lineage(demo, capsys, "--full", *args)
+        _validate(envelope["data"])
+        for literal in ("87654321", "76543210", "98765432", "!=0", "!= 0"):
+            assert literal not in json.dumps(envelope)
+        codes = [
+            t["thresholds"]
+            for node in envelope["data"]["nodes"]
+            for t in node["tests"]["items"]
+            if t["kind"] in ("generic", "singular")
+        ]
+        assert codes.count(["error_if"]) == codes.count(["warn_if"]) == 1
+        assert codes.count([]) == len(tests) - 2
+
+
+def test_warning_codes_follow_lineage_sentences_after_cli_notices(
+    demo, capsys, monkeypatch
+):
+    from exmergo_dex_core import engine_version
+
+    monkeypatch.setattr(engine_version, "pin_warning", lambda path: "version notice")
+    assert _lineage(demo, capsys)["data"]["warning_codes"] == []
+    result = _lineage(demo, capsys, "--select", "absent other_absent")
+    assert result["warnings"] == [
+        "version notice",
+        "the selector `absent` matched no node in the manifest",
+        "the selector `other_absent` matched no node in the manifest",
+    ]
+    assert (
+        result["data"]["warning_codes"]
+        == [
+            {"code": "selector_unmatched", "leaves_out": False},
+        ]
+        * 2
+    )
+    _validate(result["data"])
+
+
+def test_multiple_warning_codes_follow_sentences_and_ignore_caps():
+    manifest = _manifest()
+    manifest["nodes"]["model.shop.stg_customers"]["columns"] = [None]
+    manifest["semantic_models"]["semantic_model.shop.orders"]["dimensions"] = [
+        None,
+        None,
+    ]
+    plan = lineage_mod.PlanInput("p1", [_edit("models/marts/new.sql", old=None)])
+    for full in (False, True):
+        result = lineage_mod.compose(manifest, plan=plan, newer_files=3, full=full)
+        assert result.warning_codes[:4] == [
+            {"code": "plan_files_unplaced", "count": 1, "leaves_out": True},
+            {"code": "manifest_stale", "count": 3, "leaves_out": True},
+            {"code": "column_entries_unreadable", "count": 1, "leaves_out": True},
+            {
+                "code": "semantic_model_entries_unreadable",
+                "count": 2,
+                "leaves_out": True,
+            },
+        ]
+        assert len(result.warnings) == len(result.warning_codes)
+        assert result.warnings[2:4] == [
+            "Skipped 1 unreadable column entries or collections",
+            "Skipped 2 unreadable semantic model entries or collections",
+        ]
+
+
+def test_warning_schema_is_open_for_readers_and_closed_for_the_producer(demo, capsys):
+    data = _lineage(demo, capsys)["data"]
+    data.pop("warning_codes")
+    reader = _open_validator()
+    reader.validate(data)
+    producer = pytest.importorskip("jsonschema").Draft202012Validator(
+        lineage_mod.strict_schema()
+    )
+    entry = {"code": "manifest_stale", "leaves_out": True, "count": 1}
+    for change in ({"code": "future"}, {"extra": True}):
+        future = data | {"warning_codes": [entry | change]}
+        reader.validate(future)
+        assert not producer.is_valid(future)
+    for bad in (
+        {"code": "future"},
+        {"leaves_out": True},
+        entry | {"count": 0},
+        entry | {"count": "1"},
+    ):
+        assert not reader.is_valid(data | {"warning_codes": [bad]})
+
+
+# --- comparing two nodes (#2092) -------------------------------------------
+
+
+def _with_model(name: str, parents: list[str]) -> dict:
+    manifest = _manifest()
+    uid, node = _model(name, parents)
+    manifest["nodes"][uid] = node
+    return manifest
+
+
+def _compared(manifest: dict, first: str, second: str, **options) -> tuple[dict, dict]:
+    result = lineage_mod.compose(manifest, compare=[first, second], **options)
+    data = result.data()
+    _validate({**data, "notes": result.notes})
+    return {node["id"]: node["compare"] for node in data["nodes"]}, data
+
+
+def test_two_metrics_share_staging_and_part_at_the_marts():
+    manifest = _with_model("fct_billing", ["model.shop.stg_orders"])
+    manifest["metrics"]["metric.shop.billed"] = {
+        "unique_id": "metric.shop.billed",
+        "resource_type": "metric",
+        "name": "billed",
+        "package_name": "shop",
+        "original_file_path": "models/semantic/_semantic.yml",
+        "fqn": ["shop", "semantic", "billed"],
+        "depends_on": {"nodes": ["model.shop.fct_billing"]},
+    }
+    marks, data = _compared(manifest, "metric:revenue", "metric:billed")
+    assert marks["model.shop.stg_orders"] == "both"
+    assert marks["source.shop.raw.orders"] == "both"
+    assert marks["model.shop.fct_orders"] == marks["metric.shop.revenue"] == "first"
+    assert marks["model.shop.fct_billing"] == marks["metric.shop.billed"] == "second"
+    # What only feeds them is in neither side's lineage.
+    assert "metric.shop.revenue_growth" not in marks
+    assert data["comparison"] == {
+        "first": "metric:revenue",
+        "second": "metric:billed",
+        "walks": "ancestors",
+        "both_count": 2,
+        "first_count": len(marks) - 4,
+        "second_count": 2,
+    }
+    graph = read_graph(manifest)
+    assert {(e["from"], e["to"]) for e in data["edges"]} == {
+        (parent, child)
+        for parent, child, _ in graph.edges
+        if parent in marks and child in marks
+    }
+    assert {n["id"] for n in data["nodes"] if n["selected"]} == {
+        "metric.shop.revenue",
+        "metric.shop.billed",
+    }
+
+
+def test_a_node_compared_with_itself_reads_both_throughout():
+    marks, data = _compared(_manifest(), "fct_orders", "fct_orders")
+    assert set(marks.values()) == {"both"}
+    assert data["comparison"]["both_count"] == len(marks) > 1
+    assert data["comparison"]["first_count"] == 0
+    assert data["comparison"]["second_count"] == 0
+
+
+def test_two_nodes_with_nothing_in_common_say_so_in_a_count():
+    marks, data = _compared(_manifest(), "stg_orders", "orphan")
+    assert "both" not in marks.values()
+    assert data["comparison"]["both_count"] == 0
+    assert data["comparison"]["first_count"] == 2
+    assert data["comparison"]["second_count"] == 1
+
+
+def test_feeds_compares_what_each_node_feeds():
+    marks, data = _compared(_manifest(), "stg_orders", "stg_customers", feeds=True)
+    assert marks["model.shop.fct_orders"] == "both"
+    assert marks["metric.shop.revenue_growth"] == "both"
+    assert marks["model.shop.stg_orders"] == "first"
+    assert marks["model.shop.rpt_legacy"] == "second"
+    assert not any(uid.startswith("source.") for uid in marks)
+    assert data["comparison"]["walks"] == "descendants"
+
+
+def test_a_side_with_several_nodes_is_the_lineage_of_all_of_them():
+    marks, _ = _compared(_manifest(), "stg_*", "fx")
+    assert {uid for uid, mark in marks.items() if mark == "first"} == {
+        "model.shop.stg_orders",
+        "model.shop.stg_customers",
+        "source.shop.raw.orders",
+        "source.shop.raw.customers",
+    }
+
+
+def test_compare_counts_are_taken_before_the_node_cap(monkeypatch):
+    monkeypatch.setattr(lineage_mod, "NODE_CAP", 2)
+    marks, data = _compared(_manifest(), "fct_orders", "stg_orders")
+    comparison = data["comparison"]
+    assert len(marks) == 2
+    assert (
+        comparison["both_count"]
+        + comparison["first_count"]
+        + comparison["second_count"]
+        == len(marks) + data["elided_node_count"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "named"),
+    [
+        ({"compare": ["fct_orders", "no_such_model"]}, "`no_such_model`"),
+        ({"compare": ["fct_orders", "stg_orders typo"]}, "`typo`"),
+        ({"compare": ["fct_orders", "stg_orders,tag:none"]}, "`tag:none`"),
+        ({"compare": ["fct_orders", "stg_orders,fct_orders"]}, "stg_orders,fct_orders"),
+        ({"compare": ["fct_orders"]}, "two selectors"),
+        ({"compare": ["fct_orders", " "]}, "two selectors"),
+        ({"compare": ["fct_orders", "state:modified"]}, "`state`"),
+        ({"compare": ["a", "b"], "select": ["fct_orders"]}, "--select"),
+        ({"compare": ["a", "b"], "upstream": True}, "--upstream"),
+        ({"feeds": True}, "--compare"),
+    ],
+)
+def test_a_comparison_it_cannot_make_is_refused_by_name(options, named):
+    with pytest.raises(select_mod.LineageSelectorError) as refused:
+        lineage_mod.compose(_manifest(), **options)
+    assert named in str(refused.value)
+
+
+def test_a_payload_without_compare_is_unchanged():
+    data = lineage_mod.compose(_manifest(), select=["fct_orders"]).data()
+    assert "comparison" not in data
+    assert all("compare" not in node for node in data["nodes"])
+
+
+def test_the_cli_and_the_engine_compare_alike(demo, capsys):
+    pair = ["metric:revenue", "stg_orders"]
+    payload = _lineage(demo, capsys, "--compare", *pair, "--values-free")
+    assert payload["status"] == "ok"
+    data = payload["data"]
+    _validate(data)
+    assert data["comparison"]["both_count"] > 0
+    refused = _lineage(demo, capsys, "--compare", "metric:revenue", "nope")
+    assert refused["status"] == "error"
+    assert "`nope`" in json.dumps(refused)

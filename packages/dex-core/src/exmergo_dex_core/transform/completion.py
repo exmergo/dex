@@ -94,6 +94,7 @@ _RECORD_KINDS = (
     "parent_population",
     "temporal_contracts",
     "freshness",
+    "not_future",
     "population_delta",
     "retirement",
     "toggle",
@@ -195,7 +196,9 @@ class UncheckedTest(BaseModel):
     ``reason_code`` is ``package_disabled`` (an Elementary test that compiled
     to the package's no-results query because its models are disabled for the
     target), ``compiled_to_no_results`` (the same query with the package
-    enabled), ``history_unmeasured`` (an Elementary test that judges this
+    enabled), ``before_deadline`` (a freshness SLA still in its grace period),
+    ``sla_timing_unavailable`` (the SLA execution time is inconclusive),
+    ``history_unmeasured`` (an Elementary test that judges this
     run against history earlier runs stored, which dex does not measure), or
     ``elementary_release_untested`` and ``elementary_release_unknown`` (an
     Elementary test run by a release outside the ones dex was run against, or
@@ -238,10 +241,15 @@ class Blocker(BaseModel):
     plan_relation: str | None = None
     previous_status: str | None = None
     message: str | None = None
+    #: The parent whose relation does not exist in dev, where the failure
+    #: names one (#1974): the model's SQL is not the defect, and ``next``
+    #: is the dev build that makes the parent.
+    missing_parent: str | None = None
     #: The one command that repairs it, kept ahead of the cut a truncating
     #: reader makes (#1229): `repair: dex transform repair <node>` for a
     #: package model the project can override, `repair: transform plan on
-    #: <path>` for the project's own.
+    #: <path>` for the project's own, `build: dex transform build --target
+    #: dev` where a parent's relation is missing (#1974).
     next: str | None = None
 
 
@@ -291,6 +299,9 @@ class VerificationSummary(BaseModel):
     by_attribution: dict[str, int] | None = None
     finding_count: int = 0
     findings_dropped: int = 0
+    #: Findings the config acknowledges (#646), in none of the counts here;
+    #: absent where there are none.
+    acknowledged: int | None = None
     by_severity: dict[str, int] = Field(default_factory=dict)
     top: list[FindingRef] = Field(default_factory=list)
     suppressed: list[str] = Field(default_factory=list)
@@ -637,11 +648,19 @@ def _deliverables(
     status_of = {n.unique_id: n.status for n in evidence.nodes}
     label_of = {n.unique_id: n.name for n in evidence.nodes}
     tests_on = _tests_on(graph)
-    built_models = [
-        n.name
+    producer = evidence.invocation.get("artifact_producer") or {}
+    project_package = str(producer.get("project") or "")
+    # dbt unique_ids are `model.<package>.<name>`. Packages can contribute
+    # dozens of built models that sort ahead of the project's own, pushing the
+    # names a reader can act on out of the capped assurance lists (#1500).
+    built_nodes = [
+        n
         for n in evidence.nodes
         if n.unique_id.startswith("model.") and _status_kind(n.status) == "built"
     ]
+    if project_package:
+        built_nodes.sort(key=lambda n: n.unique_id.split(".")[1:2] != [project_package])
+    built_models = [n.name for n in built_nodes]
     coverage = evidence.coverage
     stale_paths = [d.path for d in evidence.plan_drift]
     stale_names = list(stale_paths)
@@ -812,6 +831,7 @@ def _blockers(
                 diagnosed.get(n.unique_id, {}).get("previous_run", {}).get("status")
             ),
             message=(n.message[:_MESSAGE] if n.message else None),
+            missing_parent=diagnosed.get(n.unique_id, {}).get("missing_parent"),
             next=diagnosed.get(n.unique_id, {}).get("next"),
         )
         for n in failed
@@ -878,7 +898,9 @@ def _checked(
                 if not record.get("model"):
                     continue
                 model = str(record["model"])
-                if record.get("status") == "satisfied":
+                # An acknowledged join was measured, and a person accepted what
+                # it measured (#646).
+                if record.get("status") in ("satisfied", "acknowledged"):
                     passed.add(model)
                 elif record.get("status") == "contradicted":
                     failed.add(model)
@@ -1002,6 +1024,7 @@ def _verification(
         by_attribution=by_attribution,
         finding_count=len(findings) + dropped,
         findings_dropped=dropped,
+        acknowledged=len(verification.get("acknowledged") or []) or None,
         by_severity=dict(sorted(severities.items())),
         top=[ref(f) for f in findings[:_NAMES]],
         suppressed=sorted((verification.get("suppressed") or {}).keys()),
@@ -1359,7 +1382,10 @@ def _replay_obligations(
     out = []
     for model, facts in sorted(recorded.items()):
         answers = set(facts.get("answers") or ()) | {model}
-        if required and not answers & required:
+        # A model whose `partitions` the plan changed owes the replay whatever
+        # else the plan requires: a removal deletes the YAML that would have
+        # named it, and a deletion requires no node (#1903).
+        if required and not answers & required and not facts.get("declared"):
             continue
         ran = [statuses[uid] for uid in facts.get("tests") or () if uid in statuses]
         if facts.get("partitioned"):

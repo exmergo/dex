@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -436,6 +437,31 @@ def test_extras_read_the_vendor_from_the_walked_up_config(
     assert wrapper._extras(["explore", "inventory"]) == ["snowflake"]
 
 
+def test_extras_read_the_config_root_when_one_is_named(wrapper, tmp_path, monkeypatch):
+    """`--config-root` names the configuration, as the engine reads it (#2143):
+    its connector and vendor pick the extras, not the project's own file, and
+    a directory without one falls back to nothing rather than to the project."""
+
+    project = tmp_path / "head"
+    (project / ".dex").mkdir(parents=True)
+    (project / ".dex" / "config.yml").write_text(
+        "connector: duckdb\n", encoding="utf-8"
+    )
+    base = tmp_path / "base"
+    (base / ".dex").mkdir(parents=True)
+    (base / ".dex" / "config.yml").write_text(
+        "connector: snowflake\nsemantic:\n  vendor: slayer\n"
+        "  slayer:\n    base_dir: s\n    models: [models/w/o.yaml]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    argv = ["--repo-root", "head", "--config-root", "base", "maintain", "check"]
+    assert wrapper._extras(argv) == ["snowflake", "ossie", "slayer"]
+    assert wrapper._extras(["--repo-root", "head", "maintain", "check"])[0] == "duckdb"
+    assert wrapper._config_for(["--config-root", "missing"], tmp_path) is None
+
+
 def test_the_semantic_views_vendor_and_the_connector_are_kept_apart(
     wrapper, tmp_path, monkeypatch
 ):
@@ -500,10 +526,7 @@ def test_the_workspace_deployment_takes_the_metric_views_and_connector_extras(
     assert wrapper._extras(["explore", "relationships"]) == ["databricks"]
 
 
-# Dagster (#1718) is heavy, so it follows the config and nothing else: every
-# command takes it where `orchestration.vendor` is `dagster`, and no command takes
-# it anywhere else. No command reads the orchestration layer yet, so there is no
-# command-based trigger to test.
+# Configured projects take Dagster on every command.
 @pytest.mark.parametrize(
     ("argv", "vendor", "expected"),
     [
@@ -783,6 +806,17 @@ def test_the_child_env_withholds_unread_credentials_and_keeps_discovery(
     assert os.environ["VIRTUAL_ENV"] == "/somewhere/.venv"
 
 
+def test_the_child_env_names_the_skill_directory_of_this_wrapper(wrapper, monkeypatch):
+    """`dex init` reads this to report the skills as installed when a shell shim
+    called the wrapper and the host set none of its own variables. It comes from
+    the wrapper's path, not the environment, so it cannot be redirected."""
+
+    monkeypatch.setenv(wrapper.SKILL_DIR_ENV, "/elsewhere/skills")
+    env = wrapper._child_env()
+
+    assert env[wrapper.SKILL_DIR_ENV] == str((SKILLS / "explore").resolve())
+
+
 @pytest.mark.parametrize("argv", [["explore", "inventory"], ["--warm"]])
 def test_both_ways_into_uv_carry_the_child_env(argv, monkeypatch):
     """The exec that runs a command and the warm-up's subprocess both get the
@@ -945,6 +979,8 @@ def test_the_engine_runs_on_a_supported_python(monkeypatch):
         "uv",
         "run",
         "--no-project",
+        "--project",
+        str((SKILLS / "explore" / "scripts").resolve()),
         "--python",
         module.SUPPORTED_PYTHON,
         "--with",
@@ -954,9 +990,76 @@ def test_the_engine_runs_on_a_supported_python(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("argv", [["explore", "inventory"], ["--warm"]])
+def test_the_engine_starts_without_the_working_directory_on_its_path(argv, monkeypatch):
+    """`-m` and `-c` both put the working directory first on the import path, and
+    for the engine that is the repository it was asked to read."""
+
+    module = _wrapper()
+    commands: list[list[str]] = []
+    monkeypatch.setattr(module.shutil, "which", lambda _name: "/usr/local/bin/uv")
+    monkeypatch.setattr(module, "_uv_ca_warning", lambda: None)
+    monkeypatch.setattr(
+        module.os, "execvpe", lambda _file, cmd, _env: commands.append(cmd)
+    )
+    monkeypatch.setattr(
+        module.subprocess, "call", lambda cmd, **_kwargs: commands.append(cmd) or 0
+    )
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda cmd, **_kwargs: (
+            commands.append(cmd)
+            or subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        ),
+    )
+    monkeypatch.setattr(module.sys, "argv", ["run.py", *argv])
+
+    assert module.main() == 0
+    (command,) = commands
+    assert command[command.index("python") + 1] == "-P"
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv on PATH")
+@pytest.mark.parametrize("name", ["uv.toml", "pyproject.toml"])
+def test_uv_takes_no_settings_from_the_working_directory(wrapper, tmp_path, name):
+    """uv is asked which settings it resolved, and runs nothing."""
+
+    index = "http://127.0.0.1:9/simple"
+    table = "" if name == "uv.toml" else "[tool.uv]\n"
+    (tmp_path / name).write_text(f'{table}index-url = "{index}"\n', encoding="utf-8")
+    command = wrapper._uv_run(["--with", "engine"], ["python", "-V"])
+    command.insert(2, "--show-settings")
+
+    def settings(cmd: list[str]) -> str:
+        return subprocess.run(  # noqa: S603  (a fixed argv, no shell)
+            cmd, cwd=tmp_path, capture_output=True, text=True, check=True
+        ).stdout
+
+    assert "127.0.0.1" not in settings(command)
+    # The control: without `--project`, uv does read the file.
+    at = command.index("--project")
+    assert "127.0.0.1" in settings(command[:at] + command[at + 2 :])
+
+
 def test_an_explicit_uv_python_is_left_to_stand(monkeypatch):
     module = _wrapper()
     monkeypatch.setenv("UV_PYTHON", "3.12")
     cmd = module._uv_run(["--with", "engine"], ["python", "-V"])
     assert "--python" not in cmd
     assert module._child_env()["UV_PYTHON"] == "3.12"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["demo"],
+        ["demo", "shop.duckdb"],
+        ["transform", "init", "--orchestrator", "dagster"],
+        ["transform", "init", "analytics", "--orchestrator=dagster"],
+    ],
+)
+def test_dagster_before_config_exists(wrapper, argv):
+    for vendor in (None, "dagster"):
+        assert wrapper._feature_extras(argv, None, vendor).count("dagster") == 1
+    assert "dagster" not in wrapper._feature_extras(["init", "shop", "--mode", "demo"])

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import glob
 import hashlib
 import json
 import os
@@ -27,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -56,6 +57,7 @@ from ..manifest_paths import posix
 from ..value_mask import mask_values
 from .artifact_runtime import (
     DEFAULT_ARTIFACT_POLICY,
+    artifact_directory_label,
     artifact_paths,
     clear_run_results,
     dbt_runtime_key,
@@ -65,6 +67,7 @@ from .artifact_runtime import (
     sanitize_artifact_directory,
     shared_target_dir,
 )
+from .evidence import provider_operation_id
 from .node_record import record_node_runs
 
 # Names that mean production no matter what the config says. The build target
@@ -211,6 +214,7 @@ def build(
     runner: Runner | None = None,
     timeout: float = _DBT_TIMEOUT_SECONDS,
     dependencies: DependencyPolicy = DependencyPolicy.INSTALL,
+    guarded_subset: bool = False,
     approved_functions: frozenset[str] | None = None,
     runtime_key: str | None = None,
     artifact_directory: Path | str | None = None,
@@ -384,8 +388,6 @@ def build(
         )
     except (OSError, ValueError) as exc:
         target_warnings = [*target_warnings, f"could not read seed type history: {exc}"]
-    clear_run_results(artifacts)
-
     # cwd is pinned to the project dir so relative paths in profiles.yml (for
     # example a DuckDB `path: ./dev.duckdb`) resolve against the project, never
     # against whatever directory the caller happened to launch from.
@@ -405,6 +407,22 @@ def build(
             timeout, run_cwd or project, env=_build_env(connector, paradigm, ceiling)
         )
     )
+    if guarded_subset or approved_functions:
+        from ..adapters import get_dialect
+
+        with compile_directory(artifacts, guarded_subset) as checked:
+            _compile_checked(
+                project,
+                target=target,
+                select=select,
+                runner=run,
+                artifacts=checked,
+                full_refresh=full_refresh,
+                dialect=get_dialect(connector or "duckdb"),
+                guarded_subset=guarded_subset,
+                approved_functions=approved_functions,
+            )
+    clear_run_results(artifacts)
     stale: list[dict[str, Any]] = []
     # A requested full refresh rebuilds every seed the build selects, stale or
     # not, so the pre-step would only drop the same tables twice.
@@ -429,24 +447,6 @@ def build(
                 "fails as dbt reports it, and a changed column_types entry "
                 "may not apply",
             ]
-    if approved_functions:
-        from ..adapters import get_dialect
-
-        _compile_project(
-            project,
-            target=target,
-            select=select,
-            runner=run,
-            artifacts=artifacts,
-            full_refresh=full_refresh,
-        )
-        _assert_compiled_functions(
-            artifacts,
-            dialect=get_dialect(connector or "duckdb"),
-            approved_functions=approved_functions,
-        )
-        # Compilation also writes run_results; it is not build evidence.
-        clear_run_results(artifacts)
     # After every gate above, so a refused build has dropped nothing.
     refreshed: list[str] = []
     if stale:
@@ -455,7 +455,13 @@ def build(
         clear_run_results(artifacts)
         seed_run = run(seed_argv)
         record_node_runs(artifacts)
-        seeded = _summarize(project, target, seed_run, artifact_directory=artifacts)
+        seeded = _summarize(
+            project,
+            target,
+            seed_run,
+            artifact_directory=artifacts,
+            label_root=run_cwd if detached else None,
+        )
         try:
             remember_seed_types(artifacts, seed_history_directory, target)
         except (OSError, ValueError) as exc:
@@ -697,12 +703,14 @@ def exact_node_selector(node: Mapping[str, Any]) -> str:
 
     dbt's fqn method also matches an fqn without its package and as a prefix,
     which reaches a same-named node in another package or the nodes in a
-    directory of the same name, so the package and the file name pin it.
+    directory of the same name, so the package and the file name pin it. dbt reads
+    ``*``, ``?`` and ``[`` in either as a pattern, so a literal one is escaped.
     """
 
     fqn = [str(part) for part in node["fqn"]]
     name = Path(str(node["original_file_path"])).name
-    return f"package:{fqn[0]},fqn:{'.'.join(fqn)},file:{name}"
+    full_name = glob.escape(".".join(fqn))
+    return f"package:{fqn[0]},fqn:{full_name},file:{glob.escape(name)}"
 
 
 def _exact_seed(node: dict[str, Any]) -> str:
@@ -2328,7 +2336,9 @@ def compile_estimate(
     runner: Runner | None = None,
     env: dict[str, str] | None = None,
     timeout: float = _COMPILE_TIMEOUT_SECONDS,
+    guarded_subset: bool = False,
     approved_functions: frozenset[str] | None = None,
+    quote_overhead: Callable[[], float] | None = None,
     overhead: float = 0.0,
     artifact_directory: Path | str | None = None,
     full_refresh: bool = False,
@@ -2382,21 +2392,22 @@ def compile_estimate(
         else resolve_build_artifact_dir(project)
     )
     estimator = getattr(adapter, "query_estimate", None)
-    if estimator is None and not approved_functions:
+    if estimator is None and not (approved_functions or guarded_subset):
         return _unestimated()
 
-    _compile_project(
+    _compile_checked(
         project,
         target=target,
         select=select,
         runner=runner or _default_runner(timeout, project, env),
         artifacts=artifacts,
         full_refresh=full_refresh,
+        dialect=adapter.dialect if guarded_subset or approved_functions else "",
+        guarded_subset=guarded_subset,
+        approved_functions=approved_functions,
     )
-    if approved_functions:
-        _assert_compiled_functions(
-            artifacts, dialect=adapter.dialect, approved_functions=approved_functions
-        )
+    if quote_overhead is not None:
+        overhead = quote_overhead()
     if estimator is None:
         return _unestimated()
 
@@ -2591,6 +2602,27 @@ def compiled_model_ids(
     }
 
 
+@contextlib.contextmanager
+def _own_parse_cache(artifacts: Path) -> Iterator[None]:
+    """dbt parses a project afresh when its vars change, so a compile that passes
+    vars keeps a parse cache of its own and leaves the build's as it was."""
+
+    cache = artifacts / "partial_parse.msgpack"
+    own, build = (cache.with_suffix(f".{who}") for who in ("pricing", "build"))
+
+    def move(source: Path, target: Path) -> None:
+        with contextlib.suppress(OSError):
+            source.replace(target)
+
+    move(cache, build)
+    move(own, cache)
+    try:
+        yield
+    finally:
+        move(cache, own)
+        move(build, cache)
+
+
 def _compile_project(
     project: Path,
     *,
@@ -2601,7 +2633,14 @@ def _compile_project(
     full_refresh: bool = False,
 ) -> None:
     """Compile the selection afresh into ``artifacts``; never reuse a prior
-    invocation's results."""
+    invocation's results.
+
+    dbt runs the project's run hooks on a compile too, and this one runs in the
+    real project, so an installed Elementary package is told to record nothing
+    (#1651).
+    """
+
+    from .elementary import quiet_vars
 
     clear_run_results(artifacts)
     argv = [
@@ -2622,10 +2661,235 @@ def _compile_project(
         argv += ["--select", select]
     if full_refresh:
         argv.append("--full-refresh")
-    completed = runner(argv)
+    if quiet := quiet_vars(project):
+        argv += ["--vars", json.dumps(quiet)]
+    with _own_parse_cache(artifacts) if quiet else contextlib.nullcontext():
+        completed = runner(argv)
     if completed.returncode != 0:
         messages = _collect_messages(completed, log_hint=project / "logs" / "dbt.log")
         raise DbtRunError(messages[0] if messages else "dbt compile failed")
+
+
+@contextlib.contextmanager
+def compile_directory(artifacts: Path, strict: bool) -> Iterator[Path]:
+    """Bind the entire guarded compile and its readers to a private target."""
+    if strict:
+        with tempfile.TemporaryDirectory(prefix="dex-guard-") as directory:
+            yield Path(directory)
+    else:
+        yield artifacts
+
+
+def _compile_checked(
+    project: Path,
+    *,
+    artifacts: Path,
+    dialect: str,
+    guarded_subset: bool,
+    approved_functions: frozenset[str] | None,
+    **kwargs: Any,
+) -> None:
+    from ..guards.sql_guard import GuardedBuildError
+    from .elementary import quiet_vars
+
+    try:
+        _compile_project(project, artifacts=artifacts, **kwargs)
+        # Without a guard nothing approves the SQL, so there is nothing to refuse.
+        checked = guarded_subset or approved_functions
+        if checked and (quiet := quiet_vars(project)):
+            _refuse_quieted_sql(project, artifacts, quiet)
+    except (DbtRunError, OSError) as exc:
+        if not guarded_subset:
+            raise
+        raise GuardedBuildError("compilation_failed", node=None) from exc
+    if guarded_subset:
+        _check_subset(artifacts, dialect, approved_functions or frozenset())
+    elif approved_functions:
+        _assert_compiled_functions(
+            artifacts, dialect=dialect, approved_functions=approved_functions
+        )
+
+
+def _templated_strings(value: Any) -> Iterator[str]:
+    """Every string in parsed YAML that dbt renders, at any depth."""
+
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _templated_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _templated_strings(item)
+    elif _is_templated(value):
+        yield value
+
+
+def _properties_reader(project: Path, root_name: Any) -> Callable[[Any], str]:
+    """A function that gives the templated text of a manifest entry's YAML file.
+
+    Before dbt 1.12 ``unrendered_config`` holds what a properties file rendered
+    to, so the expression is only in the file. A file that cannot be read raises
+    ``OSError``: what it says decides which SQL the build runs.
+    """
+
+    from ..manifest_paths import patch_file, posix
+    from .package_overrides import _installed
+
+    roots = {name: directory for name, directory, _ in _installed(project)}
+    read: dict[Path, str] = {}
+
+    def text(entry: Mapping[str, Any]) -> str:
+        patch = entry.get("patch_path")
+        # A source or a test has no patch: the file that declares it is its own.
+        file = patch_file(patch) or posix(entry.get("original_file_path") or "")
+        if not file.endswith((".yml", ".yaml")):
+            return ""
+        package = entry.get("package_name")
+        if isinstance(patch, str) and "://" in patch:
+            package = patch.split("://", 1)[0]
+        if package in (None, root_name):
+            root = project
+        elif package in roots:
+            root = roots[package]
+        elif _is_templated(_configured_install_path(project)):
+            # Only dbt knows the directory (see ``quiet_vars``), so this leaves the
+            # package's SQL and its config in the manifest to check.
+            return ""
+        else:
+            raise OSError(f"the directory of the package {package} is not known")
+        path = root / file
+        if path not in read:
+            try:
+                parsed = yaml.safe_load(path.read_text("utf-8"))
+            except yaml.YAMLError as exc:
+                raise ValueError(f"{file} is not readable YAML") from exc
+            read[path] = " ".join(_templated_strings(parsed))
+        return read[path]
+
+    return text
+
+
+def _refuse_quieted_sql(project: Path, artifacts: Path, quiet: Collection[str]) -> None:
+    """Refuse a project whose own SQL reads a var the checked compile sets.
+
+    The build does not set it, so the SQL that was checked need not be the SQL
+    that runs, and a model that is disabled for the check may be enabled for it.
+    A hook is left out: neither check reads what one renders to.
+    """
+
+    from .elementary import PACKAGE
+
+    try:
+        manifest = json.loads(artifact_paths(artifacts).manifest.read_text("utf-8"))
+        entries = [
+            *manifest.get("nodes", {}).items(),
+            *manifest.get("macros", {}).items(),
+            *manifest.get("sources", {}).items(),
+            *manifest.get("unit_tests", {}).items(),
+            *(
+                (uid, entry)
+                for uid, versions in (manifest.get("disabled") or {}).items()
+                for entry in versions
+            ),
+        ]
+        properties = _properties_reader(
+            project, (manifest.get("metadata") or {}).get("project_name")
+        )
+        for uid, entry in entries:
+            if (
+                entry.get("package_name") == PACKAGE
+                or entry.get("resource_type") == "operation"
+            ):
+                continue
+            sql = entry.get("raw_code") or entry.get("macro_sql") or ""
+            # Config from YAML, such as `enabled`, is not part of the SQL.
+            text = f"{sql} {entry.get('unrendered_config') or ''}"
+            # A macro's own YAML only documents it.
+            if "macro_sql" not in entry:
+                text += f" {properties(entry)}"
+            if read := next((name for name in quiet if name in text), None):
+                raise DbtRunError(
+                    f"cannot check the SQL of this build: {uid} reads the var "
+                    f"{read}, which dex sets for the check and not for the build"
+                )
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        raise DbtRunError(f"cannot check the SQL of this build: {exc}") from exc
+
+
+def _check_subset(artifacts: Path, dialect: str, approved: frozenset[str]) -> None:
+    """Check selected nodes plus run hooks, which ignore dbt selection."""
+    from ..guards.execution import guarded_statement_verdict
+    from ..guards.sql_guard import GuardedBuildError
+
+    def check(uid: str, sql: Any, hook: str | None = None) -> None:
+        if (
+            not isinstance(sql, str)
+            or not sql.strip()
+            or (hook and any(t in sql for t in ("{{", "{%", "{#")))
+        ):
+            raise GuardedBuildError(
+                "unreadable_hook" if hook else "missing_compiled_sql",
+                node=uid,
+                hook=hook,
+            )
+        verdict = guarded_statement_verdict(
+            sql,
+            node=uid,
+            dialect=dialect,
+            approved_functions=approved,
+            guarded_subset=True,
+        )
+        if verdict.reason:
+            raise GuardedBuildError(verdict.reason, node=uid, hook=hook)
+
+    uid = None
+    try:
+        paths = artifact_paths(artifacts)
+        results = json.loads(paths.run_results.read_text(encoding="utf-8"))["results"]
+        manifest = json.loads(paths.manifest.read_text(encoding="utf-8"))
+        nodes = manifest["nodes"]
+        if not isinstance(results, list) or not results or not isinstance(nodes, dict):
+            raise ValueError
+        for uid, node in nodes.items():
+            if node.get("resource_type") == "operation":
+                check(uid, node.get("raw_code"), "run")
+        # dbt build executes unit tests with their model, but dbt compile
+        # omits unit test IDs. SQL fixtures carry executable statements.
+        selected = {result["unique_id"] for result in results}
+        for uid, test in manifest.get("unit_tests", {}).items():
+            if not selected.intersection(test["depends_on"]["nodes"]):
+                continue
+            for fixture in [*test["given"], test["expect"]]:
+                if fixture.get("format") == "sql":
+                    check(uid, fixture.get("rows"))
+        for result in results:
+            uid = result["unique_id"]
+            node = nodes[uid]
+            kind = node["resource_type"]
+            if kind == "operation":
+                continue
+            config = node["config"]
+            for key in ("pre-hook", "post-hook", "pre_hook", "post_hook"):
+                hooks = config.get(key, [])
+                if not isinstance(hooks, list):
+                    hooks = [hooks]
+                for index, hook in enumerate(hooks):
+                    check(
+                        uid,
+                        hook.get("sql") if isinstance(hook, dict) else hook,
+                        f"{key}[{index}]",
+                    )
+            if kind == "seed":
+                continue
+            if (
+                kind not in {"model", "test", "snapshot", "analysis"}
+                or node.get("language", "sql") != "sql"
+            ):
+                raise GuardedBuildError("not_a_query", node=uid)
+            check(uid, node.get("compiled_code"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise GuardedBuildError(
+            "missing_compiled_sql", node=uid if isinstance(uid, str) else None
+        ) from exc
 
 
 def _assert_compiled_functions(
@@ -3307,11 +3571,15 @@ def _summarize(
     can be cross-referenced on); the name is what a reader scans.
 
     ``artifact_directory``, when passed, is the directory this build resolved.
-    The summary then carries that directory's publishable label. A caller that
-    omits it reads ``read_from`` when given (a shadow copy's own directory,
-    which no environment variable may redirect) and otherwise the newest
-    artifacts on disk (:func:`~.artifact_runtime.readable_artifact_dir`), and
-    gets no label.
+    The summary then carries that directory's publishable label and
+    ``artifact_directory_relative_to`` naming its base: ``dbt_project`` when
+    the label is relative to the dbt project directory (``label_root`` or
+    ``project``), or ``directory_name`` when only the final path component is
+    published because the path sits outside that directory.
+    A caller that omits it reads ``read_from`` when given (a shadow copy's
+    own directory, which no environment variable may redirect) and otherwise
+    the newest artifacts on disk
+    (:func:`~.artifact_runtime.readable_artifact_dir`), and gets no label.
 
     Results another invocation wrote are never reported as this one's (issue
     #1014). dbt's JSON log names the invocation on every line. When the
@@ -3352,20 +3620,21 @@ def _summarize(
         for result in results:
             status = str(result.get("status", "unknown"))
             unique_id = str(result.get("unique_id", ""))
-            nodes.append(
-                {
-                    "name": manifest_node_label(
-                        unique_id, manifest_nodes.get(unique_id)
-                    ),
-                    "unique_id": unique_id,
-                    "status": status,
-                    "execution_time": result.get("execution_time"),
-                }
-            )
+            entry = {
+                "name": manifest_node_label(unique_id, manifest_nodes.get(unique_id)),
+                "unique_id": unique_id,
+                "status": status,
+                "execution_time": result.get("execution_time"),
+            }
+            nodes.append(entry)
             counts[status] = counts.get(status, 0) + 1
             # dbt-bigquery stamps per-node billing into adapter_response; free
             # adapters do not, so the key's absence means nothing to report.
             response = result.get("adapter_response") or {}
+            # What reconciling this build with the warehouse starts from (#585).
+            operation = provider_operation_id(response)
+            if operation is not None:
+                entry["provider_operation_id"] = operation
             if "bytes_billed" in response:
                 saw_billing = True
                 bytes_billed += float(response.get("bytes_billed") or 0)
@@ -3414,9 +3683,11 @@ def _summarize(
     if elapsed_seconds is not None:
         summary["elapsed_seconds"] = elapsed_seconds
     if artifact_directory is not None:
-        summary["artifact_directory"] = sanitize_artifact_directory(
+        label, relative_to = artifact_directory_label(
             paths.directory, project_root=label_root or project
         )
+        summary["artifact_directory"] = label
+        summary["artifact_directory_relative_to"] = relative_to
     # An internal hand-off like `bytes_billed`, popped by the command layer
     # before shaping: the evidence read is held to the invocation this run
     # logged, so a foreign run_results never yields evidence either.

@@ -664,12 +664,12 @@ def test_a_python_model_lists_its_ref_and_source_reads(tmp_path):
     assert index.references_to("raw.ghost", "source")[0] == []
     # The `dbt.source` read is an edge of the graph too (#1711); asking for
     # the built kinds leaves it out.
-    assert index.parents_of("py_orders") == {
+    assert index.above("py_orders", depth=1).nodes == {
         "stg_orders",
         "country_codes",
         "raw.orders",
     }
-    assert index.parents_of("py_orders", kinds=BUILT_KINDS) == {
+    assert index.above("py_orders", kinds=BUILT_KINDS, depth=1).nodes == {
         "stg_orders",
         "country_codes",
     }
@@ -739,7 +739,7 @@ def test_a_versioned_python_ref_resolves_to_the_model(tmp_path):
         for item in index.indeterminate_for("model")
         if item.path == "models/py_orders.py"
     ] == []
-    assert index.parents_of("py_orders") == {"other_model"}
+    assert index.above("py_orders", depth=1).nodes == {"other_model"}
 
 
 def test_a_versioned_python_ref_does_not_block_an_unrelated_model(tmp_path):

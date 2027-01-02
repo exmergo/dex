@@ -78,7 +78,7 @@ def _index(root: Path) -> ReferenceIndex:
 def test_a_walk_up_reaches_the_source_a_model_reads(tmp_path: Path):
     index = _index(_project(tmp_path))
 
-    assert "raw.orders" in index.ancestors_of("fct_orders")
+    assert "raw.orders" in index.above("fct_orders").nodes
     assert index.graph_kind("raw.orders") == "source"
 
     gone = _index(
@@ -87,13 +87,13 @@ def test_a_walk_up_reaches_the_source_a_model_reads(tmp_path: Path):
             **{"models/stg_orders.sql": "select 1 as order_id\n"},
         )
     )
-    assert "raw.orders" not in gone.ancestors_of("fct_orders")
+    assert "raw.orders" not in gone.above("fct_orders").nodes
 
 
 def test_a_walk_down_reaches_the_semantic_model_and_its_metrics(tmp_path: Path):
     index = _index(_project(tmp_path))
 
-    below = index.descendants_of("fct_orders")
+    below = index.below("fct_orders").nodes
     assert {
         "semantic_model:orders",
         "metric:revenue",
@@ -107,8 +107,7 @@ def test_a_walk_down_reaches_the_semantic_model_and_its_metrics(tmp_path: Path):
     assert index.graph_kind("semantic_model:orders") == "semantic_model"
     assert index.graph_kind("metric:orders") == "metric"
 
-    unread = index.descendants_of("unread")
-    assert unread == {"unread"}
+    assert index.below("unread").nodes == set()
 
 
 def test_each_metric_edge_is_the_one_dbt_states(tmp_path: Path):
@@ -127,10 +126,221 @@ def test_each_metric_edge_is_the_one_dbt_states(tmp_path: Path):
         ("metric:orders", "metric:average_order_value", "metric_input"),
         ("metric:revenue", "metric:revenue_doubled", "metric_input"),
     }
-    assert index.parents_of("metric:average_order_value") == {
+    assert index.above("metric:average_order_value", depth=1).nodes == {
         "metric:revenue",
         "metric:orders",
     }
+
+
+# The same layer in dbt's latest YAML spec (#1790): the semantic model and its
+# simple metrics sit under the model, entities and dimensions on its columns,
+# and the advanced metrics at the top level with no `type_params`.
+LATEST_SEMANTIC = """\
+version: 2
+models:
+  - name: fct_orders
+    semantic_model:
+      enabled: true
+      name: orders
+    agg_time_dimension: ordered_at
+    columns:
+      - name: order_id
+        entity: {type: primary, name: order}
+      - name: customer_id
+        entity: {type: foreign, name: customer}
+      - name: ordered_at
+        granularity: day
+        dimension: time
+    metrics:
+      - {name: revenue, label: Revenue, type: simple, agg: sum, expr: amount}
+      - {name: orders, label: Orders, type: simple, agg: count, expr: order_id}
+metrics:
+  - name: average_order_value
+    label: AOV
+    type: ratio
+    numerator: revenue
+    denominator: orders
+  - name: revenue_doubled
+    label: Revenue x2
+    type: derived
+    expr: revenue * 2
+    input_metrics: [{name: revenue}]
+"""
+
+
+def test_the_latest_yaml_spec_gives_the_same_metric_edges(tmp_path: Path):
+    index = _index(_project(tmp_path, **{"models/semantic.yml": LATEST_SEMANTIC}))
+
+    edges = {(parent, child, kind) for parent, child, kind, _ in index.semantic_edges()}
+    assert edges == {
+        ("fct_orders", "semantic_model:orders", "semantic_model"),
+        # A simple metric aggregates the model it sits under.
+        ("semantic_model:orders", "metric:revenue", "metric_input"),
+        ("semantic_model:orders", "metric:orders", "metric_input"),
+        ("metric:revenue", "metric:average_order_value", "metric_input"),
+        ("metric:orders", "metric:average_order_value", "metric_input"),
+        ("metric:revenue", "metric:revenue_doubled", "metric_input"),
+    }
+    assert "metric:revenue_doubled" in index.below("fct_orders").nodes
+
+
+def test_latest_spec_definitions_point_at_the_lines_that_wrote_them(tmp_path: Path):
+    index = _index(_project(tmp_path, **{"models/semantic.yml": LATEST_SEMANTIC}))
+
+    def line(name: str, kind: str, form: str) -> int:
+        (hit,) = [
+            ref
+            for ref in index.references_to(name, kind)[0]
+            if ref.path == "models/semantic.yml" and ref.form == form
+        ]
+        return hit.line
+
+    assert line("orders", "semantic_model", "definition") == 6
+    # No `model:` is written, so the model it reads is the entry's own line.
+    assert line("fct_orders", "model", "semantic_model_ref") == 6
+    assert line("revenue", "metric", "definition") == 17
+    assert line("orders", "metric", "definition") == 18
+    assert line("average_order_value", "metric", "definition") == 20
+
+
+def test_latest_spec_definitions_are_found_under_their_own_model(tmp_path: Path):
+    # An input that names a nested metric before it, and a semantic model named
+    # like its model, must not lend their lines to the definitions.
+    semantic = """\
+version: 2
+metrics:
+  - name: revenue_doubled
+    type: derived
+    expr: revenue * 2
+    input_metrics: [revenue]
+models:
+  - name: fct_orders
+    semantic_model:
+      enabled: true
+      name: fct_orders
+    columns:
+      - name: order_id
+        entity: primary
+    metrics:
+      - {name: revenue, type: simple, agg: sum, expr: amount}
+"""
+    index = _index(_project(tmp_path, **{"models/semantic.yml": semantic}))
+
+    def line(name: str, kind: str) -> int:
+        (hit,) = [
+            ref
+            for ref in index.references_to(name, kind)[0]
+            if ref.path == "models/semantic.yml" and ref.form == "definition"
+        ]
+        return hit.line
+
+    assert line("fct_orders", "semantic_model") == 11
+    assert line("revenue", "metric") == 16
+    assert line("revenue_doubled", "metric") == 3
+
+
+def test_latest_spec_lines_stay_inside_their_own_model(tmp_path: Path):
+    # A test that writes ref('fct_orders') elsewhere in the file must not hide
+    # the nested entry, and each model's column is found under that model.
+    semantic = """\
+version: 2
+models:
+  - name: stg_orders
+    columns:
+      - name: order_id
+        tests:
+          - relationships: {to: ref('fct_orders'), field: order_id}
+    semantic_model:
+      enabled: true
+  - name: fct_orders
+    semantic_model:
+      enabled: true
+      name: fct_orders
+    columns:
+      - name: order_id
+        entity: primary
+"""
+    index = _index(_project(tmp_path, **{"models/semantic.yml": semantic}))
+
+    def lines_of(name: str, kind: str, form: str) -> list[int]:
+        return sorted(
+            ref.line
+            for ref in index.references_to(name, kind)[0]
+            if ref.path == "models/semantic.yml" and ref.form == form
+        )
+
+    assert lines_of("fct_orders", "semantic_model", "definition") == [13]
+    assert lines_of("fct_orders", "model", "semantic_model_ref") == [13]
+    # stg_orders has no entity; fct_orders' entity reads its own order_id.
+    assert lines_of("order_id", "column", "semantic_expr") == [15]
+
+
+def test_latest_spec_lines_hold_for_keys_written_before_the_name(tmp_path: Path):
+    # The second model writes its columns and semantic_model above its name;
+    # its entity's column must still be its own, not the first model's.
+    semantic = """\
+version: 2
+models:
+  - name: stg_orders
+    columns:
+      - name: order_id
+  - columns:
+      - name: order_id
+        entity: primary
+    semantic_model:
+      enabled: true
+    name: fct_orders
+"""
+    index = _index(_project(tmp_path, **{"models/semantic.yml": semantic}))
+
+    lines = sorted(
+        ref.line
+        for ref in index.references_to("order_id", "column")[0]
+        if ref.path == "models/semantic.yml" and ref.form == "semantic_expr"
+    )
+    assert lines == [7]
+
+
+def test_latest_spec_elements_are_found_at_the_entry_that_writes_them(tmp_path: Path):
+    # `agg_time_dimension` names the column before it is declared, and a column
+    # shares its name with the expression of a metric further down.
+    semantic = """\
+version: 2
+models:
+  - name: fct_orders
+    semantic_model:
+      enabled: true
+    agg_time_dimension: ordered_at
+    columns:
+      - name: amount
+      - name: ordered_at
+        granularity: day
+        dimension: time
+    derived_semantics:
+      dimensions:
+        - name: ordered_on
+          type: time
+          expr: ordered_at
+    metrics:
+      - name: revenue
+        type: simple
+        agg: sum
+        expr: amount
+"""
+    index = _index(_project(tmp_path, **{"models/semantic.yml": semantic}))
+
+    def lines_of(name: str, kind: str, form: str) -> list[int]:
+        return sorted(
+            ref.line
+            for ref in index.references_to(name, kind)[0]
+            if ref.path == "models/semantic.yml" and ref.form == form
+        )
+
+    assert lines_of("ordered_at", "dimension", "semantic_definition") == [9]
+    assert lines_of("ordered_at", "column", "semantic_expr") == [9, 16]
+    assert lines_of("ordered_on", "dimension", "semantic_definition") == [14]
+    assert lines_of("revenue", "measure", "semantic_definition") == [18]
+    assert lines_of("amount", "column", "semantic_expr") == [21]
 
 
 def test_every_node_carries_its_kind(tmp_path: Path):
@@ -165,23 +375,18 @@ def test_every_node_carries_its_kind(tmp_path: Path):
         "semantic_model:orders": "semantic_model",
         "metric:revenue": "metric",
     }
-    assert "raw.orders" in index.parents_of("orders_snapshot")
+    assert "raw.orders" in index.above("orders_snapshot", depth=1).nodes
 
 
 def test_the_built_kinds_answer_as_the_ref_graph_did(tmp_path: Path):
     index = _index(_project(tmp_path))
 
-    assert index.ancestors_of("fct_orders", kinds=BUILT_KINDS) == {
-        "fct_orders",
-        "stg_orders",
-    }
-    assert index.descendants_of("stg_orders", kinds=BUILT_KINDS) == {
-        "stg_orders",
+    assert index.above("fct_orders", kinds=BUILT_KINDS).nodes == {"stg_orders"}
+    assert index.below("stg_orders", kinds=BUILT_KINDS).nodes == {
         "fct_orders",
         "unread",
     }
-    assert index.descendants_of("fct_orders", kinds=("metric",)) == {
-        "fct_orders",
+    assert index.below("fct_orders", kinds=("metric",)).nodes == {
         "metric:revenue",
         "metric:orders",
         "metric:order_count",
@@ -209,8 +414,7 @@ def test_a_source_read_outside_a_node_is_no_edge(tmp_path: Path):
         )
     )
 
-    assert index.descendants_of("raw.orders") == {
-        "raw.orders",
+    assert index.below("raw.orders").nodes == {
         "stg_orders",
         "fct_orders",
         "unread",
@@ -248,9 +452,10 @@ def test_a_semantic_model_on_a_version_lands_on_that_version(tmp_path: Path):
     edges = {(parent, child) for parent, child, _, _ in index.semantic_edges()}
     assert ("dim_customers.v2", "semantic_model:customers") in edges
     assert ("dim_customers.v1", "semantic_model:legacy_customers") in edges
-    assert "semantic_model:customers" in index.column_lineage({"dim_customers_v2"})
-    assert "semantic_model:customers" not in index.column_lineage(
-        {"dim_customers_v2"}, kinds=BUILT_KINDS
+    assert "semantic_model:customers" in index.below("dim_customers_v2").nodes
+    assert (
+        "semantic_model:customers"
+        not in index.below("dim_customers_v2", kinds=BUILT_KINDS).nodes
     )
 
 
@@ -263,8 +468,8 @@ def test_an_input_nothing_declares_is_unresolved_not_guessed(tmp_path: Path):
     )
     index = _index(_project(tmp_path, **{"models/semantic.yml": broken}))
 
-    assert index.parents_of("metric:ghost_total") == set()
-    assert index.parents_of("metric:ghost_ratio") == {"metric:revenue"}
+    assert index.above("metric:ghost_total", depth=1).nodes == set()
+    assert index.above("metric:ghost_ratio", depth=1).nodes == {"metric:revenue"}
     assert [
         (metric, kind, name)
         for metric, kind, name, _ in index.undeclared_metric_inputs()
@@ -285,7 +490,7 @@ def test_a_metric_type_dex_does_not_read_is_unresolved(tmp_path: Path):
     )
     index = _index(_project(tmp_path, **{"models/semantic.yml": odd}))
 
-    assert index.parents_of("metric:future_metric") == set()
+    assert index.above("metric:future_metric", depth=1).nodes == set()
     assert [
         (reference.owner, reference.note)
         for reference in index.indeterminate_for("metric")
@@ -307,7 +512,7 @@ def test_a_disabled_semantic_model_is_no_node(tmp_path: Path):
     index = _index(_project(tmp_path, **{"models/semantic.yml": disabled}))
 
     assert index.graph_kind("semantic_model:orders") is None
-    assert "semantic_model:orders" not in index.descendants_of("fct_orders")
+    assert "semantic_model:orders" not in index.below("fct_orders").nodes
 
 
 def test_a_semantic_model_is_a_kind_references_reports(tmp_path: Path):
@@ -396,9 +601,9 @@ def test_a_narrow_kind_filter_reads_a_yaml_snapshot_as_a_snapshot(tmp_path: Path
     index = _index(root)
 
     assert index.graph_kind("orders_history") == "snapshot"
-    assert "orders_history" in index.descendants_of("stg_orders", kinds=BUILT_KINDS)
-    assert "orders_history" not in index.descendants_of("stg_orders", kinds=("model",))
-    assert "orders_history" in index.descendants_of("stg_orders", kinds=("snapshot",))
+    assert "orders_history" in index.below("stg_orders", kinds=BUILT_KINDS).nodes
+    assert "orders_history" not in index.below("stg_orders", kinds=("model",)).nodes
+    assert "orders_history" in index.below("stg_orders", kinds=("snapshot",)).nodes
 
 
 def test_a_member_named_like_its_semantic_model_sits_on_its_own_line(
@@ -452,4 +657,4 @@ def test_an_entry_named_through_a_merge_key_keeps_its_place(tmp_path: Path):
         if hit.form == "definition"
     }
     assert definitions == {"revenue": 7, "orders": 9}
-    assert "metric:revenue" in index.descendants_of("fct_orders")
+    assert "metric:revenue" in index.below("fct_orders").nodes

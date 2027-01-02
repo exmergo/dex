@@ -673,6 +673,29 @@ def test_a_failing_overhead_still_releases_the_hold():
     assert ledger.kinds() == ["reservation", "release"]
 
 
+def test_a_failed_settlement_append_keeps_the_hold_and_leaves_billed_unchanged():
+    """A settlement row that never reached the ledger must not move the gate's
+    billed total, and settle() must keep the reservation standing instead of
+    releasing a hold whose spend the ledger never recorded."""
+
+    ledger = _Ledger()
+
+    def broken_ledger(entry: dict) -> None:
+        if entry["entry"] == "settlement":
+            raise OSError("ledger disk full")
+        ledger.append(entry)
+
+    gate = _ledger_gate(ledger, record=broken_ledger)
+    gate.preflight_command(300.0)
+    with pytest.raises(OSError, match="ledger disk full"):
+        gate.record_billed(100.0)
+    assert gate.billed == 0.0
+    gate.settle()
+    assert ledger.kinds() == ["reservation"]
+    assert ledger.total() == 300.0
+    assert gate.spend_summary()["reserved"] == 300.0
+
+
 def test_a_phase_extends_the_hold_rather_than_adding_a_second():
     ledger = _Ledger()
     gate = _ledger_gate(ledger)
@@ -1118,3 +1141,28 @@ def test_claims_read_back_as_nothing_without_a_readable_history():
         raise OSError("ledger unreadable")
 
     assert _ledger_gate(ledger, history=broken).warehouse_claims() == []
+
+
+def test_a_phase_counts_what_was_billed_when_that_is_more_than_was_charged():
+    """BigQuery bills 10 MB for a statement whose dry run reads less. A phase added
+    to the charge alone booked less than its own statement can be capped at, so the
+    statement was refused inside a budget with room for it."""
+
+    mib = 1024 * 1024
+    gate = CostGate(
+        paradigm=Paradigm.BYTES_SCANNED,
+        ceiling=100 * mib,
+        session_ceiling=1000 * mib,
+        session_spent=0.0,
+        confirmed=True,
+        connector="bigquery",
+        command="explore shape",
+        record=lambda entry: None,
+    )
+    gate.preflight_command(10 * mib)
+    gate.charge(700_000)
+    gate.record_billed(10 * mib)
+
+    assert gate.preflight_phase(10 * mib).estimate == 20 * mib
+    gate.charge(700_000)
+    assert gate.statement_cap(unit="byte", minimum=10 * mib) == 10 * mib

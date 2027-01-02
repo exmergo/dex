@@ -52,7 +52,7 @@ from .config import (
 )
 from .connect import ConnectionSource, SemanticSource
 from .envelope import Connection, Paradigm
-from .errors import RepoRootRequiredError, StoreRequiredError
+from .errors import ConfigurationError, RepoRootRequiredError, StoreRequiredError
 from .results import ConnectResult, Result
 from .session_cap import (
     SessionCeilingCap,
@@ -99,6 +99,7 @@ if TYPE_CHECKING:
         SemanticListResult,
         SemanticQueryResult,
         SemanticValuesResult,
+        ShapeResult,
     )
     from .graph_check import GraphCheckResult
     from .maintain.diagnosis_codes import DiagnoseCodesResult
@@ -233,6 +234,7 @@ class DexEngine:
         config: DexConfig | None = None,
         store: ExploreStore | None = None,
         repo_root: str | Path | None = None,
+        config_root: str | Path | None = None,
         scopes: list[str] | None = None,
         project: str | None = None,
         datasets: list[str] | None = None,
@@ -256,6 +258,14 @@ class DexEngine:
         self.config: DexConfig = config if config is not None else DexConfig()
         self.store: ExploreStore = store if store is not None else MemoryStore()
         self.repo_root: str | None = None if repo_root is None else str(repo_root)
+        # What a relative path the configuration names (``duckdb.path``) resolves
+        # against. Unset, that is ``repo_root``. A host reading two checkouts under
+        # one supplied configuration pins it to the tree the configuration came
+        # from (#2143). Files that belong to the project, ``.dex/`` state and the
+        # dbt project, stay on ``repo_root``.
+        if config_root is not None and not str(config_root).strip():
+            raise ConfigurationError("config_root must name a directory")
+        self.config_root: str | None = None if config_root is None else str(config_root)
         self.connector = connector
         self.path = path
         # Populated only by the run-directory DuckDB auto-detect (issue #199);
@@ -305,6 +315,11 @@ class DexEngine:
         self._emitted_connection_warnings: int = 0
         self._adapter_instance: Adapter | None = None
         self._last_spend: dict[str, Any] | None = None
+        # Whether the held adapter's gate was handed out for the call now
+        # running. A query call clears it before its firewall speaks, and
+        # `_adapter` sets it, so a statement refused before it asks for the
+        # adapter does not read the last statement's spend as its own (#2142).
+        self._gate_is_current = True
         # The dev namespace the last command's adapter was told to read, kept
         # only so provenance can show it; `_adapter` is what sets and clears it.
         self._dev_target_read: str | None = None
@@ -362,10 +377,20 @@ class DexEngine:
         command. See :meth:`project_format`. ``project_format_name`` is the CLI's
         ``--project-format``, and a ``project_format=`` instance passed here wins
         over both, exactly as ``store=`` does.
+
+        A ``config=`` passed here is the whole configuration, and nothing of the
+        configuration is read from ``repo_root``: not ``.dex/config.yml``, so a
+        file there that does not parse does not stop the engine. This is how a
+        host reads two checkouts of one project, such as the base and the head of
+        a change, under one warehouse, allowlist and budget (#2143). A relative
+        path in that configuration (``duckdb.path``) resolves against
+        ``config_root=`` when given, and against ``repo_root`` otherwise; pass the
+        tree the configuration came from to read the same file on every checkout.
         """
 
         root = str(repo_root)
-        overrides.setdefault("config", load_config(root))
+        if "config" not in overrides:
+            overrides["config"] = load_config(root)
         if "store" not in overrides:
             cache = getattr(overrides["config"], "cache", None) or CacheConfig()
             selected = cache_backend or cache.backend
@@ -474,6 +499,7 @@ class DexEngine:
                 datasets=self.datasets,
                 scopes=self.scopes,
                 repo_root="." if self.repo_root is None else self.repo_root,
+                config_root=self.config_root,
                 config=resolved_config,
                 store=self.store,
                 budget=budget,
@@ -499,6 +525,9 @@ class DexEngine:
                     confirmed=confirmed,
                     command=command,
                 )
+        # Only once the gate is this call's: a rebuild that raised leaves the
+        # last statement's gate in place, and its spend is not this call's.
+        self._gate_is_current = True
 
         # After opening, because nothing resolves a scope at open time, and on
         # every call, so a command that does not ask clears what the last one
@@ -610,6 +639,13 @@ class DexEngine:
             else:
                 raise connect.no_connector_selected(self.repo_root)
         return self.config
+
+    @property
+    def mirror_of(self) -> str | None:
+        """The MotherDuck database whose local mirror serves this engine's reads, or
+        ``None`` where they are not served from one."""
+
+        return getattr(self, "_mirror_of", None)
 
     @property
     def has_declared_config(self) -> bool:
@@ -748,10 +784,9 @@ class DexEngine:
             path = getattr(adapter, "path", None) or self.path
             if path is None and configured is not None:
                 raw = Path(configured.path)
+                base = self.repo_root if self.config_root is None else self.config_root
                 path = str(
-                    raw
-                    if raw.is_absolute() or self.repo_root is None
-                    else Path(self.repo_root) / raw
+                    raw if raw.is_absolute() or base is None else Path(base) / raw
                 )
             if path is not None and not str(path).strip().lower().startswith(
                 ("md:", "motherduck:")
@@ -843,7 +878,7 @@ class DexEngine:
 
         adapter = self._adapter_instance
         gate = None if adapter is None else command_args.cost_gate(adapter)
-        if adapter is None or gate is None:
+        if adapter is None or gate is None or not self._gate_is_current:
             return None
         spend = command_args.settled_spend(adapter)
         # Nothing billed, nothing to report: a refusal that stopped before the
@@ -1179,7 +1214,7 @@ class DexEngine:
         self.close()
         self._last_spend = None
         refreshed_at = connect.mirror_refreshed_at(self.config, self.repo_root or ".")
-        view = connect.mirror_view(self.config)
+        view = connect.mirror_view(self.config, self.repo_root or ".")
         self.config = view
         self._declared = view
         self.connector = None
@@ -1244,6 +1279,36 @@ class DexEngine:
             check_cumulative=check_cumulative,
             result_mode=mode,
             target=target,
+        )
+
+    def shape(
+        self,
+        relation: str,
+        *,
+        column: str,
+        depth: int | None = None,
+        max_paths: int | None = None,
+        map_keys: int | None = None,
+        target: str | None = None,
+        result_mode: ResultMode | str | None = None,
+    ) -> ShapeResult:
+        """The structure of one text or JSON column that holds JSON: every path,
+        its types and how many rows hold it, with no value (#2109)."""
+
+        from .explore import commands as explore
+
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            explore.shape,
+            self,
+            relation,
+            column=column,
+            depth=depth,
+            max_paths=max_paths,
+            map_keys=map_keys,
+            target=target,
+            result_mode=mode,
         )
 
     def relationships(
@@ -1322,6 +1387,7 @@ class DexEngine:
 
         from .explore import commands as explore
 
+        self._start_query_call()
         mode = self.resolve_result_mode(result_mode)
         return call_withholding(
             mode,
@@ -1332,6 +1398,19 @@ class DexEngine:
             result_mode=mode,
             target=target,
         )
+
+    def _start_query_call(self) -> None:
+        """Begin a query call with no spend to report (#2142).
+
+        ``settled_spend()`` falls back on the held adapter's gate, which keeps
+        the last statement's spend until the next ``_adapter`` call replaces
+        it. A statement the firewall or the values-free shape check refuses
+        never asks for the adapter, so without this its call would report the
+        previous statement's spend as its own.
+        """
+
+        self._last_spend = None
+        self._gate_is_current = False
 
     def query_batch(
         self,
@@ -1350,6 +1429,7 @@ class DexEngine:
 
         from .explore import commands as explore
 
+        self._start_query_call()
         mode = self.resolve_result_mode(result_mode)
         return call_withholding(
             mode,
@@ -1379,6 +1459,7 @@ class DexEngine:
 
         from .explore import commands as explore
 
+        self._start_query_call()
         mode = self.resolve_result_mode(result_mode)
         return call_withholding(
             mode,
@@ -1441,6 +1522,11 @@ class DexEngine:
         downstream: int | bool | None = None,
         for_plan: str | None = None,
         for_plan_document: Any = None,
+        compare: Sequence[str] | None = None,
+        feeds: bool = False,
+        columns: bool = False,
+        column: str | None = None,
+        json_paths: bool = False,
         full: bool = False,
         result_mode: ResultMode | str | None = None,
     ) -> LineageResult:
@@ -1450,7 +1536,8 @@ class DexEngine:
         cache (PII flags) and, with a plan, the plan store and the run artifacts.
         Sources, seeds, snapshots and models list declared column names in
         manifest order. Attached tests report their configured severity or
-        freshness policy, with None for unit tests. ``full=True`` lifts the
+        freshness policy, with None for unit tests. Data tests list applicable
+        non-default threshold names without expressions. ``full=True`` lifts the
         limits of 12 names and 12 tests per node.
         ``select`` takes dbt selection syntax (a string or a list); ``upstream``
         and ``downstream`` add the selection's ancestors or descendants, all of
@@ -1458,9 +1545,17 @@ class DexEngine:
         id) or ``for_plan_document`` (an exported plan document) marks each node
         edited, reached or outside, with its evidence. Document builds use
         the digest and invocation recorded beside dbt's results. Comparisons
-        require the stored plan. Returns the envelope the
-        CLI prints; its payload validates against
-        :func:`~.explore.lineage.schema`.
+        require the stored plan. ``compare`` takes two selectors instead of
+        ``select`` and marks each node ``both``, ``first`` or ``second``, by
+        which of them reads it, or with ``feeds=True`` feeds it.
+        ``columns=True`` adds to each edge the columns the child reads from the
+        parent, from the SQL dbt compiled into the manifest, and lists what it
+        could not trace under ``indeterminate``. ``column`` follows one
+        ``<model>.<column>`` instead of a selection, to where it comes from or, with
+        ``downstream``, to what reads it. ``json_paths=True`` with a ``column`` that
+        holds JSON lists each path of it that is read, by which models and columns,
+        under ``json_paths``. All need the dialect engine. Returns the envelope the
+        CLI prints; its payload validates against :func:`~.explore.lineage.schema`.
         """
 
         from .explore import lineage as lineage_mod
@@ -1476,6 +1571,11 @@ class DexEngine:
             downstream=downstream,
             for_plan=for_plan,
             for_plan_document=for_plan_document,
+            compare=compare,
+            feeds=feeds,
+            columns=columns,
+            column=column,
+            json_paths=json_paths,
             full=full,
             result_mode=mode,
         )
@@ -1492,6 +1592,7 @@ class DexEngine:
         metrics: list[str] | None = None,
         for_dimensions: list[str] | None = None,
         search: list[str] | None = None,
+        undocumented: bool = False,
         full: bool = False,
         api: bool = False,
         local: bool = False,
@@ -1508,6 +1609,7 @@ class DexEngine:
             metrics=metrics,
             for_dimensions=for_dimensions,
             search=search,
+            undocumented=undocumented,
             full=full,
             api=api,
             local=local,
@@ -1557,10 +1659,32 @@ class DexEngine:
 
     # --- maintain -------------------------------------------------------------
 
-    def snapshot(self, *, project_only: bool = False) -> SnapshotResult:
+    def snapshot(
+        self,
+        *,
+        project_only: bool = False,
+        findings: list[str] | None = None,
+        relations: list[str] | None = None,
+        result_mode: ResultMode | str | None = None,
+    ) -> SnapshotResult:
+        """Pin the baseline drift is measured against.
+
+        ``findings`` (``finding_id`` values) and ``relations`` advance only the parts
+        of the baseline they name and carry the rest forward unchanged (#2049).
+        """
+
         from .maintain import commands as maintain
 
-        return maintain.snapshot(self, project_only=project_only)
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.snapshot,
+            self,
+            project_only=project_only,
+            findings=findings,
+            relations=relations,
+            result_mode=mode,
+        )
 
     def check(
         self,
@@ -1577,11 +1701,18 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.schema_drift(
-            self, objects, include_elementary=include_elementary
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.schema_drift,
+            self,
+            objects,
+            include_elementary=include_elementary,
+            result_mode=mode,
         )
 
     def volume_drift(
@@ -1589,11 +1720,18 @@ class DexEngine:
         objects: list[str] | None = None,
         *,
         include_elementary: bool = False,
+        result_mode: ResultMode | str | None = None,
     ) -> DriftResult:
         from .maintain import commands as maintain
 
-        return maintain.volume_drift(
-            self, objects, include_elementary=include_elementary
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode,
+            maintain.volume_drift,
+            self,
+            objects,
+            include_elementary=include_elementary,
+            result_mode=mode,
         )
 
     def grain_drift(
@@ -1608,25 +1746,71 @@ class DexEngine:
             self, objects, include_elementary=include_elementary
         )
 
+    def shape_drift(
+        self,
+        objects: list[str] | None = None,
+        *,
+        result_mode: ResultMode | str | None = None,
+    ) -> DriftResult:
+        """What moved in the shape of each JSON column the project declares as a
+        payload, against the shape the baseline pinned (#2111)."""
+
+        from .maintain import commands as maintain
+
+        mode = self.resolve_result_mode(result_mode)
+        return call_withholding(
+            mode, maintain.shape_drift, self, objects, result_mode=mode
+        )
+
     def semantic_drift(self, objects: list[str] | None = None) -> DriftResult:
         from .maintain import commands as maintain
 
         return maintain.semantic_drift(self, objects)
 
-    def reconcile(self, drift_class: str | None = None) -> ReconcileResult:
+    def reconcile(
+        self,
+        drift_class: str | None = None,
+        *,
+        findings: list[str] | None = None,
+        relations: list[str] | None = None,
+        renames: list[str] | None = None,
+    ) -> ReconcileResult:
+        """The edits that reconcile detected drift, as stored plans.
+
+        ``findings`` (``finding_id`` values) and ``relations`` select part of the
+        drift report (#2048); a name that matches no finding is refused.
+        ``renames`` (``relation.old=new``) are possible renames a person confirmed
+        (#2054), planned as renames.
+        """
+
         from .maintain import commands as maintain
 
-        return maintain.reconcile(self, drift_class)
+        return maintain.reconcile(
+            self,
+            drift_class,
+            findings=findings,
+            relations=relations,
+            renames=renames,
+        )
 
     def verify(
         self,
         objects: list[str] | None = None,
         *,
         target: str | None = None,
+        api: bool = False,
+        local: bool = False,
     ) -> VerifyResult:
+        """Is the project correct right now, with no baseline.
+
+        ``api`` and ``local`` choose who computes the metrics that declare a limit,
+        as they do on :meth:`semantic_query`: the vendor, which no cost ceiling can
+        bound, or Dex from the repository's own project. Neither changes any other
+        check, and neither is remembered."""
+
         from .maintain import commands as maintain
 
-        return maintain.verify(self, objects, target=target)
+        return maintain.verify(self, objects, target=target, api=api, local=local)
 
     def coverage(
         self,
@@ -1773,7 +1957,7 @@ class DexEngine:
     ) -> list[VerifyCheckCodes]:
         """:meth:`verify`, one entry of codes and counts per claim (#1728): the
         ``dex_verify`` entries the Dex Dagster component's asset checks write,
-        versioned as ``dex.dagster.verify`` 1.
+        versioned as ``dex.dagster.verify`` 2.
 
         Runs the classes ``cadence`` holds for ``claims``' models: the free
         ones read only metadata and free counts; the paid ones run on a billed
@@ -2434,11 +2618,16 @@ _VALUES_FREE_METHODS = frozenset(
         "map",
         "diagram",
         "lineage",
+        "shape",
         "query",
         "query_batch",
         "query_across",
         "semantic_list",
         "coverage",
+        "snapshot",
+        "schema_drift",
+        "volume_drift",
+        "shape_drift",
         # Returns codes, counts and manifest identifiers by its type alone
         # (`maintain.diagnosis_codes`, #1730), running `maintain diagnose` inside
         # `values_free.reduced_scope`; the command itself stays refused.

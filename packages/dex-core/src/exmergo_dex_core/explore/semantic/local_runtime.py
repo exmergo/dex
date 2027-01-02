@@ -94,8 +94,11 @@ def metricflow_engine(
 
     manifest_path = dbt_project.semantic_manifest_file(project)
     if not manifest_path.is_file():
+        from ...transform.artifact_runtime import artifact_search_description
+
         raise SemanticBackendError(
-            "no compiled semantic manifest at target/semantic_manifest.json; "
+            "no compiled semantic manifest; looked in "
+            f"{artifact_search_description(project, 'semantic_manifest.json')}; "
             "run `dbt parse` in the project first"
         )
     manifest = parse_manifest_from_dbt_generated_manifest(

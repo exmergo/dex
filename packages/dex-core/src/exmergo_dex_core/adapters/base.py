@@ -648,6 +648,38 @@ def is_string_type(data_type: str) -> bool:
     return any(h in upper for h in ("CHAR", "TEXT", "STRING", "VARCHAR"))
 
 
+_PLAIN_TEXT_TYPES = frozenset(
+    {"VARCHAR", "TEXT", "STRING", "CHAR", "BPCHAR", "CHARACTER VARYING", "CHARACTER"}
+)
+
+
+def is_plain_text_type(data_type: str) -> bool:
+    """A scalar text column, whatever its length. Unlike :func:`is_string_type`,
+    a list of text, a struct holding text and an enum are not."""
+
+    return data_type.upper().split("(", 1)[0].strip() in _PLAIN_TEXT_TYPES and (
+        not data_type.endswith("]")
+    )
+
+
+def is_json_type(data_type: str) -> bool:
+    """A native JSON column. Matched whole, so ``ARRAY<JSON>`` is not one."""
+
+    return data_type.upper().strip() in {"JSON", "JSONB"}
+
+
+def json_column_kind(
+    data_type: str, native: frozenset[str] = frozenset({"JSON", "JSONB"})
+) -> str | None:
+    """How ``explore shape`` reads a column: ``text`` it parses, ``native`` JSON it
+    takes as it is, or ``None`` where the type holds no document. An adapter whose
+    warehouse names its own types defines ``json_column_kind(data_type)``."""
+
+    if data_type.upper().strip() in native:
+        return "native"
+    return "text" if is_plain_text_type(data_type) else None
+
+
 def is_integer_type(data_type: str) -> bool:
     """``"INT"`` substring after excluding boolean/temporal (``INTERVAL``
     contains ``"INT"``). Deliberately excludes Snowflake's ``"FIXED"`` (its
@@ -1176,6 +1208,16 @@ class Adapter(Protocol):
       an object missing from this run's inventory was looked for and is gone
       from the warehouse (dropped), versus lived outside a narrowed ``--scope``
       or allowlist and must be carried forward untouched (#111, #149).
+    - ``listing_covered(namespace)``: whether this command's ``list_objects``
+      enumeration actually covered the namespace — the resolved scope in
+      warehouse spelling, exactly as the inventory filtered on it, where
+      ``in_scope`` is the committed scope's membership test under the
+      connector's folding. A drop verdict needs coverage, not membership:
+      a permission-filtered enumeration (a BigQuery dataset the caller lost
+      access to) can omit a namespace ``in_scope`` still claims, and a fold
+      can claim a case-differing namespace the read never held (#1661).
+      Absent, the only coverage evidence is an object the listing placed in
+      the namespace.
     - ``size_estimate(byte_sizes)``: one statement scanning tables of these
       byte sizes, in the paradigm's unit, with none of this command's own
       overhead (#1462). How a plan prices a generated test per production run

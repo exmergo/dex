@@ -413,11 +413,11 @@ def _now_hourly(count: int) -> list[datetime]:
     return [now - timedelta(hours=count - n) for n in range(count)]
 
 
-def _config(url: str | None = URL) -> DexConfig:
+def _config(url: str | None = URL, vendor: str = "dagster") -> DexConfig:
     return DexConfig(
         connector="duckdb",
         orchestration=OrchestrationConfig(
-            vendor="dagster", instance=OrchestrationInstance(url=url)
+            vendor=vendor, instance=OrchestrationInstance(url=url)
         ),
     )
 
@@ -511,6 +511,23 @@ def test_no_instance_is_missing_never_an_empty_clean_history(
         "instance_unconfigured",
     )
     assert "runs" not in dagster
+    assert fake.sent == []
+
+
+def test_an_airflow_project_leaves_a_retained_dagster_instance_unread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _named_project(tmp_path)
+    fake = _instance(["FAILED"])
+    data = _incidents(root, fake, monkeypatch, config=_config(vendor="airflow"))
+
+    dagster = data["sources"]["dagster"]
+    assert (dagster["status"], dagster["reason_code"]) == (
+        "missing",
+        "vendor_not_dagster",
+    )
+    assert "schedule" not in dagster
+    assert data["incidents"] == []
     assert fake.sent == []
 
 

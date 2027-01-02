@@ -25,6 +25,7 @@ from .partition_runs import (
     dbt_args_since,
     drop_relation,
     failure,
+    frozen_clock,
     materialized,
     partition_count,
     record_invocations,
@@ -70,7 +71,9 @@ def test_a_never_built_model_without_the_flag_fails_before_dbt(
     fixture, definitions = never_built
     started = record_invocations(monkeypatch)
 
-    result = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+    with frozen_clock():
+        result = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
 
     assert not result.success
     # dbt read the relation, and built nothing: no `dbt build` started and no
@@ -79,10 +82,32 @@ def test_a_never_built_model_without_the_flag_fails_before_dbt(
     assert builds(started) == []
     assert not relation_exists(fixture, SCHEMA, INCREMENTAL_MODEL)
     message = failure(result)
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
     assert "never built" in message
     assert "full_refresh: true" in message
     assert f"{first}...{last}" in message
+
+
+def test_a_view_in_the_models_place_without_the_flag_fails_before_dbt(
+    never_built, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import duckdb
+
+    fixture, definitions = never_built
+    name = f"{SCHEMA}.{INCREMENTAL_MODEL}"
+    with duckdb.connect(str(fixture.warehouse)) as connection:
+        connection.execute(f"create view {name} as select 1 as id")
+    try:
+        started = record_invocations(monkeypatch)
+        with frozen_clock():
+            result = run(definitions, INCREMENTAL_MODEL, "2026-03-05", "2026-03-05")
+
+        assert not result.success
+        assert len(relation_reads(started)) == 1
+        assert builds(started) == []
+        assert f"{INCREMENTAL_MODEL} (is a view)" in failure(result)
+    finally:
+        with duckdb.connect(str(fixture.warehouse)) as connection:
+            connection.execute(f"drop view if exists {name}")
 
 
 @pytest.mark.parametrize(
@@ -94,19 +119,20 @@ def test_the_flag_over_a_narrower_range_fails_before_dbt(
     import dagster as dg
 
     fixture, definitions = never_built
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
-    keys = dg.DailyPartitionsDefinition(
-        start_date=PARTITIONS_START, timezone="UTC"
-    ).get_partition_keys()
-    assert (keys[0], keys[-1]) == (first, last)
-    selected = {
-        "one_at_the_start": (first, first),
-        "one_at_the_end": (last, last),
-        "all_but_the_latest": (first, keys[-2]),
-    }[where]
     started = record_invocations(monkeypatch)
 
-    result = run(definitions, INCREMENTAL_MODEL, *selected, full_refresh=True)
+    with frozen_clock():
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
+        keys = dg.DailyPartitionsDefinition(
+            start_date=PARTITIONS_START, timezone="UTC"
+        ).get_partition_keys()
+        assert (keys[0], keys[-1]) == (first, last)
+        selected = {
+            "one_at_the_start": (first, first),
+            "one_at_the_end": (last, last),
+            "all_but_the_latest": (first, keys[-2]),
+        }[where]
+        result = run(definitions, INCREMENTAL_MODEL, *selected, full_refresh=True)
 
     assert not result.success
     # Before any dbt at all: the range is judged on Dagster's definition alone.
@@ -121,11 +147,13 @@ def test_the_flag_over_the_whole_range_full_refreshes_every_partition(
     never_built, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fixture, definitions = never_built
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
     started = record_invocations(monkeypatch)
     before = run_results(fixture.root)
 
-    result = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
+    with frozen_clock():
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
+        result = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
+        expected = partition_count(definitions, INCREMENTAL_MODEL, first, last)
 
     assert result.success, failure(result)
     assert len(relation_reads(started)) == 1
@@ -135,9 +163,7 @@ def test_the_flag_over_the_whole_range_full_refreshes_every_partition(
     ran = [a for a in dbt_args_since(fixture, before) if a.get("which") == "build"]
     assert ran and all(a.get("full_refresh") is True for a in ran)
     # Dagster recorded every partition, and the relation holds every row.
-    assert len(materialized(result, INCREMENTAL_MODEL)) == partition_count(
-        definitions, INCREMENTAL_MODEL
-    )
+    assert len(materialized(result, INCREMENTAL_MODEL)) == expected
     assert relation_exists(fixture, SCHEMA, INCREMENTAL_MODEL)
     assert row_count(fixture, f"{SCHEMA}.{INCREMENTAL_MODEL}") == row_count(
         fixture, f"{SCHEMA}.stg_shipments"
@@ -151,8 +177,9 @@ def test_a_built_model_runs_one_partition_as_before(
 
     fixture, definitions = partitioned
     if not relation_exists(fixture, SCHEMA, INCREMENTAL_MODEL):
-        first, last = whole_range(definitions, INCREMENTAL_MODEL)
-        built = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
+        with frozen_clock():
+            first, last = whole_range(definitions, INCREMENTAL_MODEL)
+            built = run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True)
         assert built.success, failure(built)
     started = record_invocations(monkeypatch)
     before = run_results(fixture.root)
@@ -194,8 +221,11 @@ def test_a_job_of_checks_reads_no_relation_and_passes_no_flag(
     fixture = built("partitioned_cadenced")
     definitions = load_definitions(fixture)
     assert materialize(definitions, ["stg_shipments"]).success
-    first, last = whole_range(definitions, INCREMENTAL_MODEL)
-    assert run(definitions, INCREMENTAL_MODEL, first, last, full_refresh=True).success
+    with frozen_clock():
+        first, last = whole_range(definitions, INCREMENTAL_MODEL)
+        assert run(
+            definitions, INCREMENTAL_MODEL, first, last, full_refresh=True
+        ).success
     (name,) = (
         j.name for j in definitions.jobs or () if j.name.startswith("dex_scheduled")
     )

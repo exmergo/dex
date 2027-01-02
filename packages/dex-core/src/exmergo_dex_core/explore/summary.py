@@ -23,7 +23,9 @@ it is everywhere.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -169,6 +171,9 @@ class MapObject(BaseModel):
     ``declaration`` is the project's declaration of the model on this relation
     (#498), present only under ``--use-project`` and only where one resolved;
     the payload leaves the key out otherwise rather than reporting it null.
+    ``raw_log`` is there on the same terms, where a source declares the relation
+    an append-only log (#2112), and so is ``schedule``, where the orchestration
+    project's ``dex_schedule.yml`` has an entry for the model or source (#1750).
     """
 
     identifier: str
@@ -180,6 +185,8 @@ class MapObject(BaseModel):
     candidate_key: list[str] | None = None
     semantic_models: list[str] = Field(default_factory=list)
     declaration: DatasetDeclaration | None = None
+    raw_log: dict[str, Any] | None = None
+    schedule: dict[str, Any] | None = None
     columns: list[MapColumn] = Field(default_factory=list)
     elided_column_count: int = 0
     pii_column_count: int = 0
@@ -208,6 +215,7 @@ def summarize_map(
     max_edges: int = MAX_EDGES,
     max_data_quality: int = MAX_DATA_QUALITY_PER_OBJECT,
     excluded: frozenset[str] = frozenset(),
+    schedules: Mapping[str, dict[str, Any]] | None = None,
 ) -> MapView:
     """Reduce ``cache`` to the findings worth returning in one envelope.
 
@@ -225,6 +233,8 @@ def summarize_map(
     (#1311): never described here, even where an earlier ``explore profile``
     left a profile in the cache, and counted in the result's ``excluded`` block
     rather than in ``elided_object_count``.
+
+    ``schedules`` is each object's schedule by lowered identifier (#1750).
     """
 
     ranked = [
@@ -270,6 +280,8 @@ def summarize_map(
                 candidate_key=_best_key(dataset),
                 semantic_models=list(dataset.semantic_models),
                 declaration=capped_declaration(dataset.declaration, max_columns),
+                raw_log=dataset.raw_log,
+                schedule=(schedules or {}).get(dataset.identifier.lower()),
                 columns=[
                     MapColumn(
                         name=column.name,

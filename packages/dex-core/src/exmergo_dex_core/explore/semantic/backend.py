@@ -26,6 +26,8 @@ class BackendDescriptor:
     ``execution`` is the load-bearing axis: it decides whether dex owns a
     statement it can price and cap.  Catalog gaps and dimension scope live here
     as capability declarations rather than being inferred from missing fields.
+    ``filled_labels`` names the element kinds whose label is there even where the
+    project wrote none, so its presence says nothing about the project (#542).
     """
 
     name: str
@@ -35,6 +37,7 @@ class BackendDescriptor:
     catalog_gaps: dict[str, list[str]] = field(default_factory=dict)
     dimension_scope: str = DIMENSIONS_PER_DECLARATION
     cost_guard_warning: str | None = None
+    filled_labels: tuple[str, ...] = ()
 
 
 class SemanticLayerError(DexError):
@@ -350,6 +353,31 @@ _SOURCE_REFUSALS: dict[tuple[str, str], str] = {
         "semantic.vendor: dbt and semantic.deployment: dbt_cloud"
     ),
 }
+
+
+def governed_layer(engine: Any, *, local: bool = False) -> SemanticLayer | None:
+    """The configured layer with dex executing, or None where only the vendor can.
+
+    For a check nobody asked a question through (`maintain verify`): it may not
+    send a query dex can neither price nor cap. A vendor whose deployment and
+    execution are independent (Cube) is asked to render and dex executes, whatever
+    ``explore semantic`` would default to; dbt Cloud has no such execution, so it
+    needs ``local``, the repository's own project."""
+
+    from ...config import canonical_semantic_deployment
+
+    semantic = getattr(engine.config, "semantic", None)
+    vendor = (getattr(semantic, "vendor", None) or "dbt").strip().lower()
+    if local or vendor in _INDEPENDENT_EXECUTIONS:
+        return resolve_semantic_layer(engine, local=True)
+    deployment = canonical_semantic_deployment(
+        getattr(semantic, "deployment", None)
+        or getattr(semantic, "backend", None)
+        or "local"
+    )
+    if (vendor, deployment) == ("dbt", "dbt_cloud"):
+        return None
+    return resolve_semantic_layer(engine)
 
 
 def resolve_semantic_layer(

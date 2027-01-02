@@ -37,6 +37,7 @@ from ..envelope import EstimateQuality, Paradigm
 from ..errors import ConnectorError
 from ..guards.cost_guard import CostGate, OverCeilingError
 from ..guards.sql_guard import assert_select_only
+from . import json_shape_dialects
 from .base import (
     ColumnAggregate,
     ColumnMeta,
@@ -50,6 +51,7 @@ from .base import (
     is_blob_type,
     is_integer_type,
     is_string_type,
+    json_column_kind,
     json_safe,
     key_shape_aggregate_kwargs,
     key_shape_expressions,
@@ -65,6 +67,7 @@ from .base import (
     warehouse_refusal,
     with_dev_target,
 )
+from .json_shape import JsonShapeStatement, walk_seconds
 
 PARADIGM = "compute_time"
 DIALECT = "databricks"
@@ -83,6 +86,9 @@ _MIN_STATEMENT_SECONDS = 5.0
 # One DESCRIBE DETAIL is a metadata-served statement: quick, but it still
 # holds a moment of a running warehouse.
 _DETAIL_SECONDS = 2.0
+
+# How a note on a size that could not be learned starts.
+_PROBE_NOTE = "size probe"
 
 # Startup floors, charged once per command when the pinned warehouse is not
 # RUNNING: serverless warehouses come up in seconds, classic clusters in
@@ -224,6 +230,8 @@ class DatabricksAdapter:
         clock: Callable[[], float] = time.monotonic,
         owns_connection: bool = True,
     ):
+        #: What each `explore shape` statement built here is priced at.
+        self._walk_seconds: dict[str, float] = {}
         self._workspace = workspace
         self._sql_connect = sql_connect
         self._owns_connection = owns_connection
@@ -246,7 +254,17 @@ class DatabricksAdapter:
         # The startup floor is charged once per command, by whichever billed
         # statement runs first.
         self._startup_floor_pending: bool | None = None
+        # Wake charge the gate accepted, marked once the SQL session opens.
+        self._wake_due: float | None = None
+        # What the wake charge was, how long opening the session took (a stopped
+        # warehouse starts there), and the statement seconds already booked: the
+        # gate's settlement books the wake that statement time did not carry.
+        self._wake_floor = 0.0
+        self._wake_seconds = 0.0
+        self._recorded_seconds = 0.0
         self._cap_was_wall = False
+        self._settle_gate: Any = None
+        self._adopt_gate()
 
     # --- capabilities (free) ---------------------------------------------------
 
@@ -527,6 +545,29 @@ class DatabricksAdapter:
             if c.lower() != catalog:
                 continue
             if s is None or s.lower() == schema:
+                return True
+        return False
+
+    def listing_covered(self, namespace: str) -> bool:
+        """Whether the resolved scopes this command's listing read covered
+        ``namespace`` — ``in_scope``'s pairing under warehouse spelling, not
+        its fold (#1661).
+
+        A catalog-wide scope lists the schemas the principal can see, so a
+        schema it cannot see was never enumerated: coverage follows the
+        listing, not the catalog the schema sits in (#1661).
+        """
+
+        token = namespace.strip()
+        catalog, _, schema = token.partition(".")
+        for c, s in self._scopes():
+            if c != catalog:
+                continue
+            if s is not None:
+                if s == schema:
+                    return True
+            elif schema in self._schemas(c):
+                # The catalog-wide listing enumerated this schema.
                 return True
         return False
 
@@ -919,6 +960,8 @@ class DatabricksAdapter:
         return seconds + self._startup_floor()
 
     def _statement_estimate(self, sql: str) -> float:
+        if sql in self._walk_seconds:
+            return self._walk_seconds[sql]
         total_bytes = 0
         known = 0
         self._load_inventory()
@@ -948,10 +991,14 @@ class DatabricksAdapter:
         serverless warehouse comes up in seconds, a classic one in minutes),
         else 0. Cached: one command wakes at most once."""
 
+        self._adopt_gate()
         if self._startup_floor_pending is None:
             if not self.target.warehouse:
                 self._startup_floor_pending = False
             else:
+                # Read again for each command: on a held engine the cached state
+                # is an earlier command's.
+                self._warehouse_info = None
                 self._startup_floor_pending = self._warehouse()["state"] != "RUNNING"
         if not self._startup_floor_pending:
             return 0.0
@@ -987,14 +1034,15 @@ class DatabricksAdapter:
         self._detail_attempted.add(identifier)
         # The wake charge stays pending if the probe cannot be afforded, so
         # the first statement that does run still carries it.
-        if not self.cost_gate.try_charge(_DETAIL_SECONDS + self._startup_floor()):
+        floor = self._unbooked_floor()
+        if not self.cost_gate.try_charge(_DETAIL_SECONDS + floor):
             self._note(
                 identifier,
-                "size probe skipped: the remaining budget could not cover "
+                f"{_PROBE_NOTE} skipped: the remaining budget could not cover "
                 "DESCRIBE DETAIL; estimates for this table stay at the floor",
             )
             return
-        self._startup_floor_pending = False
+        self._book_floor(floor)
         try:
             rows, labels = self._run(f"DESCRIBE DETAIL {self._quote(identifier)}")
         except OverCeilingError:
@@ -1002,7 +1050,7 @@ class DatabricksAdapter:
         except Exception:
             self._note(
                 identifier,
-                "size probe unavailable (DESCRIBE DETAIL was refused for this "
+                f"{_PROBE_NOTE} unavailable (DESCRIBE DETAIL was refused for this "
                 "table); estimates stay at the floor and sampling is not applied",
             )
             return
@@ -1367,11 +1415,71 @@ class DatabricksAdapter:
     #: so a comparison prices before it reads a schema here.
     describe_query_free = False
 
+    def json_column_kind(self, data_type: str) -> str | None:
+        """How ``explore shape`` reads a column of this type."""
+
+        return json_column_kind(data_type, frozenset({"VARIANT"}))
+
+    def json_shape_probe_estimate(self, identifier: str) -> float:
+        """What :meth:`json_shape_probe` adds to the quote of ``explore shape``."""
+
+        meta, _ = self.table_metadata(identifier)
+        return _DETAIL_SECONDS if meta.byte_size is None else 0.0
+
+    def json_shape_probe(self, identifier: str) -> None:
+        """Learn the table's size inside the confirmed budget. The price of the read
+        and whether to sample both follow from it, and the catalog does not say."""
+
+        self._ensure_detail(identifier)
+
+    def json_shape_statement(
+        self,
+        identifier: str,
+        column: ColumnMeta,
+        *,
+        depth: int,
+        map_parents: Sequence[str],
+        key_cap: int,
+        limit: int,
+    ) -> JsonShapeStatement:
+        """One read of a JSON column for ``explore shape``: the whole column, or
+        the sample ``max_full_profile_bytes`` asks of a profile."""
+
+        meta, _ = self.table_metadata(identifier)
+        percent = self._sample_percent(identifier, meta.byte_size)
+        source = self._quote(identifier)
+        if percent is not None:
+            source += f" TABLESAMPLE ({percent} PERCENT)"
+        statement = JsonShapeStatement(
+            json_shape_dialects.databricks_statement(
+                source,
+                _quote_ident(column.name),
+                native=self.json_column_kind(column.data_type) == "native",
+                depth=depth,
+                map_parents=map_parents,
+                key_cap=key_cap,
+                limit=limit,
+            ),
+            percent,
+            # A size that could not be learned leaves the quote at its floor and the
+            # sampling setting without effect, and the caller has to know.
+            tuple(n for n in self.table_notes(identifier) if n.startswith(_PROBE_NOTE)),
+        )
+        self._walk_seconds[statement.sql] = walk_seconds(
+            self.name,
+            meta.row_count,
+            meta.byte_size,
+            percent,
+            unsized=0.0,
+        )
+        return statement
+
     def describe_query(self, sql: str) -> list[ColumnMeta]:
         """Output columns of one SELECT, from ``DESCRIBE QUERY``, which reads no
         rows but needs the warehouse."""
 
         checked = assert_select_only(sql, dialect=self.dialect)
+        self._charge_with_floor(0.0)
         cursor = self._billed_cursor()
         started = self._clock()
         statement = f"DESCRIBE QUERY {checked}"
@@ -1402,9 +1510,7 @@ class DatabricksAdapter:
         per-query wall limit."""
 
         assert_select_only(sql, dialect=self.dialect)
-        self.cost_gate.charge(
-            self._statement_estimate(sql) + self._consume_startup_floor()
-        )
+        self._charge_with_floor(self._statement_estimate(sql))
         cursor = self._billed_cursor(cap_seconds=timeout_seconds)
         started = self._clock()
         try:
@@ -1427,7 +1533,7 @@ class DatabricksAdapter:
         """SELECT-only guard, floor/refined charge, then the timeout-capped run."""
 
         assert_select_only(sql, dialect=self.dialect)
-        self.cost_gate.charge(estimate + self._consume_startup_floor())
+        self._charge_with_floor(estimate)
         return self._run(sql)
 
     def _run(self, sql: str) -> tuple[list, list[str]]:
@@ -1454,15 +1560,24 @@ class DatabricksAdapter:
         cannot overrun the ceiling."""
 
         self._warehouse()  # refuses when config pins no warehouse
-        remaining = self.cost_gate.statement_cap(unit="warehouse-second")
+        # Adopt a replacement gate before any statement records time on it, so
+        # its ledger and `_recorded_seconds` start together.
+        self._adopt_gate()
+        remaining = self._statement_cap()
+        opening = self._clock()
+        if self._conn is None:
+            self._conn = self._sql_connect()
+        if self._wake_due is not None:
+            # The session opened, so the warehouse was reached: the charged wake
+            # is real. A failed connection leaves it pending for the next try.
+            self._mark_wake(self._clock() - opening)
+            remaining = self._statement_cap()
         bounds = [b for b in (remaining, cap_seconds) if b is not None]
         # Remember which bound won so a timeout kill is reported as the wall
         # limit or the budget, whichever actually fired.
         self._cap_was_wall = cap_seconds is not None and (
             remaining is None or cap_seconds < remaining
         )
-        if self._conn is None:
-            self._conn = self._sql_connect()
         cursor = self._conn.cursor()
         if bounds:
             # An engine-built session statement, not agent SQL. STATEMENT_TIMEOUT
@@ -1474,19 +1589,82 @@ class DatabricksAdapter:
 
     def _record_elapsed(self, started: float, cursor: Any, sql: str) -> None:
         elapsed = max(self._clock() - started, 0.0)
+        self._recorded_seconds += elapsed
         self.cost_gate.record_billed(
             elapsed,
             job_id=getattr(cursor, "query_id", None),
             statement=sql,
         )
 
-    def _consume_startup_floor(self) -> float:
-        """The first billed statement of a command carries the warehouse wake
-        charge when it was not running; later ones do not."""
+    def _statement_cap(self) -> int | None:
+        """What the next statement may run for, less the time the session took to
+        open, which settlement books beside it."""
+
+        return self.cost_gate.statement_cap(
+            unit="warehouse-second", reserve=self._wake_seconds
+        )
+
+    def _unbooked_floor(self) -> float:
+        """The wake charge this command has not booked yet: none once the gate
+        accepted it, even if the connection it was booked for failed."""
 
         floor = self._startup_floor()
+        return 0.0 if self._wake_due is not None else floor
+
+    def _book_floor(self, floor: float) -> None:
+        if self._wake_due is None:
+            self._wake_due = floor
+
+    def _charge_with_floor(self, estimate: float) -> None:
+        """Charge the estimate plus the pending wake charge. The wake is marked
+        only once the gate accepted the charge and the session opened: a refused
+        statement or a failed connection leaves the warehouse stopped and nothing
+        to settle."""
+
+        floor = self._unbooked_floor()
+        self.cost_gate.charge(estimate + floor)
+        self._book_floor(floor)
+
+    def _adopt_gate(self) -> None:
+        """Install the wake settlement on the current cost gate. The engine
+        replaces ``cost_gate`` for each command, so a new gate gets the hook
+        and a clean per-command ledger (the Snowflake `_uptime_gate` model)."""
+
+        if self._settle_gate is self.cost_gate:
+            return
+        self._settle_gate = self.cost_gate
+        self._startup_floor_pending = None
+        self._wake_due = None
+        self._wake_floor = 0.0
+        self._wake_seconds = 0.0
+        self._recorded_seconds = 0.0
+        self.cost_gate.settle_overhead = self._settle_wake
+
+    def _mark_wake(self, opened_in: float) -> None:
+        """Note that this command's first billed statement carried the wake, and
+        how long the session took to open while the warehouse started."""
+
+        floor, self._wake_due = self._wake_due or 0.0, None
         self._startup_floor_pending = False
-        return floor
+        if floor > 0:
+            self._wake_floor = floor
+            self._wake_seconds = opened_in
+
+    def _settle_wake(self) -> tuple[float, list[str]]:
+        """The cost gate's ``settle_overhead``: the wake the statements' own time
+        did not carry. That is the time the session took to open, or what is
+        missing from the startup floor when that is more."""
+
+        overhead = max(
+            self._wake_seconds, self._wake_floor - self._recorded_seconds, 0.0
+        )
+        if overhead <= 0:
+            return 0.0, []
+        return overhead, [
+            f"This command started the warehouse: {overhead:g} seconds of startup "
+            "beyond statement time are booked. The idle time until auto-stop is "
+            "not modeled."
+        ]
 
     def _translate(self, exc: Exception, timeout_seconds: float | None) -> Exception:
         message = str(exc).lower()

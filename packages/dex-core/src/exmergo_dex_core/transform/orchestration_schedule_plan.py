@@ -293,6 +293,10 @@ def derive_schedule(
             ),
             path=path,
             now=settings.now,
+            version_of=after.version_of,
+            package_models=after.package_models,
+            run_children=after.run_children,
+            snapshots=after.snapshots,
         )
     )
     # The job's next ticks and its per-day price (#1725).
@@ -454,6 +458,18 @@ class _Read:
     #: Every model node id the project defines, disabled, ephemeral and
     #: package models included: what an entry may name and still exist.
     known_models: frozenset[str] = frozenset()
+    package_models: frozenset[str] = frozenset()
+    #: Every node's children, installed packages' models included, which the
+    #: derivation's own graph leaves out: a ``downstream`` entry's condition
+    #: reaches a project model below a package's model too.
+    run_children: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    #: The snapshots, installed packages' included: each runs with the models
+    #: below it (#2257).
+    snapshots: frozenset[str] = frozenset()
+    #: The models that build nothing, case-folded. A package's are known only
+    #: from a manifest, so ``manifest_read`` says whether there was one.
+    ephemeral: frozenset[str] = frozenset()
+    manifest_read: bool = False
     #: The version label an entry's model name builds once the plan lands
     #: (a versioned model's bare name, its default version), or ``None``.
     version_of: Callable[[str], str | None] = lambda _name: None
@@ -488,6 +504,20 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
         for key, (_id, kind, _scope) in side.nodes.items()
         if kind in ("seed", "snapshot")
     }
+    # Read before the contraction: a package's model can read a project's
+    # snapshot, which the contraction takes out with the edges into it.
+    reads = [(p, c) for p, c, kind in side.edges if kind in ("ref", "source")]
+    # By block name, a package's too where the project reads it. One behind it is
+    # in the index alone.
+    snapshots = {
+        node_id for node_id, kind, _scope in side.nodes.values() if kind == "snapshot"
+    }
+    packaged = {
+        name: node[0]
+        for name in index.defined_nodes()
+        if (node := index.package_node_kind(name))
+    }
+    snapshots |= {name for name, kind in packaged.items() if kind == "snapshot"}
     graph_check.contract_ephemeral(side, through, keep=set())
 
     disabled = _configured(index, nodes, files, manifest, "disabled", superseded)
@@ -520,6 +550,17 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
     for parent, child, _kind in side.edges:
         if child in models and (parent in models or parent in sources):
             children.setdefault(parent, set()).add(child)
+    run_children: dict[str, set[str]] = {}
+    # The index's own graph names a snapshot by its file, not its block, so it
+    # is read only for the edges into a package's nodes, which `side` lacks.
+    reads += [
+        (edge.parent, edge.child)
+        for edge in index.graph().edges
+        if index.package_node_kind(edge.child) is not None
+    ]
+    for parent, child in reads:
+        if child.lower() not in disabled:
+            run_children.setdefault(parent, set()).add(child)
     return _Read(
         graph=od.ProjectGraph(
             models=models,
@@ -529,6 +570,13 @@ def _graph(view: Any, edits: list[PlanEdit]) -> _Read:
         notes=notes,
         warnings=warnings,
         known_models=known_models,
+        package_models=frozenset(
+            name for name, kind in packaged.items() if kind == "model"
+        ),
+        run_children={k: frozenset(v) for k, v in run_children.items()},
+        snapshots=frozenset(snapshots),
+        ephemeral=frozenset(ephemeral),
+        manifest_read=manifest is not None,
         version_of=_version_of(files),
     )
 
@@ -1034,7 +1082,7 @@ def _reference(
                 reference.update(
                     {
                         (e.kind, e.name): _normalized(e.text)
-                        for e in load_schedule(text).entries
+                        for e in load_schedule(text, recorded=True).entries
                     }
                 )
                 return "last_plan", reference, newest.plan_id
@@ -1251,17 +1299,98 @@ def _splice(
             new = [" " * indent + line for e in add for line in e.lines()]
             operations.append((at, 0, new))
         else:
-            new = ["  " + line for e in add for line in e.lines()]
-            if entries_key is not None:
-                at = entries_key.start_mark.line
-                prefix = lines[at][: entries_key.start_mark.column]
-                operations.append((at, 1, [f"{prefix}entries:", *new]))
-            else:
-                at = len(lines) - 1 if lines and lines[-1] == "" else len(lines)
-                operations.append((at, 0, ["entries:", *new]))
+            operations.append(
+                _splice_empty_entries(content, lines, entries_key, entries_node, add)
+            )
     for first, count, new in sorted(operations, key=lambda op: op[0], reverse=True):
         lines[first : first + count] = new
     return "\n".join(lines), rows, divergences, None
+
+
+def _trailing_comment(trailing: str) -> str:
+    if not trailing.strip():
+        return ""
+    return trailing if trailing[0].isspace() else f" {trailing}"
+
+
+def _entries_value_marks(
+    content: str,
+    entries_key: yaml.Node,
+    entries_node: yaml.Node,
+) -> tuple[int, int, int]:
+    """Return ``(start_line, end_line, end_column)`` for ``entries``'s written
+    value node, using ``yaml.parse`` when ``entries`` is an alias so the
+    referenced anchor definition is left untouched."""
+
+    if entries_node.start_mark.line >= entries_key.start_mark.line:
+        return (
+            entries_node.start_mark.line,
+            entries_node.end_mark.line,
+            entries_node.end_mark.column,
+        )
+    depth = 0
+    expect_root_value = False
+    for event in yaml.parse(content, Loader=yaml.SafeLoader):
+        if isinstance(event, yaml.ScalarEvent) and depth == 1 and not expect_root_value:
+            expect_root_value = (
+                event.start_mark.line == entries_key.start_mark.line
+                and event.start_mark.column == entries_key.start_mark.column
+            )
+        elif expect_root_value and depth == 1:
+            return (
+                event.start_mark.line,
+                event.end_mark.line,
+                event.end_mark.column,
+            )
+        elif isinstance(event, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+            depth += 1
+        elif isinstance(event, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+            depth -= 1
+    return (
+        entries_node.start_mark.line,
+        entries_node.end_mark.line,
+        entries_node.end_mark.column,
+    )
+
+
+def _splice_empty_entries(
+    content: str,
+    lines: list[str],
+    entries_key: yaml.Node | None,
+    entries_node: yaml.Node | None,
+    add: list[od.Entry],
+) -> tuple[int, int, list[str]]:
+    """Splice newly derived entries into an empty (or missing) ``entries`` key,
+    replacing the full YAML value span while keeping any trailing comment."""
+
+    if entries_key is None:
+        new = ["  " + line for e in add for line in e.lines()]
+        at = len(lines) - 1 if lines and lines[-1] == "" else len(lines)
+        return (at, 0, ["entries:", *new])
+    key_line = entries_key.start_mark.line
+    bom_offset = 1 if lines and lines[0].startswith("\ufeff") else 0
+    key_col = entries_key.start_mark.column + (bom_offset if key_line == 0 else 0)
+    prefix = lines[key_line][:key_col]
+    indent = " " * entries_key.start_mark.column
+    new = [f"{indent}  {line}" for e in add for line in e.lines()]
+    if entries_node is None:
+        return (key_line, 1, [f"{prefix}entries:", *new])
+    val_start, val_end, val_end_col = _entries_value_marks(
+        content, entries_key, entries_node
+    )
+    end_col = val_end_col + (bom_offset if val_end == 0 else 0)
+    raw_end_line = lines[val_end]
+    eol = "\r" if raw_end_line.endswith("\r") else ""
+    trailing = raw_end_line.removesuffix("\r")[end_col:]
+    comment = _trailing_comment(trailing)
+    if val_start == key_line:
+        return (
+            key_line,
+            val_end - key_line + 1,
+            [f"{prefix}entries:{comment}{eol}", *new],
+        )
+    replacement = [f"{indent}  {comment.lstrip()}{eol}", *new] if comment else new
+    return (val_start, val_end - val_start + 1, replacement)
 
 
 def _content_lines(text: str) -> int:

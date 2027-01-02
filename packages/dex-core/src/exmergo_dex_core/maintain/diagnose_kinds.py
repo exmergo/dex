@@ -146,6 +146,8 @@ def git_kinds(
     try:
         touched, count = history.touching(bounds.through, bounds.after)
     except (HistoryUnreadableError, ValueError) as exc:
+        code = getattr(exc, "code", None)
+        named = type(exc).__name__ + (f", {code}" if code else "")
         for owner, kind in (
             ("project", "project_change"),
             ("seed", "seed_edited"),
@@ -158,7 +160,7 @@ def git_kinds(
                     status="not_checked",
                     reason="history_unreadable",
                     detail=f"the files the break's range touched could not be "
-                    f"listed ({exc})",
+                    f"listed ({named})",
                 )
             )
         return
@@ -314,7 +316,8 @@ def _verify(
             status="not_checked",
             check=ck.VERIFY_CHECK,
             reason="verify_refused",
-            detail=f"maintain verify on the changed model was refused: {exc}",
+            detail="maintain verify on the changed model was refused "
+            f"({type(exc).__name__})",
             evidence={"models": sorted(names.values())},
         )
     candidate = ck.project_verified(
@@ -394,12 +397,18 @@ def retype(
             )
         )
         return
-    bounds = diag.bound(series_read.series, work.span)
-    before = (
-        series_read.snapshots.get(bounds.before.commit)
-        if bounds.before is not None
-        else None
-    )
+    sources = manifest.get("sources") or {}
+    # Each source against the snapshots that bound the break for it: a snapshot
+    # can hold one relation newer than the rest (#2049).
+    named = {uid: _named(series_read, sources.get(uid) or {}) for uid in found.sources}
+    held = {
+        identifier: _snapshots(series_read, work.span, identifier)
+        for identifier in named.values()
+        if identifier is not None
+    }
+    before, later = _snapshots(series_read, work.span, None)
+    if before is None:
+        before = next((b for b, _ in held.values() if b is not None), None)
     if before is None:
         work.candidates.append(
             ck.retype_unmeasured(
@@ -410,35 +419,35 @@ def retype(
             )
         )
         return
-    later: Snapshot | None = (
-        series_read.snapshots.get(bounds.after.commit)
-        if bounds.after is not None
-        else None
-    )
-    sources = manifest.get("sources") or {}
-    baseline = {d.identifier: d for d in before.warehouse.datasets}
     adapter: Adapter | None = None
     checked: list[str] = []
     unmeasured: list[str] = []
     retyped: dict[str, list[Any]] = {}
     relation_sources: dict[str, str] = {}
+    apart: dict[str, dict[str, Any]] = {}
     for uid in found.sources:
         source = sources.get(uid) or {}
-        identifier = _match(
-            list(baseline),
-            str(source.get("schema") or ""),
-            str(source.get("identifier") or source.get("name") or ""),
-            str(source.get("database") or "") or None,
+        identifier = named[uid]
+        own_before, own_later = held.get(identifier or "", (None, None))
+        baseline = (
+            {d.identifier: d for d in own_before.warehouse.datasets}
+            if own_before is not None
+            else {}
         )
         if identifier is not None:
             relation_sources[identifier] = uid
-        if identifier is None or not baseline[identifier].columns:
+        if (
+            identifier is None
+            or own_before is None
+            or identifier not in baseline
+            or not baseline[identifier].columns
+        ):
             name = source.get("identifier") or source.get("name")
             unmeasured.append(f"{source.get('schema')}.{name}")
             continue
-        if later is not None:
+        if own_later is not None:
             current = [
-                d for d in later.warehouse.datasets if d.identifier == identifier
+                d for d in own_later.warehouse.datasets if d.identifier == identifier
             ]
         else:
             if adapter is None:
@@ -448,15 +457,14 @@ def retype(
             # Gone since: the schema axis reports a dropped table, not a retype.
             unmeasured.append(identifier)
             continue
-        findings = drift_mod.schema_drift(current, before, scope={identifier})
+        findings = drift_mod.schema_drift(current, own_before, scope={identifier})
+        if own_before is not before or own_later is not later:
+            apart[identifier] = _against(own_before, own_later)
         retyped[identifier] = [f for f in findings if f.code == "column_retyped"]
         checked.append(identifier)
-    against: dict[str, Any] = {"snapshot_before_created_at": before.created_at}
-    against["after"] = (
-        {"snapshot_created_at": later.created_at}
-        if later is not None
-        else "the live catalog"
-    )
+    against = _against(before, later)
+    if apart:
+        against["by_relation"] = apart
     for candidate in ck.retype_candidates(
         found,
         retyped,
@@ -468,6 +476,45 @@ def retype(
         work.candidates.append(candidate)
         if candidate.status == "confirmed":
             work.next_steps.append(_retype_step(candidate))
+
+
+def _against(before: Snapshot, later: Snapshot | None) -> dict[str, Any]:
+    return {
+        "snapshot_before_created_at": before.created_at,
+        "after": {"snapshot_created_at": later.created_at}
+        if later is not None
+        else "the live catalog",
+    }
+
+
+def _snapshots(
+    series_read: SeriesRead, span: diag.DiagnosisRange, relation: str | None
+) -> tuple[Snapshot | None, Snapshot | None]:
+    """The snapshots that bound the break for ``relation``, or as a whole."""
+
+    bounds = diag.bound(series_read.series, span, relation)
+    before, after = (
+        series_read.snapshots.get(point.commit) if point is not None else None
+        for point in (bounds.before, bounds.after)
+    )
+    return before, after
+
+
+def _named(series_read: SeriesRead, source: Mapping[str, Any]) -> str | None:
+    """The one relation the snapshots hold for a manifest source."""
+
+    return _match(
+        list(
+            {
+                d.identifier
+                for snapshot in series_read.snapshots.values()
+                for d in snapshot.warehouse.datasets
+            }
+        ),
+        str(source.get("schema") or ""),
+        str(source.get("identifier") or source.get("name") or ""),
+        str(source.get("database") or "") or None,
+    )
 
 
 def _match(
@@ -594,7 +641,10 @@ def plan_schedule(
         )
         return None
     except DexError as exc:
-        unread("no_run_times", f"{run_times.TABLE} could not be planned: {exc}")
+        unread(
+            "no_run_times",
+            f"{run_times.TABLE} could not be planned ({type(exc).__name__})",
+        )
         return None
     return SchedulePlan(held, estimate, lines, wanting)
 
@@ -621,7 +671,7 @@ def run_schedule(
         from .incident_sources import _reraise_cost
 
         _reraise_cost(exc)
-        _unread_all(planned, "no_run_times", str(exc))
+        _unread_all(planned, "no_run_times", failure_text(exc))
         return
     schedule = _schedule_of(engine)
     for work in planned.works:
@@ -779,6 +829,7 @@ def run_arrival(
                     schedule,
                     probe.source,
                     observation=engine.config.orchestration.observation.enabled,
+                    airflow=engine.config.orchestration.vendor == "airflow",
                 )
             )
 
@@ -981,6 +1032,7 @@ def _arrival_step(
     schedule: ScheduleRead | None = None,
     source: str | None = None,
     observation: bool = True,
+    airflow: bool = False,
 ) -> dict[str, Any]:
     evidence = candidate.evidence
     late = evidence.get("late_rows")
@@ -1037,7 +1089,12 @@ def _arrival_step(
             f"component reads as its latest version, so whether it is {model} "
             "cannot be told"
         )
-    if not observation:
+    if airflow:
+        reason = (
+            f"the Airflow DAGs ignore source entries, so observing {source} would "
+            "not make the run wait for it"
+        )
+    elif not observation:
         reason = (
             f"orchestration.observation.enabled is false, so the component "
             f"observes no source and observing {source} would not make the run "

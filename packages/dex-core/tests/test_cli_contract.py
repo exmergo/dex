@@ -37,6 +37,9 @@ def _all_commands() -> list[list[str]]:
                     # A missing repo-root means no .dex cache, so the firewall
                     # refuses cleanly and nothing is written anywhere.
                     argv += ["SELECT 1", "--repo-root", "missing-dex-fixture-dir"]
+                if group == "explore" and sub == "shape":
+                    argv += ["some_table", "--column", "c"]
+                    argv += ["--repo-root", "missing-dex-fixture-dir"]
                 if group == "explore" and sub == "cluster":
                     argv += ["some_table", "--repo-root", "missing-dex-fixture-dir"]
                 if group == "transform" and sub == "references":
@@ -358,6 +361,8 @@ def test_scope_is_accepted_on_every_subcommand():
                 argv.append("t")
             elif group == "explore" and sub == "query":
                 argv.append("select 1")
+            elif group == "explore" and sub == "shape":
+                argv += ["t", "--column", "c"]
             elif group == "transform" and sub == "references":
                 argv.append("some_name")
             elif group == "transform" and sub == "rename":
@@ -782,6 +787,11 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             "for_plan": "for_plan",
             # Read from the file into `for_plan_document`.
             "for_plan_file": _TRANSLATED,
+            "compare": "compare",
+            "feeds": "feeds",
+            "columns": "columns",
+            "column": "column",
+            "json_paths": "json_paths",
             "full": "full",
         },
     },
@@ -794,6 +804,17 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
             # Comma-separated and repeatable on the CLI, a list on the engine.
             "across": "targets",
             # The dbt dev target (#1133), not an `--across` dataset.
+            "target": "target",
+        },
+    },
+    ("explore", "shape"): {
+        "method": "shape",
+        "args": {
+            "relation": "relation",
+            "column": "column",
+            "depth": "depth",
+            "max_paths": "max_paths",
+            "map_keys": "map_keys",
             "target": "target",
         },
     },
@@ -815,6 +836,7 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
                 "metric",
                 "for_dimension",
                 "search",
+                "undocumented",
                 "full",
                 "deployed",
                 "group_by",
@@ -1046,7 +1068,11 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     },
     ("maintain", "snapshot"): {
         "method": "snapshot",
-        "args": {"project_only": "project_only"},
+        "args": {
+            "project_only": "project_only",
+            "findings": "findings",
+            "relations": "relations",
+        },
     },
     ("maintain", "check"): {
         "method": "check",
@@ -1064,13 +1090,22 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
         "method": "grain_drift",
         "args": {"objects": "objects", "include_elementary": "include_elementary"},
     },
+    ("maintain", "shape"): {
+        "method": "shape_drift",
+        "args": {"objects": "objects"},
+    },
     ("maintain", "semantic"): {
         "method": "semantic_drift",
         "args": {"objects": "objects"},
     },
     ("maintain", "verify"): {
         "method": "verify",
-        "args": {"objects": "objects", "target": "target"},
+        "args": {
+            "objects": "objects",
+            "target": "target",
+            "api": "api",
+            "local": "local",
+        },
     },
     ("maintain", "coverage"): {
         "method": "coverage",
@@ -1092,7 +1127,12 @@ _SUBCOMMAND_PARITY: dict[tuple[str, str | None], dict] = {
     },
     ("maintain", "reconcile"): {
         "method": "reconcile",
-        "args": {"drift_class": "drift_class"},
+        "args": {
+            "drift_class": "drift_class",
+            "findings": "findings",
+            "relations": "relations",
+            "renames": "renames",
+        },
     },
     ("demo", None): {
         "reason": (
@@ -1135,6 +1175,9 @@ _CONNECTION_DESTS = {
     "project",
     "dataset",
     "repo_root",
+    # Where the configuration comes from (#2143): `config=` and `config_root=` on
+    # `DexEngine.from_repo`, an engine-construction concern like --repo-root.
+    "config_root",
     "confirm",
     "budget",
     "help",

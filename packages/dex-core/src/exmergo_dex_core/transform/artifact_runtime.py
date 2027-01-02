@@ -27,9 +27,13 @@ The policy is one setting, ``transform.artifacts``:
     the recovery. Nothing is deleted.
 
 Readers do not know which policy wrote last, and do not need to:
-:func:`readable_artifact` returns the newer of the file in Dex's directory and
-the file in the project's target path. After a Dex build that is Dex's; after
-the user's own ``dbt parse`` it is theirs.
+:func:`readable_artifact` returns the newest of the file in the project's
+target path and the files in every per-runtime directory under it. Checking
+every directory, not only the current runtime's, matters when the reader runs
+without the dbt-core the build ran with (or with a different version): the
+manifest the build wrote is still on disk, under the build runtime's key.
+After a Dex build that is Dex's; after the user's own ``dbt parse`` it is
+theirs.
 
 :func:`shared_target_dir` resolves the project's target path the way dbt does:
 ``DBT_ENGINE_TARGET_PATH``, then ``DBT_TARGET_PATH``, then ``target-path`` in
@@ -89,11 +93,17 @@ class ArtifactProducer:
 _UNSAFE_PATH = re.compile(r"(^|[/\\])(\.env|credentials|secrets)([/\\]|$)", re.I)
 
 
-def sanitize_artifact_directory(path: Path | str, *, project_root: Path | str) -> str:
-    """Return a path label safe for public evidence.
+def artifact_directory_label(
+    path: Path | str, *, project_root: Path | str
+) -> tuple[str, str]:
+    """Return a publishable artifact path label and the base it is relative to.
 
-    Prefer a path relative to ``project_root``. Fall back to the final path
-    component. Refuse credential-like segments.
+    ``project_root`` is the dbt project directory (the directory that holds
+    ``dbt_project.yml``), not the repository root or the process working
+    directory. When the path sits under that directory, the label is relative
+    to it and the base is ``dbt_project``. When it does not, only the final
+    path component is published (the full path is withheld) and the base is
+    ``directory_name``. Refuse credential-like segments.
     """
 
     root = Path(project_root).resolve()
@@ -101,10 +111,23 @@ def sanitize_artifact_directory(path: Path | str, *, project_root: Path | str) -
     try:
         rel = raw.resolve().relative_to(root)
         label = rel.as_posix() or "target"
+        relative_to = "dbt_project"
     except ValueError:
         label = raw.name or "target"
+        relative_to = "directory_name"
     if _UNSAFE_PATH.search(label) or label.startswith(".."):
         raise ValueError("artifact directory label is not publishable")
+    return label, relative_to
+
+
+def sanitize_artifact_directory(path: Path | str, *, project_root: Path | str) -> str:
+    """Return a path label safe for public evidence.
+
+    See :func:`artifact_directory_label` for how the label and its base are
+    chosen. This wrapper returns only the label.
+    """
+
+    label, _relative_to = artifact_directory_label(path, project_root=project_root)
     return label
 
 
@@ -497,22 +520,69 @@ def pinned_directory() -> Path | None:
     return pinned.directory if pinned is not None else None
 
 
-def readable_artifact(project_root: Path | str, name: str) -> Path:
-    """The newer of ``name`` in Dex's directory and in the project's target path.
+def readable_artifact_candidates(project_root: Path | str, name: str) -> list[Path]:
+    """Every path :func:`readable_artifact` looks in for ``name``, in order.
 
-    Readers cannot know which policy, or which tool, wrote last, so they read
-    whichever file was written last. With neither present the answer is the
-    project's own path, so a reader's "missing" message names the place a user
-    would look. Inside :func:`pinned_artifacts` the answer is always the pinned
+    The project's own target path first, then every per-runtime directory
+    already under ``<target-path>/dex/``, then the current runtime's
+    directory when it is not among them yet, so a "missing" message can name
+    it too. Inside :func:`pinned_artifacts` the only candidate is the pinned
     directory.
     """
 
     pinned = _PINNED.get()
     if pinned is not None:
-        return pinned.directory / name
-    shared = shared_target_dir(project_root) / name
+        return [pinned.directory / name]
+    shared = shared_target_dir(project_root)
+    candidates = [shared / name]
+    dex_dir = shared / DEX_ARTIFACT_FOLDER
+    try:
+        runtime_dirs = sorted(
+            (child for child in dex_dir.iterdir() if child.is_dir()),
+            key=lambda child: child.name,
+        )
+    except OSError:
+        runtime_dirs = []
+    candidates.extend(directory / name for directory in runtime_dirs)
     isolated_dir = isolated_artifact_dir(project_root)
-    candidates = [shared] + ([isolated_dir / name] if isolated_dir else [])
+    if isolated_dir is not None and isolated_dir / name not in candidates:
+        candidates.append(isolated_dir / name)
+    return candidates
+
+
+def artifact_search_description(project_root: Path | str, name: str) -> str:
+    """The candidate paths for ``name``, named for a "missing" message.
+
+    Paths inside the project are named relative to it, the way the project's
+    own ``target/semantic_manifest.json`` always was; a candidate elsewhere
+    (a pinned directory, a target path outside the project) keeps its full
+    path, because a relative label would name a place that was not searched.
+    """
+
+    project = Path(project_root).absolute()
+    labels = []
+    for path in readable_artifact_candidates(project_root, name):
+        try:
+            labels.append(path.absolute().relative_to(project).as_posix())
+        except ValueError:
+            labels.append(path.as_posix())
+    return ", ".join(labels)
+
+
+def readable_artifact(project_root: Path | str, name: str) -> Path:
+    """The newest ``name`` Dex or the project wrote, wherever it sits.
+
+    Readers cannot know which policy, which tool, or which dbt runtime wrote
+    last, so they read whichever candidate file was written last: the
+    project's target path and every per-runtime directory under it, not only
+    the current runtime's (#1859). With none present the answer is the
+    project's own path, so a reader's "missing" message names the place a user
+    would look; :func:`artifact_search_description` names every place that
+    was looked in. Inside :func:`pinned_artifacts` the answer is always the
+    pinned directory.
+    """
+
+    candidates = readable_artifact_candidates(project_root, name)
     present: list[tuple[float, Path]] = []
     for path in candidates:
         try:
@@ -520,7 +590,7 @@ def readable_artifact(project_root: Path | str, name: str) -> Path:
         except OSError:
             continue
     if not present:
-        return shared
+        return candidates[0]
     return max(present, key=lambda pair: pair[0])[1]
 
 

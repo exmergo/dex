@@ -11,8 +11,8 @@
     relation type (`table`, `view`, ...) for each unique id it was asked about,
     or `null` where no relation exists. A model whose relation is missing or is
     not a table was never built incrementally, and a first incremental run loads
-    its whole history, so the run refuses a partition range narrower than the
-    whole definition unless it sets full_refresh.
+    its whole history, so the run goes ahead only with full_refresh: true over
+    the whole definition.
 
     Catalog metadata only: adapter.get_relation reads the warehouse's catalog
     with the adapter's own quoting and case rules, at the database, schema and

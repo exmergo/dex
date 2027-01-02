@@ -92,6 +92,14 @@ def test_every_refusal_the_engine_defines_roots_on_dex_error():
 # CacheRequiredError and NoBaselineError stayed unreachable long enough for
 # someone embedding the engine to have to match on prose instead.
 INTERNAL_REFUSALS = {
+    # Caught before a caller sees it: `explore lineage --columns` lists a column it
+    # cannot trace under `indeterminate`, with the code as its `reason_code` (#1768).
+    "UntracedError",
+    # Caught before a caller sees them: `maintain verify` reports a metric limit it
+    # cannot evaluate as `unchecked`, with `period_unsupported` or `time_required`
+    # as its `reason_code` (#2055).
+    "PeriodUnsupportedError",
+    "TimeRequiredError",
     # Caught before a caller sees it: a window with more cron ticks than one
     # read lists becomes an `unchecked` reading, `too_many_ticks` (#1733).
     "TooManyTicksError",
@@ -186,30 +194,29 @@ INTERNAL_REFUSALS = {
     "_NotCheckedError",
     # The same, one level up: `transform compare` reports it as a reason_code.
     "_NotComparableError",
-    # The transform surface. Every one of these needs a repo_root, so they sit
-    # outside "reachable from the public API without a repo_root". Worth
-    # revisiting as a family if a host ever drives transform programmatically.
-    # The scaffold refusals have already left, on their own (#514): a host
-    # driving `transform plan --scaffold` has to tell "run `explore map`" from
-    # "qualify the name" from "edit the sources file", and ScaffoldError goes
-    # with its two subclasses so `except ScaffoldError` works from the root too.
+    # The rest of the transform surface. A host that drives transform in process
+    # can hit InitError, MutationError, PlacementRefusedError,
+    # ProdTargetRefusedError and PropagationRefusedError, and catches them as
+    # DexError, or RequestError where they are one. Each leaves this list when a
+    # host has to tell it apart, as the scaffold refusals did (#514) and then the
+    # ones the authoring and build methods raise (#583).
     # Transform/artifact isolation control flow (hosts catch DexError or
     # use isolate_on_collision=True). ForeignInvocationError is the same
     # family: the artifacts belong to another invocation.
     "ArtifactCollisionError",
     "ForeignInvocationError",
-    "BuildFailedError",
-    "DbtParseError",
-    "DbtProjectError",
-    "DbtRunError",
-    "DevTargetError",
-    "EditValidationError",
     "InitError",
     "MutationError",
     "PlacementRefusedError",
     "ProdTargetRefusedError",
     "PropagationRefusedError",
     "RewriteError",
+    # A RewriteError that needs a decision about the model: reconcile reads it to
+    # code the advisory `column_read_by_logic`, and elsewhere it is a RewriteError.
+    "DecisionNeededError",
+    # Caught before a caller sees it: a confirmed rename the project never names
+    # becomes an advisory coded `already_reflected` (#2054).
+    "NothingToRenameError",
     "TestScaffoldError",
     # Never leaves select_list: it becomes SelectList.reason.
     "_UnresolvedError",
@@ -326,11 +333,27 @@ def test_the_hosted_semantic_refusals_are_importable_from_the_package_root():
     assert issubclass(public.SemanticBackendError, DexError)
 
 
+def test_what_the_authoring_and_build_methods_refuse_with_is_importable():
+    # #583: each was raised by a public method and importable only from the module
+    # that defines it.
+    for name in (
+        "BuildFailedError",
+        "DbtParseError",
+        "DbtProjectError",
+        "DbtRunError",
+        "DevTargetError",
+        "EditValidationError",
+    ):
+        assert name in public.__all__
+        assert issubclass(getattr(public, name), DexError), name
+
+
 def test_the_configuration_family_still_catches_as_value_error():
     # These raised bare ValueError before they were typed. A consumer written
     # against that API keeps working; that is the point of adding the type rather
     # than trading one breaking change for another.
     for cls in (
+        public.PlanNotFoundError,
         ConfigurationError,
         RequestError,
         NoConnectorSelectedError,

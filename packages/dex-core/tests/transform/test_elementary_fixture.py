@@ -26,11 +26,17 @@ from .elementary_fixture import (
     ELEMENTARY_SCHEMA,
     LEGACY_VERSIONS,
     MATERIALIZATION_LINE,
+    MONITOR_ROWS,
     OLDEST_DUCKDB_VERSION,
     ORCHESTRATOR_ENV,
     TEMP_TABLE_LINE,
     VARIANTS,
     VERSIONS,
+    MonitoredBuild,
+    build_monitored,
+    check_monitor_row,
+    check_sla_row,
+    check_where_row,
     dbt,
     duckdb_census,
     elementary_project,
@@ -406,6 +412,50 @@ def test_without_the_fix_a_mutation_run_leaves_rows_in_the_dev_elementary_schema
     assert {schema for schema, _, _ in change} == {ELEMENTARY_SCHEMA}
     was, now = change[(ELEMENTARY_SCHEMA, "dbt_invocations", "BASE TABLE")]
     assert now - was == result.counts["generated"] + 1
+
+
+@requires_elementary
+@pytest.mark.parametrize("version", VERSIONS)
+def test_pricing_a_build_leaves_no_trace_in_the_dev_warehouse(
+    tmp_path: Path, elementary_installs: Callable[[str], Path], version: str
+):
+    """The pricing compile runs in the real project, where the package's hooks
+    fire (#1651). It adds no row, even where the project scopes `edr_cli_run`
+    off for the package. Neither do the seed check's `ls` and the parse behind
+    `maintain coverage`, which run no hooks and so pass no vars. A plain compile
+    shows the census would see a row."""
+
+    from exmergo_dex_core.transform.build import compile_estimate
+
+    class Estimator:
+        dialect = "duckdb"
+
+        def query_estimate(self, sql: str) -> float:
+            return 1.0
+
+    project = elementary_project(tmp_path, "a", elementary_installs(version))
+    path = project / "dbt_project.yml"
+    parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+    parsed.setdefault("vars", {})["elementary"] = {"edr_cli_run": False}
+    path.write_text(yaml.safe_dump(parsed, sort_keys=False), encoding="utf-8")
+    warehouse = tmp_path / "dev.duckdb"
+    args = ("--project-dir", str(project), "--profiles-dir", str(project))
+    dbt("build", *args, cwd=project, check=False)
+    before = duckdb_census(warehouse)
+
+    priced = compile_estimate(project, Estimator(), target="dev")
+
+    assert priced.per_node
+    assert footprint(before, duckdb_census(warehouse)) == {}
+    assert _rows(warehouse, "command", "dbt_invocations") == [("build",)]
+
+    dbt("ls", *args, cwd=project)
+    dbt("parse", *args, cwd=project)
+    assert footprint(before, duckdb_census(warehouse)) == {}
+
+    dbt("compile", *args, cwd=project)
+    change = footprint(before, duckdb_census(warehouse))
+    assert change[(ELEMENTARY_SCHEMA, "dbt_invocations", "BASE TABLE")] == (1, 2)
 
 
 def _strip_sampling_switch(project: Path) -> None:
@@ -809,8 +859,9 @@ def test_an_elementary_test_that_checked_nothing_asserts_no_model(
         **{name: (["fct"], code) for name in ELEMENTARY_FCT_TESTS},
         ONLY_VOLUME: (["only_volume"], code),
     }
-    # With the package enabled its own models crowd the capped build_only
-    # names, so only_volume is told apart by not being asserted.
+    # The project's own models lead the capped build_only names (#1500),
+    # so only_volume is named there and told apart by not being asserted.
+    assert assurance.build_only.names[:2] == ["stg_orders", "only_volume"]
     assert assurance.asserted.names == ["fct"]
     assert not FCT_TESTS - ELEMENTARY_FCT_TESTS & set(listed)
     assert any("unchecked_tests" in line for line in result.warnings)
@@ -1745,6 +1796,7 @@ PACKAGE_EMPTY_TABLES = (
 )
 
 #: Package columns NULL on every row: ``fully_null_column`` on the grain axis.
+#: ``dbt_run_results.rows_affected`` is not one: dbt-duckdb reports it from 1.12.0.
 PACKAGE_NULL_COLUMNS = (
     ("anomaly_threshold_sensitivity", "column_name"),
     ("data_monitoring_metrics", "column_name"),
@@ -1770,7 +1822,6 @@ PACKAGE_NULL_COLUMNS = (
     ("dbt_models", "group_name"),
     ("dbt_run_results", "group_name"),
     ("dbt_run_results", "query_id"),
-    ("dbt_run_results", "rows_affected"),
     ("dbt_tests", "group_name"),
     ("elementary_test_results", "other"),
     ("elementary_test_results", "result_rows"),
@@ -1954,3 +2005,50 @@ def test_maintain_check_include_elementary_reports_the_package_s_own_relations(
         axis: sides["project"] for axis, sides in run.reading_included.items()
     }
     assert project_included == project, (project, project_included)
+
+
+# --- the monitors Dex writes, against the real package (#1663) --------------------
+
+
+@pytest.fixture(scope="session")
+def monitored(
+    tmp_path_factory: pytest.TempPathFactory,
+    elementary_installs: Callable[[str], Path],
+) -> Callable[[str], MonitoredBuild]:
+    """``build(version)``: the monitored model, written and built once a session
+    per release, for every row's test to read."""
+
+    cache: dict[str, MonitoredBuild] = {}
+
+    def build(version: str) -> MonitoredBuild:
+        if version not in cache:
+            tmp_path = tmp_path_factory.mktemp(f"monitored-{version}")
+            cache[version] = build_monitored(tmp_path, elementary_installs(version))
+        return cache[version]
+
+    return build
+
+
+@requires_elementary
+@pytest.mark.parametrize("row", sorted(MONITOR_ROWS))
+@pytest.mark.parametrize("version", VERSIONS)
+def test_each_anomaly_row_dex_writes_builds_against_the_real_package(
+    monitored: Callable[[str], MonitoredBuild], version: str, row: str
+):
+    check_monitor_row(monitored(version), row)
+
+
+@requires_elementary
+@pytest.mark.parametrize("version", VERSIONS)
+def test_the_deadline_row_builds_where_the_release_ships_it_and_is_withheld_below(
+    monitored: Callable[[str], MonitoredBuild], version: str
+):
+    check_sla_row(monitored(version))
+
+
+@requires_elementary
+@pytest.mark.parametrize("version", VERSIONS)
+def test_every_monitor_dex_writes_measures_under_the_population_filter(
+    monitored: Callable[[str], MonitoredBuild], version: str
+):
+    check_where_row(monitored(version))

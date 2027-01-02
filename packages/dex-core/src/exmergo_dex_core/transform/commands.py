@@ -35,6 +35,7 @@ import yaml
 from .. import command_args
 from .. import envelope as env
 from ..config import pii_override_paths
+from ..config_document import CONFIG_RELPATH, refuse_linked_config
 from ..dbt_tests import IncrementalUnitTest
 from ..dbt_tests import attached_tests as _attached_tests
 from ..dbt_tests import incremental_unit_tests as _incremental_unit_tests
@@ -300,11 +301,19 @@ def init_project(
                 PROJECT_FILE if project_dir == "." else f"{project_dir}/{PROJECT_FILE}"
             ),
         )
+        # `write_scaffold` refuses this too, after the orchestration project is
+        # written.
+        refuse_linked_config(Path(repo_root) / CONFIG_RELPATH)
         made = orchestration_mod.write(Path(repo_root), orchestration)
         try:
             init_mod.write_scaffold(repo_root, scaffold)
-        except BaseException:
-            orchestration_mod.rollback(*made)
+        except BaseException as exc:
+            # The orchestration project is taken back too, holding off a
+            # second interrupt until that finishes (#1823).
+            from .interrupts import note_second_interrupt
+
+            if orchestration_mod.rollback(*made):
+                note_second_interrupt(exc)
             raise
         result = scaffold.result
 
@@ -495,13 +504,44 @@ def plan(
             # against. `_make_plan` below raises this same error with its own
             # message once it needs a project directory to store the plan.
             scaffold_project_dir = None
-        generated, scaffold_notes = _keep_one_entry(
-            scaffold_project_dir,
-            scaffold_mod.scaffold_edits(scaffold, engine.store, scaffold_project_dir),
+        scaffolded = scaffold_mod.scaffold(
+            scaffold, engine.store, scaffold_project_dir, authored=edits
         )
+        generated, scaffold_notes = _keep_one_entry(
+            scaffold_project_dir, scaffolded.edits
+        )
+        kept = {edit.path for edit in generated}
+        for path, instead in scaffolded.beside_entry.items():
+            if path in kept:
+                continue
+            generated.extend(instead)
+            if not any(edit.kind is EditKind.TEST_SQL for edit in instead):
+                scaffold_notes.append(
+                    f"no test of the payload was written for {Path(path).stem}: its "
+                    "YAML entry is in another file and the project has no test path. "
+                    "Add `dex_payload_parsed` to its parsed column, where it has one"
+                )
+        scaffold_notes = scaffold_notes + scaffolded.notes
+        staging_recipes = scaffolded.recipes or None
+        # What a recipe's model means follows from its log's declaration. One the
+        # caller declares keeps the caller's words.
+        stated = {
+            str(
+                entry.get("model")
+                if isinstance(entry, dict)
+                else getattr(entry, "model", "")
+            )
+            for entry in declarations or []
+        }
+        derived_declarations = [
+            entry for entry in scaffolded.declarations if entry["model"] not in stated
+        ]
+        if derived_declarations:
+            declarations = [*(declarations or []), *derived_declarations]
         edits = generated + edits
     else:
         scaffold_notes = []
+        staging_recipes = None
 
     # The orchestration project's files ride the same plan, but no dbt step
     # reads them, the toggle and the declarations included: a schedule is YAML
@@ -558,6 +598,7 @@ def plan(
                 intent=intent,
                 notes=["every edit matches the tree, so no plan was stored"],
                 warnings=unchanged_notes + scaffold_notes + declaration_notes,
+                staging_recipes=staging_recipes,
             ),
             schedule,
         )
@@ -660,6 +701,7 @@ def plan(
         from . import declarations as declarations_mod
 
         declarations_mod.refuse_package_documented_entries(view, edits)
+        _refuse_unseparated_raw_logs(view, edits)
         # Native model versions (#859): what dbt would build wrong or drop
         # silently is refused here, before the parse, since dbt only warns
         # about a version with no file. What survives is confirmed against the
@@ -747,6 +789,7 @@ def plan(
     )
     result.warnings.extend(unchanged_notes)
     result.warnings.extend(scaffold_notes)
+    result.staging_recipes = staging_recipes
     result.warnings.extend(declaration_notes)
     result.warnings.extend(parse_notes)
     result.warnings.extend(version_notes)
@@ -1237,6 +1280,44 @@ def _keep_one_entry(
     return kept, notes
 
 
+def _refuse_unseparated_raw_logs(view: Any, edits: list[PlanEdit]) -> None:
+    """Refuse a plan that leaves two raw logs sharing a loads relation with no
+    say on whose load is whose (#2112). Judged over the project as the plan
+    leaves it, and only where the plan writes a file that declares one, so a
+    plan elsewhere is not refused for a conflict it did not make."""
+
+    import yaml
+
+    from ..dbt_project import yaml_source_relations
+    from ..raw_log import check_separation, document_raw_logs
+    from . import declarations as declarations_mod
+
+    documents: dict[str, dict[str, Any]] = {}
+    for path, content in sorted(
+        declarations_mod.post_change_files(view, edits).items()
+    ):
+        if path.endswith((".yml", ".yaml")):
+            with contextlib.suppress(yaml.YAMLError):
+                parsed = yaml.safe_load(content)
+                if isinstance(parsed, dict):
+                    documents[path] = parsed
+    written = {edit.path for edit in edits if edit.kind is EditKind.SCHEMA_YML}
+    if not any(
+        True
+        for path in written & documents.keys()
+        for _log in document_raw_logs(documents[path], path)
+    ):
+        return
+    relations = yaml_source_relations(documents.values())
+    logs: dict[str, Any] = {}
+    for path, parsed in documents.items():
+        for log, _source, _table in document_raw_logs(parsed, path):
+            if log.raw_log is not None and log.raw_log.loads is not None:
+                log.loads_relation = relations.get(log.raw_log.loads.name)
+            logs.setdefault(log.label, log)
+    check_separation(logs.values())
+
+
 def _refuse_repo_rooted_paths(
     engine: DexEngine, view: Any, edits: list[PlanEdit]
 ) -> None:
@@ -1336,7 +1417,9 @@ def _declare(
             and getattr(found.grain, "value", found.grain) == "hour"
             for d in parsed
         )
-        if filtered or hourly or monitor_gate is not None:
+        # A date_format holds on text only, so its column's type is read too (#2052).
+        formatted = any(declarations_mod.states_date_format(d, texts) for d in parsed)
+        if filtered or hourly or formatted or monitor_gate is not None:
             from ..storage import CacheUnreadableError
 
             # An unreadable cache narrows the filter check to column names, and
@@ -1751,8 +1834,12 @@ def _dev_namespace(engine: DexEngine) -> str | None:
     connector = engine.connector or engine.config.connector
     if not connector:
         return None
+    target = getattr(engine.config, connector, None)
     return dev_namespace_outside_allowlist(
-        connector, getattr(engine.config, connector, None), engine.scopes
+        connector,
+        target,
+        engine.scopes,
+        engine.project or getattr(target, "project", None),
     )
 
 
@@ -3534,6 +3621,7 @@ def test_mutations(
         repo_root,
         store=store,
         connection=engine.connection,
+        config_root=engine.config_root,
     )
 
     warnings: list[str] = list(dev_warnings)
@@ -3897,6 +3985,7 @@ def _mutation_fingerprint(manifest: dict, node: dict) -> dict[str, Any]:
             node, appended=mutation_mod.EPHEMERAL_HEADER
         ),
         "tests_digest": dbt_tests.own_tests_digest(manifest, node),
+        "tests_macro_digest": dbt_tests.own_tests_macro_digest(manifest, node),
         "manifest": manifest,
     }
 
@@ -3959,11 +4048,15 @@ def _record_mutation_run(
     }
     routed = bool(getattr(downstream, "enabled", False))
     downstream_tests: dict[str, str] = {}
+    downstream_test_macros: dict[str, str | None] = {}
     if routed:
         for label in downstream.tests:
             uid = by_label.get(label)
             if uid is not None:
                 downstream_tests[uid] = dbt_tests.test_digest(nodes[uid])
+                downstream_test_macros[uid] = dbt_tests.test_macro_digest(
+                    manifest, nodes[uid]
+                )
     not_run = counts.get("not_run", 0) + branch_counts.get("not_run", 0)
     record = {
         "model_id": node.get("unique_id"),
@@ -3989,7 +4082,9 @@ def _record_mutation_run(
         "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "sql_digest": fingerprint["sql_digest"],
         "tests_digest": fingerprint["tests_digest"],
+        "tests_macro_digest": fingerprint["tests_macro_digest"],
         "downstream_tests": downstream_tests,
+        "downstream_test_macros": downstream_test_macros,
     }
     try:
         return saver(record), None
@@ -4036,6 +4131,8 @@ def _record_mutation_refusal(
             and not prior.get("refused")
             and prior.get("sql_digest") == fingerprint["sql_digest"]
             and prior.get("tests_digest") == fingerprint["tests_digest"]
+            and prior.get("tests_macro_digest", fingerprint["tests_macro_digest"])
+            == fingerprint["tests_macro_digest"]
         ):
             # The score stays, marked, so a refresh that finds it stale (a
             # downstream test changed) retries it after the untried models.
@@ -4059,6 +4156,7 @@ def _record_mutation_refusal(
         "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "sql_digest": fingerprint["sql_digest"],
         "tests_digest": fingerprint["tests_digest"],
+        "tests_macro_digest": fingerprint["tests_macro_digest"],
         "downstream_tests": {},
     }
     with contextlib.suppress(Exception):
@@ -5570,7 +5668,11 @@ class _DownstreamTests:
 
 
 def _descendants(manifest: dict, unique_id: str) -> set[str]:
-    """Every node downstream of ``unique_id``, transitively, through ``child_map``."""
+    """Every node downstream of ``unique_id``, transitively, through ``child_map``.
+
+    The manifest's graph, not the project graph: the static graph answers for a
+    plan not yet applied and the manifest for what runs (#1714). This reads the
+    tests a mutant build would run, which only the manifest holds."""
 
     children = manifest.get("child_map") or {}
     found: set[str] = set()
@@ -6458,7 +6560,7 @@ def _resolve_plan_id(
         return store, plan_id, None
     latest = store.latest_plan(None)
     if latest is None:
-        raise ValueError(
+        raise plans_mod.PlanNotFoundError(
             "no unapplied plan found; run `transform plan` or `semantic "
             "define|update|plan` first, or pass a plan id"
         )
@@ -6971,7 +7073,12 @@ def build(
             None,
             {
                 **_completion_inputs(
-                    engine, for_plan, for_plan_document, None, project
+                    engine,
+                    for_plan,
+                    for_plan_document,
+                    None,
+                    project,
+                    build_target=target,
                 ),
                 "cold": exc.report,
                 # Nothing ran, so nothing here reads a manifest of this tree.
@@ -7101,13 +7208,21 @@ def _build_project(
     # submodule-path form resolves the module unambiguously.
     from . import dev_target
     from .artifact_runtime import (
+        artifact_directory_label,
         resolve_build_artifact_dir,
-        sanitize_artifact_directory,
     )
     from .build import assert_dev_target, assert_packages_installed
     from .build import (
         build as run_build,
     )
+
+    if getattr(engine.config.guards, "guarded_subset", False):
+        from ..guards.sql_guard import GuardedBuildError
+        from ..guards.subset import classification
+
+        connector = engine.connector or engine.config.connector
+        if not classification(connector, True)["covered"]:
+            raise GuardedBuildError("unsupported_connector", node=None)
 
     engine._last_spend = None
     store = engine.store
@@ -7132,11 +7247,13 @@ def _build_project(
         # which readers of "the last build" keep finding.
         artifacts_dir = artifacts_dir / "cold"
         checkout = cold.path
+        cold_label, cold_relative_to = artifact_directory_label(
+            artifacts_dir, project_root=project
+        )
         cold_report = {
             **cold.report,
-            "artifact_directory": sanitize_artifact_directory(
-                artifacts_dir, project_root=project
-            ),
+            "artifact_directory": cold_label,
+            "artifact_directory_relative_to": cold_relative_to,
         }
     # A --connector flag governs this build, so the drift check must compare the
     # profile against that connector's config block, not the committed default.
@@ -7167,6 +7284,7 @@ def _build_project(
         repo_root,
         store=store,
         connection=engine.connection,
+        config_root=engine.config_root,
     )
 
     binding = (
@@ -7193,6 +7311,7 @@ def _build_project(
             document_binding=binding,
             dev_target_check=dev_check,
             dependencies=dependencies,
+            guarded_subset=getattr(config.guards, "guarded_subset", False),
             approved_functions=frozenset(config.guards.approved_functions),
             relation_columns=dev_target.seed_relation_columns(
                 project, target, repo_root, effective, engine.connection
@@ -7280,6 +7399,7 @@ def _build_project(
                 cold_report,
                 previous_run=previous_run,
                 orchestrated=orchestrated,
+                build_target=target,
             ),
         )
 
@@ -7300,32 +7420,38 @@ def _build_project(
         if verify
         else None
     )
-    estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
-        engine,
-        checkout,
-        target,
-        run_select,
-        verify=verify,
-        artifact_directory=artifacts_dir,
-        full_refresh=full_refresh,
-        focus=(
-            plan_models(_plan_edits(engine, for_plan, for_plan_document))
-            if verify
-            else None
-        ),
-        impact=impact,
-    )
-    unpriced = None
-    # Every code the estimate leaves out (#1099): the nodes and the --verify
-    # phases pricing could not reach, then the Elementary package's work.
-    unpriced_codes: list[str] = list(gaps)
-    if estimate is not None:
-        # The estimate prices compiled nodes, and the Elementary package runs
-        # work no node shows (#1309); read off the pricing compile's artifacts,
-        # so it answers for the build's own target and selection.
-        from .build import unpriced_elementary_work
+    from .build import compile_directory
 
-        unpriced = unpriced_elementary_work(checkout, artifacts_dir)
+    with compile_directory(
+        artifacts_dir, getattr(config.guards, "guarded_subset", False)
+    ) as pricing_dir:
+        estimate, per_node, price_notes, upper_bounds, adapter, gaps = _price_build(
+            engine,
+            checkout,
+            target,
+            run_select,
+            verify=verify,
+            artifact_directory=pricing_dir,
+            full_refresh=full_refresh,
+            focus=(
+                plan_models(_plan_edits(engine, for_plan, for_plan_document))
+                if verify
+                else None
+            ),
+            impact=impact,
+        )
+        unpriced = None
+        # Every code the estimate leaves out (#1099): the nodes and the --verify
+        # phases pricing could not reach, then the Elementary package's work.
+        unpriced_codes: list[str] = list(gaps)
+        if estimate is not None:
+            # The estimate prices compiled nodes, and the Elementary package runs
+            # work no node shows (#1309); read off the pricing compile's artifacts,
+            # so it answers for the build's own target and selection.
+            from .build import unpriced_elementary_work
+
+            unpriced = unpriced_elementary_work(checkout, pricing_dir)
+    if estimate is not None:
         price_notes = [*price_notes, *unpriced.warnings()]
         unpriced_codes = [*unpriced_codes, *unpriced.codes]
         command_args.billed_handshake(
@@ -7370,6 +7496,7 @@ def _build_project(
             # engine from opening its own connection a second time.
             dev_target_check=None,
             dependencies=dependencies,
+            guarded_subset=getattr(config.guards, "guarded_subset", False),
             approved_functions=frozenset(config.guards.approved_functions),
             artifact_directory=artifacts_dir,
             full_refresh=full_refresh,
@@ -7558,6 +7685,7 @@ def _build_project(
             cold_report,
             previous_run=previous_run,
             orchestrated=orchestrated,
+            build_target=target,
         ),
     )
 
@@ -7969,6 +8097,7 @@ def _verify_build(
             suppressed=result.suppressed,
             fingerprints=result.fingerprints,
             unchecked=unchecked_keys(result.payload()),
+            acknowledged=result.acknowledged_fingerprints,
             invocation_id=invocation_id,
             plan_id=plan_id,
             document_digest=document_digest,
@@ -8301,6 +8430,7 @@ def _record_build_spend(
     gate_billed: float = 0.0,
     command: str = "transform build",
     reservation_id: str | None = None,
+    operation_ids: list[str] | None = None,
 ) -> dict[str, float | None]:
     """Account a billed dbt run in the spend ledger and report what it cost.
 
@@ -8337,6 +8467,10 @@ def _record_build_spend(
     one command in :func:`settled_ratios`. ``None`` when the build settled with
     no gate (pricing degraded before a connection opened, or a batch runner
     with no gate of its own).
+
+    ``operation_ids`` are the warehouse's own identifiers for the run's
+    statements, written on the row so a disputed figure can be looked up there
+    (issue #585).
     """
 
     from ..guards.cost_guard import (
@@ -8366,6 +8500,7 @@ def _record_build_spend(
                 amount=billed,
                 reservation_id=reservation_id,
                 estimate=estimate,
+                operation_ids=operation_ids,
             )
         )
     # Read back best-effort, exactly as gate settlement reports the day's total:
@@ -8399,6 +8534,38 @@ def _record_build_spend(
         "unknown_settlement": billed is None,
         "reserved": None,
     }
+
+
+def _operation_ids(summary: dict) -> tuple[list[str] | None, list[str]]:
+    """The identifiers the warehouse gave the main statement of each node of one dbt
+    run, for the ledger, and the note that says where dbt reported none (issue #585).
+
+    ``None`` rather than an empty list where there is none, as every key a
+    ledger row does not have is null. A skipped node ran nothing, so it is not
+    one that lacks an identifier.
+    """
+
+    # dbt reports no id for a hook or a seed, whatever it ran; an exposure is a no-op.
+    ran = [
+        n
+        for n in summary.get("nodes") or []
+        if n.get("status") not in ("skipped", "no-op")
+        and not str(n.get("unique_id")).startswith(("operation.", "seed."))
+    ]
+    found = [
+        node["provider_operation_id"] for node in ran if "provider_operation_id" in node
+    ]
+    if not ran or len(found) == len(ran):
+        return found or None, []
+    missing = (
+        "any node in this run"
+        if not found
+        else f"{len(ran) - len(found)} of the {len(ran)} nodes that can have one"
+    )
+    return found or None, [
+        f"dbt reported no warehouse operation id for {missing}, so "
+        "provider_operation_id is absent there"
+    ]
 
 
 def _settle_dbt_spend(
@@ -8443,6 +8610,9 @@ def _settle_dbt_spend(
     from ..guards.cost_guard import spend_field
 
     spend: dict[str, float | None] | None = None
+    operation_ids, unidentified = _operation_ids(summary)
+    if paradigm is not Paradigm.FREE_LOCAL:
+        notes = [*notes, *unidentified]
     if paradigm is Paradigm.BYTES_SCANNED:
         notes = [
             "each statement was capped server-side by the profile's "
@@ -8488,6 +8658,7 @@ def _settle_dbt_spend(
             gate_billed=gate_billed,
             command=command,
             reservation_id=reservation_id,
+            operation_ids=operation_ids,
         )
     elif paradigm is Paradigm.COMPUTE_TIME:
         cap_note = (
@@ -8512,6 +8683,7 @@ def _settle_dbt_spend(
             gate_billed=gate_billed,
             command=command,
             reservation_id=reservation_id,
+            operation_ids=operation_ids,
         )
         translate = getattr(adapter, "compute_spend_translation", None)
         if translate is not None:
@@ -8540,6 +8712,7 @@ def _settle_dbt_spend(
             gate_billed=gate_billed,
             command=command,
             reservation_id=reservation_id,
+            operation_ids=operation_ids,
         )
     return spend, notes
 
@@ -8764,11 +8937,14 @@ def _price_build(
             engine.budget if engine.budget is not None else engine.config.budget.ceiling
         )
         compile_env = _build_env(connector, adapter.paradigm, ceiling)
-        guard_options = (
+        guard_options: dict[str, Any] = (
             {"approved_functions": frozenset(engine.config.guards.approved_functions)}
             if engine.config.guards.approved_functions
             else {}
         )
+        strict = getattr(engine.config.guards, "guarded_subset", False)
+        if strict:
+            guard_options["guarded_subset"] = True
         # Quoted before anything is priced: it is one line of its own rather
         # than folded into whichever node is priced first, and the model reads
         # the warehouse as this build found it, before dbt wakes it.
@@ -8779,7 +8955,12 @@ def _price_build(
             target=target,
             select=select,
             env=compile_env,
-            overhead=uptime.quote() if uptime is not None else 0.0,
+            overhead=uptime.quote() if uptime is not None and not strict else 0.0,
+            **(
+                {"quote_overhead": uptime.quote}
+                if strict and uptime is not None
+                else {}
+            ),
             artifact_directory=artifact_directory,
             full_refresh=full_refresh,
             **guard_options,
@@ -8887,7 +9068,9 @@ def _price_build(
             estimate, per_node, notes, upper_bounds, adapter, tuple(unpriced)
         )
     except Exception as exc:
-        if engine.config.guards.approved_functions:
+        if engine.config.guards.approved_functions or getattr(
+            engine.config.guards, "guarded_subset", False
+        ):
             # An enabled execution check cannot degrade to an unchecked build.
             raise
         if cloud_capacity_required and not cloud_capacity_proved:
@@ -9215,6 +9398,7 @@ def _attach_prerequisites(
         edits=inputs.get("edits"),
         previous_run=inputs.get("previous_run"),
         install_dir=_install_dir(inputs.get("project")),
+        build_target=inputs.get("build_target"),
     )
     found.sort(
         key=lambda entry: (
@@ -9311,7 +9495,12 @@ def _attach_completion(
             incremental_replay=_incremental_replay_inputs(result, inputs),
             repair=inputs.get("repair"),
             population_accepted=inputs.get("population_accepted"),
-            unchecked_tests=_unchecked_tests(inputs),
+            unchecked_tests=_unchecked_tests(
+                {
+                    **inputs,
+                    "invocation_id": result.evidence.invocation.get("invocation_id"),
+                }
+            ),
             orchestration=completion_input(orchestrated, result.evidence),
         )
         # The list may be capped, or cut whole by the budget: the count is
@@ -9353,7 +9542,24 @@ def _unchecked_tests(inputs: dict[str, Any]) -> dict[str, str] | None:
     from . import elementary as elementary_mod
 
     with contextlib.suppress(Exception):
-        return dict(elementary_mod.unchecked_tests(inputs["manifest"], runtime)) or None
+        manifest = inputs["manifest"]
+        run = None
+        # Another build can replace both files after we captured the evidence.
+        # Matching each other is insufficient to attribute timing to this build.
+        invocation = inputs.get("invocation_id")
+        if (
+            invocation
+            and invocation == (manifest.get("metadata") or {}).get("invocation_id")
+            and inputs.get("run_results_path")
+            and any(
+                "sla_deadline" in str(node.get("compiled_code") or "").lower()
+                for node in manifest.get("nodes", {}).values()
+                if isinstance(node, dict) and node.get("resource_type") == "test"
+            )
+        ):
+            with contextlib.suppress(OSError, ValueError):
+                run = json.loads(inputs["run_results_path"].read_text(encoding="utf-8"))
+        return dict(elementary_mod.unchecked_tests(manifest, runtime, run)) or None
     return None
 
 
@@ -9404,10 +9610,13 @@ def _incremental_replay_inputs(
         if getattr(edit, "kind", None) is EditKind.MODEL_SQL
         and getattr(edit, "op", None) is not EditOp.DELETE
     }
-    if not edited:
+    # A `partitions` written in YAML alone owes the replay too (#1903).
+    partitioned = _partitions_changed(inputs, edits)
+    if not edited and not partitioned:
         return None
     refresh = result.summary.get("full_refresh") or {}
     refreshed = set(refresh.get("models") or []) if refresh.get("requested") else set()
+    root_project = (manifest.get("metadata") or {}).get("project_name")
     found: dict[str, dict[str, Any]] = {}
     for unique_id, node in (manifest.get("nodes") or {}).items():
         if not isinstance(node, dict) or node.get("resource_type") != "model":
@@ -9415,23 +9624,109 @@ def _incremental_replay_inputs(
         if (node.get("config") or {}).get("materialized") != "incremental":
             continue
         path = posix(node.get("original_file_path"))
-        if not path or not any(
-            path == candidate or candidate.endswith("/" + path) for candidate in edited
+        label = manifest_node_label(unique_id, node)
+        # A YAML change names this project's models: an installed package's
+        # model of the same name is not the one it declared (#1903).
+        own = not root_project or node.get("package_name") in (None, root_project)
+        names = {label, str(node.get("name") or "")} if own else set()
+        if not path or not (
+            names & partitioned
+            or any(
+                path == candidate or candidate.endswith("/" + path)
+                for candidate in edited
+            )
         ):
             continue
-        label = manifest_node_label(unique_id, node)
         tests = _incremental_unit_tests(manifest, node, _project_window_vars(inputs))
         found[label] = {
             "tests": [test.unique_id for test in tests],
             "full_refreshed": label in refreshed,
             "answers": sorted({label, str(node.get("name") or ""), Path(path).stem}),
         }
+        if names & partitioned:
+            found[label]["declared"] = True  # its `partitions` changed (#1903)
         if _declares_partitions(node):
             # A partitioned model has two incremental runs (#1739): one
             # partition's window, and the watermark a run with none takes.
             found[label]["partitioned"] = True
             found[label]["kinds"] = {test.unique_id: test.kind for test in tests}
     return found or None
+
+
+def _partitions_changed(inputs: dict[str, Any], edits: list[Any]) -> set[str]:
+    """The models whose declared ``partitions`` the plan adds, changes or
+    removes (#1903): as the stored plan recorded them, else worked out from
+    the plan's YAML edits (a plan document, or a plan stored before the
+    field). Each file's state before the plan is the text that hashes to the
+    preimage the plan recorded: the file itself while the plan is unapplied,
+    else its git ``HEAD`` blob. Where one cannot be read, every model the plan's
+    YAML names counts, so the obligation reads unchecked rather than going
+    missing."""
+
+    recorded = inputs.get("partitions_changed")
+    if recorded is not None:
+        return set(recorded)
+    yaml_edits = [
+        edit for edit in edits if getattr(edit, "kind", None) is EditKind.SCHEMA_YML
+    ]
+    project = inputs.get("project")
+    if not yaml_edits or project is None:
+        return set()
+    from ..dbt_project import content_hash
+    from ..dbt_project import load as load_project
+    from .downstream_impact import _git_head
+    from .partition_window import partitions_changes
+
+    with contextlib.suppress(Exception):
+        view = load_project(Path(project))
+        files = {path: source.content for path, source in view.files.items()}
+        after, before = dict(files), dict(files)
+        heads: dict[str, str] = {}
+        unread: list[Any] = []
+        for edit in yaml_edits:
+            if edit.op is EditOp.DELETE:
+                after.pop(edit.path, None)
+            elif edit.new_content is not None:
+                after[edit.path] = edit.new_content
+            if edit.old_content_hash is None:
+                before.pop(edit.path, None)  # the plan creates the file
+                continue
+            current = files.get(edit.path)
+            if current is not None and content_hash(current) == edit.old_content_hash:
+                continue  # unapplied: `before` already holds the preimage
+            head = _git_head(
+                inputs.get("repo_root"),
+                str(inputs.get("project_dir") or "."),
+                edit.path,
+            )
+            if head is not None and content_hash(head) == edit.old_content_hash:
+                before[edit.path] = head
+                continue
+            unread.append(edit)
+            if head is not None:
+                heads[edit.path] = head
+        paths = [edit.path for edit in yaml_edits]
+        if not unread:
+            return set(partitions_changes(before, after, paths))
+        names: set[str] = set()
+        for side in (before, heads, after):
+            names.update(partitions_changes(None, side, paths))
+        if any(edit.op is EditOp.DELETE for edit in unread):
+            names |= _undeclared_models(after)
+        return names
+    return set()
+
+
+def _undeclared_models(files: dict[str, str]) -> set[str]:
+    """The models no YAML file has an entry for. dbt takes one entry per model,
+    so a model named only in a YAML file the plan deleted is among them."""
+
+    from .partition_window import partitions_changes
+
+    declared = {
+        label.split(".v", 1)[0] for label in partitions_changes(None, files, files)
+    }
+    return {Path(path).stem for path in files if path.endswith(".sql")} - declared
 
 
 def _project_window_vars(inputs: dict[str, Any]) -> set[str]:
@@ -9470,6 +9765,7 @@ def _completion_inputs(
     *,
     previous_run: dict[str, Any] | None = None,
     orchestrated: Any = None,
+    build_target: str | None = None,
 ) -> dict[str, Any]:
     """What the completion block reads beyond the result: the change it was
     asked to validate, the manifest's dependency edges (a skip's cause, a
@@ -9480,7 +9776,13 @@ def _completion_inputs(
         "project": project,
         "previous_run": previous_run,
         "orchestrated": orchestrated,
+        # The target this build read its parents from, resolved the way
+        # the build resolves it, so a missing parent's pointer names it
+        # rather than assuming dev (#1974).
+        "build_target": build_target or engine.config.dbt_target or "dev",
     }
+    with contextlib.suppress(Exception):
+        inputs["repo_root"] = Path(engine.require_repo_root("reading a plan"))
     if cold_report is not None:
         inputs["cold"] = cold_report
     if for_plan:
@@ -9497,6 +9799,8 @@ def _completion_inputs(
             inputs["population_accepted"] = getattr(
                 stored, "population_acceptance", None
             )
+            inputs["partitions_changed"] = stored.partitions_changed
+            inputs["project_dir"] = stored.project_dir
     elif for_plan_document is not None:
         inputs["source"] = "for_plan_file"
         with contextlib.suppress(Exception):
@@ -9505,6 +9809,7 @@ def _completion_inputs(
             document = verify_plan_document(for_plan_document)
             inputs["plan_id"] = document.plan_id
             inputs["edits"] = [edit.as_edit() for edit in document.edits]
+            inputs["project_dir"] = document.project_dir
     with contextlib.suppress(Exception):
         from .artifact_runtime import artifact_paths, readable_artifact_dir
 
@@ -9513,6 +9818,7 @@ def _completion_inputs(
             artifact_paths(directory).manifest.read_text(encoding="utf-8")
         )
         inputs["manifest"] = manifest
+        inputs["run_results_path"] = artifact_paths(directory).run_results
         inputs["graph"] = {
             uid: list((node.get("depends_on") or {}).get("nodes") or [])
             for section in ("nodes", "unit_tests")
@@ -9770,8 +10076,16 @@ def _semantic_plan(
         # Lowered to the whole-file unit before anything else looks at them, so
         # the validation, classification, parse gate, and plan store below stay
         # on one code path regardless of how the caller expressed the change.
+        # A removal can leave a model's own YAML with no semantics in it, which is
+        # then a properties file like any other.
         edits = [
-            PlanEdit(path=path, kind=EditKind.SEMANTIC_YML, new_content=content)
+            PlanEdit(
+                path=path,
+                kind=EditKind.SEMANTIC_YML
+                if _semantic().declares_semantics(content)
+                else EditKind.SCHEMA_YML,
+                new_content=content,
+            )
             for path, content in _semantic().splice_definitions(
                 definitions, view, notes=placement_notes
             )
@@ -9786,7 +10100,7 @@ def _semantic_plan(
             "individual definitions to write"
         )
     non_semantic = [e.path for e in edits if e.kind is not EditKind.SEMANTIC_YML]
-    if non_semantic:
+    if non_semantic and not definitions:
         raise ValueError(
             f"semantic {mode} takes only semantic_yml edits; got other kinds for: "
             + ", ".join(non_semantic)
@@ -9813,6 +10127,7 @@ def _semantic_plan(
     _semantic().check_removals(
         removed, [(e.path, e.new_content or "") for e in edits], view
     )
+    unread_warnings = _semantic().unread_file_warnings(view, {e.path for e in edits})
     spine_warning = _semantic().time_spine_warning(view, parsed_edits)
     period_agg_warnings = _semantic().cumulative_period_agg_warnings(parsed_edits)
 
@@ -9830,7 +10145,12 @@ def _semantic_plan(
     ) = _declare(engine, edits, declarations)
     # A derivation is parsed by dbt whatever `--no-parse` says: the flag is the
     # caller's call about their own YAML, not about YAML dex wrote for them.
-    derived = _derive_semantic(engine, view, edits)
+    derived = _derive_semantic(
+        engine,
+        view,
+        edits,
+        settled=_semantic().models_named(definitions or [], view),
+    )
     edits = derived.edits
 
     # The authoritative gate: a plan that dbt cannot parse is never stored.
@@ -9880,6 +10200,7 @@ def _semantic_plan(
             "current content, so this plan changes nothing"
         )
     result.warnings.extend(placement_notes)
+    result.warnings.extend(unread_warnings)
     if spine_warning:
         result.warnings.append(spine_warning)
     result.warnings.extend(period_agg_warnings)
@@ -9902,7 +10223,12 @@ def _semantic_plan(
 
 
 def _derive_semantic(
-    engine: DexEngine, view: Any, edits: list[PlanEdit], *, parse: bool = True
+    engine: DexEngine,
+    view: Any,
+    edits: list[PlanEdit],
+    *,
+    parse: bool = True,
+    settled: set[str] | None = None,
 ) -> Any:
     """The semantic definition each declared mart in ``edits`` implies (#499, #927).
 
@@ -9911,6 +10237,10 @@ def _derive_semantic(
     dbt's parse on a throwaway copy). Which layer answers is the configured
     vendor's :class:`~..semantic_source.SemanticDerivationSource`; see
     :mod:`.semantic_hook`.
+
+    ``settled`` names the models whose semantics the payload itself writes or
+    removes, in their own entries. That is the author's word on them, and deriving
+    one would put back what they took out, or a second beside what they wrote.
     """
 
     from ..adapters import get_dialect
@@ -9918,7 +10248,7 @@ def _derive_semantic(
     from . import declarations as declarations_mod
     from . import semantic_hook
 
-    models = declarations_mod.touched_models(edits)
+    models = declarations_mod.touched_models(edits) - (settled or set())
     if not models:
         return semantic_hook.Outcome(edits=edits)
     try:
@@ -10027,7 +10357,8 @@ def _definitions_from_payload(
     Shape: ``{"definitions": [{"kind": ..., "path": ..., "content": ...}, ...]}``.
     ``kind`` is ``semantic_model`` or ``metric``; ``content`` is that one
     definition's YAML body; ``path`` may be omitted for a definition the project
-    already declares, which is then rewritten where it already lives.
+    already declares, which is then rewritten where it already lives. ``model``
+    names the dbt model a definition in dbt's latest YAML spec goes under.
 
     An entry's ``op`` is ``upsert`` (the default, carrying ``content``) or
     ``delete``, which carries ``name`` instead and removes that one definition

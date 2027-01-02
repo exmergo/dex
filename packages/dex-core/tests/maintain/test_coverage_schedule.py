@@ -23,6 +23,7 @@ from exmergo_dex_core.results import to_envelope
 from ..transform.schedule_helpers import (
     ROME,
     SCHEDULE,
+    airflow,
     apply,
     pin_clock,
     plan,
@@ -78,6 +79,19 @@ def _edit(root: Path, old: str, new: str) -> None:
 
 def _add_model(root: Path, name: str, sql: str) -> None:
     (root / "analytics" / "models" / f"{name}.sql").write_text(sql, encoding="utf-8")
+
+
+def test_an_airflow_schedule_s_reach_is_not_said_to_be_its_dags_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = _derived(tmp_path, monkeypatch)
+    assert not any("Airflow" in note for note in _section(root)[3])
+    airflow(root)
+    _, ratio, _, notes = _section(root)
+
+    assert ratio is not None
+    assert ratio["complete"]
+    assert any("whether Airflow loads" in note for note in notes)
 
 
 def test_a_fully_scheduled_project_reports_the_ratio_complete(

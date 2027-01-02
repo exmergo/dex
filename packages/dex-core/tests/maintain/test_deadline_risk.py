@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from transform.schedule_helpers import (
     ROME,
+    airflow,
     apply,
     pin_clock,
     plan,
@@ -303,6 +304,25 @@ def test_check_reports_the_risk_and_reconcile_plans_the_lead(tmp_path, monkeypat
     assert "orchestration_stale" not in codes
 
 
+def test_dagster_runs_never_judge_an_airflow_deadline(tmp_path, monkeypatch):
+    root = _repo(tmp_path, monkeypatch)
+    # Runs that put the deadline at risk while Dagster owned the schedule.
+    _serve(monkeypatch, _weekday_runs(timedelta(hours=2, minutes=30)))
+    airflow(root)
+
+    with DexEngine.from_repo(str(root)) as engine:
+        result = engine.check()
+    assert result.by_axis["orchestration"].findings == []
+    assert any(
+        "Airflow" in w and "deadline_at_risk is not checked" in w
+        for w in result.warnings
+    )
+    with DexEngine.from_repo(str(root)) as engine:
+        reconciled = engine.reconcile("orchestration")
+    assert reconciled.deadline_plan_id is None
+    assert reconciled.proposals == []
+
+
 def test_runs_well_within_the_lead_raise_nothing(tmp_path, monkeypatch):
     root = _repo(tmp_path, monkeypatch)
     _serve(monkeypatch, _weekday_runs(timedelta(minutes=40)))
@@ -419,3 +439,7 @@ def test_a_hand_edited_trigger_keeps_the_lead_advisory(tmp_path, monkeypatch):
     [lead] = [p for p in result.proposals if p.finding_code == "deadline_at_risk"]
     assert lead.kind == "advisory"
     assert "edited by hand" in lead.action
+    # The plan still declares the lead, so it still answers the finding (#2048).
+    [answer] = [a for a in result.answers if a.plan_id == result.deadline_plan_id]
+    assert answer.finding_ids == lead.finding_ids
+    assert any(path.endswith("schema.yml") for path in answer.paths)

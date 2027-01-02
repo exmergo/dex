@@ -45,6 +45,9 @@ class InventoryEntry(BaseModel):
     row_estimate: int | None = None
     column_count: int | None = None
     rank_score: float | None = None
+    #: What reads the table as an append-only raw log (#2114): its declaration, or
+    #: its column names. The payload leaves the key out on every other object.
+    raw_log: dict[str, Any] | None = None
 
 
 class InventoryResult(Result):
@@ -74,7 +77,12 @@ class InventoryResult(Result):
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "object_count": len(self.objects),
-            "objects": [o.model_dump(mode="json") for o in self.objects],
+            "objects": [
+                o.model_dump(
+                    mode="json", exclude={"raw_log"} if o.raw_log is None else None
+                )
+                for o in self.objects
+            ],
             "ranked": self.ranked,
             "elided_object_count": self.elided_object_count,
         }
@@ -162,6 +170,8 @@ def _profile_dataset_payload(
             dataset.declaration,
             None if show_all_columns else MAX_DECLARED_COLUMNS,
         ).model_dump(mode="json")
+    if dataset.raw_log is not None:
+        payload["raw_log"] = dataset.raw_log
     payload["suppressed_fields"] = suppressed
     if withheld:
         # Ahead of `columns`, for the reason `suppressed_fields` is: a truncated
@@ -380,7 +390,11 @@ class MapResult(Result):
             "objects": [
                 o.model_dump(
                     mode="json",
-                    exclude={"declaration"} if o.declaration is None else None,
+                    exclude={
+                        name
+                        for name in ("declaration", "raw_log", "schedule")
+                        if getattr(o, name) is None
+                    },
                 )
                 for o in self.objects
             ],
@@ -464,6 +478,7 @@ class LineageResult(Result):
 
     always_reports_notes: ClassVar[bool] = True
 
+    warning_codes: list[dict[str, Any]] = Field(default_factory=list)
     schema_name: str = ""
     schema_version: int = 0
     manifest: dict[str, Any] = Field(default_factory=dict)
@@ -483,10 +498,23 @@ class LineageResult(Result):
     schedule: dict[str, Any] = Field(default_factory=dict)
     #: The plan's summary; ``None`` (and absent from the payload) with no plan.
     plan: dict[str, Any] | None = None
+    #: What ``--compare`` found; ``None`` (and absent from the payload) without it.
+    comparison: dict[str, Any] | None = None
+    #: Whether every column was traced; ``None`` (and, with the three below, absent
+    #: from the payload) without ``--columns`` or ``--column``.
+    completeness: str | None = None
+    indeterminate: list[dict[str, Any]] = Field(default_factory=list)
+    elided_column_edge_count: int = 0
+    elided_indeterminate_count: int = 0
+    #: What reads each path of the column followed; ``None`` (and absent from the
+    #: payload) without ``--json-paths``.
+    json_paths: dict[str, Any] | None = None
+    elided_json_path_count: int = 0
     full: bool = False
 
     def data(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
+            "warning_codes": [dict(entry) for entry in self.warning_codes],
             "schema": self.schema_name,
             "schema_version": self.schema_version,
             "manifest": dict(self.manifest),
@@ -508,7 +536,66 @@ class LineageResult(Result):
         }
         if self.plan is not None:
             payload["plan"] = dict(self.plan)
+        if self.comparison is not None:
+            payload["comparison"] = dict(self.comparison)
+        if self.completeness is not None:
+            payload["completeness"] = self.completeness
+            payload["indeterminate"] = [dict(entry) for entry in self.indeterminate]
+            payload["elided_column_edge_count"] = self.elided_column_edge_count
+            payload["elided_indeterminate_count"] = self.elided_indeterminate_count
+        if self.json_paths is not None:
+            payload["json_paths"] = dict(self.json_paths)
+            payload["elided_json_path_count"] = self.elided_json_path_count
         return payload
+
+
+class ShapeResult(Result):
+    """The structure of one JSON column (#2109).
+
+    Versioned: ``schema`` and ``schema_version`` name the JSON schema the payload
+    validates against (:func:`~.json_shape.schema`). Paths are a list of records,
+    never an object keyed by path, for the reason :class:`DiagramResult` gives. No
+    field carries a value, so the payload is the same in values-free mode.
+
+    With a ``pending_confirmation`` the read is unfinished, and ``shape`` is
+    ``None``: the paths a first read found are not the column's shape.
+    """
+
+    always_reports_notes: ClassVar[bool] = True
+
+    schema_name: str = ""
+    schema_version: int = 0
+    object: str
+    column: str
+    column_type: str
+    pii: dict[str, Any] | None = None
+    limits: dict[str, int] = Field(default_factory=dict)
+    scan: dict[str, Any] = Field(default_factory=dict)
+    #: ``content``, ``counts``, ``paths`` and ``elided``.
+    shape: dict[str, Any] | None = None
+    withheld_fields: list[str] = Field(default_factory=list)
+
+    def data(self) -> dict[str, Any]:
+        head: dict[str, Any] = {
+            "object": self.object,
+            "column": self.column,
+            "column_type": self.column_type,
+            "pii": self.pii,
+            "limits": dict(self.limits),
+        }
+        if self.shape is None:
+            return head
+        return {
+            "schema": self.schema_name,
+            "schema_version": self.schema_version,
+            **head,
+            "content": self.shape["content"],
+            "counts": self.shape["counts"],
+            "scan": dict(self.scan),
+            "elided": self.shape["elided"],
+            "withheld_fields": list(self.withheld_fields),
+            "paths": self.shape["paths"],
+        }
 
 
 class QueryResult(Result):
