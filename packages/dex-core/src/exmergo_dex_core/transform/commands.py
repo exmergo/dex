@@ -6560,7 +6560,7 @@ def _resolve_plan_id(
         return store, plan_id, None
     latest = store.latest_plan(None)
     if latest is None:
-        raise ValueError(
+        raise plans_mod.PlanNotFoundError(
             "no unapplied plan found; run `transform plan` or `semantic "
             "define|update|plan` first, or pass a plan id"
         )
@@ -10127,6 +10127,7 @@ def _semantic_plan(
     _semantic().check_removals(
         removed, [(e.path, e.new_content or "") for e in edits], view
     )
+    unread_warnings = _semantic().unread_file_warnings(view, {e.path for e in edits})
     spine_warning = _semantic().time_spine_warning(view, parsed_edits)
     period_agg_warnings = _semantic().cumulative_period_agg_warnings(parsed_edits)
 
@@ -10199,6 +10200,7 @@ def _semantic_plan(
             "current content, so this plan changes nothing"
         )
     result.warnings.extend(placement_notes)
+    result.warnings.extend(unread_warnings)
     if spine_warning:
         result.warnings.append(spine_warning)
     result.warnings.extend(period_agg_warnings)

@@ -136,6 +136,207 @@ def test_semantic_define_rejects_invalid_metricflow_yaml(
     assert any("'nope' is not one of" in err for err in envelope["errors"])
 
 
+def _plan_file(
+    tmp_path: Path, capsys, content: str, verb: str = "semantic"
+) -> tuple[int, dict]:
+    """One whole semantic file through ``<verb> plan``, without dbt's parse."""
+
+    payload = tmp_path / "sections.json"
+    payload.write_text(
+        json.dumps(
+            {
+                "edits": [
+                    {
+                        "path": "models/semantic/customers.yml",
+                        "kind": "semantic_yml",
+                        "content": content,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return _run(
+        [
+            "--repo-root",
+            str(tmp_path),
+            verb,
+            "plan",
+            "x",
+            "--no-parse",
+            "--edits-file",
+            str(payload),
+        ],
+        capsys,
+    )
+
+
+@pytest.mark.parametrize(
+    ("verb", "key", "written", "got"),
+    [
+        ("semantic", "metrics", "3", "int"),
+        ("semantic", "semantic_models", "3", "int"),
+        ("semantic", "models", "3", "int"),
+        # Iterable, or false: read as entries, or as an absent section.
+        ("semantic", "metrics", "{name: revenue, type: simple}", "dict"),
+        ("semantic", "metrics", "{}", "dict"),
+        # The same file through the verb that takes any kind.
+        ("transform", "metrics", "3", "int"),
+    ],
+)
+def test_a_section_that_is_not_a_list_is_refused_by_file_and_key(
+    verb: str,
+    key: str,
+    written: str,
+    got: str,
+    dbt_project_dir: Path,
+    tmp_path: Path,
+    capsys,
+):
+    rc, envelope = _plan_file(tmp_path, capsys, f"{key}: {written}\n", verb)
+    assert rc == 1
+    assert envelope["reason"] == "request"
+    assert envelope["errors"] == [
+        f"models/semantic/customers.yml: '{key}' must be a list, got {got}"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content", "said"),
+    [
+        ("metrics: [{name: [a]}]", "'metrics' needs a name that is text"),
+        (
+            "semantic_models: [{name: orders, model: ref('x'), measures: 3}]",
+            "measures",
+        ),
+        (
+            "semantic_models: [{name: orders, model: ref('x'), "
+            "measures: [{name: [a], agg: sum}]}]",
+            "measures",
+        ),
+        (
+            "metrics: [{name: rate, type: derived, type_params: {metrics: 3}}]",
+            "type_params",
+        ),
+    ],
+)
+def test_an_entry_of_the_wrong_shape_is_refused_by_file(
+    content: str, said: str, dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    pytest.importorskip("metricflow_semantic_interfaces")
+    rc, envelope = _plan_file(tmp_path, capsys, content)
+    assert rc == 1
+    assert envelope["reason"] == "request"
+    assert envelope["errors"][0].startswith("models/semantic/customers.yml: ")
+    assert said in envelope["errors"][0]
+
+
+@pytest.mark.parametrize(
+    ("content", "wrong", "said"),
+    [
+        (
+            "semantic_models: [{name: orders, model: ref('x'), measures: 3}]",
+            ", measures: 3",
+            "semantic model 'orders': measures must be a list, got int",
+        ),
+        (
+            "metrics: [{name: rate, type: derived, type_params: {metrics: 3}}]",
+            "metrics: 3",
+            "metric 'rate': type_params.metrics must be a list, got int",
+        ),
+    ],
+)
+def test_a_list_inside_an_entry_is_checked_without_metricflow(
+    content: str,
+    wrong: str,
+    said: str,
+    dbt_project_dir: Path,
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+):
+    _without_metricflow(monkeypatch)
+    rc, envelope = _plan_file(tmp_path, capsys, content)
+    assert rc == 1
+    assert envelope["reason"] == "request"
+    assert envelope["errors"] == [f"models/semantic/customers.yml: {said}"]
+
+    # Left out, the key is not one the structural check asks for.
+    rc, envelope = _plan_file(tmp_path, capsys, content.replace(wrong, ""))
+    assert rc == 0, envelope
+
+
+def test_an_empty_section_is_an_absent_one(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    content = _VALID_SEMANTIC_YAML.partition("\nmetrics:")[0] + "metrics:\n"
+    rc, envelope = _plan_file(tmp_path, capsys, content)
+    assert rc == 0, envelope
+    assert envelope["data"]["defined"] == ["customers"]
+
+
+@pytest.mark.parametrize("key", ["metrics", "semantic_models"])
+def test_a_bad_section_already_in_the_project_is_named_not_raised(
+    key: str, dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """Another file's `metrics: 3` is not this payload's to fix, so the plan is
+    stored and says which file it could not check against. A payload that
+    rewrites the file is the fix, so it says nothing of it. Nor is a root config
+    file one: `dbt_project.yml` configures resources under the same keys, and a
+    profile can have any name."""
+
+    with (dbt_project_dir / "dbt_project.yml").open("a", encoding="utf-8") as config:
+        config.write(f"{key}:\n  dex_test:\n    +enabled: true\n")
+    with (dbt_project_dir / "profiles.yml").open("a", encoding="utf-8") as profiles:
+        profiles.write(f"{key}:\n  target: dev\n  outputs: {{}}\n")
+    semantic = dbt_project_dir / "models" / "semantic"
+    semantic.mkdir(exist_ok=True)
+    (semantic / "old.yml").write_text(f"{key}: 3\n", encoding="utf-8")
+    rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)
+    assert rc == 0, envelope
+    named = [w for w in envelope["warnings"] if "not a list" in w]
+    assert len(named) == 1
+    assert named[0].startswith(
+        f"models/semantic/old.yml could not be read (not a list: {key})"
+    )
+
+    # A name the payload reads may be in that file, so the refusal names it too.
+    unknown = _VALID_SEMANTIC_YAML.replace("measure: customer_count", "measure: gone")
+    rc, envelope = _plan_file(tmp_path, capsys, unknown)
+    assert rc == 1
+    assert "unknown measure 'gone'" in envelope["errors"][0]
+    assert f"old.yml could not be read (not a list: {key})" in envelope["errors"][0]
+
+    (semantic / "old.yml").rename(semantic / "customers.yml")
+    rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)
+    assert rc == 0, envelope
+    assert not any("not a list" in w for w in envelope["warnings"])
+
+
+@pytest.mark.parametrize("model", [None, "undocumented"])
+def test_a_definition_is_not_written_into_a_bad_section(
+    model: str | None, dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    """The splice would add the key a second time, and YAML keeps only the last."""
+
+    path = "models/semantic/customers.yml"
+    (dbt_project_dir / path).parent.mkdir(exist_ok=True)
+    (dbt_project_dir / path).write_text("metrics: 3\n", encoding="utf-8")
+    (dbt_project_dir / "models" / "undocumented.sql").write_text("select 1 as id\n")
+    entry = {
+        "kind": "metric",
+        "path": path,
+        "content": "name: customer_count\ntype: simple\n"
+        "type_params:\n  measure: customer_count\n",
+    }
+    if model is not None:
+        entry |= {"model": model, "content": "name: customer_count\nagg: count\n"}
+    rc, envelope = _plan_definitions(tmp_path, capsys, [entry], "bad.json")
+    assert rc == 1
+    assert envelope["reason"] == "request"
+    assert envelope["errors"] == [f"{path}: 'metrics' must be a list, got int"]
+
+
 def test_semantic_define_requires_semantic_content(
     dbt_project_dir: Path, tmp_path: Path, capsys
 ):

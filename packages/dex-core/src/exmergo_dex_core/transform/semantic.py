@@ -44,6 +44,7 @@ from typing import Any, NamedTuple
 import yaml
 
 from ..dbt_project import (
+    _ALLOWED_ROOT_FILES,
     DbtProjectView,
     EditOp,
     SourceFile,
@@ -152,12 +153,47 @@ def _spellings(parsed: Any) -> set[bool]:
 
     if not isinstance(parsed, dict):
         return set()
-    found = {_is_latest_metric(entry) for entry in parsed.get("metrics") or []}
+    found = {_is_latest_metric(entry) for entry in _list(parsed.get("metrics"))}
     if parsed.get("semantic_models"):
         found.add(False)
     if latest_spec_entries(parsed):
         found.add(True)
     return found
+
+
+def _not_lists(path: str, parsed: Any) -> list[str]:
+    """The sections a document writes as something other than a list, each of
+    which dbt refuses. An empty key (``metrics:`` with no value) reads as an
+    absent one. A root config file has no sections: in ``dbt_project.yml`` the
+    same keys configure resources, and in ``profiles.yml`` one can name a
+    profile."""
+
+    if path in _ALLOWED_ROOT_FILES or not isinstance(parsed, dict):
+        return []
+    return [
+        key
+        for key in ("semantic_models", "metrics", "models")
+        if parsed.get(key) is not None and not isinstance(parsed[key], list)
+    ]
+
+
+def _check_sections(path: str, parsed: dict[str, Any]) -> None:
+    """Refuse a document this payload writes whose sections are not lists of
+    entries named in text, before anything reads it: the readers here iterate
+    them as they are."""
+
+    for key in _not_lists(path, parsed):
+        raise EditValidationError(
+            f"{path}: '{key}' must be a list, got {type(parsed[key]).__name__}"
+        )
+    for key in ("semantic_models", "metrics"):
+        for entry in parsed.get(key) or []:
+            name = entry.get("name") if isinstance(entry, dict) else None
+            if name is not None and not isinstance(name, str):
+                raise EditValidationError(
+                    f"{path}: an entry of '{key}' needs a name that is text, "
+                    f"got {name!r}"
+                )
 
 
 def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
@@ -230,6 +266,7 @@ def validate_semantic_yaml(path: str, parsed: dict[str, Any]) -> list[str]:
     gets a structural check and a warning that says dbt's parse is its validator.
     """
 
+    _check_sections(path, parsed)
     _check_latest_spec(path, parsed)
     semantic_models = parsed.get("semantic_models") or []
     written = parsed.get("metrics") or []
@@ -316,8 +353,10 @@ def collect_namespace(documents: Iterable[Any]) -> SemanticNamespace:
             if not isinstance(entry, dict) or not entry.get("name"):
                 continue
             semantic_models.add(entry["name"])
-            for measure in entry.get("measures") or []:
-                if not isinstance(measure, dict) or not measure.get("name"):
+            for measure in _list(entry.get("measures")):
+                if not isinstance(measure, dict) or not isinstance(
+                    measure.get("name"), str
+                ):
                     continue
                 measures.add(measure["name"])
                 if measure.get("create_metric"):
@@ -339,7 +378,8 @@ def project_namespace(view: DbtProjectView) -> SemanticNamespace:
             parsed = yaml.safe_load(source.content)
         except yaml.YAMLError:
             continue  # a broken hand-written file is not this command's problem
-        documents.append(parsed)
+        if not _not_lists(source.path, parsed):  # nor is one dbt refuses
+            documents.append(parsed)
     return collect_namespace(documents)
 
 
@@ -359,12 +399,13 @@ DefinitionKey = tuple[str, str]
 
 
 class SkippedSemanticFile(NamedTuple):
-    """A semantic YAML file the read could not parse, with the reason.
+    """A semantic YAML file the read could not use, with the reason.
 
-    A file that does not parse declares nothing the namespace can see, but it
-    is not empty either: definitions inside it are real and merely invisible to
-    the read. Reporting the skip is what lets a refusal say the file is
-    unreadable instead of claiming a definition that lives in it is absent.
+    A file that does not parse, or whose section is not a list, declares nothing
+    the namespace can see, but it is not empty either: definitions inside it are
+    real and merely invisible to the read. Reporting the skip is what lets a
+    refusal say the file is unreadable instead of claiming a definition that
+    lives in it is absent.
     """
 
     path: str
@@ -383,7 +424,7 @@ class SemanticDefinitions(NamedTuple):
     """The definitions a project view declares, plus the files left unread.
 
     ``definitions`` is keyed by role and name; ``skipped`` lists every YAML
-    file that did not parse, so a name that reads as absent can be told apart
+    file that could not be read, so a name that reads as absent can be told apart
     from one the read could not see. ``nested`` maps each definition written
     under a model in dbt's latest YAML spec to every place that writes it, and
     ``top_level`` names the ones written in a top-level block.
@@ -464,6 +505,10 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
                 SkippedSemanticFile(source.path, f"does not parse as YAML{where}")
             )
             continue
+        if wrong := _not_lists(source.path, parsed):
+            reason = f"not a list: {', '.join(wrong)}"
+            skipped.append(SkippedSemanticFile(source.path, reason))
+            continue
         for kind, entry in _definition_entries(parsed):
             definitions[(kind, entry["name"])] = (source.path, entry)
         latest = latest_spec_entries(parsed)
@@ -494,6 +539,19 @@ def _unreadable_note(skipped: Sequence[SkippedSemanticFile]) -> str:
     files = "; ".join(f"{s.path} could not be read ({s.reason})" for s in skipped)
     pronoun = "it" if len(skipped) == 1 else "them"
     return f"; {files}, so definitions in {pronoun} are not visible"
+
+
+def unread_file_warnings(view: DbtProjectView, edited: set[str]) -> list[str]:
+    """Name each file the checks above passed over, since a plan stored without
+    dbt's parse would otherwise say nothing of it. A file the payload rewrites is
+    left out: what it held is what the plan replaces."""
+
+    return [
+        f"{skipped.path} could not be read ({skipped.reason}), so this plan was "
+        "not checked against what it declares"
+        for skipped in project_definitions(view).skipped
+        if skipped.path not in edited
+    ]
 
 
 def time_spine_warning(
@@ -597,6 +655,7 @@ def check_mode(
     for path, parsed in parsed_edits:
         if not isinstance(parsed, dict):
             continue
+        _check_sections(path, parsed)
         _check_latest_spec(path, parsed)
         for kind, entry in _definition_entries(parsed):
             name = entry["name"]
@@ -699,7 +758,7 @@ def check_references(parsed_edits: list[dict[str, Any]], view: DbtProjectView) -
                 metric_ref(name, "numerator", params.get("numerator"))
                 metric_ref(name, "denominator", params.get("denominator"))
             elif metric_type == "derived":
-                for input_metric in params.get("metrics") or []:
+                for input_metric in _list(params.get("metrics")):
                     metric_ref(name, "input metric", input_metric)
             elif metric_type == "conversion":
                 conversion = params.get("conversion_type_params")
@@ -715,7 +774,9 @@ def check_references(parsed_edits: list[dict[str, Any]], view: DbtProjectView) -
             for read in metric_inputs(entry)[1]:
                 metric_ref(str(entry.get("name")), "input metric", read)
     if problems:
-        raise EditValidationError("; ".join(problems))
+        raise EditValidationError(
+            "; ".join(problems) + _unreadable_note(project_definitions(view).skipped)
+        )
 
 
 def cumulative_period_agg_warnings(parsed_edits: list[dict[str, Any]]) -> list[str]:
@@ -932,6 +993,12 @@ def _structural_check(
             raise EditValidationError(
                 f"{path}: each semantic model needs at least name and model"
             )
+        measures = entry.get("measures")
+        if measures is not None and not isinstance(measures, list):
+            raise EditValidationError(
+                f"{path}: semantic model '{entry['name']}': measures must be a "
+                f"list, got {type(measures).__name__}"
+            )
     for entry in metrics:
         if (
             not isinstance(entry, dict)
@@ -941,6 +1008,13 @@ def _structural_check(
         ):
             raise EditValidationError(
                 f"{path}: each metric needs at least name, type, and type_params"
+            )
+        params = entry["type_params"]
+        inputs = params.get("metrics") if isinstance(params, dict) else None
+        if inputs is not None and not isinstance(inputs, list):
+            raise EditValidationError(
+                f"{path}: metric '{entry['name']}': type_params.metrics must be a "
+                f"list, got {type(inputs).__name__}"
             )
 
 
@@ -1154,9 +1228,14 @@ def splice_definitions(
         applied = [t for t in targets if t.path == path]
         nested = [t for t in applied if t.model is not None]
         top_level = [t.definition for t in applied if t.model is None]
+        held = _loaded(text)
+        if isinstance(held, dict):
+            # A section of another shape has no place for an entry: the splice would
+            # write the key a second time, and YAML keeps only the last.
+            _check_sections(path, held)
         # Read before any edit: a file that holds both spellings takes either, also
         # where this payload removes the last of one before it adds another.
-        mixed = _spellings(_loaded(text)) == {True, False}
+        mixed = _spellings(held) == {True, False}
         if nested:
             _reject_unspannable(path, text)
         for target in nested:

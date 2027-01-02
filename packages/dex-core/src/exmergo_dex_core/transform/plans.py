@@ -40,8 +40,13 @@ class PlanError(DexError):
     pass
 
 
-class PlanNotFoundError(PlanError):
-    pass
+class PlanNotFoundError(PlanError, ValueError):
+    """No stored plan to act on: none has the id the call named, or it named
+    none and nothing is pending.
+
+    A ``ValueError`` too, for the reason :mod:`~..errors` gives: the second case
+    raised a bare one before it was typed.
+    """
 
 
 class EditKind(str, Enum):
