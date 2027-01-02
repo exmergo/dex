@@ -34,6 +34,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Mapping
 from dataclasses import replace
@@ -371,11 +372,11 @@ def write_edits(
             "configured Cube model files are missing at apply time, so nothing was "
             "written: " + ", ".join(missing)
         )
-    from .loader import validate_model_contents
-
-    validated = validate_model_contents(prospective)
-    if validated.errors:
-        listed = "\n  ".join(d.render() for d in validated.errors)
+    # The same checks a plan is stored under, strict rules included: a plan
+    # document applied in another checkout never ran this layer's planning.
+    _validated, refusals = refusals_for(prospective, {e.path for _, e in staged})
+    if refusals:
+        listed = "\n  ".join(d.render() for d in refusals)
         raise ProjectError(
             "the Cube models this apply would leave are invalid, so nothing was "
             f"written:\n  {listed}"
@@ -401,22 +402,49 @@ def _write_all(staged: list[tuple[Path, PlanEdit]]) -> list[str]:
             handle, name = tempfile.mkstemp(
                 dir=target.parent, prefix=f".{target.name}.", suffix=".dex"
             )
+            temporary = Path(name)
+            # Register the file before anything else can fail, so the cleanup
+            # below removes it; fdopen takes over closing the descriptor.
+            temporaries.append((temporary, target, edit))
             with os.fdopen(handle, "wb") as out:
+                mode = _mode_for(target)
                 out.write((edit.new_content or "").encode("utf-8"))
-            temporaries.append((Path(name), target, edit))
+                out.flush()
+                # mkstemp creates the file owner-only; the written file keeps
+                # the target's mode, or a new file's usual mode under the
+                # umask. Set it through the open descriptor, after the flush,
+                # so a symlink swapped in for the path cannot redirect it and
+                # a later write cannot clear setuid or setgid bits.
+                # os.fchmod is missing on Windows before 3.13, so fall back to
+                # chmod by path there.
+                if hasattr(os, "fchmod"):
+                    os.fchmod(out.fileno(), mode)
+            if not hasattr(os, "fchmod"):
+                temporary.chmod(mode)
+        written: list[str] = []
+        for temporary, target, edit in temporaries:
+            temporary.replace(target)
+            written.append(edit.path)
     except OSError:
         for temporary, _, _ in temporaries:
             with contextlib.suppress(OSError):
                 temporary.unlink()
         raise
-    written: list[str] = []
-    for temporary, target, edit in temporaries:
-        temporary.replace(target)
-        written.append(edit.path)
     return written
 
 
 # --- helpers -------------------------------------------------------------------
+
+
+def _mode_for(target: Path) -> int:
+    """The permission bits a write to ``target`` should leave."""
+
+    try:
+        return stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
 
 
 def _root(layer: CubeSemanticLayer) -> Path:
