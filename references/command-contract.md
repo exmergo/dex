@@ -2805,6 +2805,11 @@ default, or a filter or operator after it is refused. A key naming a location
   `generate_schema_name` that lands outside the dev namespace's naming), row
   population is suppressed with a reason that names the gap rather than
   comparing nothing and reporting clean.
+- For `semantic define`, `semantic update` and `semantic plan`, invalid YAML in
+  a proposed file raises `EditValidationError`. The CLI reports `reason: request`
+  with the file and the parser's location. When checking existing definitions,
+  Dex skips a file with a non-list `models` section or a non-text metric name
+  and names it in a warning. dbt's own parse can still reject that project.
 - `semantic define` refuses names that already exist in the project (use
   `update`); `update` refuses names that do not (use `define`); `semantic plan`
   accepts a mix and classifies per name, reporting `defined`, `updated`,

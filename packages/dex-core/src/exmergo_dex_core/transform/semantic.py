@@ -186,14 +186,25 @@ def _check_sections(path: str, parsed: dict[str, Any]) -> None:
         raise EditValidationError(
             f"{path}: '{key}' must be a list, got {type(parsed[key]).__name__}"
         )
+    if problem := _invalid_name(parsed):
+        raise EditValidationError(f"{path}: {problem}")
+
+
+def _invalid_name(parsed: dict[str, Any]) -> str | None:
     for key in ("semantic_models", "metrics"):
         for entry in parsed.get(key) or []:
             name = entry.get("name") if isinstance(entry, dict) else None
             if name is not None and not isinstance(name, str):
-                raise EditValidationError(
-                    f"{path}: an entry of '{key}' needs a name that is text, "
-                    f"got {name!r}"
-                )
+                return f"an entry of '{key}' needs a name that is text, got {name!r}"
+    return None
+
+
+def _unreadable_sections(path: str, parsed: Any) -> str | None:
+    if not isinstance(parsed, dict) or path in _ALLOWED_ROOT_FILES:
+        return None
+    if wrong := _not_lists(path, parsed):
+        return f"not a list: {', '.join(wrong)}"
+    return _invalid_name(parsed)
 
 
 def _check_latest_spec(path: str, parsed: dict[str, Any]) -> None:
@@ -378,7 +389,7 @@ def project_namespace(view: DbtProjectView) -> SemanticNamespace:
             parsed = yaml.safe_load(source.content)
         except yaml.YAMLError:
             continue  # a broken hand-written file is not this command's problem
-        if not _not_lists(source.path, parsed):  # nor is one dbt refuses
+        if not _unreadable_sections(source.path, parsed):
             documents.append(parsed)
     return collect_namespace(documents)
 
@@ -505,8 +516,7 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
                 SkippedSemanticFile(source.path, f"does not parse as YAML{where}")
             )
             continue
-        if wrong := _not_lists(source.path, parsed):
-            reason = f"not a list: {', '.join(wrong)}"
+        if reason := _unreadable_sections(source.path, parsed):
             skipped.append(SkippedSemanticFile(source.path, reason))
             continue
         for kind, entry in _definition_entries(parsed):
@@ -570,7 +580,7 @@ def time_spine_warning(
             return False
         return any(
             isinstance(entry, dict) and "time_spine" in entry
-            for entry in parsed.get("models") or []
+            for entry in _list(parsed.get("models"))
         )
 
     if any(declares_spine(parsed) for parsed in parsed_edits):

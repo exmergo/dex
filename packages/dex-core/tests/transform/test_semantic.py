@@ -137,7 +137,7 @@ def test_semantic_define_rejects_invalid_metricflow_yaml(
 
 
 def _plan_file(
-    tmp_path: Path, capsys, content: str, verb: str = "semantic"
+    tmp_path: Path, capsys, content: str, verb: str = "semantic", command: str = "plan"
 ) -> tuple[int, dict]:
     """One whole semantic file through ``<verb> plan``, without dbt's parse."""
 
@@ -161,7 +161,7 @@ def _plan_file(
             "--repo-root",
             str(tmp_path),
             verb,
-            "plan",
+            command,
             "x",
             "--no-parse",
             "--edits-file",
@@ -182,6 +182,7 @@ def _plan_file(
         ("semantic", "metrics", "{}", "dict"),
         # The same file through the verb that takes any kind.
         ("transform", "metrics", "3", "int"),
+        ("transform", "models", "3", "int"),
     ],
 )
 def test_a_section_that_is_not_a_list_is_refused_by_file_and_key(
@@ -275,7 +276,29 @@ def test_an_empty_section_is_an_absent_one(
     assert envelope["data"]["defined"] == ["customers"]
 
 
-@pytest.mark.parametrize("key", ["metrics", "semantic_models"])
+@pytest.mark.parametrize("command", ["define", "update", "plan"])
+def test_invalid_yaml_by_file_and_line(
+    command: str, dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    rc, envelope = _plan_file(tmp_path, capsys, "metrics: [\n", command=command)
+    assert rc == 1
+    assert envelope["reason"] == "request"
+    assert "models/semantic/customers.yml: invalid YAML" in envelope["errors"][0]
+    assert "line 2" in envelope["errors"][0]
+
+
+def test_non_text_name_in_project_warns_without_blocking_another_file(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    (dbt_project_dir / "models" / "old.yml").write_text(
+        "metrics: [{name: [a]}]\n", encoding="utf-8"
+    )
+    rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)
+    assert rc == 0, envelope
+    assert any("models/old.yml" in w and "name" in w for w in envelope["warnings"])
+
+
+@pytest.mark.parametrize("key", ["metrics", "semantic_models", "models"])
 def test_a_bad_section_already_in_the_project_is_named_not_raised(
     key: str, dbt_project_dir: Path, tmp_path: Path, capsys
 ):

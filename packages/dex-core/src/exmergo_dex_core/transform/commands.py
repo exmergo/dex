@@ -10112,7 +10112,9 @@ def _semantic_plan(
             "semantic YAML with `transform plan` instead, for: " + ", ".join(deletions)
         )
 
-    parsed_by_path = [(e.path, yaml.safe_load(e.new_content)) for e in edits]
+    from .validate import parse_edit_yaml
+
+    parsed_by_path = [(e.path, parse_edit_yaml(e)) for e in edits]
     parsed_edits = [parsed for _path, parsed in parsed_by_path]
     classification = _semantic().check_mode(
         mode,
