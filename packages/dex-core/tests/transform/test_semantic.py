@@ -2328,6 +2328,27 @@ def _changed(text: str, old: str, new: str) -> str:
     return text.replace(old, new)
 
 
+@pytest.mark.parametrize("field", ["name: revenue", "name: orders"])
+def test_invalid_nested_name_warns_when_editing_another_file(
+    field: str, dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    _write_latest(dbt_project_dir, _changed(_LATEST_YAML, field, "name: [bad]"))
+    rc, envelope = _plan_file(tmp_path, capsys, _VALID_SEMANTIC_YAML)
+    assert rc == 0, envelope
+    assert any(_LATEST_PATH in w and "name" in w for w in envelope["warnings"])
+
+
+def test_repair_preserves_valid_nested_metrics(
+    dbt_project_dir: Path, tmp_path: Path, capsys
+):
+    _write_latest(dbt_project_dir, _LATEST_YAML + "      - name: [bad]\n")
+    edited = _changed(_LATEST_YAML, "agg: sum", "agg: max")
+    rc, envelope = _plan_latest(tmp_path, capsys, edited, mode="update")
+    assert rc == 0, envelope
+    assert envelope["data"]["updated"] == ["revenue"]
+    assert envelope["data"]["defined"] == []
+
+
 @pytest.mark.parametrize("metricflow", [True, False])
 def test_a_whole_file_in_the_latest_spec_is_planned(
     dbt_project_dir: Path, tmp_path: Path, capsys, monkeypatch, metricflow: bool

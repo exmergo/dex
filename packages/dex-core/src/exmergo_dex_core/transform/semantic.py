@@ -365,6 +365,8 @@ def collect_namespace(documents: Iterable[Any]) -> SemanticNamespace:
         for kind, entry in latest_spec_entries(parsed):
             # A latest-spec semantic model's measures stand for its simple
             # metrics, so only its name and the metrics' names are declared.
+            if not isinstance(entry["name"], str):
+                continue
             (metrics if kind == "metric" else semantic_models).add(entry["name"])
         if not isinstance(parsed, dict):
             continue
@@ -489,6 +491,7 @@ def _nested_names(parsed: Any) -> list[tuple[str, str, str]]:
         (model["name"], kind, entry["name"])
         for model in (models if isinstance(models, list) else [])
         for kind, entry in latest_spec_entries({"models": [model]})
+        if isinstance(entry["name"], str)
     ]
 
 
@@ -538,6 +541,11 @@ def project_definitions(view: DbtProjectView) -> SemanticDefinitions:
         if problem:
             invalid_names[source.path] = problem
         for kind, entry in _definition_entries(parsed):
+            if not isinstance(entry["name"], str):
+                invalid_names[source.path] = (
+                    f"nested {kind} needs a name that is text, got {entry['name']!r}"
+                )
+                continue
             definitions[(kind, entry["name"])] = (source.path, entry)
         latest = latest_spec_entries(parsed)
         written = document_semantic_entries(parsed)
