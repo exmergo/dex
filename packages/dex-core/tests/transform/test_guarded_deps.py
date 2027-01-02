@@ -397,3 +397,60 @@ def test_a_private_package_requires_the_first_install(dbt_project_dir: Path):
     assert needs_deps(dbt_project_dir)
     _installed_package(dbt_project_dir / "dbt_packages" / "repo")
     assert not needs_deps(dbt_project_dir)
+
+
+@pytest.mark.parametrize(
+    ("key", "folder"),
+    [
+        ("function-paths", "functions"),
+        ("docs-paths", "documentation"),
+        ("data-paths", "data"),
+        ("source-paths", "legacy_models"),
+        ("model-paths", "custom_models"),
+    ],
+)
+def test_other_dbt_resource_paths_are_installed(
+    dbt_project_dir: Path, key: str, folder: str
+):
+    from exmergo_dex_core.transform.build import needs_deps
+
+    (dbt_project_dir / "packages.yml").write_text(
+        "packages:\n  - package: a/b\n    version: 1.0.0\n", encoding="utf-8"
+    )
+    package = dbt_project_dir / "dbt_packages" / "b"
+    (package / folder).mkdir(parents=True)
+    (package / "dbt_project.yml").write_text(
+        f"name: b\n{key}: [{folder}]\n", encoding="utf-8"
+    )
+    (package / folder / "example.sql").write_text("select 1\n", encoding="utf-8")
+
+    assert missing_packages(dbt_project_dir) == []
+    assert not needs_deps(dbt_project_dir)
+
+
+@pytest.mark.parametrize("filename", ["packages.yml", "dependencies.yml"])
+def test_dependency_only_package_is_installed(
+    dbt_project_dir: Path, filename: str
+):
+    (dbt_project_dir / "packages.yml").write_text(
+        "packages:\n  - package: a/b\n    version: 1.0.0\n", encoding="utf-8"
+    )
+    package = dbt_project_dir / "dbt_packages" / "b"
+    package.mkdir(parents=True)
+    (package / "dbt_project.yml").write_text("name: b\n", encoding="utf-8")
+    (package / filename).write_text("packages: []\n", encoding="utf-8")
+    assert missing_packages(dbt_project_dir) == []
+
+
+def test_unreadable_package_manifest_is_missing(dbt_project_dir: Path):
+    from exmergo_dex_core.transform.build import needs_deps
+
+    (dbt_project_dir / "packages.yml").write_text(
+        "packages:\n  - package: a/b\n    version: 1.0.0\n", encoding="utf-8"
+    )
+    package = dbt_project_dir / "dbt_packages" / "b"
+    (package / "models").mkdir(parents=True)
+    (package / "models" / "example.sql").write_text("select 1\n")
+    (package / "dbt_project.yml").write_bytes(b"\xff\xfe")
+    assert [p.name for p in missing_packages(dbt_project_dir)] == ["a/b"]
+    assert needs_deps(dbt_project_dir)

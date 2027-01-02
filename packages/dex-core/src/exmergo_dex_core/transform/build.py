@@ -1632,7 +1632,7 @@ def installed_packages(
             continue
         try:
             parsed = yaml.safe_load(manifest.read_text(encoding="utf-8"))
-        except yaml.YAMLError:
+        except (UnicodeDecodeError, yaml.YAMLError):
             continue
         if not isinstance(parsed, dict):
             continue
@@ -1645,8 +1645,15 @@ def installed_packages(
             "test-paths",
             "snapshot-paths",
             "analysis-paths",
+            "function-paths",
+            "docs-paths",
+            "data-paths",
+            "source-paths",
         )
-        defaults = ("models", "macros", "seeds", "tests", "snapshots", "analyses")
+        defaults = (
+            "models", "macros", "seeds", "tests", "snapshots", "analyses",
+            "functions", "docs", "data", "models",
+        )
         paths = (
             path
             for key, default in zip(resource_paths, defaults, strict=True)
@@ -1657,6 +1664,8 @@ def installed_packages(
         )
         if not any(
             file.is_file() for path in paths for file in (child / path).rglob("*")
+        ) and not any(
+            (child / name).is_file() for name in ("packages.yml", "dependencies.yml")
         ):
             continue
         installed.add(child.name)
